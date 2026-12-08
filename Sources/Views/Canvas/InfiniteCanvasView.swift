@@ -877,7 +877,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             coord.lastObjectsInteractive != desiredInteractive ||
             coord.lastObjectsRenderScale != coord.settledRenderZoomScale ||
             abs(coord.lastObjectsLiveZoom - coord.liveCanvasZoomScale) > 0.02 ||
-            coord.lastObjectsFont != settings.handwritingFont ||
+            coord.lastObjectsFontRaw != settings.handwritingFont.rawValue ||
             coord.lastObjectsRounded != settings.mediaRoundedCorners ||
             coord.lastObjectsMindMapConnector != settings.mindMapConnectorStyle ||
             coord.lastObjectsMindMapDensity != settings.mindMapDensity
@@ -886,7 +886,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             coord.lastObjectsInteractive = desiredInteractive
             coord.lastObjectsRenderScale = coord.settledRenderZoomScale
             coord.lastObjectsLiveZoom = coord.liveCanvasZoomScale
-            coord.lastObjectsFont = settings.handwritingFont
+            coord.lastObjectsFontRaw = settings.handwritingFont.rawValue
             coord.lastObjectsRounded = settings.mediaRoundedCorners
             coord.lastObjectsMindMapConnector = settings.mindMapConnectorStyle
             coord.lastObjectsMindMapDensity = settings.mindMapDensity
@@ -1012,7 +1012,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
         var lastObjectsInteractive: Bool? = nil
         var lastObjectsRenderScale: CGFloat = -1
         var lastObjectsLiveZoom: CGFloat = -1
-        var lastObjectsFont: HandwritingFontOption? = nil
+        var lastObjectsFontRaw: String = ""
         var lastObjectsRounded: Bool? = nil
         var lastObjectsMindMapConnector: MindMapConnectorStyle? = nil
         var lastObjectsMindMapDensity: MindMapDensity? = nil
