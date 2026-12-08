@@ -516,111 +516,130 @@ struct ProdraftsTextStickyCard: View {
         let centerY = CGFloat(item.y) + effectiveMinHeight * 0.5 + moveOffset.height
 
         ZStack {
-            // Card + Selection Box + Resize/Rotate Handles
-            ZStack {
-                // Text / Sticky Content
-                Group {
-                    if isCanvasSelectMode && isSelected {
-                        TextField(item.isSticky ? "输入便签内容..." : "输入文字...", text: $localText, axis: .vertical)
-                            .font(.system(size: CGFloat(item.fontSize), weight: item.isBold ? .bold : .regular, design: fontDesign))
-                            .underline(item.isUnderlined)
-                            .foregroundStyle(Color(hex: item.colorHex))
-                            .textFieldStyle(.plain)
-                            .onChange(of: localText) { _, newValue in
-                                if newValue != item.text {
-                                    var copy = item
-                                    copy.text = newValue
-                                    onUpdate(copy)
-                                }
-                            }
-                    } else {
-                        Text(item.text.isEmpty ? (item.isSticky ? "点击编辑便签..." : "点击输入文字...") : item.text)
-                            .font(.system(size: CGFloat(item.fontSize), weight: item.isBold ? .bold : .regular, design: fontDesign))
-                            .underline(item.isUnderlined)
-                            .foregroundStyle(item.text.isEmpty ? Color.secondary.opacity(0.6) : Color(hex: item.colorHex))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .frame(width: effectiveWidth, minHeight: effectiveMinHeight, alignment: .topLeading)
-                .background(
-                    RoundedRectangle(cornerRadius: item.isSticky ? 16 : 10, style: .continuous)
-                        .fill(item.isSticky ? Color(hex: item.stickyColorHex).opacity(0.94) : Color.clear)
-                        .shadow(color: item.isSticky ? Color.black.opacity(0.09) : .clear, radius: 10, y: 4)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: item.isSticky ? 16 : 10, style: .continuous)
-                        .strokeBorder(
-                            (isCanvasSelectMode && isSelected)
-                                ? Color(hex: "#007AFF")
-                                : (item.isSticky ? Color.black.opacity(0.06) : Color.clear),
-                            lineWidth: (isCanvasSelectMode && isSelected) ? 1.5 : 1
-                        )
-                )
-
-                // Selection Handles: Left & Right blue width dots + Bottom-Right green size dot + Top-Right orange rotation
-                if isCanvasSelectMode && isSelected {
-                    // Left edge resize dot
-                    edgeWidthHandle(isRight: false)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .offset(x: -14)
-
-                    // Right edge resize dot
-                    edgeWidthHandle(isRight: true)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .offset(x: 14)
-
-                    // Bottom-Right Green Resize Handle (Width + Height simultaneously!)
-                    bottomRightResizeHandle
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                        .offset(x: 12, y: 12)
-                }
-            }
-            .frame(width: effectiveWidth)
-            .rotationEffect(.degrees(effectiveRotation))
-            .contentShape(Rectangle())
-            .onTapGesture {
-                guard isCanvasSelectMode else { return }
-                withAnimation(InkMotion.popover) {
-                    onSelect()
-                }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 5)
-                    .onChanged { val in
-                        guard isCanvasSelectMode else { return }
-                        if !isSelected { onSelect() }
-                        moveOffset = val.translation
-                    }
-                    .onEnded { val in
-                        guard isCanvasSelectMode else { return }
-                        var copy = item
-                        copy.x += Double(val.translation.width)
-                        copy.y += Double(val.translation.height)
-                        onUpdate(copy)
-                        moveOffset = .zero
-                    }
-            )
-
-            // Floating Liquid Glass Action Pill ABOVE selected text / sticky note
-            if isCanvasSelectMode && isSelected && !isTransforming {
-                VStack(spacing: 8) {
-                    if let panel = activeSubPanel {
-                        textSubPanelView(panel)
-                            .transition(.inkMaterialize(anchor: .bottom))
-                    }
-                    textActionCapsule
-                }
-                .offset(y: -(effectiveMinHeight * 0.5 + (activeSubPanel != nil ? 96 : 48)))
-                .transition(.inkMaterialize(anchor: .bottom))
-            }
+            cardWithHandlesView
+            floatingToolbarOverlay
         }
         .position(x: centerX, y: centerY)
         .zIndex(isSelected ? 52 : 2)
         .onAppear { localText = item.text }
         .onChange(of: item.text) { _, newVal in if localText != newVal { localText = newVal } }
         .onChange(of: isSelected) { _, sel in if !sel { activeSubPanel = nil } }
+    }
+
+    private var cardWithHandlesView: some View {
+        ZStack {
+            textContentBox
+            if isCanvasSelectMode && isSelected {
+                selectionHandlesOverlay
+            }
+        }
+        .frame(width: effectiveWidth)
+        .rotationEffect(.degrees(effectiveRotation))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard isCanvasSelectMode else { return }
+            withAnimation(InkMotion.popover) {
+                onSelect()
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 5)
+                .onChanged { val in
+                    guard isCanvasSelectMode else { return }
+                    if !isSelected { onSelect() }
+                    moveOffset = val.translation
+                }
+                .onEnded { val in
+                    guard isCanvasSelectMode else { return }
+                    var copy = item
+                    copy.x += Double(val.translation.width)
+                    copy.y += Double(val.translation.height)
+                    onUpdate(copy)
+                    moveOffset = .zero
+                }
+        )
+    }
+
+    private var textContentBox: some View {
+        let cornerRadius: CGFloat = item.isSticky ? 16 : 10
+        let showBlueBorder = isCanvasSelectMode && isSelected
+        let fillColor: Color = item.isSticky ? Color(hex: item.stickyColorHex).opacity(0.94) : .clear
+        let shadowColor: Color = item.isSticky ? Color.black.opacity(0.09) : .clear
+        let borderColor: Color = showBlueBorder
+            ? Color(hex: "#007AFF")
+            : (item.isSticky ? Color.black.opacity(0.06) : .clear)
+        let borderWidth: CGFloat = showBlueBorder ? 1.5 : 1.0
+        let textFont = Font.system(size: CGFloat(item.fontSize), weight: item.isBold ? .bold : .regular, design: fontDesign)
+        let placeholder = item.isSticky ? "输入便签内容..." : "输入文字..."
+
+        return Group {
+            if showBlueBorder {
+                TextField(placeholder, text: $localText, axis: .vertical)
+                    .font(textFont)
+                    .underline(item.isUnderlined)
+                    .foregroundStyle(Color(hex: item.colorHex))
+                    .textFieldStyle(.plain)
+                    .onChange(of: localText) { _, newValue in
+                        if newValue != item.text {
+                            var copy = item
+                            copy.text = newValue
+                            onUpdate(copy)
+                        }
+                    }
+            } else {
+                let displayStr = item.text.isEmpty ? (item.isSticky ? "点击编辑便签..." : "点击输入文字...") : item.text
+                let displayColor: Color = item.text.isEmpty ? Color.secondary.opacity(0.6) : Color(hex: item.colorHex)
+                Text(displayStr)
+                    .font(textFont)
+                    .underline(item.isUnderlined)
+                    .foregroundStyle(displayColor)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(width: effectiveWidth, minHeight: effectiveMinHeight, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(fillColor)
+                .shadow(color: shadowColor, radius: 10, y: 4)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(borderColor, lineWidth: borderWidth)
+        )
+    }
+
+    private var selectionHandlesOverlay: some View {
+        ZStack {
+            edgeWidthHandle(isRight: false)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .offset(x: -14)
+
+            edgeWidthHandle(isRight: true)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .offset(x: 14)
+
+            bottomRightResizeHandle
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .offset(x: 12, y: 12)
+        }
+    }
+
+    @ViewBuilder
+    private var floatingToolbarOverlay: some View {
+        if isCanvasSelectMode && isSelected && !isTransforming {
+            let offsetY: CGFloat = -(effectiveMinHeight * 0.5 + (activeSubPanel != nil ? 96 : 48))
+            VStack(spacing: 8) {
+                if let panel = activeSubPanel {
+                    textSubPanelView(panel)
+                        .transition(.inkMaterialize(anchor: .bottom))
+                }
+                textActionCapsule
+            }
+            .offset(y: offsetY)
+            .transition(.inkMaterialize(anchor: .bottom))
+        }
     }
 
     // MARK: - Action Capsule (Prodrafts Style)
