@@ -6,6 +6,7 @@ import UIKit.UIGestureRecognizerSubclass
 // MARK: - Passive Stroke & Eraser Touch Observer (Zero Interference with PencilKit)
 
 final class PassiveEraserTrackerGesture: UIGestureRecognizer {
+    var pencilOnly: Bool = true
     var onBegan: ((CGPoint) -> Void)?
     var onMove: ((CGPoint) -> Void)?
     var onEnd: (() -> Void)?
@@ -17,25 +18,36 @@ final class PassiveEraserTrackerGesture: UIGestureRecognizer {
         delaysTouchesEnded = false
     }
 
+    private func validTouch(from touches: Set<UITouch>) -> UITouch? {
+        if pencilOnly {
+            return touches.first(where: { $0.type == .pencil })
+        }
+        return touches.first
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        if let touch = touches.first, let view {
+        if let touch = validTouch(from: touches), let view {
             onBegan?(touch.location(in: view))
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        if let touch = touches.first, let view {
+        if let touch = validTouch(from: touches), let view {
             onMove?(touch.location(in: view))
         }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        onEnd?()
+        if validTouch(from: touches) != nil {
+            onEnd?()
+        }
         state = .failed
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-        onEnd?()
+        if validTouch(from: touches) != nil {
+            onEnd?()
+        }
         state = .failed
     }
 
@@ -277,18 +289,20 @@ final class InfiniteCanvasController: ObservableObject {
         )
     }
 
-    /// Replaces the live PKDrawing programmatically (e.g. from Smart Lasso move/recolor/delete) with Undo support.
-    func replaceDrawing(_ newDrawing: PKDrawing, onCommitted: (PKDrawing) -> Void) {
+    /// Replaces the live PKDrawing programmatically (e.g. from Smart Lasso move/recolor/delete) with full symmetric Undo/Redo sync.
+    func replaceDrawing(_ newDrawing: PKDrawing, onCommitted: @escaping (PKDrawing) -> Void) {
         guard let pk = canvasView else {
             onCommitted(newDrawing)
             return
         }
         let previous = pk.drawing
-        pk.undoManager?.registerUndo(withTarget: pk) { target in
-            target.drawing = previous
+        pk.undoManager?.registerUndo(withTarget: self) { controller in
+            Task { @MainActor in
+                controller.replaceDrawing(previous, onCommitted: onCommitted)
+            }
         }
-        pk.drawing = newDrawing
         onSyncPreviousDrawing?(newDrawing)
+        pk.drawing = newDrawing
         onCommitted(newDrawing)
         refreshUndoState()
     }
@@ -476,6 +490,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
 
         // Passive touch tracker on PKCanvasView for BOTH animated eraser trail AND hold-to-snap perfect shapes
         let strokeTracker = PassiveEraserTrackerGesture()
+        strokeTracker.pencilOnly = pencilOnly
         strokeTracker.isEnabled = true
         strokeTracker.onBegan = { [weak coord = context.coordinator] pt in
             coord?.handlePassiveTouchBegan(at: pt)
@@ -589,6 +604,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             controller: eraserAnimController,
             isDarkCanvas: draft.canvasTheme.isDark
         )
+        coord.eraserTracker?.pencilOnly = pencilOnly
         coord.eraserTracker?.isEnabled = (activeTool != .select && activeTool != .laser && activeTool != .lasso)
 
         // Switch draft or reload when drawingRevision increments (fixes onAppear load race)
@@ -814,10 +830,14 @@ struct InfiniteCanvasView: UIViewRepresentable {
                let lastStroke = updated.strokes.last {
                 holdSnapArmed = false
                 if let snapped = PerfectShapeRecognizer.recognizeAndSnap(stroke: lastStroke) {
+                    let beforeSnap = updated
                     var strokes = updated.strokes
                     strokes[strokes.count - 1] = snapped.stroke
                     let snappedDrawing = PKDrawing(strokes: strokes)
                     isUpdatingFromModel = true
+                    canvasView.undoManager?.registerUndo(withTarget: self) { coord in
+                        coord.applyProgrammaticUndoDrawing(beforeSnap)
+                    }
                     canvasView.drawing = snappedDrawing
                     isUpdatingFromModel = false
                     updated = snappedDrawing
@@ -833,8 +853,12 @@ struct InfiniteCanvasView: UIViewRepresentable {
             // 2. Scribble-to-Erase (涂抹擦除)
             if didAddStroke && isPenToolActive && parent.settings.scribbleEraseMode != .off,
                let scribbleResult = ScribbleEraseService.evaluate(newDrawing: updated, mode: parent.settings.scribbleEraseMode) {
+                let beforeScribble = prev
                 let cleanedDrawing = PKDrawing(strokes: scribbleResult.remainingStrokes)
                 isUpdatingFromModel = true
+                canvasView.undoManager?.registerUndo(withTarget: self) { coord in
+                    coord.applyProgrammaticUndoDrawing(beforeScribble)
+                }
                 canvasView.drawing = cleanedDrawing
                 isUpdatingFromModel = false
                 updated = cleanedDrawing
@@ -881,6 +905,23 @@ struct InfiniteCanvasView: UIViewRepresentable {
             guard squeeze.phase == .ended else { return }
             DispatchQueue.main.async {
                 self.parent.onPencilSqueeze()
+            }
+        }
+
+        private func applyProgrammaticUndoDrawing(_ targetDrawing: PKDrawing) {
+            guard let pkCanvas else { return }
+            let current = pkCanvas.drawing
+            pkCanvas.undoManager?.registerUndo(withTarget: self) { coord in
+                coord.applyProgrammaticUndoDrawing(current)
+            }
+            isUpdatingFromModel = true
+            pkCanvas.drawing = targetDrawing
+            previousDrawing = targetDrawing
+            isUpdatingFromModel = false
+            DispatchQueue.main.async {
+                self.parent.drawing = targetDrawing
+                self.parent.onDrawingChanged(targetDrawing)
+                self.parent.controller.refreshUndoState()
             }
         }
 

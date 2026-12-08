@@ -135,35 +135,49 @@ enum ExportService {
             return try exportDocumentPDF(draft: draft)
         }
 
-        var contentRect = drawing.bounds.isNull ? CGRect.null : drawing.bounds
-
-        for item in draft.textItems {
-            let r = CGRect(x: item.x, y: item.y, width: item.width, height: 180)
-            contentRect = contentRect.isNull ? r : contentRect.union(r)
-        }
-        for img in draft.imageItems {
-            let r = CGRect(x: img.x, y: img.y, width: img.width, height: img.height)
-            contentRect = contentRect.isNull ? r : contentRect.union(r)
-        }
-        for shape in draft.shapeItems {
-            let r = CGRect(x: shape.x, y: shape.y, width: shape.width, height: shape.height)
-            contentRect = contentRect.isNull ? r : contentRect.union(r)
-        }
-        for table in draft.tableItems {
-            let w = Double(max(1, table.rows.first?.count ?? 3)) * table.columnWidth
-            let h = Double(max(1, table.rows.count)) * 42 + 40
-            let r = CGRect(x: table.x, y: table.y, width: w, height: h)
-            contentRect = contentRect.isNull ? r : contentRect.union(r)
-        }
-        for map in draft.mindMaps {
-            let r = CGRect(x: map.x, y: map.y, width: 640, height: 340)
-            contentRect = contentRect.isNull ? r : contentRect.union(r)
-        }
-
-        if contentRect.isNull || contentRect.width < 10 || contentRect.height < 10 {
-            contentRect = CGRect(x: 900, y: 900, width: 1000, height: 1200)
+        var contentRect: CGRect
+        if draft.sizePreset.isFixedPaper {
+            // Fixed paper specs export at exact 1:1 page dimensions
+            contentRect = CGRect(x: 0, y: 0, width: draft.canvasWidth, height: draft.canvasHeight)
         } else {
-            contentRect = contentRect.insetBy(dx: -80, dy: -80)
+            contentRect = drawing.bounds.isNull ? CGRect.null : drawing.bounds
+
+            for item in draft.textItems {
+                let r = CGRect(x: item.x, y: item.y, width: item.width, height: 180)
+                contentRect = contentRect.isNull ? r : contentRect.union(r)
+            }
+            for img in draft.imageItems {
+                let r = CGRect(x: img.x, y: img.y, width: img.width, height: img.height)
+                contentRect = contentRect.isNull ? r : contentRect.union(r)
+            }
+            for shape in draft.shapeItems {
+                let r = CGRect(x: shape.x, y: shape.y, width: shape.width, height: shape.height)
+                contentRect = contentRect.isNull ? r : contentRect.union(r)
+            }
+            for table in draft.tableItems {
+                let w = Double(max(1, table.rows.first?.count ?? 3)) * table.columnWidth
+                let h = Double(max(1, table.rows.count)) * 42 + 40
+                let r = CGRect(x: table.x, y: table.y, width: w, height: h)
+                contentRect = contentRect.isNull ? r : contentRect.union(r)
+            }
+            for map in draft.mindMaps {
+                let r = CGRect(x: map.x, y: map.y, width: 640, height: 340)
+                contentRect = contentRect.isNull ? r : contentRect.union(r)
+            }
+            for sticker in draft.stickerItems {
+                let r = CGRect(x: sticker.x - 60, y: sticker.y - 40, width: 120, height: 80)
+                contentRect = contentRect.isNull ? r : contentRect.union(r)
+            }
+            for formula in draft.formulaItems {
+                let r = CGRect(x: formula.x - 160, y: formula.y - 40, width: 320, height: 80)
+                contentRect = contentRect.isNull ? r : contentRect.union(r)
+            }
+
+            if contentRect.isNull || contentRect.width < 10 || contentRect.height < 10 {
+                contentRect = CGRect(x: 900, y: 900, width: 1000, height: 1200)
+            } else {
+                contentRect = contentRect.insetBy(dx: -80, dy: -80)
+            }
         }
 
         let pageSize = CGSize(

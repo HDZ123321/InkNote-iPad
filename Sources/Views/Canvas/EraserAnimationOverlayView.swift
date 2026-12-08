@@ -50,6 +50,23 @@ final class EraserAnimationController: ObservableObject {
     }
 
     private var lastCrumbTime: TimeInterval = 0
+    private var pruneWorkItem: DispatchWorkItem? = nil
+
+    private func scheduleCleanup() {
+        pruneWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                let now = Date.timeIntervalSinceReferenceDate
+                self.prune(now: now)
+                if !self.isActive && (!self.trailPoints.isEmpty || !self.particles.isEmpty || !self.ghosts.isEmpty) {
+                    self.scheduleCleanup()
+                }
+            }
+        }
+        pruneWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.62, execute: item)
+    }
 
     func updateCursor(point: CGPoint, diameter: CGFloat, isDarkCanvas: Bool) {
         let now = Date.timeIntervalSinceReferenceDate
@@ -89,6 +106,7 @@ final class EraserAnimationController: ObservableObject {
     func endScrub() {
         isActive = false
         prune(now: Date.timeIntervalSinceReferenceDate)
+        scheduleCleanup()
     }
 
     /// Captures erased PencilKit strokes so they smoothly dissolve & scatter into ink dust instead of vanishing abruptly.
@@ -143,6 +161,7 @@ final class EraserAnimationController: ObservableObject {
             }
         }
         prune(now: now)
+        scheduleCleanup()
     }
 
     func hasActiveEffects(at now: TimeInterval) -> Bool {

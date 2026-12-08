@@ -150,9 +150,11 @@ struct SmartLassoOverlayView: View {
                         )
 
                     // Floating Liquid Glass Action Bar above (or below if near top) the selection box
-                    let menuY = (centerY - max(48, displayH) / 2 - 58) > 90
-                        ? (centerY - max(48, displayH) / 2 - 46)
-                        : min(geo.size.height - 96, centerY + max(48, displayH) / 2 + 52)
+                    let extraHeight: CGFloat = showColorRow ? 54 : 0
+                    let preferredAboveY = centerY - max(48, displayH) / 2 - 48 - extraHeight * 0.5
+                    let preferredBelowY = centerY + max(48, displayH) / 2 + 54 + extraHeight * 0.5
+                    let rawMenuY = preferredAboveY > 100 ? preferredAboveY : preferredBelowY
+                    let menuY = min(max(100, rawMenuY), max(100, geo.size.height - 96 - extraHeight * 0.5))
                     let clampedMenuX = min(max(220, centerX), max(220, geo.size.width - 220))
 
                     VStack(spacing: 8) {
