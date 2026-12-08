@@ -43,6 +43,7 @@ struct HomeGalleryView: View {
                     HStack(alignment: .center) {
                         Text("InkNote")
                             .font(.system(size: 38, weight: .bold, design: .rounded))
+                            .tracking(-0.8)
 
                         Spacer()
 
@@ -125,7 +126,7 @@ struct HomeGalleryView: View {
 
                                     // Grid / List toggle circle
                                     Button {
-                                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                        withAnimation(InkMotion.popover) {
                                             isGridView.toggle()
                                         }
                                     } label: {
@@ -133,9 +134,10 @@ struct HomeGalleryView: View {
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(.primary)
                                             .frame(width: 38, height: 38)
-                                            .liquidGlassCircle(interactive: true)
+                                            .contentShape(Circle())
+                                            .liquidGlassCircle(interactive: false)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.tactile(0.94))
                                 }
                             }
                         }
@@ -203,9 +205,9 @@ struct HomeGalleryView: View {
                                             .font(.subheadline.weight(.semibold))
                                             .padding(.horizontal, 18)
                                             .padding(.vertical, 10)
-                                            .liquidGlassPill(interactive: true, tint: .accentColor)
+                                            .liquidGlassPill(interactive: false, tint: .accentColor)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.tactile(0.96))
                                 }
                             }
                         }
@@ -292,7 +294,7 @@ struct HomeGalleryView: View {
                                     .padding(.vertical, 12)
                                     .liquidGlassCard(cornerRadius: 20)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.tactile(0.98))
                                 .contextMenu { draftContextMenu(for: draft) }
                             }
                         }
@@ -301,6 +303,22 @@ struct HomeGalleryView: View {
                     }
                 }
             }
+
+            // Eased top scroll-edge gradient veil (scroll edge effect, not a hard divider!)
+            LinearGradient(
+                stops: [
+                    .init(color: Color(uiColor: .systemBackground).opacity(0.90), location: 0.0),
+                    .init(color: Color(uiColor: .systemBackground).opacity(0.62), location: 0.45),
+                    .init(color: Color(uiColor: .systemBackground).opacity(0.18), location: 0.78),
+                    .init(color: Color(uiColor: .systemBackground).opacity(0.0), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 82)
+            .ignoresSafeArea(edges: .top)
+            .allowsHitTesting(false)
+            .zIndex(9)
 
             // Floating iPadOS 26 Liquid Glass Navigation Bar (floats over scrolled content!)
             topLiquidGlassNavBar
@@ -461,7 +479,7 @@ struct HomeGalleryView: View {
                 // Right Liquid Glass Controls: Select, 导入, +, 搜索
                 HStack(spacing: 10) {
                     Button {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                        withAnimation(InkMotion.popover) {
                             isSelectMode.toggle()
                             if !isSelectMode { selectedIds.removeAll() }
                         }
@@ -474,7 +492,7 @@ struct HomeGalleryView: View {
                             .contentShape(Circle())
                             .liquidGlassCircle(interactive: false, tint: isSelectMode ? .accentColor : nil)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.tactile(0.94))
 
                     Button {
                         isShowingImporter = true
@@ -487,7 +505,7 @@ struct HomeGalleryView: View {
                             .contentShape(Capsule())
                             .liquidGlassPill(interactive: false)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.tactile(0.96))
 
                     Menu {
                         Button {
@@ -698,91 +716,96 @@ private struct DraftGridCard: View {
     let onToggleFavorite: () -> Void
 
     var body: some View {
-        VStack(spacing: 10) {
-            ZStack(alignment: .bottomTrailing) {
-                Group {
-                    if let thumbnail {
-                        Image(uiImage: thumbnail)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        draft.canvasTheme.color
-                    }
-                }
-                .id(thumbVersion)
-                .aspectRatio(1.0, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(
-                            isSelected
-                            ? AnyShapeStyle(Color.accentColor)
-                            : AnyShapeStyle(
-                                LinearGradient(
-                                    colors: [Color.white.opacity(0.7), Color.primary.opacity(0.08)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            ),
-                            lineWidth: isSelected ? 3 : 1
-                        )
-                )
-                .shadow(color: .black.opacity(0.08), radius: 12, y: 5)
-                .overlay(alignment: .topLeading) {
-                    if draft.kind != .infinite {
-                        Text(draft.kind == .pagedPDF && draft.pdfFileName != nil ? "PDF" : draft.kind.shortName)
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .liquidGlassPill(interactive: false)
-                            .padding(10)
-                    }
-                }
-
-                // Floating Glass Star Button (or Restore badge in Trash)
-                if !isSelectMode {
-                    if draft.isTrashed {
-                        Text("已删除")
-                            .font(.caption2.bold())
-                            .foregroundStyle(.red)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .liquidGlassPill(interactive: false)
-                            .padding(10)
-                    } else {
-                        Button(action: onToggleFavorite) {
-                            Image(systemName: draft.isFavorite ? "star.fill" : "star")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(draft.isFavorite ? Color.orange : Color.primary.opacity(0.75))
-                                .frame(width: 32, height: 32)
-                                .contentShape(Circle())
-                                .liquidGlassCircle(interactive: true)
+        ZStack(alignment: .bottomTrailing) {
+            Button(action: onTap) {
+                VStack(spacing: 10) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Group {
+                            if let thumbnail {
+                                Image(uiImage: thumbnail)
+                                    .resizable()
+                                    .scaledToFill()
+                            } else {
+                                draft.canvasTheme.color
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .padding(10)
+                        .id(thumbVersion)
+                        .aspectRatio(1.0, contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .strokeBorder(
+                                    isSelected
+                                    ? AnyShapeStyle(Color.accentColor)
+                                    : AnyShapeStyle(
+                                        LinearGradient(
+                                            colors: [Color.white.opacity(0.7), Color.primary.opacity(0.08)],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        )
+                                    ),
+                                    lineWidth: isSelected ? 3 : 1
+                                )
+                        )
+                        .shadow(color: .black.opacity(0.08), radius: 12, y: 5)
+                        .overlay(alignment: .topLeading) {
+                            if draft.kind != .infinite {
+                                Text(draft.kind == .pagedPDF && draft.pdfFileName != nil ? "PDF" : draft.kind.shortName)
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .liquidGlassPill(interactive: false)
+                                    .padding(10)
+                            }
+                        }
+
+                        if !isSelectMode && draft.isTrashed {
+                            Text("已删除")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.red)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .liquidGlassPill(interactive: false)
+                                .padding(10)
+                        } else if isSelectMode {
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .font(.title3)
+                                .foregroundStyle(isSelected ? Color.accentColor : .white)
+                                .shadow(color: .black.opacity(0.3), radius: 3)
+                                .padding(10)
+                        }
                     }
-                } else {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.title3)
-                        .foregroundStyle(isSelected ? Color.accentColor : .white)
-                        .shadow(color: .black.opacity(0.3), radius: 3)
-                        .padding(10)
+
+                    VStack(spacing: 2) {
+                        Text(draft.displayTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                        Text(HomeGalleryView.formatCardDate(draft.updatedAt))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.tactile(0.97))
 
-            VStack(spacing: 2) {
-                Text(draft.displayTitle)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-
-                Text(HomeGalleryView.formatCardDate(draft.updatedAt))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+            // Independent Favorite Star Button layered cleanly over card bottom-right (above title area)
+            if !isSelectMode && !draft.isTrashed {
+                Button(action: onToggleFavorite) {
+                    Image(systemName: draft.isFavorite ? "star.fill" : "star")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(draft.isFavorite ? Color.orange : Color.primary.opacity(0.75))
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
+                        .liquidGlassCircle(interactive: false)
+                }
+                .buttonStyle(.tactile(0.90))
+                .padding(.trailing, 10)
+                .padding(.bottom, 52)
             }
         }
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onTap)
     }
 }

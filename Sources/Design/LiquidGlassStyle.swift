@@ -169,13 +169,14 @@ struct LiquidGlassSegmentedControl<Item: Identifiable & Hashable>: View {
     var badgeCount: ((Item) -> Int)? = nil
 
     @Namespace private var pillNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 4) {
             ForEach(items) { item in
                 let isSelected = (selection == item)
                 Button {
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+                    withAnimation(InkMotion.adaptive(InkMotion.segment, reduceMotion: reduceMotion)) {
                         selection = item
                     }
                 } label: {
@@ -184,7 +185,7 @@ struct LiquidGlassSegmentedControl<Item: Identifiable & Hashable>: View {
                             .font(.subheadline.weight(.semibold))
                         if let count = badgeCount?(item), count > 0 {
                             Text("\(count)")
-                                .font(.caption2.bold())
+                                .font(.caption2.bold().monospacedDigit())
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
                                 .background(Color.red.opacity(0.85), in: Capsule())
@@ -204,7 +205,7 @@ struct LiquidGlassSegmentedControl<Item: Identifiable & Hashable>: View {
                         }
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.tactile(0.97))
             }
         }
         .padding(4)

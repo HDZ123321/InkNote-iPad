@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import PencilKit
 import PDFKit
 import SwiftUI
@@ -6,6 +7,7 @@ import UIKit
 
 @MainActor
 final class DraftStore: ObservableObject {
+    private let logger = Logger(subsystem: "com.inknote.ipad", category: "DraftStore")
     @Published var folders: [Folder] = []
     @Published var drafts: [Draft] = []
     @Published var settings: AppSettings = AppSettings()
@@ -133,7 +135,7 @@ final class DraftStore: ObservableObject {
             let data = try encoder.encode(settings)
             try data.write(to: settingsURL, options: .atomic)
         } catch {
-            print("[DraftStore] Failed to save settings: \(error)")
+            logger.error("Failed to save settings: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -321,7 +323,7 @@ final class DraftStore: ObservableObject {
                 regenerateThumbnail(for: drafts[idx], drawing: drawing)
             }
         } catch {
-            print("[DraftStore] Failed to save drawing: \(error)")
+            logger.error("Failed to save drawing: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -346,7 +348,7 @@ final class DraftStore: ObservableObject {
                 }
             }
         } catch {
-            print("[DraftStore] Failed to save page drawing: \(error)")
+            logger.error("Failed to save page drawing: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -546,7 +548,7 @@ final class DraftStore: ObservableObject {
 
         guard stagedSuccess else {
             let msg = lastError?.localizedDescription ?? "权限不足或文件尚未从云端下载"
-            print("[DraftStore] Failed to stage shared file: \(msg)")
+            logger.error("Failed to stage shared file: \(msg, privacy: .public)")
             incomingErrorMessage = "接收分享文件失败：\(msg)"
             return nil
         }
@@ -919,7 +921,7 @@ final class DraftStore: ObservableObject {
             let data = try encoder.encode(snapshot)
             try data.write(to: metadataURL, options: .atomic)
         } catch {
-            print("[DraftStore] Failed to persist metadata: \(error)")
+            logger.error("Failed to persist metadata: \(error.localizedDescription, privacy: .public)")
         }
     }
 

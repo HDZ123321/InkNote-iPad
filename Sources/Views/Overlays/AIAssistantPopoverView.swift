@@ -70,18 +70,18 @@ struct AIAssistantPopoverView: View {
                     .help(includeCanvasContext ? "已开启：自动附带画布手写与文字上下文" : "已关闭画布上下文")
 
                     Button {
-                        withAnimation(.snappy) { isExpanded.toggle() }
+                        withAnimation(InkMotion.drawer) { isExpanded.toggle() }
                     } label: {
                         Image(systemName: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                             .font(.subheadline.weight(.medium))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.tactile(0.92))
 
                     Button(action: onClose) {
                         Image(systemName: "xmark")
                             .font(.subheadline.weight(.semibold))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.tactile(0.92))
                 }
                 .foregroundStyle(.primary)
                 .padding(.horizontal, 18)
@@ -97,14 +97,21 @@ struct AIAssistantPopoverView: View {
                         }
                         if let start = dragStartOffset {
                             panelOffset = CGSize(
-                                width: start.width + value.translation.width,
-                                height: start.height + value.translation.height
+                                width: InkPhysics.rubberBandClamp(start.width + value.translation.width, min: -840, max: 60),
+                                height: InkPhysics.rubberBandClamp(start.height + value.translation.height, min: -80, max: 420)
                             )
                         }
                     }
                     .onEnded { _ in
                         dragStartOffset = nil
                         isDraggingPanel = false
+                        let cx = min(max(panelOffset.width, -800), 30)
+                        let cy = min(max(panelOffset.height, -60), 380)
+                        if cx != panelOffset.width || cy != panelOffset.height {
+                            withAnimation(InkMotion.momentumSnap) {
+                                panelOffset = CGSize(width: cx, height: cy)
+                            }
+                        }
                     }
             )
 
@@ -302,7 +309,7 @@ struct AIAssistantPopoverView: View {
             )
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.tactile(0.96))
     }
 
     private var chatScrollView: some View {

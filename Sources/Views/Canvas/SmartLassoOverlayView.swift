@@ -161,11 +161,11 @@ struct SmartLassoOverlayView: View {
                         smartActionPill
                         if showColorRow {
                             recolorSwatchesPill
-                                .transition(.scale(scale: 0.92).combined(with: .opacity))
+                                .transition(.inkMaterialize(anchor: .top))
                         }
                     }
                     .position(x: clampedMenuX, y: menuY)
-                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+                    .transition(.inkMaterialize(anchor: .center))
                 }
 
                 // Helpful subtle hint pill at bottom center when nothing is selected yet

@@ -34,6 +34,7 @@ struct NewDraftSheetView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("新建文稿")
                         .font(.title2.bold())
+                        .tracking(-0.4)
                     Text("选择无限画布、常见纸张规格或文档类型")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -249,7 +250,7 @@ struct NewDraftSheetView: View {
                         .background(Color.accentColor.gradient, in: Capsule())
                         .shadow(color: Color.accentColor.opacity(0.28), radius: 10, y: 4)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.tactile(0.96))
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 16)
@@ -282,7 +283,7 @@ struct NewDraftSheetView: View {
         let previewH: CGFloat = ratio >= 1 ? max(24, maxW / ratio) : maxH
 
         return Button {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+            withAnimation(InkMotion.popover) {
                 selectedPreset = preset
             }
         } label: {
@@ -352,7 +353,7 @@ struct NewDraftSheetView: View {
             )
             .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.tactile(0.96))
     }
 
     private var glassSectionFill: Color {

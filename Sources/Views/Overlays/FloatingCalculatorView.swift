@@ -158,7 +158,8 @@ struct FloatingCalculatorView: View {
                             .minimumScaleFactor(0.5)
                     }
                     Text(displayText)
-                        .font(.system(size: 40, weight: .semibold, design: .rounded))
+                        .font(.system(size: 40, weight: .semibold, design: .rounded).monospacedDigit())
+                        .tracking(-0.8)
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.4)
@@ -185,7 +186,7 @@ struct FloatingCalculatorView: View {
                                             .frame(maxWidth: .infinity, minHeight: 34)
                                             .background(Color.white.opacity(0.14), in: Capsule())
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.tactile(0.94))
                                 }
                             }
                         }
@@ -220,15 +221,24 @@ struct FloatingCalculatorView: View {
                     isDragging = true
                 }
                 if let start = dragStartOffset {
+                    let rawX = start.width + value.translation.width
+                    let rawY = start.height + value.translation.height
                     positionOffset = CGSize(
-                        width: start.width + value.translation.width,
-                        height: start.height + value.translation.height
+                        width: InkPhysics.rubberBandClamp(rawX, min: -40, max: 960),
+                        height: InkPhysics.rubberBandClamp(rawY, min: -80, max: 520)
                     )
                 }
             }
             .onEnded { _ in
                 dragStartOffset = nil
                 isDragging = false
+                let clampedX = min(max(positionOffset.width, -20), 920)
+                let clampedY = min(max(positionOffset.height, -60), 480)
+                if clampedX != positionOffset.width || clampedY != positionOffset.height {
+                    withAnimation(InkMotion.momentumSnap) {
+                        positionOffset = CGSize(width: clampedX, height: clampedY)
+                    }
+                }
             }
     }
 
@@ -240,7 +250,7 @@ struct FloatingCalculatorView: View {
                 .frame(width: 34, height: 34)
                 .background(Color.white.opacity(0.14), in: Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.tactile(0.92))
     }
 
     private func keypadRow(_ keys: [String]) -> some View {
@@ -262,7 +272,7 @@ struct FloatingCalculatorView: View {
                     .frame(maxWidth: .infinity, minHeight: 50)
                     .background(backgroundColor(for: key), in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.tactile(0.93))
             }
         }
     }

@@ -77,6 +77,7 @@ struct TextDocumentEditorView: View {
                             VStack(alignment: .leading, spacing: 14) {
                                 Text(title.isEmpty ? "未命名文稿" : title)
                                     .font(.largeTitle.bold())
+                                    .tracking(-0.6)
                                     .padding(.bottom, 6)
 
                                 ForEach(Array(markdown.components(separatedBy: "\n\n").enumerated()), id: \.offset) { _, block in
@@ -204,10 +205,10 @@ struct TextDocumentEditorView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Divider()
                 Text("字数统计：\(characterCount) 字")
-                    .font(.caption)
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Text("预计阅读：约 \(readingMinutes) 分钟")
-                    .font(.caption)
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
             .padding(16)
@@ -338,9 +339,10 @@ struct TextDocumentEditorView: View {
                 .foregroundStyle(.primary)
                 .padding(.horizontal, 13)
                 .padding(.vertical, 7)
-                .liquidGlassPill(interactive: true)
+                .contentShape(Capsule())
+                .liquidGlassPill(interactive: false)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.tactile(0.95))
     }
 
     private var findReplaceBar: some View {

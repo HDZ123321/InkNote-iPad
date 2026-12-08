@@ -54,14 +54,21 @@ struct FloatingTimerView: View {
                         }
                         if let start = dragStartOffset {
                             offset = CGSize(
-                                width: start.width + val.translation.width,
-                                height: start.height + val.translation.height
+                                width: InkPhysics.rubberBandClamp(start.width + val.translation.width, min: -40, max: 960),
+                                height: InkPhysics.rubberBandClamp(start.height + val.translation.height, min: -80, max: 560)
                             )
                         }
                     }
                     .onEnded { _ in
                         dragStartOffset = nil
                         isDragging = false
+                        let cx = min(max(offset.width, -20), 920)
+                        let cy = min(max(offset.height, -60), 520)
+                        if cx != offset.width || cy != offset.height {
+                            withAnimation(InkMotion.momentumSnap) {
+                                offset = CGSize(width: cx, height: cy)
+                            }
+                        }
                     }
             )
 
@@ -84,7 +91,7 @@ struct FloatingTimerView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(presetMinutes == min ? Color.orange : Color.white.opacity(0.16), in: Capsule())
-                        .buttonStyle(.plain)
+                        .buttonStyle(.tactile(0.94))
                     }
                 }
             }
@@ -104,7 +111,7 @@ struct FloatingTimerView: View {
                         .frame(maxWidth: .infinity, minHeight: 38)
                         .background(Color.white.opacity(0.18), in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.tactile(0.95))
 
                 Button {
                     if mode == .countdown && remainingSeconds == 0 {
@@ -118,7 +125,7 @@ struct FloatingTimerView: View {
                         .frame(maxWidth: .infinity, minHeight: 38)
                         .background(isRunning ? Color.red.opacity(0.85) : Color.orange, in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.tactile(0.95))
             }
         }
         .padding(16)

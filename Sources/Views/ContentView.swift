@@ -17,9 +17,11 @@ struct ActivityShareSheet: UIViewControllerRepresentable {
 
 struct ContentView: View {
     @EnvironmentObject private var store: DraftStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var activeDraftId: UUID? = nil
     @State private var isProcessingIncoming = false
     @State private var incomingStatusToast: String? = nil
+    @State private var toastSwipeOffsetY: CGFloat = 0
 
     private var activeCanvasDraft: Draft? {
         guard let id = activeDraftId, let d = store.draft(for: id) else { return nil }
@@ -76,11 +78,11 @@ struct ContentView: View {
                     }
 
                 incomingFileGlassCard(incoming)
-                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+                    .transition(.inkMaterialize(anchor: .center, reduceMotion: reduceMotion))
                     .zIndex(99)
             }
 
-            // Transient Liquid Glass Status Toast
+            // Transient Liquid Glass Status Toast (Sonner-style: enters from bottom, swipe down to dismiss!)
             if let toast = incomingStatusToast {
                 VStack {
                     Spacer()
@@ -93,14 +95,34 @@ struct ContentView: View {
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
                     .liquidGlassPill(interactive: false)
+                    .offset(y: toastSwipeOffsetY)
+                    .gesture(
+                        DragGesture(minimumDistance: 4)
+                            .onChanged { val in
+                                let dy = val.translation.height
+                                toastSwipeOffsetY = dy >= 0 ? dy : InkPhysics.rubberBand(overshoot: dy, dimension: 80)
+                            }
+                            .onEnded { val in
+                                if val.translation.height > 36 || val.predictedEndTranslation.height > 80 {
+                                    withAnimation(InkMotion.adaptive(InkMotion.toast, reduceMotion: reduceMotion)) {
+                                        incomingStatusToast = nil
+                                        toastSwipeOffsetY = 0
+                                    }
+                                } else {
+                                    withAnimation(InkMotion.adaptive(InkMotion.momentumSnap, reduceMotion: reduceMotion)) {
+                                        toastSwipeOffsetY = 0
+                                    }
+                                }
+                            }
+                    )
                     .padding(.bottom, 34)
                 }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 .zIndex(100)
             }
         }
-        .animation(.spring(response: 0.3, dampingFraction: 0.82), value: store.pendingIncomingFile?.id)
-        .animation(.spring(response: 0.3, dampingFraction: 0.82), value: incomingStatusToast)
+        .animation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion), value: store.pendingIncomingFile?.id)
+        .animation(InkMotion.adaptive(InkMotion.toast, reduceMotion: reduceMotion), value: incomingStatusToast)
         .onChange(of: store.incomingErrorMessage) { _, err in
             if let err {
                 showToast(err)
@@ -265,7 +287,7 @@ struct ContentView: View {
             )
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.tactile(0.97))
     }
 
     private func performPaste(file: IncomingSharedFile, into draftId: UUID, asCard: Bool) {

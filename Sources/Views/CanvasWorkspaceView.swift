@@ -32,6 +32,15 @@ private enum ToolbarDockEdge: Equatable {
         case .floating: return "自由悬浮"
         }
     }
+
+    var inspectorAnchor: UnitPoint {
+        switch self {
+        case .left: return .leading
+        case .right: return .trailing
+        case .bottom: return .bottom
+        case .top, .floating: return .top
+        }
+    }
 }
 
 private struct CanvasLongPressContext: Equatable {
@@ -41,6 +50,7 @@ private struct CanvasLongPressContext: Equatable {
 
 struct CanvasWorkspaceView: View {
     @EnvironmentObject private var store: DraftStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let draftId: UUID
     let onBack: () -> Void
 
@@ -102,6 +112,8 @@ struct CanvasWorkspaceView: View {
     @State private var isShowingLongPressPhotoPicker = false
     @State private var renamingBookmark: DraftBookmark? = nil
     @State private var bookmarkRenameInput: String = ""
+    @State private var pptDrawerSwipeOffsetY: CGFloat = 0
+    @State private var topToastSwipeOffsetY: CGFloat = 0
 
     @State private var isPromptingWebURL = false
     @State private var webURLInput = "https://zh.wikipedia.org"
@@ -317,7 +329,7 @@ struct CanvasWorkspaceView: View {
                         .zIndex(35)
                     }
 
-                    // Subtle Top-Center Handwriting Feedback Micro-Toast
+                    // Subtle Top-Center Handwriting Feedback Micro-Toast (swipe up along entrance axis to dismiss)
                     if let feedback = handwritingFeedbackToast {
                         VStack {
                             HStack(spacing: 6) {
@@ -331,11 +343,30 @@ struct CanvasWorkspaceView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
                             .liquidGlassPill(interactive: false)
+                            .offset(y: topToastSwipeOffsetY)
+                            .gesture(
+                                DragGesture(minimumDistance: 4)
+                                    .onChanged { val in
+                                        let dy = val.translation.height
+                                        topToastSwipeOffsetY = dy <= 0 ? dy : InkPhysics.rubberBand(overshoot: dy, dimension: 70)
+                                    }
+                                    .onEnded { val in
+                                        if val.translation.height < -28 || val.predictedEndTranslation.height < -70 {
+                                            withAnimation(InkMotion.adaptive(InkMotion.toast, reduceMotion: reduceMotion)) {
+                                                handwritingFeedbackToast = nil
+                                                topToastSwipeOffsetY = 0
+                                            }
+                                        } else {
+                                            withAnimation(InkMotion.adaptive(InkMotion.momentumSnap, reduceMotion: reduceMotion)) {
+                                                topToastSwipeOffsetY = 0
+                                            }
+                                        }
+                                    }
+                            )
                             .padding(.top, 82)
                             Spacer()
                         }
-                        .allowsHitTesting(false)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                         .zIndex(38)
                     }
 
@@ -391,40 +422,37 @@ struct CanvasWorkspaceView: View {
                             .zIndex(19)
                     }
 
-                    // Floating Left Pen Navigation Bar (Long-Press -> Morph to Circle & Follow Finger -> 4-Edge Magnetic Snap)
+                    // Floating Left Pen Navigation Bar (Two-Phase Physics: 1:1 Direct Track -> Momentum Snap on Release)
                     if store.settings.showPenBox {
                         let leftPos = resolvedLeftBarCenter(in: geo.size)
                         leftFloatingNavigationView(in: geo.size)
                             .position(x: leftPos.x, y: leftPos.y)
                             .animation(
-                                isDraggingLeftBar
-                                    ? .interactiveSpring(response: 0.14, dampingFraction: 0.86)
-                                    : .spring(response: 0.42, dampingFraction: 0.78),
+                                isDraggingLeftBar ? nil : InkMotion.adaptive(InkMotion.momentumSnap, reduceMotion: reduceMotion),
                                 value: leftPos
                             )
                             .zIndex(isDraggingLeftBar ? 28 : 20)
                     }
 
-                    // Floating Right Action Navigation Bar (Long-Press -> Morph to Circle & Follow Finger -> 4-Edge Magnetic Snap)
+                    // Floating Right Action Navigation Bar (Two-Phase Physics: 1:1 Direct Track -> Momentum Snap on Release)
                     let rightPos = resolvedRightBarCenter(in: geo.size)
                     rightFloatingNavigationView(in: geo.size)
                         .position(x: rightPos.x, y: rightPos.y)
                         .animation(
-                            isDraggingRightBar
-                                ? .interactiveSpring(response: 0.14, dampingFraction: 0.86)
-                                : .spring(response: 0.42, dampingFraction: 0.78),
+                            isDraggingRightBar ? nil : InkMotion.adaptive(InkMotion.momentumSnap, reduceMotion: reduceMotion),
                             value: rightPos
                         )
                         .zIndex(isDraggingRightBar ? 28 : 21)
 
-                    // Bottom-Right Floating Liquid Glass PPT Views Drawer (above bottom-right pill)
+                    // Bottom-Right Floating Liquid Glass PPT Views Drawer (origin-aware + swipe-down-to-dismiss!)
                     if showBookmarksPopover {
                         ZStack {
                             Color.black.opacity(0.001)
                                 .ignoresSafeArea()
                                 .onTapGesture {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                    withAnimation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion)) {
                                         showBookmarksPopover = false
+                                        pptDrawerSwipeOffsetY = 0
                                     }
                                 }
 
@@ -433,16 +461,36 @@ struct CanvasWorkspaceView: View {
                                 HStack {
                                     Spacer()
                                     pptViewsDrawerCard
+                                        .offset(y: pptDrawerSwipeOffsetY)
+                                        .gesture(
+                                            DragGesture(minimumDistance: 6)
+                                                .onChanged { val in
+                                                    let dy = val.translation.height
+                                                    pptDrawerSwipeOffsetY = dy >= 0 ? dy : InkPhysics.rubberBand(overshoot: dy, dimension: 120)
+                                                }
+                                                .onEnded { val in
+                                                    if val.translation.height > 68 || val.predictedEndTranslation.height > 130 {
+                                                        withAnimation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion)) {
+                                                            showBookmarksPopover = false
+                                                            pptDrawerSwipeOffsetY = 0
+                                                        }
+                                                    } else {
+                                                        withAnimation(InkMotion.adaptive(InkMotion.momentumSnap, reduceMotion: reduceMotion)) {
+                                                            pptDrawerSwipeOffsetY = 0
+                                                        }
+                                                    }
+                                                }
+                                        )
                                         .padding(.trailing, 20)
                                         .padding(.bottom, 76)
                                 }
                             }
                         }
-                        .transition(.scale(scale: 0.92, anchor: .bottomTrailing).combined(with: .opacity))
+                        .transition(.inkMaterialize(anchor: .bottomTrailing, reduceMotion: reduceMotion))
                         .zIndex(29)
                     }
 
-                    // Finger Long-Press Canvas Context Menu (Prodrafts-style quick insertion & paste)
+                    // Finger Long-Press Canvas Context Menu (origin-aware materialization at press point)
                     if let ctx = canvasLongPressContext {
                         let localPressPt = CGPoint(
                             x: ctx.screenPoint.x - geo.safeAreaInsets.leading,
@@ -452,7 +500,9 @@ struct CanvasWorkspaceView: View {
                             Color.black.opacity(0.001)
                                 .ignoresSafeArea()
                                 .onTapGesture {
-                                    withAnimation(.snappy) { canvasLongPressContext = nil }
+                                    withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
+                                        canvasLongPressContext = nil
+                                    }
                                 }
 
                             // Subtle target reticle at press location
@@ -466,7 +516,7 @@ struct CanvasWorkspaceView: View {
                             canvasLongPressMenuCard(context: ctx, in: geo.size)
                                 .position(resolvedLongPressMenuCenter(for: localPressPt, in: geo.size))
                         }
-                        .transition(.scale(scale: 0.90).combined(with: .opacity))
+                        .transition(.inkMaterialize(anchor: .center, reduceMotion: reduceMotion))
                         .zIndex(34)
                     }
 
@@ -531,7 +581,7 @@ struct CanvasWorkspaceView: View {
                             )
                             .position(x: cardPos.x, y: cardPos.y)
                         }
-                        .transition(.scale(scale: 0.94).combined(with: .opacity))
+                        .transition(.inkMaterialize(anchor: leftDockEdge.inspectorAnchor, reduceMotion: reduceMotion))
                         .zIndex(30)
                     }
 
@@ -566,7 +616,7 @@ struct CanvasWorkspaceView: View {
                     .padding(.top, 84)
                     Spacer()
                 }
-                .transition(.scale(scale: 0.92).combined(with: .opacity))
+                .transition(.inkMaterialize(anchor: .topLeading, reduceMotion: reduceMotion))
             }
 
             // Floating Timer Overlay (Stopwatch & Pomodoro Countdown)
@@ -574,7 +624,7 @@ struct CanvasWorkspaceView: View {
                 VStack {
                     HStack {
                         FloatingTimerView {
-                            withAnimation(.snappy) { showTimer = false }
+                            withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) { showTimer = false }
                         }
                         .padding(.leading, 22)
                         .padding(.top, 84)
@@ -582,7 +632,7 @@ struct CanvasWorkspaceView: View {
                     }
                     Spacer()
                 }
-                .transition(.scale(scale: 0.92).combined(with: .opacity))
+                .transition(.inkMaterialize(anchor: .topLeading, reduceMotion: reduceMotion))
             }
 
             // Floating Audio Recorder Popover
@@ -621,7 +671,7 @@ struct CanvasWorkspaceView: View {
                     }
                     Spacer()
                 }
-                .transition(.scale(scale: 0.95, anchor: .topTrailing).combined(with: .opacity))
+                .transition(.inkMaterialize(anchor: .topTrailing, reduceMotion: reduceMotion))
             }
 
             // Floating AI Assistant Popover (top-right)
@@ -658,7 +708,7 @@ struct CanvasWorkspaceView: View {
                     }
                     Spacer()
                 }
-                .transition(.scale(scale: 0.95, anchor: .topTrailing).combined(with: .opacity))
+                .transition(.inkMaterialize(anchor: .topTrailing, reduceMotion: reduceMotion))
             }
 
             // Floating Mind Map Popover (top-right)
@@ -682,7 +732,7 @@ struct CanvasWorkspaceView: View {
                     }
                     Spacer()
                 }
-                .transition(.scale(scale: 0.95, anchor: .topTrailing).combined(with: .opacity))
+                .transition(.inkMaterialize(anchor: .topTrailing, reduceMotion: reduceMotion))
             }
 
                     if showStickerPopover {
@@ -706,7 +756,7 @@ struct CanvasWorkspaceView: View {
                             }
                             Spacer()
                         }
-                        .transition(.scale(scale: 0.95, anchor: .topTrailing).combined(with: .opacity))
+                        .transition(.inkMaterialize(anchor: .topTrailing, reduceMotion: reduceMotion))
                     }
 
             // Floating Visual Paper Template & Theme Picker
@@ -738,7 +788,7 @@ struct CanvasWorkspaceView: View {
                     }
                     Spacer()
                 }
-                .transition(.scale(scale: 0.95, anchor: .topTrailing).combined(with: .opacity))
+                .transition(.inkMaterialize(anchor: .topTrailing, reduceMotion: reduceMotion))
             }
 
             // Floating Search / OCR Popover
@@ -752,7 +802,7 @@ struct CanvasWorkspaceView: View {
                     }
                     Spacer()
                 }
-                .transition(.opacity)
+                .transition(.inkMaterialize(anchor: .topTrailing, reduceMotion: reduceMotion))
             }
                 } // end inner ZStack
                 .coordinateSpace(name: "WorkspaceSpace")
@@ -1116,25 +1166,25 @@ struct CanvasWorkspaceView: View {
                         .overlay(Circle().stroke(Color.white, lineWidth: 2))
                         .offset(x: -5, y: -5)
                 }
-                .transition(.scale(scale: 0.72).combined(with: .opacity))
+                .transition(.inkMaterialize(anchor: .center, reduceMotion: reduceMotion))
             } else {
                 leftToolCapsuleContent(in: containerSize, isVertical: isVertical)
-                    .transition(.scale(scale: 0.84).combined(with: .opacity))
+                    .transition(.inkMaterialize(anchor: .center, reduceMotion: reduceMotion))
             }
         }
         .liquidGlass(
             in: RoundedRectangle(cornerRadius: showCircle ? 30 : toolbarCornerRadius, style: .continuous),
             interactive: false
         )
-        .scaleEffect(isDraggingLeftBar ? 1.12 : (isLeftBarHolding ? 0.96 : 1.0))
+        .scaleEffect(isDraggingLeftBar ? 1.10 : (isLeftBarHolding ? 0.96 : 1.0))
         .shadow(
             color: .black.opacity(isDraggingLeftBar ? 0.24 : 0.08),
             radius: isDraggingLeftBar ? 18 : 8,
             y: isDraggingLeftBar ? 8 : 3
         )
-        .animation(.spring(response: 0.34, dampingFraction: 0.76), value: showCircle)
-        .animation(.spring(response: 0.34, dampingFraction: 0.76), value: isDraggingLeftBar)
-        .animation(.easeOut(duration: 0.14), value: isLeftBarHolding)
+        .animation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion), value: showCircle)
+        .animation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion), value: isDraggingLeftBar)
+        .animation(InkMotion.tactilePress, value: isLeftBarHolding)
         .simultaneousGesture(
             LongPressGesture(minimumDuration: 0.30, maximumDistance: 14)
                 .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("WorkspaceSpace")))
@@ -1180,10 +1230,11 @@ struct CanvasWorkspaceView: View {
                     guard isDraggingLeftBar else { return }
                     if case .second(true, let drag) = value {
                         let dropPt = drag?.location ?? leftDragLocation ?? resolvedLeftBarCenter(in: containerSize)
+                        let predictedPt = drag?.predictedEndLocation ?? dropPt
                         let moved = drag.map { hypot($0.translation.width, $0.translation.height) } ?? 0
-                        commitLeftBarDrop(at: dropPt, movedDistance: moved, in: containerSize)
+                        commitLeftBarDrop(at: dropPt, predicted: predictedPt, movedDistance: moved, in: containerSize)
                     } else {
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                        withAnimation(InkMotion.adaptive(InkMotion.momentumSnap, reduceMotion: reduceMotion)) {
                             isDraggingLeftBar = false
                             leftDragLocation = nil
                             leftHoverEdge = nil
@@ -1199,7 +1250,7 @@ struct CanvasWorkspaceView: View {
                     if dist > 4 {
                         if !isDraggingLeftBar {
                             triggerLightHaptic()
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                            withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
                                 isDraggingLeftBar = true
                             }
                         }
@@ -1207,7 +1258,7 @@ struct CanvasWorkspaceView: View {
                         let hovered = detectMagneticEdge(at: value.location, in: containerSize)
                         if hovered != leftHoverEdge {
                             if hovered != nil { UISelectionFeedbackGenerator().selectionChanged() }
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.80)) {
+                            withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
                                 leftHoverEdge = hovered
                             }
                         }
@@ -1218,20 +1269,21 @@ struct CanvasWorkspaceView: View {
                     let dist = hypot(value.translation.width, value.translation.height)
                     if dist < 6 && !isDraggingLeftBar {
                         triggerLightHaptic()
-                        withAnimation(.spring(response: 0.36, dampingFraction: 0.78)) {
+                        withAnimation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion)) {
                             isLeftBarCollapsed = false
                         }
                     } else {
-                        commitLeftBarDrop(at: value.location, movedDistance: dist, in: containerSize)
+                        commitLeftBarDrop(at: value.location, predicted: value.predictedEndLocation, movedDistance: dist, in: containerSize)
                     }
                 },
             including: isLeftBarCollapsed ? .all : .subviews
         )
     }
 
-    private func commitLeftBarDrop(at dropPt: CGPoint, movedDistance: CGFloat, in containerSize: CGSize) {
-        let snapped = detectMagneticEdge(at: dropPt, in: containerSize)
-        withAnimation(.spring(response: 0.40, dampingFraction: 0.78)) {
+    private func commitLeftBarDrop(at dropPt: CGPoint, predicted: CGPoint, movedDistance: CGFloat, in containerSize: CGSize) {
+        let projectedPt = InkPhysics.blendedDropPoint(current: dropPt, predicted: predicted)
+        let snapped = detectMagneticEdge(at: projectedPt, in: containerSize) ?? detectMagneticEdge(at: dropPt, in: containerSize)
+        withAnimation(InkMotion.adaptive(InkMotion.momentumSnap, reduceMotion: reduceMotion)) {
             isDraggingLeftBar = false
             leftDragLocation = nil
             leftHoverEdge = nil
@@ -1261,25 +1313,25 @@ struct CanvasWorkspaceView: View {
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(.primary)
                     .frame(width: 60, height: 60)
-                    .transition(.scale(scale: 0.72).combined(with: .opacity))
+                    .transition(.inkMaterialize(anchor: .center, reduceMotion: reduceMotion))
             } else {
                 rightActionCapsuleContent(in: containerSize, isVertical: isVertical)
-                    .transition(.scale(scale: 0.84).combined(with: .opacity))
+                    .transition(.inkMaterialize(anchor: .center, reduceMotion: reduceMotion))
             }
         }
         .liquidGlass(
             in: RoundedRectangle(cornerRadius: showCircle ? 30 : toolbarCornerRadius, style: .continuous),
             interactive: false
         )
-        .scaleEffect(isDraggingRightBar ? 1.12 : (isRightBarHolding ? 0.96 : 1.0))
+        .scaleEffect(isDraggingRightBar ? 1.10 : (isRightBarHolding ? 0.96 : 1.0))
         .shadow(
             color: .black.opacity(isDraggingRightBar ? 0.24 : 0.08),
             radius: isDraggingRightBar ? 18 : 8,
             y: isDraggingRightBar ? 8 : 3
         )
-        .animation(.spring(response: 0.34, dampingFraction: 0.76), value: showCircle)
-        .animation(.spring(response: 0.34, dampingFraction: 0.76), value: isDraggingRightBar)
-        .animation(.easeOut(duration: 0.14), value: isRightBarHolding)
+        .animation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion), value: showCircle)
+        .animation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion), value: isDraggingRightBar)
+        .animation(InkMotion.tactilePress, value: isRightBarHolding)
         .simultaneousGesture(
             LongPressGesture(minimumDuration: 0.28, maximumDistance: 14)
                 .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("WorkspaceSpace")))
@@ -1318,10 +1370,11 @@ struct CanvasWorkspaceView: View {
                     guard isDraggingRightBar else { return }
                     if case .second(true, let drag) = value {
                         let dropPt = drag?.location ?? rightDragLocation ?? resolvedRightBarCenter(in: containerSize)
+                        let predictedPt = drag?.predictedEndLocation ?? dropPt
                         let moved = drag.map { hypot($0.translation.width, $0.translation.height) } ?? 0
-                        commitRightBarDrop(at: dropPt, movedDistance: moved, in: containerSize)
+                        commitRightBarDrop(at: dropPt, predicted: predictedPt, movedDistance: moved, in: containerSize)
                     } else {
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                        withAnimation(InkMotion.adaptive(InkMotion.momentumSnap, reduceMotion: reduceMotion)) {
                             isDraggingRightBar = false
                             rightDragLocation = nil
                             rightHoverEdge = nil
@@ -1337,7 +1390,7 @@ struct CanvasWorkspaceView: View {
                     if dist > 4 {
                         if !isDraggingRightBar {
                             triggerLightHaptic()
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                            withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
                                 isDraggingRightBar = true
                             }
                         }
@@ -1345,7 +1398,7 @@ struct CanvasWorkspaceView: View {
                         let hovered = detectMagneticEdge(at: value.location, in: containerSize)
                         if hovered != rightHoverEdge {
                             if hovered != nil { UISelectionFeedbackGenerator().selectionChanged() }
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.80)) {
+                            withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
                                 rightHoverEdge = hovered
                             }
                         }
@@ -1356,20 +1409,21 @@ struct CanvasWorkspaceView: View {
                     let dist = hypot(value.translation.width, value.translation.height)
                     if dist < 6 && !isDraggingRightBar {
                         triggerLightHaptic()
-                        withAnimation(.spring(response: 0.36, dampingFraction: 0.78)) {
+                        withAnimation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion)) {
                             isRightBarCollapsed = false
                         }
                     } else {
-                        commitRightBarDrop(at: value.location, movedDistance: dist, in: containerSize)
+                        commitRightBarDrop(at: value.location, predicted: value.predictedEndLocation, movedDistance: dist, in: containerSize)
                     }
                 },
             including: isRightBarCollapsed ? .all : .subviews
         )
     }
 
-    private func commitRightBarDrop(at dropPt: CGPoint, movedDistance: CGFloat, in containerSize: CGSize) {
-        let snapped = detectMagneticEdge(at: dropPt, in: containerSize)
-        withAnimation(.spring(response: 0.40, dampingFraction: 0.78)) {
+    private func commitRightBarDrop(at dropPt: CGPoint, predicted: CGPoint, movedDistance: CGFloat, in containerSize: CGSize) {
+        let projectedPt = InkPhysics.blendedDropPoint(current: dropPt, predicted: predicted)
+        let snapped = detectMagneticEdge(at: projectedPt, in: containerSize) ?? detectMagneticEdge(at: dropPt, in: containerSize)
+        withAnimation(InkMotion.adaptive(InkMotion.momentumSnap, reduceMotion: reduceMotion)) {
             isDraggingRightBar = false
             rightDragLocation = nil
             rightHoverEdge = nil
@@ -1917,7 +1971,7 @@ struct CanvasWorkspaceView: View {
                     Circle().fill(isActive ? Color.accentColor.opacity(0.16) : Color.clear)
                 )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.tactile(0.92))
         .help(help)
     }
 
@@ -2279,7 +2333,7 @@ struct CanvasWorkspaceView: View {
                     .background(Color.accentColor.gradient, in: Circle())
                     .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.tactile(0.90))
             .help("在当前位置添加 PPT 视图")
         }
         .padding(.horizontal, 10)
@@ -2639,7 +2693,7 @@ struct CanvasWorkspaceView: View {
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.tactile(0.94))
     }
 
     private func addPPTViewAtCurrentViewport(customName: String? = nil, customPoint: CGPoint? = nil) {

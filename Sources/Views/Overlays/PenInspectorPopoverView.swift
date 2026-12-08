@@ -101,7 +101,7 @@ struct PenInspectorPopoverView: View {
                 ForEach(penWidthPresets, id: \.self) { preset in
                     let isChosen = abs(strokeWidth - preset) < 0.75
                     Button {
-                        withAnimation(.snappy) { strokeWidth = preset }
+                        withAnimation(InkMotion.popover) { strokeWidth = preset }
                     } label: {
                         ZStack {
                             Circle()
@@ -115,7 +115,7 @@ struct PenInspectorPopoverView: View {
                             Circle().stroke(isChosen ? Color.accentColor : Color.clear, lineWidth: 2)
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.tactile(0.92))
                 }
             }
             .frame(maxWidth: .infinity)

@@ -808,6 +808,7 @@ struct SettingsModalView: View {
         case .whatsNew:
             Form {
                 Section("InkNote 3.5 真无限画布 · PPT 视图直达 · 长按画布菜单") {
+                    Label("Design Engineering 动效与手感精雕：全按钮 140ms 触觉按压缩放、导航栏纯 1:1 零延迟跟手+甩动惯性投影磁吸、弹窗锚点模糊显现、橡皮筋边界阻尼、下滑关闭视图抽屉与等宽数字防抖", systemImage: "wand.and.stars")
                     Label("真正动态扩展的无限画布：向四面任意滑动或书写自动无缝延展（CATiledLayer 零卡顿低内存），竖向画布自动向下延展", systemImage: "infinity")
                     Label("右下角一键「+」添加 PPT 视图：随时保存当前画布位置，点击视图列表即可平滑飞跃直达该位置", systemImage: "play.rectangle.on.rectangle.fill")
                     Label("手指长按画布弹出液态玻璃快捷菜单：就地粘贴图片/文本、插入文本框/便利贴/文件/胶带/导图/表格/公式/PPT 视图", systemImage: "hand.tap.fill")
@@ -844,7 +845,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("3.5.0 (Liquid Glass · 真无限画布 · PPT 视图直达)").foregroundStyle(.secondary)
+                        Text("3.5.1 (Liquid Glass · Design Engineering 旗舰精雕)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")

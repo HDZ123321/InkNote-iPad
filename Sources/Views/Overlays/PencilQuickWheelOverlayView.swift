@@ -108,14 +108,14 @@ struct PencilQuickWheelOverlayView: View {
                                 )
                                 .scaleEffect(selected ? 1.12 : 1.0)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.tactile(0.92))
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .liquidGlassPill(interactive: false)
             }
-            .transition(.scale(scale: 0.85).combined(with: .opacity))
+            .transition(.inkMaterialize(anchor: .center))
         }
     }
 
