@@ -114,6 +114,7 @@ struct CanvasWorkspaceView: View {
     @State private var bookmarkRenameInput: String = ""
     @State private var pptDrawerSwipeOffsetY: CGFloat = 0
     @State private var topToastSwipeOffsetY: CGFloat = 0
+    @State private var previewingImage: UIImage? = nil
 
     @State private var isPromptingWebURL = false
     @State private var webURLInput = "https://zh.wikipedia.org"
@@ -219,6 +220,24 @@ struct CanvasWorkspaceView: View {
                         drawing = shiftedDrawing
                         store.saveDrawing(shiftedDrawing, for: draftId)
                     }
+                },
+                onAskAIWithText: { quoted in
+                    lassoAIContextText = quoted.trimmingCharacters(in: .whitespacesAndNewlines)
+                    withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
+                        closeAllTopPopovers()
+                        showAIAssistant = true
+                    }
+                },
+                onAskAIWithImage: { imageItem in
+                    askAIForCanvasImage(imageItem)
+                },
+                onPreviewImage: { img in
+                    withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
+                        previewingImage = img
+                    }
+                },
+                onConvertImageToMindMap: { imageItem in
+                    convertImageToMindMap(imageItem)
                 }
             )
             .ignoresSafeArea()
@@ -807,6 +826,48 @@ struct CanvasWorkspaceView: View {
                 } // end inner ZStack
                 .coordinateSpace(name: "WorkspaceSpace")
             } // end GeometryReader
+
+            // Full-Screen Liquid Glass Image Preview Lightbox (triggered by Eye button on selected image)
+            if let img = previewingImage {
+                ZStack {
+                    Color.black.opacity(0.76)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
+                                previewingImage = nil
+                            }
+                        }
+
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .shadow(color: .black.opacity(0.4), radius: 24, y: 12)
+                        .padding(44)
+
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Button {
+                                withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
+                                    previewingImage = nil
+                                }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.headline.bold())
+                                    .foregroundStyle(.white)
+                                    .frame(width: 44, height: 44)
+                                    .background(Color.white.opacity(0.18), in: Circle())
+                            }
+                            .buttonStyle(.tactile(0.90))
+                            .padding(24)
+                        }
+                        Spacer()
+                    }
+                }
+                .transition(.inkMaterialize(anchor: .center, reduceMotion: reduceMotion))
+                .zIndex(90)
+            }
         } // end root ZStack
         .onAppear {
             drawing = store.loadDrawing(for: draftId)
@@ -2163,6 +2224,47 @@ struct CanvasWorkspaceView: View {
                 applyLassoDelete(indices: indices)
                 activeTool = .select
                 showHandwritingToast("已转换为文本")
+            }
+        }
+    }
+
+    private func askAIForCanvasImage(_ imageItem: CanvasImageItem) {
+        guard let img = store.loadMediaImage(named: imageItem.fileName) else {
+            showHandwritingToast("无法读取图片内容")
+            return
+        }
+        showHandwritingToast("正在识别图片文字发给 AI...")
+        Task {
+            let text = await HandwritingOCRService.recognizeText(from: img)
+            await MainActor.run {
+                let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                lassoAIContextText = clean.isEmpty ? "（已选中画布中的一张图片，请协助分析或整理要点）" : clean
+                withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
+                    closeAllTopPopovers()
+                    showAIAssistant = true
+                }
+            }
+        }
+    }
+
+    private func convertImageToMindMap(_ imageItem: CanvasImageItem) {
+        guard let img = store.loadMediaImage(named: imageItem.fileName) else { return }
+        showHandwritingToast("正在从图片生成思维导图...")
+        Task {
+            let text = await HandwritingOCRService.recognizeText(from: img)
+            await MainActor.run {
+                let targetX = imageItem.x + imageItem.width + 48
+                let targetY = imageItem.y
+                var copy = currentDraft
+                let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if clean.isEmpty {
+                    copy.mindMaps.append(MindMapCanvasItem.defaultMap(at: targetX, y: targetY))
+                } else {
+                    copy.mindMaps.append(MindMapCanvasItem.fromMarkdown(clean, at: targetX, y: targetY))
+                }
+                store.updateDraft(copy)
+                activeTool = .select
+                showHandwritingToast("已生成思维导图")
             }
         }
     }

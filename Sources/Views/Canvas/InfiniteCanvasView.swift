@@ -493,6 +493,10 @@ struct InfiniteCanvasView: UIViewRepresentable {
     let onPencilSqueeze: () -> Void
     let onCanvasLongPress: (_ screenPoint: CGPoint, _ canvasPoint: CGPoint) -> Void
     let onCanvasExpanded: (_ updatedDraft: Draft, _ shiftedDrawing: PKDrawing?) -> Void
+    let onAskAIWithText: (String) -> Void
+    let onAskAIWithImage: (CanvasImageItem) -> Void
+    let onPreviewImage: (UIImage) -> Void
+    let onConvertImageToMindMap: (CanvasImageItem) -> Void
 
     private var deskBackgroundColor: UIColor {
         if draft.sizePreset.isFixedPaper {
@@ -553,7 +557,12 @@ struct InfiniteCanvasView: UIViewRepresentable {
             loadImage: loadImage,
             resolveFileURL: resolveFileURL,
             onRasterizeFileCard: onRasterizeFileCard,
-            onUpdateDraft: onUpdateDraft
+            onUpdateDraft: onUpdateDraft,
+            onAskAIWithText: onAskAIWithText,
+            onAskAIWithImage: onAskAIWithImage,
+            onPreviewImage: onPreviewImage,
+            onConvertImageToMindMap: onConvertImageToMindMap,
+            onShowToast: onHandwritingFeedback
         )
         let hosting = UIHostingController(rootView: objectsRoot)
         hosting.view.backgroundColor = .clear
@@ -711,7 +720,12 @@ struct InfiniteCanvasView: UIViewRepresentable {
             loadImage: loadImage,
             resolveFileURL: resolveFileURL,
             onRasterizeFileCard: onRasterizeFileCard,
-            onUpdateDraft: onUpdateDraft
+            onUpdateDraft: onUpdateDraft,
+            onAskAIWithText: onAskAIWithText,
+            onAskAIWithImage: onAskAIWithImage,
+            onPreviewImage: onPreviewImage,
+            onConvertImageToMindMap: onConvertImageToMindMap,
+            onShowToast: onHandwritingFeedback
         )
         coord.eraserTracker?.pencilOnly = pencilOnly
         coord.eraserTracker?.isEnabled = (activeTool != .select && activeTool != .laser && activeTool != .lasso)

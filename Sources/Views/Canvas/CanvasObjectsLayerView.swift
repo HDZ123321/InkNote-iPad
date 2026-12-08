@@ -8,6 +8,13 @@ struct CanvasObjectsLayerView: View {
     let resolveFileURL: (String) -> URL
     let onRasterizeFileCard: (CanvasFileCardItem) -> Void
     let onUpdateDraft: (Draft) -> Void
+    let onAskAIWithText: (String) -> Void
+    let onAskAIWithImage: (CanvasImageItem) -> Void
+    let onPreviewImage: (UIImage) -> Void
+    let onConvertImageToMindMap: (CanvasImageItem) -> Void
+    let onShowToast: (String) -> Void
+
+    @State private var selectedObjectId: UUID? = nil
 
     private func snap(_ value: Double) -> Double {
         guard settings.autoAlignSnap else { return value }
@@ -17,32 +24,55 @@ struct CanvasObjectsLayerView: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if selectedObjectId != nil {
+                        withAnimation(InkMotion.popover) {
+                            selectedObjectId = nil
+                        }
+                    }
+                }
 
-            // 1. Images
+            // 1. Prodrafts-Style Interactive Images (4 Corner Blue Resize + Orange Rotate + Floating Liquid Glass Capsule)
             ForEach(draft.imageItems) { item in
-                CanvasImageCard(
+                ProdraftsImageCard(
                     item: item,
                     image: loadImage(item.fileName),
-                    roundedCorners: settings.mediaRoundedCorners,
+                    globalRoundedCorners: settings.mediaRoundedCorners,
                     showGuides: settings.showAlignmentGuides,
-                    isInteractive: isInteractive,
-                    onMove: { dx, dy in
-                        updateImage(item.id) { img in
-                            img.x = snap(img.x + dx)
-                            img.y = snap(img.y + dy)
+                    isCanvasSelectMode: isInteractive,
+                    isSelected: selectedObjectId == item.id,
+                    onSelect: { selectedObjectId = item.id },
+                    onUpdate: { updated in
+                        var copy = draft
+                        if let idx = copy.imageItems.firstIndex(where: { $0.id == item.id }) {
+                            var snapped = updated
+                            snapped.x = snap(snapped.x)
+                            snapped.y = snap(snapped.y)
+                            copy.imageItems[idx] = snapped
+                            onUpdateDraft(copy)
                         }
                     },
-                    onScale: { factor in
-                        updateImage(item.id) { img in
-                            img.width = max(120, min(1400, img.width * factor))
-                            img.height = max(100, min(1400, img.height * factor))
-                        }
+                    onDuplicate: {
+                        var copy = draft
+                        var dup = item
+                        dup.id = UUID()
+                        dup.x += 34
+                        dup.y += 34
+                        copy.imageItems.append(dup)
+                        onUpdateDraft(copy)
+                        selectedObjectId = dup.id
                     },
                     onDelete: {
                         var copy = draft
                         copy.imageItems.removeAll { $0.id == item.id }
+                        if selectedObjectId == item.id { selectedObjectId = nil }
                         onUpdateDraft(copy)
-                    }
+                    },
+                    onAskAI: { onAskAIWithImage(item) },
+                    onPreview: onPreviewImage,
+                    onConvertToMindMap: { onConvertImageToMindMap(item) },
+                    onToast: onShowToast
                 )
             }
 
@@ -129,57 +159,77 @@ struct CanvasObjectsLayerView: View {
                 )
             }
 
-            // 4. Text boxes & sticky notes
+            // 4. Prodrafts-Style Resizable Text Boxes & Sticky Notes
             ForEach(draft.textItems) { item in
-                CanvasTextCard(
+                ProdraftsTextStickyCard(
                     item: item,
                     fontDesign: settings.handwritingFont.fontDesign,
                     isDarkCanvas: draft.canvasTheme.isDark,
-                    isInteractive: isInteractive,
-                    onChangeText: { newText in
-                        updateText(item.id) { $0.text = newText }
-                    },
-                    onMove: { dx, dy in
-                        updateText(item.id) {
-                            $0.x = snap($0.x + dx)
-                            $0.y = snap($0.y + dy)
+                    isCanvasSelectMode: isInteractive,
+                    isSelected: selectedObjectId == item.id,
+                    onSelect: { selectedObjectId = item.id },
+                    onUpdate: { updated in
+                        var copy = draft
+                        if let idx = copy.textItems.firstIndex(where: { $0.id == item.id }) {
+                            copy.textItems[idx] = updated
+                            onUpdateDraft(copy)
                         }
+                    },
+                    onDuplicate: {
+                        var copy = draft
+                        var dup = item
+                        dup.id = UUID()
+                        dup.x += 34
+                        dup.y += 34
+                        copy.textItems.append(dup)
+                        onUpdateDraft(copy)
+                        selectedObjectId = dup.id
                     },
                     onDelete: {
                         var copy = draft
                         copy.textItems.removeAll { $0.id == item.id }
+                        if selectedObjectId == item.id { selectedObjectId = nil }
                         onUpdateDraft(copy)
-                    }
+                    },
+                    onAskAI: onAskAIWithText,
+                    onToast: onShowToast
                 )
             }
 
-            // 5. Interactive Mind Maps
+            // 5. Prodrafts-Style Minimalist Bezier Mind Maps
             ForEach(draft.mindMaps) { map in
-                MindMapCanvasCard(
+                ProdraftsMindMapCard(
                     map: map,
                     settings: settings,
                     isDarkCanvas: draft.canvasTheme.isDark,
-                    isInteractive: isInteractive,
-                    onUpdateRoot: { newRoot in
+                    isCanvasSelectMode: isInteractive,
+                    isMapSelected: selectedObjectId == map.id,
+                    onSelectMap: { selectedObjectId = map.id },
+                    onUpdateMap: { updatedMap in
                         var copy = draft
                         if let idx = copy.mindMaps.firstIndex(where: { $0.id == map.id }) {
-                            copy.mindMaps[idx].root = newRoot
+                            copy.mindMaps[idx] = updatedMap
                             onUpdateDraft(copy)
                         }
                     },
-                    onMove: { dx, dy in
+                    onDuplicateMap: {
                         var copy = draft
-                        if let idx = copy.mindMaps.firstIndex(where: { $0.id == map.id }) {
-                            copy.mindMaps[idx].x = snap(copy.mindMaps[idx].x + dx)
-                            copy.mindMaps[idx].y = snap(copy.mindMaps[idx].y + dy)
-                            onUpdateDraft(copy)
-                        }
+                        var dup = map
+                        dup.id = UUID()
+                        dup.x += 44
+                        dup.y += 44
+                        copy.mindMaps.append(dup)
+                        onUpdateDraft(copy)
+                        selectedObjectId = dup.id
                     },
-                    onDelete: {
+                    onDeleteMap: {
                         var copy = draft
                         copy.mindMaps.removeAll { $0.id == map.id }
+                        if selectedObjectId == map.id { selectedObjectId = nil }
                         onUpdateDraft(copy)
-                    }
+                    },
+                    onAskAI: onAskAIWithText,
+                    onToast: onShowToast
                 )
             }
 
@@ -299,6 +349,24 @@ struct CanvasObjectsLayerView: View {
         }
         .frame(width: CGFloat(draft.canvasWidth), height: CGFloat(draft.canvasHeight), alignment: .topLeading)
         .allowsHitTesting(isInteractive)
+        .onChange(of: isInteractive) { _, active in
+            if !active { selectedObjectId = nil }
+        }
+        .onChange(of: draft.imageItems.count) { oldCount, newCount in
+            if newCount > oldCount, let last = draft.imageItems.last {
+                selectedObjectId = last.id
+            }
+        }
+        .onChange(of: draft.textItems.count) { oldCount, newCount in
+            if newCount > oldCount, let last = draft.textItems.last {
+                selectedObjectId = last.id
+            }
+        }
+        .onChange(of: draft.mindMaps.count) { oldCount, newCount in
+            if newCount > oldCount, let last = draft.mindMaps.last {
+                selectedObjectId = last.id
+            }
+        }
     }
 
     private func updateText(_ id: UUID, mutate: (inout CanvasTextItem) -> Void) {

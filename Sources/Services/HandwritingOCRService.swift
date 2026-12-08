@@ -26,7 +26,12 @@ enum HandwritingOCRService {
             inkImage?.draw(in: outRect)
         }
 
-        guard let cgImage = renderedImage.cgImage else { return "" }
+        return await recognizeText(from: renderedImage)
+    }
+
+    /// Recognizes text from any UIImage using on-device Apple Vision OCR.
+    static func recognizeText(from image: UIImage) async -> String {
+        guard let cgImage = image.cgImage else { return "" }
 
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {

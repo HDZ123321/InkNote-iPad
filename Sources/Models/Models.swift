@@ -264,10 +264,61 @@ struct CanvasTextItem: Identifiable, Codable, Hashable {
     var x: Double
     var y: Double
     var width: Double = 280
+    var height: Double? = nil
     var fontSize: Double = 20
     var colorHex: String = "#1C1C1E"
+    var isBold: Bool = false
+    var isUnderlined: Bool = false
     var isSticky: Bool = false
     var stickyColorHex: String = "#FFF3B0"
+    var rotationDegrees: Double = 0
+
+    init(
+        id: UUID = UUID(),
+        text: String = "点击输入文字...",
+        x: Double,
+        y: Double,
+        width: Double = 280,
+        height: Double? = nil,
+        fontSize: Double = 20,
+        colorHex: String = "#1C1C1E",
+        isBold: Bool = false,
+        isUnderlined: Bool = false,
+        isSticky: Bool = false,
+        stickyColorHex: String = "#FFF3B0",
+        rotationDegrees: Double = 0
+    ) {
+        self.id = id
+        self.text = text
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.fontSize = fontSize
+        self.colorHex = colorHex
+        self.isBold = isBold
+        self.isUnderlined = isUnderlined
+        self.isSticky = isSticky
+        self.stickyColorHex = stickyColorHex
+        self.rotationDegrees = rotationDegrees
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 1200
+        y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 1200
+        width = try c.decodeIfPresent(Double.self, forKey: .width) ?? 280
+        height = try c.decodeIfPresent(Double.self, forKey: .height)
+        fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 20
+        colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex) ?? "#1C1C1E"
+        isBold = try c.decodeIfPresent(Bool.self, forKey: .isBold) ?? false
+        isUnderlined = try c.decodeIfPresent(Bool.self, forKey: .isUnderlined) ?? false
+        isSticky = try c.decodeIfPresent(Bool.self, forKey: .isSticky) ?? false
+        stickyColorHex = try c.decodeIfPresent(String.self, forKey: .stickyColorHex) ?? "#FFF3B0"
+        rotationDegrees = try c.decodeIfPresent(Double.self, forKey: .rotationDegrees) ?? 0
+    }
 }
 
 struct CanvasImageItem: Identifiable, Codable, Hashable {
@@ -277,6 +328,52 @@ struct CanvasImageItem: Identifiable, Codable, Hashable {
     var y: Double
     var width: Double = 320
     var height: Double = 240
+    var rotationDegrees: Double = 0
+    var opacity: Double = 1.0
+    var cornerRadius: Double = 12
+    var isAspectLocked: Bool = true
+    var hasBorder: Bool = false
+
+    init(
+        id: UUID = UUID(),
+        fileName: String,
+        x: Double,
+        y: Double,
+        width: Double = 320,
+        height: Double = 240,
+        rotationDegrees: Double = 0,
+        opacity: Double = 1.0,
+        cornerRadius: Double = 12,
+        isAspectLocked: Bool = true,
+        hasBorder: Bool = false
+    ) {
+        self.id = id
+        self.fileName = fileName
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.rotationDegrees = rotationDegrees
+        self.opacity = opacity
+        self.cornerRadius = cornerRadius
+        self.isAspectLocked = isAspectLocked
+        self.hasBorder = hasBorder
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        fileName = try c.decode(String.self, forKey: .fileName)
+        x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 1200
+        y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 1200
+        width = try c.decodeIfPresent(Double.self, forKey: .width) ?? 320
+        height = try c.decodeIfPresent(Double.self, forKey: .height) ?? 240
+        rotationDegrees = try c.decodeIfPresent(Double.self, forKey: .rotationDegrees) ?? 0
+        opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 1.0
+        cornerRadius = try c.decodeIfPresent(Double.self, forKey: .cornerRadius) ?? 12
+        isAspectLocked = try c.decodeIfPresent(Bool.self, forKey: .isAspectLocked) ?? true
+        hasBorder = try c.decodeIfPresent(Bool.self, forKey: .hasBorder) ?? false
+    }
 }
 
 /// Interactive embedded local file card (PDF / Word / Office / RTF) pasted onto the canvas
@@ -429,32 +526,103 @@ struct CanvasFormulaItem: Identifiable, Codable, Hashable {
 struct MindMapNode: Identifiable, Codable, Hashable {
     var id: UUID = UUID()
     var title: String
-    var colorHex: String = "#007AFF"
+    var colorHex: String = "#1C1C1E"
+    var fontSize: Double? = nil
+    var isBold: Bool? = nil
+    var isUnderlined: Bool = false
+    var fillStyle: String = "plain" // "plain" | "pill" | "card"
+    var side: String = "right"      // "right" | "left" (used for direct children of root)
     var isCollapsed: Bool = false
     var children: [MindMapNode] = []
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        colorHex: String = "#1C1C1E",
+        fontSize: Double? = nil,
+        isBold: Bool? = nil,
+        isUnderlined: Bool = false,
+        fillStyle: String = "plain",
+        side: String = "right",
+        isCollapsed: Bool = false,
+        children: [MindMapNode] = []
+    ) {
+        self.id = id
+        self.title = title
+        self.colorHex = colorHex
+        self.fontSize = fontSize
+        self.isBold = isBold
+        self.isUnderlined = isUnderlined
+        self.fillStyle = fillStyle
+        self.side = side
+        self.isCollapsed = isCollapsed
+        self.children = children
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex) ?? "#1C1C1E"
+        fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize)
+        isBold = try c.decodeIfPresent(Bool.self, forKey: .isBold)
+        isUnderlined = try c.decodeIfPresent(Bool.self, forKey: .isUnderlined) ?? false
+        fillStyle = try c.decodeIfPresent(String.self, forKey: .fillStyle) ?? "plain"
+        side = try c.decodeIfPresent(String.self, forKey: .side) ?? "right"
+        isCollapsed = try c.decodeIfPresent(Bool.self, forKey: .isCollapsed) ?? false
+        children = try c.decodeIfPresent([MindMapNode].self, forKey: .children) ?? []
+    }
 }
 
 struct MindMapCanvasItem: Identifiable, Codable, Hashable {
     var id: UUID = UUID()
     var x: Double
     var y: Double
+    var scale: Double = 1.0
+    var themeStyle: String = "minimal" // "minimal" (Prodrafts clean gray curves) | "colorful" | "cards"
     var root: MindMapNode
+
+    init(
+        id: UUID = UUID(),
+        x: Double,
+        y: Double,
+        scale: Double = 1.0,
+        themeStyle: String = "minimal",
+        root: MindMapNode
+    ) {
+        self.id = id
+        self.x = x
+        self.y = y
+        self.scale = scale
+        self.themeStyle = themeStyle
+        self.root = root
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 1200
+        y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 1200
+        scale = try c.decodeIfPresent(Double.self, forKey: .scale) ?? 1.0
+        themeStyle = try c.decodeIfPresent(String.self, forKey: .themeStyle) ?? "minimal"
+        root = try c.decode(MindMapNode.self, forKey: .root)
+    }
 
     static func defaultMap(at x: Double, y: Double) -> MindMapCanvasItem {
         MindMapCanvasItem(
             x: x,
             y: y,
+            scale: 1.0,
+            themeStyle: "minimal",
             root: MindMapNode(
-                title: "中心主题",
-                colorHex: "#007AFF",
+                title: "一个概念",
+                colorHex: "#1C1C1E",
+                fontSize: 28,
+                isBold: true,
                 children: [
-                    MindMapNode(title: "分支主题 1", colorHex: "#34C759", children: [
-                        MindMapNode(title: "要点 A", colorHex: "#34C759")
-                    ]),
-                    MindMapNode(title: "分支主题 2", colorHex: "#FF9500", children: [
-                        MindMapNode(title: "要点 B", colorHex: "#FF9500")
-                    ]),
-                    MindMapNode(title: "分支主题 3", colorHex: "#AF52DE")
+                    MindMapNode(title: "任何问题或话题", colorHex: "#1C1C1E", fontSize: 17),
+                    MindMapNode(title: "一个想法", colorHex: "#1C1C1E", fontSize: 17),
+                    MindMapNode(title: "一个念头", colorHex: "#1C1C1E", fontSize: 17)
                 ]
             )
         )

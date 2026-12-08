@@ -1,0 +1,914 @@
+import SwiftUI
+import UIKit
+
+// MARK: - Shared Prodrafts Selection Chrome Primitives
+
+struct ProdraftsSelectionDot: View {
+    var color: Color = Color(hex: "#007AFF")
+    var size: CGFloat = 10
+
+    var body: some View {
+        Circle()
+            .fill(color)
+            .frame(width: size, height: size)
+            .overlay(Circle().stroke(Color.white, lineWidth: 2))
+            .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
+    }
+}
+
+struct ProdraftsToolbarIconButton: View {
+    let icon: String
+    var tint: Color = .primary
+    var isActive: Bool = false
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(isActive ? Color.accentColor : tint)
+                .frame(width: 34, height: 34)
+                .background(
+                    Circle().fill(isActive ? Color.accentColor.opacity(0.14) : Color.clear)
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.tactile(0.90))
+    }
+}
+
+// MARK: - Prodrafts-Style Interactive Image Card
+// Matches Screenshot 4: blue bounding box, 4 corner blue resize handles, right-side orange rotation handle,
+// and floating Liquid Glass action capsule above the image.
+
+struct ProdraftsImageCard: View {
+    let item: CanvasImageItem
+    let image: UIImage?
+    let globalRoundedCorners: Bool
+    let showGuides: Bool
+    let isCanvasSelectMode: Bool
+    let isSelected: Bool
+    let onSelect: () -> Void
+    let onUpdate: (CanvasImageItem) -> Void
+    let onDuplicate: () -> Void
+    let onDelete: () -> Void
+    let onAskAI: () -> Void
+    let onPreview: (UIImage) -> Void
+    let onConvertToMindMap: () -> Void
+    let onToast: (String) -> Void
+
+    @State private var moveOffset: CGSize = .zero
+    @State private var liveRectDelta: CGRect = .zero // (dx, dy, dw, dh) during active corner resize
+    @State private var liveRotationDelta: Double = 0
+    @State private var isRotating = false
+    @State private var isResizing = false
+    @State private var showStyleBar = false
+
+    private var effectiveW: CGFloat { max(72, min(1800, CGFloat(item.width) + liveRectDelta.width)) }
+    private var effectiveH: CGFloat { max(72, min(1800, CGFloat(item.height) + liveRectDelta.height)) }
+    private var effectiveRotation: Double { item.rotationDegrees + liveRotationDelta }
+    private var effectiveRadius: CGFloat {
+        globalRoundedCorners ? CGFloat(item.cornerRadius) : 0
+    }
+
+    var body: some View {
+        let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + moveOffset.width + liveRectDelta.origin.x
+        let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + moveOffset.height + liveRectDelta.origin.y
+
+        ZStack {
+            // Rotatable Image + Selection Frame + 4 Corner Handles + Orange Rotation Handle
+            ZStack {
+                Group {
+                    if let image {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        ZStack {
+                            Color.secondary.opacity(0.15)
+                            Image(systemName: "photo")
+                                .font(.largeTitle)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(width: effectiveW, height: effectiveH)
+                .opacity(item.opacity)
+                .clipShape(RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous)
+                        .strokeBorder(
+                            item.hasBorder ? Color.white.opacity(0.92) : Color.clear,
+                            lineWidth: item.hasBorder ? 4 : 0
+                        )
+                )
+                .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
+
+                // Alignment guides during drag
+                if showGuides && moveOffset != .zero {
+                    ZStack {
+                        Rectangle().fill(Color.cyan.opacity(0.65)).frame(height: 1)
+                        Rectangle().fill(Color.cyan.opacity(0.65)).frame(width: 1)
+                    }
+                    .frame(width: effectiveW, height: effectiveH)
+                    .allowsHitTesting(false)
+                }
+
+                // Prodrafts Blue Bounding Box + 4 Blue Corner Dots + Right Orange Rotation Handle
+                if isCanvasSelectMode && isSelected {
+                    Rectangle()
+                        .stroke(Color(hex: "#007AFF"), lineWidth: 1.5)
+                        .frame(width: effectiveW, height: effectiveH)
+                        .allowsHitTesting(false)
+
+                    // 4 Corner Resize Handles
+                    cornerHandle(corner: .topLeading)
+                        .position(x: 0, y: 0)
+                    cornerHandle(corner: .topTrailing)
+                        .position(x: effectiveW, y: 0)
+                    cornerHandle(corner: .bottomLeading)
+                        .position(x: 0, y: effectiveH)
+                    cornerHandle(corner: .bottomTrailing)
+                        .position(x: effectiveW, y: effectiveH)
+
+                    // Right-side Orange Rotation Stem + Handle
+                    rotationHandleView
+                        .position(x: effectiveW + 22, y: effectiveH * 0.5)
+                }
+            }
+            .frame(width: effectiveW, height: effectiveH)
+            .rotationEffect(.degrees(effectiveRotation))
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard isCanvasSelectMode else { return }
+                withAnimation(InkMotion.popover) {
+                    onSelect()
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 3)
+                    .onChanged { value in
+                        guard isCanvasSelectMode else { return }
+                        if !isSelected { onSelect() }
+                        moveOffset = value.translation
+                    }
+                    .onEnded { value in
+                        guard isCanvasSelectMode else { return }
+                        var copy = item
+                        copy.x += Double(value.translation.width)
+                        copy.y += Double(value.translation.height)
+                        onUpdate(copy)
+                        moveOffset = .zero
+                    }
+            )
+
+            // Live angle / size readout pill during transform
+            if isRotating || isResizing {
+                Text(isRotating ? "\(Int(normalizedDegrees(effectiveRotation).rounded()))°" : "\(Int(effectiveW)) × \(Int(effectiveH))")
+                    .font(.caption2.bold().monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.72), in: Capsule())
+                    .offset(y: -(effectiveH * 0.5 + 34))
+                    .allowsHitTesting(false)
+            }
+
+            // Floating Liquid Glass Action Capsule ABOVE selected image (matching Prodrafts Screenshot 4!)
+            if isCanvasSelectMode && isSelected && !isRotating && !isResizing {
+                VStack(spacing: 8) {
+                    if showStyleBar {
+                        imageStyleInlineBar
+                            .transition(.inkMaterialize(anchor: .bottom))
+                    }
+                    imageActionCapsule
+                }
+                .offset(y: -(effectiveH * 0.5 + (showStyleBar ? 92 : 46)))
+                .transition(.inkMaterialize(anchor: .bottom))
+            }
+        }
+        .position(x: centerX, y: centerY)
+        .zIndex(isSelected ? 50 : 1)
+    }
+
+    // MARK: - Floating Liquid Glass Action Capsule (Screenshot 4)
+
+    private var imageActionCapsule: some View {
+        HStack(spacing: 2) {
+            // AI / OCR
+            ProdraftsToolbarIconButton(icon: "sparkle") {
+                onAskAI()
+            }
+            .help("AI 识图与讲解")
+
+            // Eye (Full-screen Preview)
+            ProdraftsToolbarIconButton(icon: "eye") {
+                if let image { onPreview(image) }
+            }
+            .help("全屏预览图片")
+
+            // Crop / Rounded Corner Cycle
+            ProdraftsToolbarIconButton(icon: "crop", isActive: item.cornerRadius > 0) {
+                var copy = item
+                let nextRadius: Double = (copy.cornerRadius == 0) ? 14 : (copy.cornerRadius < 22 ? 28 : 0)
+                copy.cornerRadius = nextRadius
+                onUpdate(copy)
+                onToast(nextRadius == 0 ? "已切换为直角" : "已切换为圆角 \(Int(nextRadius))pt")
+            }
+            .help("切换圆角裁剪")
+
+            // Style Brush (Opacity + Border + Aspect Lock)
+            ProdraftsToolbarIconButton(icon: "paintbrush", isActive: showStyleBar) {
+                withAnimation(InkMotion.popover) { showStyleBar.toggle() }
+            }
+            .help("调节透明度与边框样式")
+
+            // Convert to Mind Map
+            ProdraftsToolbarIconButton(icon: "point.3.connected.trianglepath.dotted") {
+                onConvertToMindMap()
+            }
+            .help("识别内容生成思维导图")
+
+            Divider().frame(height: 18).padding(.horizontal, 4)
+
+            // Copy Image
+            ProdraftsToolbarIconButton(icon: "doc.on.doc") {
+                if let image {
+                    UIPasteboard.general.image = image
+                    onToast("已复制图片到剪贴板")
+                }
+            }
+            .help("复制图片")
+
+            // Cut Image
+            ProdraftsToolbarIconButton(icon: "scissors") {
+                if let image { UIPasteboard.general.image = image }
+                onDelete()
+                onToast("已剪切图片")
+            }
+            .help("剪切图片")
+
+            // Duplicate
+            ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
+                onDuplicate()
+                onToast("已创建图片副本")
+            }
+            .help("创建副本")
+
+            // Delete (Red)
+            ProdraftsToolbarIconButton(icon: "trash", tint: .red) {
+                onDelete()
+            }
+            .help("删除图片")
+
+            // More Menu (...)
+            Menu {
+                Button {
+                    var copy = item
+                    copy.isAspectLocked.toggle()
+                    onUpdate(copy)
+                    onToast(copy.isAspectLocked ? "已锁定宽高比" : "已开启自由拉伸")
+                } label: {
+                    Label(item.isAspectLocked ? "解除等比锁定（自由拉伸）" : "锁定等比缩放", systemImage: item.isAspectLocked ? "lock.open" : "lock")
+                }
+
+                Button {
+                    var copy = item
+                    copy.rotationDegrees = 0
+                    onUpdate(copy)
+                } label: {
+                    Label("重置旋转角度 (0°)", systemImage: "arrow.counterclockwise")
+                }
+
+                Button {
+                    var copy = item
+                    copy.rotationDegrees = normalizedDegrees(copy.rotationDegrees + 90)
+                    onUpdate(copy)
+                } label: {
+                    Label("顺时针旋转 90°", systemImage: "rotate.right")
+                }
+
+                Button {
+                    var copy = item
+                    copy.hasBorder.toggle()
+                    onUpdate(copy)
+                } label: {
+                    Label(item.hasBorder ? "隐藏白边相框" : "添加白边相框", systemImage: "photo.artframe")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Circle())
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .liquidGlassPill(interactive: false)
+    }
+
+    private var imageStyleInlineBar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                Text("透明度")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Slider(
+                    value: Binding(
+                        get: { item.opacity },
+                        set: { val in
+                            var copy = item
+                            copy.opacity = val
+                            onUpdate(copy)
+                        }
+                    ),
+                    in: 0.2...1.0
+                )
+                .frame(width: 100)
+                Text("\(Int((item.opacity * 100).rounded()))%")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 34, alignment: .trailing)
+            }
+
+            Divider().frame(height: 16)
+
+            Button {
+                var copy = item
+                copy.hasBorder.toggle()
+                onUpdate(copy)
+            } label: {
+                Label("相框", systemImage: item.hasBorder ? "checkmark.square.fill" : "square")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(item.hasBorder ? Color.accentColor : .primary)
+            }
+            .buttonStyle(.tactile(0.94))
+
+            Button {
+                var copy = item
+                copy.isAspectLocked.toggle()
+                onUpdate(copy)
+            } label: {
+                Label(item.isAspectLocked ? "等比" : "自由", systemImage: item.isAspectLocked ? "lock.fill" : "lock.open")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(item.isAspectLocked ? Color.accentColor : .secondary)
+            }
+            .buttonStyle(.tactile(0.94))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .liquidGlassPill(interactive: false)
+    }
+
+    // MARK: - Corner Resize & Right Orange Rotation Handles
+
+    private enum ResizeCorner { case topLeading, topTrailing, bottomLeading, bottomTrailing }
+
+    private func cornerHandle(corner: ResizeCorner) -> some View {
+        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 10)
+            .frame(width: 30, height: 30)
+            .contentShape(Circle())
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { val in
+                        isResizing = true
+                        liveRectDelta = computeResizeDelta(corner: corner, translation: val.translation)
+                    }
+                    .onEnded { val in
+                        let delta = computeResizeDelta(corner: corner, translation: val.translation)
+                        var copy = item
+                        let newW = max(72, min(1800, item.width + Double(delta.width)))
+                        let newH = max(72, min(1800, item.height + Double(delta.height)))
+                        let centerShiftX = Double(delta.origin.x)
+                        let centerShiftY = Double(delta.origin.y)
+                        let newCenterX = item.x + item.width * 0.5 + centerShiftX
+                        let newCenterY = item.y + item.height * 0.5 + centerShiftY
+                        copy.width = newW
+                        copy.height = newH
+                        copy.x = newCenterX - newW * 0.5
+                        copy.y = newCenterY - newH * 0.5
+                        onUpdate(copy)
+                        liveRectDelta = .zero
+                        isResizing = false
+                    }
+            )
+    }
+
+    private func computeResizeDelta(corner: ResizeCorner, translation: CGSize) -> CGRect {
+        let signX: CGFloat = (corner == .topTrailing || corner == .bottomTrailing) ? 1 : -1
+        let signY: CGFloat = (corner == .bottomLeading || corner == .bottomTrailing) ? 1 : -1
+
+        var dw = translation.width * signX
+        var dh = translation.height * signY
+
+        if item.isAspectLocked {
+            let aspect = CGFloat(item.width / max(1, item.height))
+            if abs(dw) >= abs(dh * aspect) {
+                dh = dw / max(0.2, aspect)
+            } else {
+                dw = dh * aspect
+            }
+        }
+
+        let clampedW = max(72, min(1800, CGFloat(item.width) + dw))
+        let clampedH = max(72, min(1800, CGFloat(item.height) + dh))
+        let actualDW = clampedW - CGFloat(item.width)
+        let actualDH = clampedH - CGFloat(item.height)
+
+        // Keep opposite corner anchored while resizing!
+        let centerShiftX = actualDW * 0.5 * signX
+        let centerShiftY = actualDH * 0.5 * signY
+        return CGRect(x: centerShiftX, y: centerShiftY, width: actualDW, height: actualDH)
+    }
+
+    private var rotationHandleView: some View {
+        HStack(spacing: 0) {
+            Rectangle()
+                .fill(Color(hex: "#007AFF").opacity(0.45))
+                .frame(width: 14, height: 1.5)
+            ProdraftsSelectionDot(color: Color(hex: "#FF9500"), size: 10)
+        }
+        .frame(width: 34, height: 34)
+        .contentShape(Circle())
+        .gesture(
+            DragGesture(minimumDistance: 1)
+                .onChanged { val in
+                    isRotating = true
+                    let radius = max(50, effectiveW * 0.5 + 22)
+                    let deg = Double(atan2(val.translation.height, radius + val.translation.width) * 180 / .pi)
+                    let rawTotal = item.rotationDegrees + deg
+                    liveRotationDelta = snappedAngle(rawTotal) - item.rotationDegrees
+                }
+                .onEnded { _ in
+                    var copy = item
+                    copy.rotationDegrees = normalizedDegrees(item.rotationDegrees + liveRotationDelta)
+                    onUpdate(copy)
+                    liveRotationDelta = 0
+                    isRotating = false
+                }
+        )
+    }
+
+    private func snappedAngle(_ deg: Double) -> Double {
+        let norm = normalizedDegrees(deg)
+        for snap in [-180.0, -90.0, 0.0, 90.0, 180.0] {
+            if abs(norm - snap) < 4.5 { return snap }
+        }
+        return norm
+    }
+
+    private func normalizedDegrees(_ deg: Double) -> Double {
+        var d = deg.truncatingRemainder(dividingBy: 360)
+        if d > 180 { d -= 360 }
+        if d < -180 { d += 360 }
+        return d
+    }
+}
+
+// MARK: - Prodrafts-Style Resizable Text Box & Sticky Note Card
+// Supports direct drag-to-resize (left/right width dots + bottom-right green width/height dot),
+// orange rotation handle, inline Bold/Underline/FontSize/Color/Sticky-Color Liquid Glass bar,
+// plus AI / Copy / Cut / Duplicate / Delete!
+
+struct ProdraftsTextStickyCard: View {
+    let item: CanvasTextItem
+    let fontDesign: Font.Design
+    let isDarkCanvas: Bool
+    let isCanvasSelectMode: Bool
+    let isSelected: Bool
+    let onSelect: () -> Void
+    let onUpdate: (CanvasTextItem) -> Void
+    let onDuplicate: () -> Void
+    let onDelete: () -> Void
+    let onAskAI: (String) -> Void
+    let onToast: (String) -> Void
+
+    @State private var localText: String = ""
+    @State private var moveOffset: CGSize = .zero
+    @State private var liveWidthDelta: CGFloat = 0
+    @State private var liveHeightDelta: CGFloat = 0
+    @State private var liveCenterShiftX: CGFloat = 0
+    @State private var liveRotationDelta: Double = 0
+    @State private var isTransforming = false
+    @State private var activeSubPanel: TextSubPanel? = nil
+
+    private enum TextSubPanel { case color, fontSize, style }
+
+    private let textColors = ["#1C1C1E", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE", "#FFFFFF"]
+    private let stickyColors = ["#FFF3B0", "#D8F5E3", "#FFE0EC", "#DCEEFF", "#FFFFFF", "#EDE4FF"]
+
+    private var effectiveWidth: CGFloat {
+        max(120, min(960, CGFloat(item.width) + liveWidthDelta))
+    }
+
+    private var effectiveMinHeight: CGFloat {
+        let base = CGFloat(item.height ?? (item.isSticky ? 120 : 54))
+        return max(48, min(900, base + liveHeightDelta))
+    }
+
+    private var effectiveRotation: Double {
+        item.rotationDegrees + liveRotationDelta
+    }
+
+    var body: some View {
+        let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + moveOffset.width + liveCenterShiftX
+        let centerY = CGFloat(item.y) + effectiveMinHeight * 0.5 + moveOffset.height
+
+        ZStack {
+            // Card + Selection Box + Resize/Rotate Handles
+            ZStack {
+                // Text / Sticky Content
+                Group {
+                    if isCanvasSelectMode && isSelected {
+                        TextField(item.isSticky ? "输入便签内容..." : "输入文字...", text: $localText, axis: .vertical)
+                            .font(.system(size: CGFloat(item.fontSize), weight: item.isBold ? .bold : .regular, design: fontDesign))
+                            .underline(item.isUnderlined)
+                            .foregroundStyle(Color(hex: item.colorHex))
+                            .textFieldStyle(.plain)
+                            .onChange(of: localText) { _, newValue in
+                                if newValue != item.text {
+                                    var copy = item
+                                    copy.text = newValue
+                                    onUpdate(copy)
+                                }
+                            }
+                    } else {
+                        Text(item.text.isEmpty ? (item.isSticky ? "点击编辑便签..." : "点击输入文字...") : item.text)
+                            .font(.system(size: CGFloat(item.fontSize), weight: item.isBold ? .bold : .regular, design: fontDesign))
+                            .underline(item.isUnderlined)
+                            .foregroundStyle(item.text.isEmpty ? Color.secondary.opacity(0.6) : Color(hex: item.colorHex))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .frame(width: effectiveWidth, minHeight: effectiveMinHeight, alignment: .topLeading)
+                .background(
+                    RoundedRectangle(cornerRadius: item.isSticky ? 16 : 10, style: .continuous)
+                        .fill(item.isSticky ? Color(hex: item.stickyColorHex).opacity(0.94) : Color.clear)
+                        .shadow(color: item.isSticky ? Color.black.opacity(0.09) : .clear, radius: 10, y: 4)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: item.isSticky ? 16 : 10, style: .continuous)
+                        .strokeBorder(
+                            (isCanvasSelectMode && isSelected)
+                                ? Color(hex: "#007AFF")
+                                : (item.isSticky ? Color.black.opacity(0.06) : Color.clear),
+                            lineWidth: (isCanvasSelectMode && isSelected) ? 1.5 : 1
+                        )
+                )
+
+                // Selection Handles: Left & Right blue width dots + Bottom-Right green size dot + Top-Right orange rotation
+                if isCanvasSelectMode && isSelected {
+                    // Left edge resize dot
+                    edgeWidthHandle(isRight: false)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .offset(x: -14)
+
+                    // Right edge resize dot
+                    edgeWidthHandle(isRight: true)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .offset(x: 14)
+
+                    // Bottom-Right Green Resize Handle (Width + Height simultaneously!)
+                    bottomRightResizeHandle
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                        .offset(x: 12, y: 12)
+                }
+            }
+            .frame(width: effectiveWidth)
+            .rotationEffect(.degrees(effectiveRotation))
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard isCanvasSelectMode else { return }
+                withAnimation(InkMotion.popover) {
+                    onSelect()
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 5)
+                    .onChanged { val in
+                        guard isCanvasSelectMode else { return }
+                        if !isSelected { onSelect() }
+                        moveOffset = val.translation
+                    }
+                    .onEnded { val in
+                        guard isCanvasSelectMode else { return }
+                        var copy = item
+                        copy.x += Double(val.translation.width)
+                        copy.y += Double(val.translation.height)
+                        onUpdate(copy)
+                        moveOffset = .zero
+                    }
+            )
+
+            // Floating Liquid Glass Action Pill ABOVE selected text / sticky note
+            if isCanvasSelectMode && isSelected && !isTransforming {
+                VStack(spacing: 8) {
+                    if let panel = activeSubPanel {
+                        textSubPanelView(panel)
+                            .transition(.inkMaterialize(anchor: .bottom))
+                    }
+                    textActionCapsule
+                }
+                .offset(y: -(effectiveMinHeight * 0.5 + (activeSubPanel != nil ? 96 : 48)))
+                .transition(.inkMaterialize(anchor: .bottom))
+            }
+        }
+        .position(x: centerX, y: centerY)
+        .zIndex(isSelected ? 52 : 2)
+        .onAppear { localText = item.text }
+        .onChange(of: item.text) { _, newVal in if localText != newVal { localText = newVal } }
+        .onChange(of: isSelected) { _, sel in if !sel { activeSubPanel = nil } }
+    }
+
+    // MARK: - Action Capsule (Prodrafts Style)
+
+    private var textActionCapsule: some View {
+        HStack(spacing: 2) {
+            // Ask AI
+            ProdraftsToolbarIconButton(icon: "sparkle") {
+                onAskAI(item.text)
+            }
+            .help("问 AI")
+
+            // Text Color Dot
+            Button {
+                withAnimation(InkMotion.popover) {
+                    activeSubPanel = (activeSubPanel == .color) ? nil : .color
+                }
+            } label: {
+                Circle()
+                    .fill(Color(hex: item.colorHex))
+                    .frame(width: 19, height: 19)
+                    .overlay(Circle().stroke(Color.primary.opacity(0.25), lineWidth: 1.5))
+                    .frame(width: 34, height: 34)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.tactile(0.90))
+            .help("文字颜色")
+
+            // Font Size Number Button
+            Button {
+                withAnimation(InkMotion.popover) {
+                    activeSubPanel = (activeSubPanel == .fontSize) ? nil : .fontSize
+                }
+            } label: {
+                Text("\(Int(item.fontSize.rounded()))")
+                    .font(.system(size: 15, weight: .bold).monospacedDigit())
+                    .foregroundStyle(activeSubPanel == .fontSize ? Color.accentColor : .primary)
+                    .frame(minWidth: 32, minHeight: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.tactile(0.90))
+            .help("调节字号")
+
+            // Bold + Underline toggle
+            Button {
+                var copy = item
+                copy.isBold.toggle()
+                onUpdate(copy)
+            } label: {
+                Text("B")
+                    .font(.system(size: 15, weight: .heavy))
+                    .foregroundStyle(item.isBold ? Color.accentColor : .primary)
+                    .frame(width: 26, height: 34)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(item.isBold ? Color.accentColor.opacity(0.14) : .clear))
+            }
+            .buttonStyle(.tactile(0.90))
+            .help("加粗")
+
+            Button {
+                var copy = item
+                copy.isUnderlined.toggle()
+                onUpdate(copy)
+            } label: {
+                Text("U")
+                    .font(.system(size: 15, weight: .semibold))
+                    .underline()
+                    .foregroundStyle(item.isUnderlined ? Color.accentColor : .primary)
+                    .frame(width: 26, height: 34)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(item.isUnderlined ? Color.accentColor.opacity(0.14) : .clear))
+            }
+            .buttonStyle(.tactile(0.90))
+            .help("下划线")
+
+            // Sticky / Card Style Brush
+            ProdraftsToolbarIconButton(icon: "paintbrush", isActive: activeSubPanel == .style) {
+                withAnimation(InkMotion.popover) {
+                    activeSubPanel = (activeSubPanel == .style) ? nil : .style
+                }
+            }
+            .help("切换便签背景样式")
+
+            Divider().frame(height: 18).padding(.horizontal, 4)
+
+            // Copy
+            ProdraftsToolbarIconButton(icon: "doc.on.doc") {
+                UIPasteboard.general.string = item.text
+                onToast("已复制文字到剪贴板")
+            }
+
+            // Cut
+            ProdraftsToolbarIconButton(icon: "scissors") {
+                UIPasteboard.general.string = item.text
+                onDelete()
+                onToast("已剪切文字")
+            }
+
+            // Duplicate
+            ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
+                onDuplicate()
+                onToast("已创建副本")
+            }
+
+            // Delete
+            ProdraftsToolbarIconButton(icon: "trash", tint: .red) {
+                onDelete()
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .liquidGlassPill(interactive: false)
+    }
+
+    @ViewBuilder
+    private func textSubPanelView(_ panel: TextSubPanel) -> some View {
+        switch panel {
+        case .color:
+            HStack(spacing: 10) {
+                ForEach(textColors, id: \.self) { hex in
+                    Button {
+                        var copy = item
+                        copy.colorHex = hex
+                        onUpdate(copy)
+                    } label: {
+                        Circle()
+                            .fill(Color(hex: hex))
+                            .frame(width: 22, height: 22)
+                            .overlay(
+                                Circle().stroke(item.colorHex == hex ? Color.accentColor : Color.primary.opacity(0.22), lineWidth: item.colorHex == hex ? 2.5 : 1)
+                            )
+                    }
+                    .buttonStyle(.tactile(0.90))
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .liquidGlassPill(interactive: false)
+
+        case .fontSize:
+            HStack(spacing: 10) {
+                Button {
+                    var copy = item
+                    copy.fontSize = max(12, copy.fontSize - 2)
+                    onUpdate(copy)
+                } label: {
+                    Image(systemName: "minus")
+                        .font(.caption.bold())
+                        .frame(width: 28, height: 28)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.tactile(0.90))
+
+                Slider(
+                    value: Binding(
+                        get: { item.fontSize },
+                        set: { val in
+                            var copy = item
+                            copy.fontSize = val.rounded()
+                            onUpdate(copy)
+                        }
+                    ),
+                    in: 12...56,
+                    step: 1
+                )
+                .frame(width: 130)
+
+                Button {
+                    var copy = item
+                    copy.fontSize = min(56, copy.fontSize + 2)
+                    onUpdate(copy)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.caption.bold())
+                        .frame(width: 28, height: 28)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.tactile(0.90))
+
+                Text("\(Int(item.fontSize.rounded()))pt")
+                    .font(.caption.bold().monospacedDigit())
+                    .frame(width: 36)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .liquidGlassPill(interactive: false)
+
+        case .style:
+            HStack(spacing: 8) {
+                Button {
+                    var copy = item
+                    copy.isSticky = false
+                    copy.colorHex = isDarkCanvas ? "#F2F2F7" : "#1C1C1E"
+                    onUpdate(copy)
+                } label: {
+                    Text("无底色")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(!item.isSticky ? Color.accentColor : .primary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(!item.isSticky ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06), in: Capsule())
+                }
+                .buttonStyle(.tactile(0.94))
+
+                ForEach(stickyColors, id: \.self) { hex in
+                    Button {
+                        var copy = item
+                        copy.isSticky = true
+                        copy.stickyColorHex = hex
+                        copy.colorHex = "#1C1C1E"
+                        onUpdate(copy)
+                    } label: {
+                        Circle()
+                            .fill(Color(hex: hex))
+                            .frame(width: 22, height: 22)
+                            .overlay(
+                                Circle().stroke(
+                                    (item.isSticky && item.stickyColorHex == hex) ? Color.accentColor : Color.black.opacity(0.14),
+                                    lineWidth: (item.isSticky && item.stickyColorHex == hex) ? 2.5 : 1
+                                )
+                            )
+                    }
+                    .buttonStyle(.tactile(0.90))
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .liquidGlassPill(interactive: false)
+        }
+    }
+
+    // MARK: - Drag Resize Handles
+
+    private func edgeWidthHandle(isRight: Bool) -> some View {
+        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 9)
+            .frame(width: 28, height: 28)
+            .contentShape(Circle())
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { val in
+                        isTransforming = true
+                        let sign: CGFloat = isRight ? 1 : -1
+                        let targetW = max(120, min(960, CGFloat(item.width) + val.translation.width * sign))
+                        liveWidthDelta = targetW - CGFloat(item.width)
+                        liveCenterShiftX = liveWidthDelta * 0.5 * sign
+                    }
+                    .onEnded { val in
+                        let sign: CGFloat = isRight ? 1 : -1
+                        let targetW = max(120, min(960, CGFloat(item.width) + val.translation.width * sign))
+                        let dw = targetW - CGFloat(item.width)
+                        var copy = item
+                        let newCenterX = item.x + item.width * 0.5 + Double(dw * 0.5 * sign)
+                        copy.width = Double(targetW)
+                        copy.x = newCenterX - Double(targetW) * 0.5
+                        onUpdate(copy)
+                        liveWidthDelta = 0
+                        liveCenterShiftX = 0
+                        isTransforming = false
+                    }
+            )
+    }
+
+    private var bottomRightResizeHandle: some View {
+        ProdraftsSelectionDot(color: Color(hex: "#34C759"), size: 10)
+            .frame(width: 28, height: 28)
+            .contentShape(Circle())
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { val in
+                        isTransforming = true
+                        let targetW = max(120, min(960, CGFloat(item.width) + val.translation.width))
+                        liveWidthDelta = targetW - CGFloat(item.width)
+                        liveCenterShiftX = liveWidthDelta * 0.5
+                        let baseH = CGFloat(item.height ?? (item.isSticky ? 120 : 54))
+                        let targetH = max(48, min(900, baseH + val.translation.height))
+                        liveHeightDelta = targetH - baseH
+                    }
+                    .onEnded { _ in
+                        var copy = item
+                        let newW = max(120, min(960, item.width + Double(liveWidthDelta)))
+                        let baseH = item.height ?? (item.isSticky ? 120 : 54)
+                        let newH = max(48, min(900, baseH + Double(liveHeightDelta)))
+                        copy.width = newW
+                        copy.height = newH
+                        onUpdate(copy)
+                        liveWidthDelta = 0
+                        liveHeightDelta = 0
+                        liveCenterShiftX = 0
+                        isTransforming = false
+                    }
+            )
+    }
+}

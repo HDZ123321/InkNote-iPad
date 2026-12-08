@@ -807,6 +807,13 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 3.6 Prodrafts 级画布对象与极简思维导图") {
+                    Label("全新图片选中交互：四角蓝点拖拽缩放、右侧橙点自由旋转、顶部液态玻璃工具栏（AI识图/全屏预览/圆角裁剪/透明度相框/转导图/复制剪切删除）", systemImage: "photo.badge.checkmark")
+                    Label("文本框与便利贴自由调节：左右蓝点调宽、右下绿点调宽高、顶部浮动字号/粗体下划线/颜色/便签底色条", systemImage: "text.viewfinder")
+                    Label("Prodrafts 极简贝塞尔思维导图：无框排版 + 丝滑 S 型贝塞尔分支曲线，支持整图框选缩放与单节点双向蓝钮快添子节点/同级节点", systemImage: "point.3.connected.trianglepath.dotted")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 3.5 真无限画布 · PPT 视图直达 · 长按画布菜单") {
                     Label("Design Engineering 动效与手感精雕：全按钮 140ms 触觉按压缩放、导航栏纯 1:1 零延迟跟手+甩动惯性投影磁吸、弹窗锚点模糊显现、橡皮筋边界阻尼、下滑关闭视图抽屉与等宽数字防抖", systemImage: "wand.and.stars")
                     Label("真正动态扩展的无限画布：向四面任意滑动或书写自动无缝延展（CATiledLayer 零卡顿低内存），竖向画布自动向下延展", systemImage: "infinity")
@@ -845,7 +852,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("3.5.1 (Liquid Glass · Design Engineering 旗舰精雕)").foregroundStyle(.secondary)
+                        Text("3.6.0 (Liquid Glass · Prodrafts 图片/文本框/极简导图)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")
