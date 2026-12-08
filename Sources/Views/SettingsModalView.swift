@@ -807,6 +807,13 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 3.4 手写核心体验大升级") {
+                    Label("画完停顿自动变完美形状：支持直线、箭头、正圆、椭圆、三角形、矩形/正方形与平滑曲线", systemImage: "hexagon.fill")
+                    Label("智能套索悬浮菜单：圈选手写即可移动、缩放、一键改色、转文字、直接问 AI、转贴纸或动画删除", systemImage: "lasso.badge.sparkles")
+                    Label("涂抹擦除 + Apple Pencil 快捷手势：笔迹上来回涂抹即刻擦除，支持 Pencil 双击切橡皮与 Pencil Pro 轻捏环形快捷盘", systemImage: "applepencil.and.scribble")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 3.3 液态玻璃旗舰版") {
                     Label("大号液态玻璃双导航栏：长按收起为单个悬浮图标，自由拖拽至屏幕任意位置", systemImage: "menubar.dock.rectangle")
                     Label("长按笔具调色与粗细：每支笔独立记忆配色和笔宽，支持自定义取色器", systemImage: "paintbrush.pointed.fill")
@@ -829,7 +836,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("3.3.0 (Liquid Glass)").foregroundStyle(.secondary)
+                        Text("3.4.0 (Liquid Glass · 完美形状/智能套索/涂抹擦除)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")

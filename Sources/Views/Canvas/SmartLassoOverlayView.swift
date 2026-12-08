@@ -1,0 +1,386 @@
+import SwiftUI
+import PencilKit
+
+/// Custom Interactive Smart Freeform Lasso Overlay (智能手写套索 + 液态玻璃浮动菜单).
+/// Supports freeform circling of strokes, live drag-to-move, scale, instant recolor,
+/// handwriting-to-text OCR, send-to-AI, duplicate, rasterize-to-image, and animated dissolve delete.
+struct SmartLassoOverlayView: View {
+    let drawing: PKDrawing
+    let canvasController: InfiniteCanvasController
+    let isDarkCanvas: Bool
+
+    let onMoveStrokes: (Set<Int>, CGSize) -> Void
+    let onScaleStrokes: (Set<Int>, CGFloat, CGPoint) -> Void
+    let onRecolorStrokes: (Set<Int>, String) -> Void
+    let onConvertToText: (PKDrawing, CGRect, Set<Int>) -> Void
+    let onAskAI: (PKDrawing) -> Void
+    let onDuplicateStrokes: (Set<Int>) -> Void
+    let onRasterizeToImage: (PKDrawing, CGRect) -> Void
+    let onDeleteStrokes: (Set<Int>) -> Void
+
+    @State private var lassoScreenPoints: [CGPoint] = []
+    @State private var selectedIndices: Set<Int> = []
+    @State private var showColorRow: Bool = false
+
+    // Live drag / scale deltas in screen space
+    @State private var moveDeltaScreen: CGSize = .zero
+    @State private var scaleFactor: CGFloat = 1.0
+    @State private var isDraggingSelection = false
+
+    private let quickRecolorPalette = [
+        "#1C1C1E", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE", "#5AC8FA", "#FFFFFF"
+    ]
+
+    private var selectedCanvasBounds: CGRect? {
+        let strokes = drawing.strokes
+        var unionRect: CGRect? = nil
+        for idx in selectedIndices where idx < strokes.count {
+            let b = strokes[idx].renderBounds
+            unionRect = unionRect.map { $0.union(b) } ?? b
+        }
+        return unionRect?.insetBy(dx: -10, dy: -10)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let screenRect = selectedCanvasBounds.map { canvasRectToScreen($0) }
+
+            ZStack(alignment: .topLeading) {
+                // Fullscreen Lasso Capture Layer
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 2)
+                            .onChanged { value in
+                                if lassoScreenPoints.isEmpty {
+                                    // Starting a new lasso clears previous selection
+                                    selectedIndices.removeAll()
+                                    showColorRow = false
+                                    lassoScreenPoints = [value.startLocation]
+                                }
+                                lassoScreenPoints.append(value.location)
+                            }
+                            .onEnded { value in
+                                finishLassoSelection(endPoint: value.location)
+                            }
+                    )
+
+                // Active animated dashed freeform lasso loop while drawing
+                if lassoScreenPoints.count >= 2 {
+                    TimelineView(.animation) { timeline in
+                        let phase = CGFloat(timeline.date.timeIntervalSinceReferenceDate * 36)
+                        Canvas { ctx, _ in
+                            var path = Path()
+                            path.move(to: lassoScreenPoints[0])
+                            for pt in lassoScreenPoints.dropFirst() {
+                                path.addLine(to: pt)
+                            }
+                            path.closeSubpath()
+
+                            ctx.fill(path, with: .color(Color.accentColor.opacity(0.10)))
+                            ctx.stroke(
+                                path,
+                                with: .color(Color.accentColor),
+                                style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round, dash: [7, 5], dashPhase: -phase)
+                            )
+                        }
+                        .allowsHitTesting(false)
+                    }
+                }
+
+                // Selected Strokes Bounding Box + Drag / Scale Handles + Floating Liquid Glass Menu
+                if !selectedIndices.isEmpty, let box = screenRect, box.width > 4 && box.height > 4 {
+                    let displayW = box.width * scaleFactor
+                    let displayH = box.height * scaleFactor
+                    let centerX = box.midX + moveDeltaScreen.width
+                    let centerY = box.midY + moveDeltaScreen.height
+
+                    // Draggable glowing selection rectangle
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color.accentColor.opacity(isDraggingSelection ? 0.14 : 0.07))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(
+                                    Color.accentColor,
+                                    style: StrokeStyle(lineWidth: 2.0, dash: [6, 4])
+                                )
+                        )
+                        .frame(width: max(48, displayW), height: max(48, displayH))
+                        .overlay(alignment: .bottomTrailing) {
+                            // Scale handle
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.white)
+                                .frame(width: 28, height: 28)
+                                .background(Color.accentColor.gradient, in: Circle())
+                                .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+                                .offset(x: 12, y: 12)
+                                .gesture(
+                                    DragGesture(minimumDistance: 2)
+                                        .onChanged { val in
+                                            let baseDiag = max(40, hypot(box.width, box.height))
+                                            let delta = (val.translation.width + val.translation.height) * 0.7
+                                            scaleFactor = max(0.35, min(3.0, (baseDiag + delta) / baseDiag))
+                                        }
+                                        .onEnded { _ in
+                                            if let cb = selectedCanvasBounds, abs(scaleFactor - 1.0) > 0.02 {
+                                                onScaleStrokes(selectedIndices, scaleFactor, CGPoint(x: cb.midX, y: cb.midY))
+                                            }
+                                            scaleFactor = 1.0
+                                        }
+                                )
+                        }
+                        .position(x: centerX, y: centerY)
+                        .gesture(
+                            DragGesture(minimumDistance: 3)
+                                .onChanged { val in
+                                    isDraggingSelection = true
+                                    moveDeltaScreen = val.translation
+                                }
+                                .onEnded { val in
+                                    isDraggingSelection = false
+                                    let scale = max(0.1, canvasController.zoomScale)
+                                    let canvasDelta = CGSize(
+                                        width: val.translation.width / scale,
+                                        height: val.translation.height / scale
+                                    )
+                                    moveDeltaScreen = .zero
+                                    onMoveStrokes(selectedIndices, canvasDelta)
+                                }
+                        )
+
+                    // Floating Liquid Glass Action Bar above (or below if near top) the selection box
+                    let menuY = (centerY - max(48, displayH) / 2 - 58) > 90
+                        ? (centerY - max(48, displayH) / 2 - 46)
+                        : min(geo.size.height - 96, centerY + max(48, displayH) / 2 + 52)
+                    let clampedMenuX = min(max(220, centerX), max(220, geo.size.width - 220))
+
+                    VStack(spacing: 8) {
+                        smartActionPill
+                        if showColorRow {
+                            recolorSwatchesPill
+                                .transition(.scale(scale: 0.92).combined(with: .opacity))
+                        }
+                    }
+                    .position(x: clampedMenuX, y: menuY)
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+                }
+
+                // Helpful subtle hint pill at bottom center when nothing is selected yet
+                if selectedIndices.isEmpty && lassoScreenPoints.isEmpty {
+                    VStack {
+                        Spacer()
+                        HStack(spacing: 8) {
+                            Image(systemName: "lasso")
+                                .foregroundStyle(Color.accentColor)
+                            Text("圈选手写笔迹，可移动、改色、转文字或直接问 AI")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .liquidGlassPill(interactive: false)
+                        .padding(.bottom, 76)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .allowsHitTesting(false)
+                }
+            }
+        }
+        .ignoresSafeArea()
+        .onChange(of: drawing.strokes.count) { _, newCount in
+            // Prune out-of-range indices safely
+            selectedIndices = selectedIndices.filter { $0 < newCount }
+        }
+    }
+
+    // MARK: - Smart Liquid Glass Action Bar
+
+    private var smartActionPill: some View {
+        HStack(spacing: 4) {
+            lassoButton(icon: "paintpalette.fill", title: "改色", tint: .blue, active: showColorRow) {
+                withAnimation(.snappy) { showColorRow.toggle() }
+            }
+
+            lassoButton(icon: "textformat.abc", title: "转文字", tint: .teal) {
+                guard let sub = selectedSubDrawing(), let bounds = selectedCanvasBounds else { return }
+                onConvertToText(sub, bounds, selectedIndices)
+                selectedIndices.removeAll()
+            }
+
+            lassoButton(icon: "sparkles", title: "问 AI", tint: .indigo) {
+                guard let sub = selectedSubDrawing() else { return }
+                onAskAI(sub)
+            }
+
+            lassoButton(icon: "plus.square.on.square", title: "复制", tint: .orange) {
+                onDuplicateStrokes(selectedIndices)
+                selectedIndices.removeAll()
+            }
+
+            lassoButton(icon: "photo.badge.plus", title: "转贴纸", tint: .purple) {
+                guard let sub = selectedSubDrawing(), let bounds = selectedCanvasBounds else { return }
+                onRasterizeToImage(sub, bounds)
+                selectedIndices.removeAll()
+            }
+
+            Divider()
+                .frame(height: 22)
+                .padding(.horizontal, 2)
+
+            lassoButton(icon: "trash.fill", title: "删除", tint: .red) {
+                let toDelete = selectedIndices
+                selectedIndices.removeAll()
+                onDeleteStrokes(toDelete)
+            }
+
+            Button {
+                withAnimation(.snappy) {
+                    selectedIndices.removeAll()
+                    showColorRow = false
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 34)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .liquidGlassPill(interactive: false)
+    }
+
+    private var recolorSwatchesPill: some View {
+        HStack(spacing: 10) {
+            ForEach(quickRecolorPalette, id: \.self) { hex in
+                Button {
+                    onRecolorStrokes(selectedIndices, hex)
+                    withAnimation(.snappy) { showColorRow = false }
+                } label: {
+                    Circle()
+                        .fill(Color(hex: hex))
+                        .frame(width: 26, height: 26)
+                        .overlay(Circle().stroke(Color.primary.opacity(0.22), lineWidth: 1.5))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .liquidGlassPill(interactive: false)
+    }
+
+    private func lassoButton(icon: String, title: String, tint: Color, active: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(active ? tint.opacity(0.16) : Color.clear, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Selection Math (Screen <-> Canvas)
+
+    private func finishLassoSelection(endPoint: CGPoint) {
+        let polygonCanvas = lassoScreenPoints.map { canvasController.screenToCanvas($0) }
+        lassoScreenPoints.removeAll()
+
+        let strokes = drawing.strokes
+        guard !strokes.isEmpty else { return }
+
+        var matched = Set<Int>()
+        if polygonCanvas.count < 5 {
+            // Tap-select nearby stroke
+            let tapCanvas = canvasController.screenToCanvas(endPoint)
+            let hitRect = CGRect(x: tapCanvas.x - 18, y: tapCanvas.y - 18, width: 36, height: 36)
+            for (idx, s) in strokes.enumerated() where s.renderBounds.intersects(hitRect) {
+                matched.insert(idx)
+            }
+        } else {
+            // Freeform polygon selection: match strokes whose sampled points fall inside loop
+            var minX = CGFloat.greatestFiniteMagnitude
+            var minY = CGFloat.greatestFiniteMagnitude
+            var maxX = -CGFloat.greatestFiniteMagnitude
+            var maxY = -CGFloat.greatestFiniteMagnitude
+            for p in polygonCanvas {
+                if p.x < minX { minX = p.x }
+                if p.x > maxX { maxX = p.x }
+                if p.y < minY { minY = p.y }
+                if p.y > maxY { maxY = p.y }
+            }
+            let polyBox = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+
+            for (idx, stroke) in strokes.enumerated() {
+                guard stroke.renderBounds.intersects(polyBox) else { continue }
+                let path = stroke.path
+                let count = path.count
+                guard count > 0 else { continue }
+                let step = max(1, count / 18)
+                var insideCount = 0
+                var sampledCount = 0
+                var i = 0
+                while i < count {
+                    let pt = path[i].location.applying(stroke.transform)
+                    sampledCount += 1
+                    if pointInPolygon(pt, polygon: polygonCanvas) {
+                        insideCount += 1
+                    }
+                    i += step
+                }
+                if insideCount > 0 && Double(insideCount) / Double(max(1, sampledCount)) >= 0.35 {
+                    matched.insert(idx)
+                }
+            }
+        }
+
+        if !matched.isEmpty {
+            let gen = UIImpactFeedbackGenerator(style: .light)
+            gen.impactOccurred()
+        }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+            selectedIndices = matched
+        }
+    }
+
+    private func selectedSubDrawing() -> PKDrawing? {
+        let strokes = drawing.strokes
+        let picked = selectedIndices.sorted().compactMap { $0 < strokes.count ? strokes[$0] : nil }
+        guard !picked.isEmpty else { return nil }
+        return PKDrawing(strokes: picked)
+    }
+
+    private func canvasRectToScreen(_ rect: CGRect) -> CGRect {
+        let tl = canvasController.canvasToScreen(CGPoint(x: rect.minX, y: rect.minY))
+        let br = canvasController.canvasToScreen(CGPoint(x: rect.maxX, y: rect.maxY))
+        return CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
+    }
+
+    private func pointInPolygon(_ pt: CGPoint, polygon: [CGPoint]) -> Bool {
+        guard polygon.count >= 3 else { return false }
+        var inside = false
+        var j = polygon.count - 1
+        for i in 0..<polygon.count {
+            let xi = polygon[i].x, yi = polygon[i].y
+            let xj = polygon[j].x, yj = polygon[j].y
+            let dy = yj - yi
+            if (yi > pt.y) != (yj > pt.y), abs(dy) > 1e-6 {
+                let hitX = (xj - xi) * (pt.y - yi) / dy + xi
+                if pt.x < hitX { inside.toggle() }
+            }
+            j = i
+        }
+        return inside
+    }
+}

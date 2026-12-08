@@ -3,9 +3,10 @@ import PencilKit
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
 
-// MARK: - Passive Eraser Touch Observer (Zero Interference with PencilKit)
+// MARK: - Passive Stroke & Eraser Touch Observer (Zero Interference with PencilKit)
 
 final class PassiveEraserTrackerGesture: UIGestureRecognizer {
+    var onBegan: ((CGPoint) -> Void)?
     var onMove: ((CGPoint) -> Void)?
     var onEnd: (() -> Void)?
 
@@ -18,7 +19,7 @@ final class PassiveEraserTrackerGesture: UIGestureRecognizer {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         if let touch = touches.first, let view {
-            onMove?(touch.location(in: view))
+            onBegan?(touch.location(in: view))
         }
     }
 
@@ -191,8 +192,10 @@ final class CanvasBackgroundUIView: UIView {
 @MainActor
 final class InfiniteCanvasController: ObservableObject {
     weak var scrollView: UIScrollView?
+    weak var containerView: UIView?
     weak var canvasView: PKCanvasView?
     var toolPicker: PKToolPicker?
+    var onSyncPreviousDrawing: ((PKDrawing) -> Void)?
 
     @Published var zoomScale: CGFloat = 1.0
     @Published var canUndo: Bool = false
@@ -217,6 +220,7 @@ final class InfiniteCanvasController: ObservableObject {
     func clearDrawing(onCleared: (PKDrawing) -> Void) {
         let empty = PKDrawing()
         canvasView?.drawing = empty
+        onSyncPreviousDrawing?(empty)
         onCleared(empty)
         refreshUndoState()
     }
@@ -245,6 +249,48 @@ final class InfiniteCanvasController: ObservableObject {
             offsetY: Double(offset.y),
             zoomScale: Double(scale)
         )
+    }
+
+    /// Converts a fullscreen overlay point into canvas coordinates (handling zoom, scroll offset, and insets).
+    func screenToCanvas(_ screenPoint: CGPoint) -> CGPoint {
+        guard let sv = scrollView else { return screenPoint }
+        if let parent = sv.superview, let container = containerView {
+            return parent.convert(screenPoint, to: container)
+        }
+        let scale = max(sv.zoomScale, 0.1)
+        return CGPoint(
+            x: (screenPoint.x + sv.contentOffset.x) / scale,
+            y: (screenPoint.y + sv.contentOffset.y) / scale
+        )
+    }
+
+    /// Converts a canvas coordinate into fullscreen overlay screen coordinates.
+    func canvasToScreen(_ canvasPoint: CGPoint) -> CGPoint {
+        guard let sv = scrollView else { return canvasPoint }
+        if let parent = sv.superview, let container = containerView {
+            return container.convert(canvasPoint, to: parent)
+        }
+        let scale = max(sv.zoomScale, 0.1)
+        return CGPoint(
+            x: canvasPoint.x * scale - sv.contentOffset.x,
+            y: canvasPoint.y * scale - sv.contentOffset.y
+        )
+    }
+
+    /// Replaces the live PKDrawing programmatically (e.g. from Smart Lasso move/recolor/delete) with Undo support.
+    func replaceDrawing(_ newDrawing: PKDrawing, onCommitted: (PKDrawing) -> Void) {
+        guard let pk = canvasView else {
+            onCommitted(newDrawing)
+            return
+        }
+        let previous = pk.drawing
+        pk.undoManager?.registerUndo(withTarget: pk) { target in
+            target.drawing = previous
+        }
+        pk.drawing = newDrawing
+        onSyncPreviousDrawing?(newDrawing)
+        onCommitted(newDrawing)
+        refreshUndoState()
     }
 
     /// Returns the canvas coordinate currently centered in the user's screen.
@@ -336,6 +382,9 @@ struct InfiniteCanvasView: UIViewRepresentable {
     let onUpdateDraft: (Draft) -> Void
     let onDrawingChanged: (PKDrawing) -> Void
     let onDidEndStroke: () -> Void
+    let onHandwritingFeedback: (String) -> Void
+    let onPencilDoubleTap: () -> Void
+    let onPencilSqueeze: () -> Void
 
     private var deskBackgroundColor: UIColor {
         if draft.sizePreset.isFixedPaper {
@@ -425,26 +474,27 @@ struct InfiniteCanvasView: UIViewRepresentable {
         eraserHost.view.frame = container.bounds
         container.addSubview(eraserHost.view)
 
-        // Passive touch tracker on PKCanvasView for eraser cursor & crumb trail
-        let eraserTracker = PassiveEraserTrackerGesture()
-        eraserTracker.isEnabled = (activeTool == .eraser && eraserAnimationEnabled)
-        eraserTracker.onMove = { [weak coord = context.coordinator] pt in
-            guard let coord, coord.parent.activeTool == .eraser, coord.parent.eraserAnimationEnabled else { return }
-            let width = coord.parent.eraserWidth
-            let isDark = coord.parent.draft.canvasTheme.isDark
-            DispatchQueue.main.async {
-                coord.parent.eraserAnimController.updateCursor(point: pt, diameter: width, isDarkCanvas: isDark)
-            }
+        // Passive touch tracker on PKCanvasView for BOTH animated eraser trail AND hold-to-snap perfect shapes
+        let strokeTracker = PassiveEraserTrackerGesture()
+        strokeTracker.isEnabled = true
+        strokeTracker.onBegan = { [weak coord = context.coordinator] pt in
+            coord?.handlePassiveTouchBegan(at: pt)
         }
-        eraserTracker.onEnd = { [weak coord = context.coordinator] in
-            guard let coord else { return }
-            DispatchQueue.main.async {
-                coord.parent.eraserAnimController.endScrub()
-            }
+        strokeTracker.onMove = { [weak coord = context.coordinator] pt in
+            coord?.handlePassiveTouchMoved(to: pt)
         }
-        pkCanvas.addGestureRecognizer(eraserTracker)
-        context.coordinator.eraserTracker = eraserTracker
+        strokeTracker.onEnd = { [weak coord = context.coordinator] in
+            coord?.handlePassiveTouchEnded()
+        }
+        pkCanvas.addGestureRecognizer(strokeTracker)
+        context.coordinator.eraserTracker = strokeTracker
         context.coordinator.eraserOverlayHost = eraserHost
+
+        // Native Apple Pencil Double-Tap & Apple Pencil Pro Squeeze interaction
+        let pencilInteraction = UIPencilInteraction()
+        pencilInteraction.delegate = context.coordinator
+        pkCanvas.addInteraction(pencilInteraction)
+        context.coordinator.pencilInteraction = pencilInteraction
 
         scrollView.addSubview(container)
         scrollView.contentSize = canvasSize
@@ -461,8 +511,12 @@ struct InfiniteCanvasView: UIViewRepresentable {
         context.coordinator.toolPicker.addObserver(pkCanvas)
 
         controller.scrollView = scrollView
+        controller.containerView = container
         controller.canvasView = pkCanvas
         controller.toolPicker = context.coordinator.toolPicker
+        controller.onSyncPreviousDrawing = { [weak coord = context.coordinator] synced in
+            coord?.previousDrawing = synced
+        }
         controller.applyTool(
             kind: activeTool,
             color: strokeColor,
@@ -535,7 +589,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             controller: eraserAnimController,
             isDarkCanvas: draft.canvasTheme.isDark
         )
-        coord.eraserTracker?.isEnabled = (activeTool == .eraser && eraserAnimationEnabled)
+        coord.eraserTracker?.isEnabled = (activeTool != .select && activeTool != .laser && activeTool != .lasso)
 
         // Switch draft or reload when drawingRevision increments (fixes onAppear load race)
         if (coord.loadedDraftId != draft.id || coord.loadedRevision != drawingRevision), let pkCanvas = coord.pkCanvas {
@@ -573,7 +627,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 pkCanvas.drawingPolicy = desiredPolicy
             }
 
-            let isDrawingMode = (activeTool != .select && activeTool != .laser)
+            let isDrawingMode = (activeTool != .select && activeTool != .laser && activeTool != .lasso)
             if pkCanvas.isUserInteractionEnabled != isDrawingMode {
                 pkCanvas.isUserInteractionEnabled = isDrawingMode
                 if !isDrawingMode {
@@ -596,7 +650,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
         }
 
         // Pan & Zoom lock state
-        let scrollAllowed = !isCanvasLocked && activeTool != .laser
+        let scrollAllowed = !isCanvasLocked && activeTool != .laser && activeTool != .lasso
         scrollView.isScrollEnabled = scrollAllowed
         scrollView.pinchGestureRecognizer?.isEnabled = scrollAllowed
         if activeTool == .select {
@@ -615,7 +669,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, UIScrollViewDelegate, PKCanvasViewDelegate {
+    final class Coordinator: NSObject, UIScrollViewDelegate, PKCanvasViewDelegate, UIPencilInteractionDelegate {
         var parent: InfiniteCanvasView
         weak var scrollView: UIScrollView?
         var containerView: UIView?
@@ -625,6 +679,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
         var pkCanvas: PKCanvasView?
         var twoFingerTapGesture: UITapGestureRecognizer?
         var eraserTracker: PassiveEraserTrackerGesture?
+        var pencilInteraction: UIPencilInteraction?
 
         let toolPicker = PKToolPicker()
         var loadedDraftId: UUID?
@@ -633,9 +688,97 @@ struct InfiniteCanvasView: UIViewRepresentable {
         var isUpdatingFromModel = false
         var previousDrawing: PKDrawing = PKDrawing()
 
+        // Hold-to-Snap Perfect Shape tracking state
+        private var strokeTravelDistance: CGFloat = 0
+        private var lastTouchPoint: CGPoint? = nil
+        private var holdAnchorPoint: CGPoint? = nil
+        private var holdTimer: Timer? = nil
+        private var holdSnapArmed: Bool = false
+
         init(parent: InfiniteCanvasView) {
             self.parent = parent
         }
+
+        private var isPenToolActive: Bool {
+            [.pen, .fountainPen, .pencil, .highlighter].contains(parent.activeTool)
+        }
+
+        // MARK: - Passive Touch Tracking (Animated Eraser + Hold-to-Snap Perfect Shapes)
+
+        func handlePassiveTouchBegan(at pt: CGPoint) {
+            if parent.activeTool == .eraser && parent.eraserAnimationEnabled {
+                let width = parent.eraserWidth
+                let isDark = parent.draft.canvasTheme.isDark
+                DispatchQueue.main.async {
+                    self.parent.eraserAnimController.updateCursor(point: pt, diameter: width, isDarkCanvas: isDark)
+                }
+                return
+            }
+
+            guard isPenToolActive && parent.settings.perfectShapeEnabled else { return }
+            cancelHoldTimer()
+            strokeTravelDistance = 0
+            lastTouchPoint = pt
+            holdAnchorPoint = pt
+            holdSnapArmed = false
+        }
+
+        func handlePassiveTouchMoved(to pt: CGPoint) {
+            if parent.activeTool == .eraser && parent.eraserAnimationEnabled {
+                let width = parent.eraserWidth
+                let isDark = parent.draft.canvasTheme.isDark
+                DispatchQueue.main.async {
+                    self.parent.eraserAnimController.updateCursor(point: pt, diameter: width, isDarkCanvas: isDark)
+                }
+                return
+            }
+
+            guard isPenToolActive && parent.settings.perfectShapeEnabled else { return }
+            if let prev = lastTouchPoint {
+                strokeTravelDistance += hypot(pt.x - prev.x, pt.y - prev.y)
+            }
+            lastTouchPoint = pt
+
+            if let anchor = holdAnchorPoint, hypot(pt.x - anchor.x, pt.y - anchor.y) > 7.5 {
+                holdAnchorPoint = pt
+                if holdSnapArmed {
+                    holdSnapArmed = false
+                    DispatchQueue.main.async { self.parent.eraserAnimController.clearHoldSnapHalo() }
+                }
+                scheduleHoldTimer(at: pt)
+            } else if holdTimer == nil && strokeTravelDistance > 36 {
+                scheduleHoldTimer(at: pt)
+            }
+        }
+
+        func handlePassiveTouchEnded() {
+            cancelHoldTimer()
+            DispatchQueue.main.async {
+                self.parent.eraserAnimController.endScrub()
+                self.parent.eraserAnimController.clearHoldSnapHalo()
+            }
+        }
+
+        private func scheduleHoldTimer(at point: CGPoint) {
+            holdTimer?.invalidate()
+            guard strokeTravelDistance >= 36 else { return }
+            holdTimer = Timer.scheduledTimer(withTimeInterval: 0.40, repeats: false) { [weak self] _ in
+                guard let self, self.isPenToolActive, self.parent.settings.perfectShapeEnabled, self.strokeTravelDistance >= 36 else { return }
+                self.holdSnapArmed = true
+                let gen = UIImpactFeedbackGenerator(style: .medium)
+                gen.impactOccurred()
+                DispatchQueue.main.async {
+                    self.parent.eraserAnimController.showHoldSnapHalo(at: self.lastTouchPoint ?? point)
+                }
+            }
+        }
+
+        private func cancelHoldTimer() {
+            holdTimer?.invalidate()
+            holdTimer = nil
+        }
+
+        // MARK: - UIScrollViewDelegate
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
             containerView
@@ -658,13 +801,56 @@ struct InfiniteCanvasView: UIViewRepresentable {
             }
         }
 
+        // MARK: - PKCanvasViewDelegate (Animated Eraser + Perfect Shape Snap + Scribble-to-Erase)
+
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
             guard !isUpdatingFromModel else { return }
-            let updated = canvasView.drawing
+            var updated = canvasView.drawing
             let prev = previousDrawing
+            let didAddStroke = updated.strokes.count > prev.strokes.count
+
+            // 1. Hold-to-Snap Perfect Shape (停顿自动吸附为完美形状)
+            if holdSnapArmed && didAddStroke && isPenToolActive && parent.settings.perfectShapeEnabled,
+               let lastStroke = updated.strokes.last {
+                holdSnapArmed = false
+                if let snapped = PerfectShapeRecognizer.recognizeAndSnap(stroke: lastStroke) {
+                    var strokes = updated.strokes
+                    strokes[strokes.count - 1] = snapped.stroke
+                    let snappedDrawing = PKDrawing(strokes: strokes)
+                    isUpdatingFromModel = true
+                    canvasView.drawing = snappedDrawing
+                    isUpdatingFromModel = false
+                    updated = snappedDrawing
+                    let name = snapped.shapeName
+                    DispatchQueue.main.async {
+                        self.parent.onHandwritingFeedback("已吸附为完美\(name)")
+                    }
+                }
+            } else {
+                holdSnapArmed = false
+            }
+
+            // 2. Scribble-to-Erase (涂抹擦除)
+            if didAddStroke && isPenToolActive && parent.settings.scribbleEraseMode != .off,
+               let scribbleResult = ScribbleEraseService.evaluate(newDrawing: updated, mode: parent.settings.scribbleEraseMode) {
+                let cleanedDrawing = PKDrawing(strokes: scribbleResult.remainingStrokes)
+                isUpdatingFromModel = true
+                canvasView.drawing = cleanedDrawing
+                isUpdatingFromModel = false
+                updated = cleanedDrawing
+                let gen = UIImpactFeedbackGenerator(style: .medium)
+                gen.impactOccurred()
+                DispatchQueue.main.async {
+                    if self.parent.eraserAnimationEnabled {
+                        self.parent.eraserAnimController.animateErasedStrokes(scribbleResult.erasedStrokes)
+                    }
+                    self.parent.onHandwritingFeedback("涂抹已擦除")
+                }
+            }
+
             previousDrawing = updated
 
-            // Diff removed strokes when erasing to play smooth dissolve + dust animation
+            // 3. Diff removed strokes when using Eraser tool to play smooth dissolve + dust animation
             if parent.activeTool == .eraser && parent.eraserAnimationEnabled && prev.strokes.count > 0 {
                 let newBoundsSet = Set(updated.strokes.map { strokeFingerprint($0) })
                 let removed = prev.strokes.filter { !newBoundsSet.contains(strokeFingerprint($0)) }
@@ -679,6 +865,22 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 self.parent.drawing = updated
                 self.parent.onDrawingChanged(updated)
                 self.parent.controller.refreshUndoState()
+            }
+        }
+
+        // MARK: - UIPencilInteractionDelegate (Apple Pencil Double-Tap & Pencil Pro Squeeze)
+
+        func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+            DispatchQueue.main.async {
+                self.parent.onPencilDoubleTap()
+            }
+        }
+
+        @available(iOS 17.5, *)
+        func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
+            guard squeeze.phase == .ended else { return }
+            DispatchQueue.main.async {
+                self.parent.onPencilSqueeze()
             }
         }
 

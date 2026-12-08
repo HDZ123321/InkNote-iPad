@@ -37,6 +37,17 @@ final class EraserAnimationController: ObservableObject {
     @Published var trailPoints: [EraserTrailPoint] = []
     @Published var particles: [EraserCrumbParticle] = []
     @Published var ghosts: [ErasedStrokeGhost] = []
+    @Published var holdSnapPoint: CGPoint? = nil
+    @Published var holdSnapTimestamp: TimeInterval = 0
+
+    func showHoldSnapHalo(at point: CGPoint) {
+        holdSnapPoint = point
+        holdSnapTimestamp = Date.timeIntervalSinceReferenceDate
+    }
+
+    func clearHoldSnapHalo() {
+        holdSnapPoint = nil
+    }
 
     private var lastCrumbTime: TimeInterval = 0
 
@@ -155,9 +166,18 @@ struct EraserAnimationOverlayView: View {
     let isDarkCanvas: Bool
 
     var body: some View {
-        TimelineView(.animation(paused: !controller.isActive && controller.ghosts.isEmpty && controller.particles.isEmpty && controller.trailPoints.isEmpty)) { timeline in
+        TimelineView(.animation(paused: !controller.isActive && controller.holdSnapPoint == nil && controller.ghosts.isEmpty && controller.particles.isEmpty && controller.trailPoints.isEmpty)) { timeline in
             let now = timeline.date.timeIntervalSinceReferenceDate
             Canvas { ctx, _ in
+                // 0. Perfect-Shape Hold-to-Snap luminous pulse ring
+                if let snapPt = controller.holdSnapPoint {
+                    let pulse = 0.5 + 0.5 * sin((now - controller.holdSnapTimestamp) * 8.0)
+                    let r: CGFloat = 15 + CGFloat(pulse) * 6
+                    let rect = CGRect(x: snapPt.x - r, y: snapPt.y - r, width: r * 2, height: r * 2)
+                    ctx.fill(Path(ellipseIn: rect), with: .color(Color.accentColor.opacity(0.18)))
+                    ctx.stroke(Path(ellipseIn: rect), with: .color(Color.accentColor.opacity(0.85)), lineWidth: 2.0)
+                }
+
                 // 1. Dissolving ghost strokes (fade out + gentle expansion instead of instant blink-out)
                 for ghost in controller.ghosts {
                     let age = now - ghost.createdAt

@@ -3,6 +3,8 @@ import SwiftUI
 struct AIAssistantPopoverView: View {
     let settings: AppSettings
     let canvasContextProvider: () async -> String
+    var selectionBanner: String? = nil
+    var onClearSelection: (() -> Void)? = nil
     let onInsertTextToCanvas: (String) -> Void
     let onInsertMindMapToCanvas: (String) -> Void
     let onOpenAISettings: () -> Void
@@ -71,6 +73,33 @@ struct AIAssistantPopoverView: View {
             .padding(.horizontal, 18)
             .padding(.top, 16)
             .padding(.bottom, 10)
+
+            // Quoted Smart Lasso Selection Banner (when triggered from Lasso -> 问 AI)
+            if let selectionText = selectionBanner, !selectionText.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "lasso")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color.indigo)
+                    Text("已引用套索选区：\(selectionText)")
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Spacer()
+                    if let onClearSelection {
+                        Button(action: onClearSelection) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.indigo.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
 
             // Main body
             if messages.isEmpty && !isLoading {

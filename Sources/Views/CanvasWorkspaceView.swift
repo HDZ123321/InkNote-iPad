@@ -26,8 +26,11 @@ struct CanvasWorkspaceView: View {
     @State private var rightBarOffset: CGSize = .zero
     @GestureState private var rightBarDragDelta: CGSize = .zero
 
-    // Long-press Pen & Eraser Inspector
+    // Long-press Pen & Eraser Inspector + Quick Wheel + Handwriting Micro-Toast
     @State private var inspectingTool: CanvasToolKind? = nil
+    @State private var showQuickWheel: Bool = false
+    @State private var handwritingFeedbackToast: String? = nil
+    @State private var lassoAIContextText: String? = nil
 
     // Floating overlays
     @State private var showCalculator = false
@@ -120,6 +123,36 @@ struct CanvasWorkspaceView: View {
                         if activeTool == .eraser && store.settings.eraserAutoDeselect {
                             selectTool(previousPenTool)
                         }
+                    },
+                    onHandwritingFeedback: { message in
+                        showHandwritingToast(message)
+                    },
+                    onPencilDoubleTap: {
+                        triggerLightHaptic()
+                        if activeTool == .eraser {
+                            selectTool(previousPenTool)
+                            showHandwritingToast("已切回\(previousPenTool.displayName)")
+                        } else {
+                            selectTool(.eraser)
+                            showHandwritingToast("已切换为橡皮擦")
+                        }
+                    },
+                    onPencilSqueeze: {
+                        triggerMediumHaptic()
+                        if store.settings.squeezeTempErase {
+                            if activeTool == .eraser {
+                                selectTool(previousPenTool)
+                                showHandwritingToast("已切回\(previousPenTool.displayName)")
+                            } else {
+                                selectTool(.eraser)
+                                showHandwritingToast("轻捏切换为临时橡皮擦")
+                            }
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                                closeAllTopPopovers()
+                                showQuickWheel.toggle()
+                            }
+                        }
                     }
                 )
                 .ignoresSafeArea()
@@ -153,6 +186,88 @@ struct CanvasWorkspaceView: View {
                 if activeTool == .laser {
                     LaserPointerOverlayView(laserColor: Color(hex: selectedColorHex == "#1C1C1E" ? "#FF3B30" : selectedColorHex))
                         .ignoresSafeArea()
+                }
+
+                // Smart Freeform Lasso Overlay (圈选移动、缩放、改色、转文字、问AI、复制、转贴纸、动画删除)
+                if activeTool == .lasso {
+                    SmartLassoOverlayView(
+                        drawing: drawing,
+                        canvasController: canvasController,
+                        isDarkCanvas: currentDraft.canvasTheme.isDark,
+                        onMoveStrokes: { indices, canvasDelta in
+                            applyLassoMove(indices: indices, delta: canvasDelta)
+                        },
+                        onScaleStrokes: { indices, factor, anchor in
+                            applyLassoScale(indices: indices, factor: factor, anchor: anchor)
+                        },
+                        onRecolorStrokes: { indices, newHex in
+                            applyLassoRecolor(indices: indices, hex: newHex)
+                        },
+                        onConvertToText: { subDrawing, bounds, indices in
+                            convertLassoToText(subDrawing: subDrawing, bounds: bounds, indices: indices)
+                        },
+                        onAskAI: { subDrawing in
+                            sendLassoSelectionToAI(subDrawing: subDrawing)
+                        },
+                        onDuplicateStrokes: { indices in
+                            applyLassoDuplicate(indices: indices)
+                        },
+                        onRasterizeToImage: { subDrawing, bounds in
+                            rasterizeLassoToImage(subDrawing: subDrawing, bounds: bounds)
+                        },
+                        onDeleteStrokes: { indices in
+                            applyLassoDelete(indices: indices)
+                        }
+                    )
+                    .zIndex(12)
+                }
+
+                // Apple Pencil Pro Squeeze / Quick Floating Radial Wheel
+                if showQuickWheel {
+                    PencilQuickWheelOverlayView(
+                        activeTool: activeTool,
+                        activeColorHex: selectedColorHex,
+                        canUndo: canvasController.canUndo,
+                        onSelectTool: { tool in
+                            selectTool(tool)
+                            showHandwritingToast("已切换为\(tool.displayName)")
+                        },
+                        onSelectColor: { hex in
+                            let target: CanvasToolKind = [.pen, .fountainPen, .pencil, .highlighter].contains(activeTool) ? activeTool : previousPenTool
+                            updateToolConfig(for: target) { $0.colorHex = hex }
+                            selectTool(target)
+                        },
+                        onUndo: {
+                            canvasController.undo()
+                            showHandwritingToast("已撤销")
+                        },
+                        onDismiss: {
+                            withAnimation(.snappy) { showQuickWheel = false }
+                        }
+                    )
+                    .zIndex(35)
+                }
+
+                // Subtle Top-Center Handwriting Feedback Micro-Toast (Perfect Shape / Scribble Erase / Pencil Gesture)
+                if let feedback = handwritingFeedbackToast {
+                    VStack {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles")
+                                .font(.caption.bold())
+                                .foregroundStyle(Color.accentColor)
+                            Text(feedback)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .liquidGlassPill(interactive: false)
+                        .padding(.top, 80)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(38)
                 }
 
                 // Bottom Floating Corner Pills + Optional PPT Presenter Bar
@@ -382,6 +497,10 @@ struct CanvasWorkspaceView: View {
                             settings: store.settings,
                             canvasContextProvider: {
                                 await buildCanvasContextForAI()
+                            },
+                            selectionBanner: lassoAIContextText,
+                            onClearSelection: {
+                                lassoAIContextText = nil
                             },
                             onInsertTextToCanvas: { text in
                                 insertTextItem(text: text, isSticky: true, stickyColorHex: "#FFFFFF")
@@ -1368,6 +1487,152 @@ struct CanvasWorkspaceView: View {
         gen.impactOccurred()
     }
 
+    private func showHandwritingToast(_ text: String) {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            handwritingFeedbackToast = text
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            if handwritingFeedbackToast == text {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    handwritingFeedbackToast = nil
+                }
+            }
+        }
+    }
+
+    // MARK: - Smart Lasso Operations (Move / Scale / Recolor / OCR / Ask AI / Duplicate / Rasterize / Delete)
+
+    private func commitDrawingUpdate(_ updated: PKDrawing) {
+        canvasController.replaceDrawing(updated) { committed in
+            drawing = committed
+            store.saveDrawing(committed, for: draftId)
+        }
+    }
+
+    private func applyLassoMove(indices: Set<Int>, delta: CGSize) {
+        var strokes = drawing.strokes
+        let translate = CGAffineTransform(translationX: delta.width, y: delta.height)
+        for idx in indices where idx < strokes.count {
+            strokes[idx].transform = strokes[idx].transform.concatenating(translate)
+        }
+        commitDrawingUpdate(PKDrawing(strokes: strokes))
+    }
+
+    private func applyLassoScale(indices: Set<Int>, factor: CGFloat, anchor: CGPoint) {
+        var strokes = drawing.strokes
+        let transform = CGAffineTransform(translationX: -anchor.x, y: -anchor.y)
+            .concatenating(CGAffineTransform(scaleX: factor, y: factor))
+            .concatenating(CGAffineTransform(translationX: anchor.x, y: anchor.y))
+        for idx in indices where idx < strokes.count {
+            strokes[idx].transform = strokes[idx].transform.concatenating(transform)
+        }
+        commitDrawingUpdate(PKDrawing(strokes: strokes))
+    }
+
+    private func applyLassoRecolor(indices: Set<Int>, hex: String) {
+        var strokes = drawing.strokes
+        let newColor = UIColor(hex: hex)
+        for idx in indices where idx < strokes.count {
+            let old = strokes[idx]
+            let alpha = old.ink.color.cgColor.alpha
+            let recoloredInk = PKInk(old.ink.inkType, color: newColor.withAlphaComponent(alpha))
+            strokes[idx] = PKStroke(ink: recoloredInk, path: old.path, transform: old.transform, mask: old.mask)
+        }
+        commitDrawingUpdate(PKDrawing(strokes: strokes))
+        showHandwritingToast("已更改选中笔迹颜色")
+    }
+
+    private func applyLassoDuplicate(indices: Set<Int>) {
+        var strokes = drawing.strokes
+        let shift = CGAffineTransform(translationX: 36, y: 36)
+        for idx in indices.sorted() where idx < strokes.count {
+            var copy = strokes[idx]
+            copy.transform = copy.transform.concatenating(shift)
+            strokes.append(copy)
+        }
+        commitDrawingUpdate(PKDrawing(strokes: strokes))
+        showHandwritingToast("已复制选中笔迹")
+    }
+
+    private func applyLassoDelete(indices: Set<Int>) {
+        let all = drawing.strokes
+        let removed = indices.sorted().compactMap { $0 < all.count ? all[$0] : nil }
+        let kept = all.enumerated().compactMap { indices.contains($0.offset) ? nil : $0.element }
+        if store.settings.eraserAnimationEnabled && !removed.isEmpty {
+            eraserAnimController.animateErasedStrokes(removed)
+        }
+        triggerMediumHaptic()
+        commitDrawingUpdate(PKDrawing(strokes: kept))
+        showHandwritingToast("已删除选中笔迹")
+    }
+
+    private func convertLassoToText(subDrawing: PKDrawing, bounds: CGRect, indices: Set<Int>) {
+        showHandwritingToast("正在识别选中手写文字...")
+        Task {
+            let text = await HandwritingOCRService.recognizeText(from: subDrawing, darkCanvas: currentDraft.canvasTheme.isDark)
+            await MainActor.run {
+                let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else {
+                    showHandwritingToast("未识别到文字内容")
+                    return
+                }
+                var copy = currentDraft
+                copy.textItems.append(
+                    CanvasTextItem(
+                        text: clean,
+                        x: Double(bounds.minX),
+                        y: Double(bounds.minY),
+                        width: max(220, min(520, Double(bounds.width) + 60)),
+                        fontSize: store.settings.defaultFontSize,
+                        colorHex: currentDraft.canvasTheme.defaultTextColorHex,
+                        isSticky: false,
+                        stickyColorHex: "#FFFFFF"
+                    )
+                )
+                store.updateDraft(copy)
+                // Remove original handwritten strokes with smooth dissolve
+                applyLassoDelete(indices: indices)
+                activeTool = .select
+                showHandwritingToast("已转换为文本")
+            }
+        }
+    }
+
+    private func sendLassoSelectionToAI(subDrawing: PKDrawing) {
+        showHandwritingToast("正在提取套索内容发送给 AI...")
+        Task {
+            let text = await HandwritingOCRService.recognizeText(from: subDrawing, darkCanvas: currentDraft.canvasTheme.isDark)
+            await MainActor.run {
+                let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                lassoAIContextText = clean.isEmpty ? "（已圈选一处手写/图形内容）" : clean
+                withAnimation(.snappy) {
+                    closeAllTopPopovers()
+                    showAIAssistant = true
+                }
+            }
+        }
+    }
+
+    private func rasterizeLassoToImage(subDrawing: PKDrawing, bounds: CGRect) {
+        let padded = bounds.insetBy(dx: -16, dy: -16)
+        guard padded.width > 8 && padded.height > 8 else { return }
+        let img = subDrawing.image(from: padded, scale: 2.0)
+        guard let fileName = store.saveMediaImage(img, compressed: false) else { return }
+        var copy = currentDraft
+        copy.imageItems.append(
+            CanvasImageItem(
+                fileName: fileName,
+                x: Double(padded.minX + 24),
+                y: Double(padded.minY + 24),
+                width: Double(padded.width),
+                height: Double(padded.height)
+            )
+        )
+        store.updateDraft(copy)
+        activeTool = .select
+        showHandwritingToast("已转为图片贴纸")
+    }
+
     // MARK: - Bottom Corner Controls (matching Prodrafts screenshots)
 
     private var zoomAndLockPill: some View {
@@ -1764,6 +2029,10 @@ struct CanvasWorkspaceView: View {
     }
 
     private func buildCanvasContextForAI() async -> String {
+        if let selected = lassoAIContextText, !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "用户通过套索重点圈选的手写内容：\n\(selected)\n\n（所属草稿：\(currentDraft.displayTitle)）"
+        }
+
         var parts: [String] = ["草稿标题：\(currentDraft.displayTitle)"]
 
         let texts = currentDraft.textItems.map(\.text).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
