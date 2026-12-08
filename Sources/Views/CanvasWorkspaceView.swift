@@ -3,6 +3,37 @@ import PencilKit
 import PhotosUI
 import UniformTypeIdentifiers
 
+private enum ToolbarDockEdge: Equatable {
+    case top
+    case bottom
+    case left
+    case right
+    case floating(CGPoint)
+
+    var isVertical: Bool {
+        self == .left || self == .right
+    }
+
+    var penRotationDegrees: Double {
+        switch self {
+        case .left: return -90
+        case .right: return 90
+        case .bottom: return 180
+        case .top, .floating: return 0
+        }
+    }
+
+    var previewLabel: String {
+        switch self {
+        case .left: return "左侧竖排"
+        case .right: return "右侧竖排"
+        case .top: return "顶部横排"
+        case .bottom: return "底部横排"
+        case .floating: return "自由悬浮"
+        }
+    }
+}
+
 struct CanvasWorkspaceView: View {
     @EnvironmentObject private var store: DraftStore
     let draftId: UUID
@@ -17,17 +48,21 @@ struct CanvasWorkspaceView: View {
     @State private var highlighterOpacity: Double = 0.38
     @State private var isCanvasLocked: Bool = false
 
-    // Collapsible & Freely Draggable Liquid Glass Navigation Bars
+    // Fluid Long-Press-to-Drag & 4-Edge Magnetic Docking (Top/Bottom Horizontal, Left/Right Vertical)
+    @State private var leftDockEdge: ToolbarDockEdge = .top
     @State private var isLeftBarCollapsed: Bool = false
-    @State private var leftBarCustomCenter: CGPoint? = nil
-    @State private var leftBarDragTranslation: CGSize = .zero
+    @State private var isLeftBarHolding: Bool = false
     @State private var isDraggingLeftBar: Bool = false
+    @State private var leftDragLocation: CGPoint? = nil
+    @State private var leftHoverEdge: ToolbarDockEdge? = nil
     @State private var leftBarMeasuredSize: CGSize = CGSize(width: 470, height: 58)
 
+    @State private var rightDockEdge: ToolbarDockEdge = .top
     @State private var isRightBarCollapsed: Bool = false
-    @State private var rightBarCustomCenter: CGPoint? = nil
-    @State private var rightBarDragTranslation: CGSize = .zero
+    @State private var isRightBarHolding: Bool = false
     @State private var isDraggingRightBar: Bool = false
+    @State private var rightDragLocation: CGPoint? = nil
+    @State private var rightHoverEdge: ToolbarDockEdge? = nil
     @State private var rightBarMeasuredSize: CGSize = CGSize(width: 590, height: 58)
 
     // Long-press Pen & Eraser Inspector + Quick Wheel + Handwriting Micro-Toast
@@ -322,26 +357,43 @@ struct CanvasWorkspaceView: View {
                     }
                     .zIndex(15)
 
-                    // Floating Left Pen Navigation Bar (Compact Natural Width + Zero Overlap + Long-Press Collapse + Free Drag)
+                    // Magnetic Edge Docking Ghost Preview (shows vertical preview on Left/Right, horizontal on Top/Bottom)
+                    if let previewEdge = (isDraggingLeftBar ? leftHoverEdge : (isDraggingRightBar ? rightHoverEdge : nil)) {
+                        dockEdgeGhostPreview(for: previewEdge, in: geo.size)
+                            .allowsHitTesting(false)
+                            .transition(.scale(scale: 0.92).combined(with: .opacity))
+                            .zIndex(19)
+                    }
+
+                    // Floating Left Pen Navigation Bar (Long-Press -> Morph to Circle & Follow Finger -> 4-Edge Magnetic Snap)
                     if store.settings.showPenBox {
                         let leftPos = resolvedLeftBarCenter(in: geo.size)
                         leftFloatingNavigationView(in: geo.size)
                             .position(x: leftPos.x, y: leftPos.y)
-                            .zIndex(isDraggingLeftBar ? 26 : 20)
+                            .animation(
+                                isDraggingLeftBar
+                                    ? .interactiveSpring(response: 0.14, dampingFraction: 0.86)
+                                    : .spring(response: 0.42, dampingFraction: 0.78),
+                                value: leftPos
+                            )
+                            .zIndex(isDraggingLeftBar ? 28 : 20)
                     }
 
-                    // Floating Right Action Navigation Bar (Compact Natural Width + Zero Overlap + Long-Press Collapse + Free Drag)
+                    // Floating Right Action Navigation Bar (Long-Press -> Morph to Circle & Follow Finger -> 4-Edge Magnetic Snap)
                     let rightPos = resolvedRightBarCenter(in: geo.size)
                     rightFloatingNavigationView(in: geo.size)
                         .position(x: rightPos.x, y: rightPos.y)
-                        .zIndex(isDraggingRightBar ? 26 : 21)
+                        .animation(
+                            isDraggingRightBar
+                                ? .interactiveSpring(response: 0.14, dampingFraction: 0.86)
+                                : .spring(response: 0.42, dampingFraction: 0.78),
+                            value: rightPos
+                        )
+                        .zIndex(isDraggingRightBar ? 28 : 21)
 
-                    // Long-Press Pen & Eraser Color/Thickness/Animation Inspector Floating Card
+                    // Long-Press Pen & Eraser Color/Thickness/Animation Inspector Floating Card (smart 4-edge placement)
                     if let inspected = inspectingTool {
-                        let anchor = resolvedLeftBarCenter(in: geo.size)
-                        let cardX = min(max(176, anchor.x), max(176, geo.size.width - 176))
-                        let preferBelowY = anchor.y + 235
-                        let cardY = preferBelowY < geo.size.height - 20 ? preferBelowY : max(210, anchor.y - 235)
+                        let cardPos = resolvedPenInspectorCenter(in: geo.size)
 
                         ZStack {
                             Color.black.opacity(0.001)
@@ -398,7 +450,7 @@ struct CanvasWorkspaceView: View {
                                     withAnimation(.snappy) { inspectingTool = nil }
                                 }
                             )
-                            .position(x: cardX, y: cardY)
+                            .position(x: cardPos.x, y: cardPos.y)
                         }
                         .transition(.scale(scale: 0.94).combined(with: .opacity))
                         .zIndex(30)
@@ -732,41 +784,41 @@ struct CanvasWorkspaceView: View {
         .statusBarHidden(!store.settings.showStatusBar)
     }
 
-    // MARK: - Top Floating Navigation Bars (Zero-Overlap Natural Sizing + Long-Press Collapse + Butter-Smooth Free Drag)
+    // MARK: - Fluid Long-Press-to-Drag & 4-Edge Magnetic Docking Navigation Bars
 
     private var toolbarCornerRadius: CGFloat {
         store.settings.toolbarCornerStyle == .capsule ? 30 : 16
     }
 
-    private func toolButtonSide(for containerWidth: CGFloat) -> CGFloat {
-        if containerWidth >= 1180 { return 42 }
-        if containerWidth >= 1020 { return 37 }
-        return 34
-    }
-
-    private func barsFitSideBySide(in containerSize: CGSize) -> Bool {
-        let lw = isLeftBarCollapsed ? 60 : leftBarMeasuredSize.width
-        let rw = isRightBarCollapsed ? 60 : rightBarMeasuredSize.width
-        return (lw + rw + 48) <= containerSize.width
-    }
-
-    private func defaultLeftBarCenter(in containerSize: CGSize) -> CGPoint {
-        let halfW = (isLeftBarCollapsed ? 60 : leftBarMeasuredSize.width) / 2
-        if barsFitSideBySide(in: containerSize) {
-            return CGPoint(x: max(halfW + 16, 16 + halfW), y: 40)
+    private func toolButtonSide(for containerSize: CGSize, isVertical: Bool, isRightBar: Bool) -> CGFloat {
+        if isVertical {
+            let itemCount: CGFloat = isRightBar ? 15.6 : 11.4
+            let available = max(320, containerSize.height - 150)
+            let maxSide: CGFloat = isRightBar ? 40 : 42
+            return min(maxSide, max(30, floor(available / itemCount)))
         } else {
-            // Portrait / Split View: stack cleanly in Row 2 so the two bars NEVER overlap
-            return CGPoint(x: containerSize.width / 2, y: 106)
+            if containerSize.width >= 1180 { return 42 }
+            if containerSize.width >= 1020 { return 37 }
+            return 34
         }
     }
 
-    private func defaultRightBarCenter(in containerSize: CGSize) -> CGPoint {
-        let halfW = (isRightBarCollapsed ? 60 : rightBarMeasuredSize.width) / 2
-        if barsFitSideBySide(in: containerSize) {
-            return CGPoint(x: min(containerSize.width - halfW - 16, containerSize.width - 16 - halfW), y: 40)
-        } else {
-            return CGPoint(x: containerSize.width / 2, y: 40)
-        }
+    private func detectMagneticEdge(at point: CGPoint, in size: CGSize) -> ToolbarDockEdge? {
+        let sideThreshold: CGFloat = min(130, size.width * 0.14)
+        let verticalThreshold: CGFloat = min(115, size.height * 0.14)
+
+        let distLeft = point.x
+        let distRight = size.width - point.x
+        let distTop = point.y
+        let distBottom = size.height - point.y
+
+        var candidates: [(ToolbarDockEdge, CGFloat)] = []
+        if distLeft <= sideThreshold { candidates.append((.left, distLeft)) }
+        if distRight <= sideThreshold { candidates.append((.right, distRight)) }
+        if distTop <= verticalThreshold { candidates.append((.top, distTop)) }
+        if distBottom <= verticalThreshold { candidates.append((.bottom, distBottom)) }
+
+        return candidates.min(by: { $0.1 < $1.1 })?.0
     }
 
     private func clampCenter(_ raw: CGPoint, itemSize: CGSize, in containerSize: CGSize) -> CGPoint {
@@ -785,187 +837,471 @@ struct CanvasWorkspaceView: View {
         )
     }
 
+    private func barsShareHorizontalEdge(_ edge: ToolbarDockEdge) -> Bool {
+        store.settings.showPenBox && leftDockEdge == edge && rightDockEdge == edge && !isLeftBarCollapsed && !isRightBarCollapsed
+    }
+
+    private func horizontalBarsFitSideBySide(in containerSize: CGSize) -> Bool {
+        let lw = leftBarMeasuredSize.width
+        let rw = rightBarMeasuredSize.width
+        return (lw + rw + 48) <= containerSize.width
+    }
+
     private func resolvedLeftBarCenter(in containerSize: CGSize) -> CGPoint {
-        let size = isLeftBarCollapsed ? CGSize(width: 60, height: 60) : leftBarMeasuredSize
-        let base = leftBarCustomCenter ?? defaultLeftBarCenter(in: containerSize)
-        let raw = CGPoint(x: base.x + leftBarDragTranslation.width, y: base.y + leftBarDragTranslation.height)
+        if isDraggingLeftBar, let finger = leftDragLocation {
+            return clampCenter(finger, itemSize: CGSize(width: 60, height: 60), in: containerSize)
+        }
+        let isCircle = isLeftBarCollapsed
+        let size = isCircle ? CGSize(width: 60, height: 60) : leftBarMeasuredSize
+
+        let raw: CGPoint
+        switch leftDockEdge {
+        case .top:
+            if barsShareHorizontalEdge(.top) && !horizontalBarsFitSideBySide(in: containerSize) {
+                raw = CGPoint(x: containerSize.width / 2, y: 106)
+            } else {
+                raw = CGPoint(x: 16 + size.width / 2, y: 40)
+            }
+        case .bottom:
+            let baseY = containerSize.height - 44
+            if barsShareHorizontalEdge(.bottom) && !horizontalBarsFitSideBySide(in: containerSize) {
+                raw = CGPoint(x: containerSize.width / 2, y: baseY - 64)
+            } else if barsShareHorizontalEdge(.bottom) {
+                raw = CGPoint(x: 16 + size.width / 2, y: baseY - 56)
+            } else {
+                raw = CGPoint(x: containerSize.width / 2, y: baseY)
+            }
+        case .left:
+            raw = CGPoint(x: 16 + size.width / 2, y: containerSize.height / 2)
+        case .right:
+            let offsetInward: CGFloat = (rightDockEdge == .right && !isRightBarCollapsed && !isDraggingRightBar) ? (rightBarMeasuredSize.width + 12) : 0
+            raw = CGPoint(x: containerSize.width - 16 - size.width / 2 - offsetInward, y: containerSize.height / 2)
+        case .floating(let pt):
+            raw = pt
+        }
         return clampCenter(raw, itemSize: size, in: containerSize)
     }
 
     private func resolvedRightBarCenter(in containerSize: CGSize) -> CGPoint {
-        let size = isRightBarCollapsed ? CGSize(width: 60, height: 60) : rightBarMeasuredSize
-        let base = rightBarCustomCenter ?? defaultRightBarCenter(in: containerSize)
-        let raw = CGPoint(x: base.x + rightBarDragTranslation.width, y: base.y + rightBarDragTranslation.height)
+        if isDraggingRightBar, let finger = rightDragLocation {
+            return clampCenter(finger, itemSize: CGSize(width: 60, height: 60), in: containerSize)
+        }
+        let isCircle = isRightBarCollapsed
+        let size = isCircle ? CGSize(width: 60, height: 60) : rightBarMeasuredSize
+
+        let raw: CGPoint
+        switch rightDockEdge {
+        case .top:
+            if barsShareHorizontalEdge(.top) && !horizontalBarsFitSideBySide(in: containerSize) {
+                raw = CGPoint(x: containerSize.width / 2, y: 40)
+            } else {
+                raw = CGPoint(x: containerSize.width - 16 - size.width / 2, y: 40)
+            }
+        case .bottom:
+            let baseY = containerSize.height - 44
+            if barsShareHorizontalEdge(.bottom) && !horizontalBarsFitSideBySide(in: containerSize) {
+                raw = CGPoint(x: containerSize.width / 2, y: baseY)
+            } else if barsShareHorizontalEdge(.bottom) {
+                raw = CGPoint(x: containerSize.width - 16 - size.width / 2, y: baseY - 56)
+            } else {
+                raw = CGPoint(x: containerSize.width / 2, y: baseY)
+            }
+        case .right:
+            raw = CGPoint(x: containerSize.width - 16 - size.width / 2, y: containerSize.height / 2)
+        case .left:
+            let offsetInward: CGFloat = (store.settings.showPenBox && leftDockEdge == .left && !isLeftBarCollapsed && !isDraggingLeftBar) ? (leftBarMeasuredSize.width + 12) : 0
+            raw = CGPoint(x: 16 + size.width / 2 + offsetInward, y: containerSize.height / 2)
+        case .floating(let pt):
+            raw = pt
+        }
         return clampCenter(raw, itemSize: size, in: containerSize)
     }
 
-    private func collapseLeftBar(in containerSize: CGSize) {
-        triggerMediumHaptic()
-        let currentPos = resolvedLeftBarCenter(in: containerSize)
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
-            inspectingTool = nil
-            if leftBarCustomCenter == nil {
-                // Anchor collapsed icon neatly near the bar's leading side
-                let anchorX = max(46, currentPos.x - leftBarMeasuredSize.width / 2 + 30)
-                leftBarCustomCenter = CGPoint(x: anchorX, y: currentPos.y)
-            }
-            isLeftBarCollapsed = true
+    private func resolvedPenInspectorCenter(in containerSize: CGSize) -> CGPoint {
+        let anchor = resolvedLeftBarCenter(in: containerSize)
+        let cardW: CGFloat = 320
+        let cardH: CGFloat = 390
+        let raw: CGPoint
+        switch leftDockEdge {
+        case .left:
+            raw = CGPoint(x: anchor.x + leftBarMeasuredSize.width / 2 + cardW / 2 + 16, y: anchor.y)
+        case .right:
+            raw = CGPoint(x: anchor.x - leftBarMeasuredSize.width / 2 - cardW / 2 - 16, y: anchor.y)
+        case .bottom:
+            raw = CGPoint(x: anchor.x, y: anchor.y - leftBarMeasuredSize.height / 2 - cardH / 2 - 16)
+        case .top, .floating:
+            let preferBelow = anchor.y + leftBarMeasuredSize.height / 2 + cardH / 2 + 14
+            let y = preferBelow < containerSize.height - 16 ? preferBelow : max(cardH / 2 + 16, anchor.y - leftBarMeasuredSize.height / 2 - cardH / 2 - 14)
+            raw = CGPoint(x: anchor.x, y: y)
         }
-        showHandwritingToast("笔盒已收起，拖动图标可放到任意位置，轻点展开")
+        return clampCenter(raw, itemSize: CGSize(width: cardW, height: cardH), in: containerSize)
     }
 
-    private func collapseRightBar(in containerSize: CGSize) {
-        triggerMediumHaptic()
-        let currentPos = resolvedRightBarCenter(in: containerSize)
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
-            closeAllTopPopovers()
-            if rightBarCustomCenter == nil {
-                // Anchor collapsed icon neatly near the bar's trailing side
-                let anchorX = min(containerSize.width - 46, currentPos.x + rightBarMeasuredSize.width / 2 - 30)
-                rightBarCustomCenter = CGPoint(x: anchorX, y: currentPos.y)
-            }
-            isRightBarCollapsed = true
-        }
-        showHandwritingToast("功能栏已收起，拖动图标可放到任意位置，轻点展开")
-    }
+    // MARK: - Magnetic Edge Dock Ghost Preview
 
     @ViewBuilder
-    private func leftFloatingNavigationView(in containerSize: CGSize) -> some View {
-        if isLeftBarCollapsed {
-            // Single Compact Freely-Draggable Liquid Glass Icon
-            // IMPORTANT: interactive: false prevents iPadOS 26 Liquid Glass from intercepting DragGesture!
-            ZStack {
-                if [.pen, .fountainPen, .pencil, .highlighter, .eraser].contains(activeTool) {
-                    RealisticPenGraphicView(
-                        tool: activeTool,
-                        accentColor: Color(hex: colorHexForTool(activeTool)),
-                        isSelected: false,
-                        sizeScale: 1.12
-                    )
-                    .frame(width: 34, height: 38)
-                } else {
-                    Image(systemName: activeTool.systemImage)
-                        .font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                }
-            }
-            .frame(width: 60, height: 60)
-            .overlay(alignment: .bottomTrailing) {
-                Circle()
-                    .fill(activeTool == .eraser ? Color.pink : Color(hex: selectedColorHex))
-                    .frame(width: 15, height: 15)
-                    .overlay(Circle().stroke(Color.white, lineWidth: 2))
-                    .offset(x: -5, y: -5)
-            }
-            .liquidGlassCircle(interactive: false)
-            .scaleEffect(isDraggingLeftBar ? 1.10 : 1.0)
-            .shadow(color: .black.opacity(isDraggingLeftBar ? 0.22 : 0.10), radius: isDraggingLeftBar ? 16 : 8, y: isDraggingLeftBar ? 8 : 4)
-            .contentShape(Circle())
-            .gesture(
-                DragGesture(minimumDistance: 0, coordinateSpace: .named("WorkspaceSpace"))
-                    .onChanged { value in
-                        let dist = hypot(value.translation.width, value.translation.height)
-                        if dist > 4 {
-                            if !isDraggingLeftBar { isDraggingLeftBar = true }
-                            leftBarDragTranslation = value.translation
-                        }
-                    }
-                    .onEnded { value in
-                        let dist = hypot(value.translation.width, value.translation.height)
-                        if dist < 6 {
-                            // Clean tap -> expand full pen dock right near this spot!
-                            isDraggingLeftBar = false
-                            leftBarDragTranslation = .zero
-                            triggerLightHaptic()
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
-                                isLeftBarCollapsed = false
-                            }
-                        } else {
-                            let committed = resolvedLeftBarCenter(in: containerSize)
-                            leftBarCustomCenter = committed
-                            leftBarDragTranslation = .zero
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                                isDraggingLeftBar = false
-                            }
-                        }
-                    }
-            )
-            .help("拖动到屏幕任意位置，轻点展开笔盒")
-        } else {
-            leftToolCapsule(in: containerSize)
-        }
-    }
+    private func dockEdgeGhostPreview(for edge: ToolbarDockEdge, in containerSize: CGSize) -> some View {
+        let isVertical = edge.isVertical
+        let previewW: CGFloat = isVertical ? 60 : min(440, containerSize.width * 0.42)
+        let previewH: CGFloat = isVertical ? min(440, containerSize.height * 0.56) : 58
 
-    @ViewBuilder
-    private func rightFloatingNavigationView(in containerSize: CGSize) -> some View {
-        if isRightBarCollapsed {
-            // Single Compact Freely-Draggable Liquid Glass Icon
-            // IMPORTANT: interactive: false prevents iPadOS 26 Liquid Glass from intercepting DragGesture!
-            Image(systemName: "slider.horizontal.3")
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(.primary)
-                .frame(width: 60, height: 60)
-                .liquidGlassCircle(interactive: false)
-                .scaleEffect(isDraggingRightBar ? 1.10 : 1.0)
-                .shadow(color: .black.opacity(isDraggingRightBar ? 0.22 : 0.10), radius: isDraggingRightBar ? 16 : 8, y: isDraggingRightBar ? 8 : 4)
-                .contentShape(Circle())
-                .gesture(
-                    DragGesture(minimumDistance: 0, coordinateSpace: .named("WorkspaceSpace"))
-                        .onChanged { value in
-                            let dist = hypot(value.translation.width, value.translation.height)
-                            if dist > 4 {
-                                if !isDraggingRightBar { isDraggingRightBar = true }
-                                rightBarDragTranslation = value.translation
-                            }
-                        }
-                        .onEnded { value in
-                            let dist = hypot(value.translation.width, value.translation.height)
-                            if dist < 6 {
-                                isDraggingRightBar = false
-                                rightBarDragTranslation = .zero
-                                triggerLightHaptic()
-                                withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
-                                    isRightBarCollapsed = false
-                                }
-                            } else {
-                                let committed = resolvedRightBarCenter(in: containerSize)
-                                rightBarCustomCenter = committed
-                                rightBarDragTranslation = .zero
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                                    isDraggingRightBar = false
-                                }
-                            }
-                        }
+        let pos: CGPoint = {
+            switch edge {
+            case .left: return CGPoint(x: 16 + previewW / 2, y: containerSize.height / 2)
+            case .right: return CGPoint(x: containerSize.width - 16 - previewW / 2, y: containerSize.height / 2)
+            case .top: return CGPoint(x: containerSize.width / 2, y: 40)
+            case .bottom: return CGPoint(x: containerSize.width / 2, y: containerSize.height - 46)
+            case .floating(let p): return p
+            }
+        }()
+
+        ZStack {
+            RoundedRectangle(cornerRadius: 30, style: .continuous)
+                .fill(Color.accentColor.opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 30, style: .continuous)
+                        .strokeBorder(
+                            Color.accentColor.opacity(0.65),
+                            style: StrokeStyle(lineWidth: 2, dash: [7, 5])
+                        )
                 )
-                .help("拖动到屏幕任意位置，轻点展开功能栏")
-        } else {
-            rightActionCapsule(in: containerSize)
+                .frame(width: previewW, height: previewH)
+
+            Text(edge.previewLabel)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .liquidGlassPill(interactive: false)
+                .offset(
+                    x: edge == .left ? 82 : (edge == .right ? -82 : 0),
+                    y: edge == .top ? 50 : (edge == .bottom ? -50 : 0)
+                )
+        }
+        .position(pos)
+    }
+
+    // MARK: - Persistent Morphing Left Pen Navigation Bar
+
+    private func leftFloatingNavigationView(in containerSize: CGSize) -> some View {
+        let showCircle = isLeftBarCollapsed || isDraggingLeftBar
+        let isVertical = leftDockEdge.isVertical
+
+        return ZStack {
+            if showCircle {
+                ZStack {
+                    if [.pen, .fountainPen, .pencil, .highlighter, .eraser].contains(activeTool) {
+                        RealisticPenGraphicView(
+                            tool: activeTool,
+                            accentColor: Color(hex: colorHexForTool(activeTool)),
+                            isSelected: false,
+                            sizeScale: 1.12,
+                            rotationDegrees: 0
+                        )
+                        .frame(width: 34, height: 38)
+                    } else {
+                        Image(systemName: activeTool.systemImage)
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .frame(width: 60, height: 60)
+                .overlay(alignment: .bottomTrailing) {
+                    Circle()
+                        .fill(activeTool == .eraser ? Color.pink : Color(hex: selectedColorHex))
+                        .frame(width: 15, height: 15)
+                        .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                        .offset(x: -5, y: -5)
+                }
+                .transition(.scale(scale: 0.72).combined(with: .opacity))
+            } else {
+                leftToolCapsuleContent(in: containerSize, isVertical: isVertical)
+                    .transition(.scale(scale: 0.84).combined(with: .opacity))
+            }
+        }
+        .liquidGlass(
+            in: RoundedRectangle(cornerRadius: showCircle ? 30 : toolbarCornerRadius, style: .continuous),
+            interactive: false
+        )
+        .scaleEffect(isDraggingLeftBar ? 1.12 : (isLeftBarHolding ? 0.96 : 1.0))
+        .shadow(
+            color: .black.opacity(isDraggingLeftBar ? 0.24 : 0.08),
+            radius: isDraggingLeftBar ? 18 : 8,
+            y: isDraggingLeftBar ? 8 : 3
+        )
+        .animation(.spring(response: 0.34, dampingFraction: 0.76), value: showCircle)
+        .animation(.spring(response: 0.34, dampingFraction: 0.76), value: isDraggingLeftBar)
+        .animation(.easeOut(duration: 0.14), value: isLeftBarHolding)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.30, maximumDistance: 14)
+                .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("WorkspaceSpace")))
+                .onChanged { value in
+                    guard !isLeftBarCollapsed else { return }
+                    switch value {
+                    case .first(true):
+                        if inspectingTool == nil {
+                            isLeftBarHolding = true
+                        }
+                    case .second(true, let drag):
+                        // If user long-pressed an individual pen to open Color/Thickness Inspector, skip bar drag!
+                        guard inspectingTool == nil else {
+                            isLeftBarHolding = false
+                            return
+                        }
+                        if !isDraggingLeftBar {
+                            triggerMediumHaptic()
+                            closeAllTopPopovers()
+                            isLeftBarHolding = false
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.75)) {
+                                isDraggingLeftBar = true
+                            }
+                        }
+                        if let drag {
+                            leftDragLocation = drag.location
+                            let hovered = detectMagneticEdge(at: drag.location, in: containerSize)
+                            if hovered != leftHoverEdge {
+                                if hovered != nil {
+                                    UISelectionFeedbackGenerator().selectionChanged()
+                                }
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.80)) {
+                                    leftHoverEdge = hovered
+                                }
+                            }
+                        }
+                    default:
+                        break
+                    }
+                }
+                .onEnded { value in
+                    isLeftBarHolding = false
+                    guard isDraggingLeftBar else { return }
+                    if case .second(true, let drag) = value {
+                        let dropPt = drag?.location ?? leftDragLocation ?? resolvedLeftBarCenter(in: containerSize)
+                        let moved = drag.map { hypot($0.translation.width, $0.translation.height) } ?? 0
+                        commitLeftBarDrop(at: dropPt, movedDistance: moved, in: containerSize)
+                    } else {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                            isDraggingLeftBar = false
+                            leftDragLocation = nil
+                            leftHoverEdge = nil
+                        }
+                    }
+                }
+        )
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .named("WorkspaceSpace"))
+                .onChanged { value in
+                    guard isLeftBarCollapsed else { return }
+                    let dist = hypot(value.translation.width, value.translation.height)
+                    if dist > 4 {
+                        if !isDraggingLeftBar {
+                            triggerLightHaptic()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                                isDraggingLeftBar = true
+                            }
+                        }
+                        leftDragLocation = value.location
+                        let hovered = detectMagneticEdge(at: value.location, in: containerSize)
+                        if hovered != leftHoverEdge {
+                            if hovered != nil { UISelectionFeedbackGenerator().selectionChanged() }
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.80)) {
+                                leftHoverEdge = hovered
+                            }
+                        }
+                    }
+                }
+                .onEnded { value in
+                    guard isLeftBarCollapsed else { return }
+                    let dist = hypot(value.translation.width, value.translation.height)
+                    if dist < 6 && !isDraggingLeftBar {
+                        triggerLightHaptic()
+                        withAnimation(.spring(response: 0.36, dampingFraction: 0.78)) {
+                            isLeftBarCollapsed = false
+                        }
+                    } else {
+                        commitLeftBarDrop(at: value.location, movedDistance: dist, in: containerSize)
+                    }
+                },
+            including: isLeftBarCollapsed ? .all : .subviews
+        )
+    }
+
+    private func commitLeftBarDrop(at dropPt: CGPoint, movedDistance: CGFloat, in containerSize: CGSize) {
+        let snapped = detectMagneticEdge(at: dropPt, in: containerSize)
+        withAnimation(.spring(response: 0.40, dampingFraction: 0.78)) {
+            isDraggingLeftBar = false
+            leftDragLocation = nil
+            leftHoverEdge = nil
+            if let snapped {
+                leftDockEdge = snapped
+                isLeftBarCollapsed = false
+                triggerLightHaptic()
+            } else if movedDistance > 20 {
+                leftDockEdge = .floating(dropPt)
+                isLeftBarCollapsed = false
+            } else {
+                leftDockEdge = .floating(dropPt)
+                isLeftBarCollapsed = true
+            }
         }
     }
 
-    private func leftToolCapsule(in containerSize: CGSize) -> some View {
-        let isRealistic = (store.settings.penBoxStyle == .realistic)
-        let btnSide = toolButtonSide(for: containerSize.width)
-        let penScale: CGFloat = containerSize.width >= 1180 ? 1.18 : 1.04
-        let iconFontSize: CGFloat = containerSize.width >= 1180 ? 18 : 16.5
+    // MARK: - Persistent Morphing Right Action Navigation Bar
 
-        return HStack(spacing: containerSize.width >= 1180 ? 4 : 2) {
-            // Draggable & Long-pressable Collapse Grip (Zero ScrollView interference!)
-            expandedBarGripHandle(
-                onCollapse: { collapseLeftBar(in: containerSize) },
-                onDragChanged: { translation in
-                    if !isDraggingLeftBar { isDraggingLeftBar = true }
-                    leftBarDragTranslation = translation
-                },
-                onDragEnded: {
-                    let committed = resolvedLeftBarCenter(in: containerSize)
-                    leftBarCustomCenter = committed
-                    leftBarDragTranslation = .zero
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                        isDraggingLeftBar = false
+    private func rightFloatingNavigationView(in containerSize: CGSize) -> some View {
+        let showCircle = isRightBarCollapsed || isDraggingRightBar
+        let isVertical = rightDockEdge.isVertical
+
+        return ZStack {
+            if showCircle {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 60, height: 60)
+                    .transition(.scale(scale: 0.72).combined(with: .opacity))
+            } else {
+                rightActionCapsuleContent(in: containerSize, isVertical: isVertical)
+                    .transition(.scale(scale: 0.84).combined(with: .opacity))
+            }
+        }
+        .liquidGlass(
+            in: RoundedRectangle(cornerRadius: showCircle ? 30 : toolbarCornerRadius, style: .continuous),
+            interactive: false
+        )
+        .scaleEffect(isDraggingRightBar ? 1.12 : (isRightBarHolding ? 0.96 : 1.0))
+        .shadow(
+            color: .black.opacity(isDraggingRightBar ? 0.24 : 0.08),
+            radius: isDraggingRightBar ? 18 : 8,
+            y: isDraggingRightBar ? 8 : 3
+        )
+        .animation(.spring(response: 0.34, dampingFraction: 0.76), value: showCircle)
+        .animation(.spring(response: 0.34, dampingFraction: 0.76), value: isDraggingRightBar)
+        .animation(.easeOut(duration: 0.14), value: isRightBarHolding)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.28, maximumDistance: 14)
+                .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("WorkspaceSpace")))
+                .onChanged { value in
+                    guard !isRightBarCollapsed else { return }
+                    switch value {
+                    case .first(true):
+                        isRightBarHolding = true
+                    case .second(true, let drag):
+                        if !isDraggingRightBar {
+                            triggerMediumHaptic()
+                            closeAllTopPopovers()
+                            isRightBarHolding = false
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.75)) {
+                                isDraggingRightBar = true
+                            }
+                        }
+                        if let drag {
+                            rightDragLocation = drag.location
+                            let hovered = detectMagneticEdge(at: drag.location, in: containerSize)
+                            if hovered != rightHoverEdge {
+                                if hovered != nil {
+                                    UISelectionFeedbackGenerator().selectionChanged()
+                                }
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.80)) {
+                                    rightHoverEdge = hovered
+                                }
+                            }
+                        }
+                    default:
+                        break
                     }
                 }
-            )
+                .onEnded { value in
+                    isRightBarHolding = false
+                    guard isDraggingRightBar else { return }
+                    if case .second(true, let drag) = value {
+                        let dropPt = drag?.location ?? rightDragLocation ?? resolvedRightBarCenter(in: containerSize)
+                        let moved = drag.map { hypot($0.translation.width, $0.translation.height) } ?? 0
+                        commitRightBarDrop(at: dropPt, movedDistance: moved, in: containerSize)
+                    } else {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                            isDraggingRightBar = false
+                            rightDragLocation = nil
+                            rightHoverEdge = nil
+                        }
+                    }
+                }
+        )
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .named("WorkspaceSpace"))
+                .onChanged { value in
+                    guard isRightBarCollapsed else { return }
+                    let dist = hypot(value.translation.width, value.translation.height)
+                    if dist > 4 {
+                        if !isDraggingRightBar {
+                            triggerLightHaptic()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                                isDraggingRightBar = true
+                            }
+                        }
+                        rightDragLocation = value.location
+                        let hovered = detectMagneticEdge(at: value.location, in: containerSize)
+                        if hovered != rightHoverEdge {
+                            if hovered != nil { UISelectionFeedbackGenerator().selectionChanged() }
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.80)) {
+                                rightHoverEdge = hovered
+                            }
+                        }
+                    }
+                }
+                .onEnded { value in
+                    guard isRightBarCollapsed else { return }
+                    let dist = hypot(value.translation.width, value.translation.height)
+                    if dist < 6 && !isDraggingRightBar {
+                        triggerLightHaptic()
+                        withAnimation(.spring(response: 0.36, dampingFraction: 0.78)) {
+                            isRightBarCollapsed = false
+                        }
+                    } else {
+                        commitRightBarDrop(at: value.location, movedDistance: dist, in: containerSize)
+                    }
+                },
+            including: isRightBarCollapsed ? .all : .subviews
+        )
+    }
+
+    private func commitRightBarDrop(at dropPt: CGPoint, movedDistance: CGFloat, in containerSize: CGSize) {
+        let snapped = detectMagneticEdge(at: dropPt, in: containerSize)
+        withAnimation(.spring(response: 0.40, dampingFraction: 0.78)) {
+            isDraggingRightBar = false
+            rightDragLocation = nil
+            rightHoverEdge = nil
+            if let snapped {
+                rightDockEdge = snapped
+                isRightBarCollapsed = false
+                triggerLightHaptic()
+            } else if movedDistance > 20 {
+                rightDockEdge = .floating(dropPt)
+                isRightBarCollapsed = false
+            } else {
+                rightDockEdge = .floating(dropPt)
+                isRightBarCollapsed = true
+            }
+        }
+    }
+
+    // MARK: - Left Pen Bar Adaptive Content (Horizontal on Top/Bottom, Vertical on Left/Right!)
+
+    private func leftToolCapsuleContent(in containerSize: CGSize, isVertical: Bool) -> some View {
+        let isRealistic = (store.settings.penBoxStyle == .realistic)
+        let btnSide = toolButtonSide(for: containerSize, isVertical: isVertical, isRightBar: false)
+        let penScale: CGFloat = btnSide >= 40 ? 1.14 : 1.00
+        let iconFontSize: CGFloat = btnSide >= 40 ? 18 : 16.5
+        let spacing: CGFloat = btnSide >= 40 ? 4 : 2
+        let layout = isVertical ? AnyLayout(VStackLayout(spacing: spacing)) : AnyLayout(HStackLayout(spacing: spacing))
+
+        return layout {
+            // Subtle Visual Drag Handle Indicator
+            Image(systemName: isVertical ? "ellipsis" : "circle.grid.2x3.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary.opacity(0.75))
+                .frame(width: isVertical ? btnSide : 24, height: isVertical ? 22 : btnSide)
+                .background(Color.primary.opacity(0.05), in: Capsule())
+                .help("长按此处直接拖到屏幕四边或任意位置")
 
             ForEach(CanvasToolKind.allCases) { tool in
                 let isAdjustable = [.pen, .fountainPen, .pencil, .highlighter, .eraser].contains(tool)
@@ -977,9 +1313,13 @@ struct CanvasWorkspaceView: View {
                             tool: tool,
                             accentColor: toolColor,
                             isSelected: activeTool == tool,
-                            sizeScale: penScale
+                            sizeScale: penScale,
+                            rotationDegrees: leftDockEdge.penRotationDegrees
                         )
-                        .frame(width: btnSide - 4, height: btnSide + 4)
+                        .frame(
+                            width: isVertical ? btnSide + 4 : btnSide - 4,
+                            height: isVertical ? btnSide - 4 : btnSide + 4
+                        )
                     } else {
                         Image(systemName: tool.systemImage)
                             .font(.system(size: iconFontSize, weight: .semibold))
@@ -1006,7 +1346,7 @@ struct CanvasWorkspaceView: View {
                         }
                     }
                 }
-                .onLongPressGesture(minimumDuration: 0.34) {
+                .onLongPressGesture(minimumDuration: 0.24) {
                     if isAdjustable {
                         triggerLightHaptic()
                         selectTool(tool)
@@ -1014,16 +1354,16 @@ struct CanvasWorkspaceView: View {
                             closeAllTopPopovers()
                             inspectingTool = tool
                         }
-                    } else {
-                        collapseLeftBar(in: containerSize)
                     }
                 }
-                .help(isAdjustable ? "\(tool.displayName)（长按调节颜色与粗细）" : "\(tool.displayName)（长按收起笔盒）")
+                .help(isAdjustable ? "\(tool.displayName)（长按调节颜色与粗细）" : "\(tool.displayName)（长按并拖动可移动笔盒）")
             }
 
-            Divider()
-                .frame(height: 22)
-                .padding(.horizontal, 1)
+            if isVertical {
+                Divider().frame(width: 22).padding(.vertical, 1)
+            } else {
+                Divider().frame(height: 22).padding(.horizontal, 1)
+            }
 
             // Active Color Swatch Button
             Button {
@@ -1062,47 +1402,35 @@ struct CanvasWorkspaceView: View {
             .buttonStyle(.plain)
             .help("展开/收起 Apple 原生笔刷盘")
         }
-        .padding(.horizontal, containerSize.width >= 1180 ? 12 : 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, isVertical ? 6 : (containerSize.width >= 1180 ? 12 : 8))
+        .padding(.vertical, isVertical ? 10 : 6)
         .background(
             GeometryReader { barGeo in
                 Color.clear
                     .onAppear { leftBarMeasuredSize = barGeo.size }
                     .onChange(of: barGeo.size) { _, newSize in
-                        if newSize.width > 60 { leftBarMeasuredSize = newSize }
+                        if newSize.width > 40 && newSize.height > 40 { leftBarMeasuredSize = newSize }
                     }
             }
         )
-        .liquidGlass(
-            in: RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous),
-            interactive: false
-        )
-        .scaleEffect(isDraggingLeftBar ? 1.03 : 1.0)
     }
 
-    // MARK: - Top-Right Smart Tools & Actions Navigation Bar (Zero-Overlap Natural Sizing + Long-Press Collapse + Free Drag)
+    // MARK: - Right Action Bar Adaptive Content (Horizontal on Top/Bottom, Vertical on Left/Right!)
 
-    private func rightActionCapsule(in containerSize: CGSize) -> some View {
-        let btnSide = toolButtonSide(for: containerSize.width)
-        let iconFontSize: CGFloat = containerSize.width >= 1180 ? 18 : 16.5
+    private func rightActionCapsuleContent(in containerSize: CGSize, isVertical: Bool) -> some View {
+        let btnSide = toolButtonSide(for: containerSize, isVertical: isVertical, isRightBar: true)
+        let iconFontSize: CGFloat = btnSide >= 38 ? 17.5 : (btnSide >= 34 ? 16 : 14.5)
+        let spacing: CGFloat = isVertical ? 2 : (containerSize.width >= 1180 ? 3 : 1.5)
+        let layout = isVertical ? AnyLayout(VStackLayout(spacing: spacing)) : AnyLayout(HStackLayout(spacing: spacing))
 
-        return HStack(spacing: containerSize.width >= 1180 ? 3 : 1.5) {
-            // Draggable & Long-pressable Collapse Grip
-            expandedBarGripHandle(
-                onCollapse: { collapseRightBar(in: containerSize) },
-                onDragChanged: { translation in
-                    if !isDraggingRightBar { isDraggingRightBar = true }
-                    rightBarDragTranslation = translation
-                },
-                onDragEnded: {
-                    let committed = resolvedRightBarCenter(in: containerSize)
-                    rightBarCustomCenter = committed
-                    rightBarDragTranslation = .zero
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                        isDraggingRightBar = false
-                    }
-                }
-            )
+        return layout {
+            // Subtle Visual Drag Handle Indicator
+            Image(systemName: isVertical ? "ellipsis" : "circle.grid.2x3.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary.opacity(0.75))
+                .frame(width: isVertical ? btnSide : 24, height: isVertical ? 20 : btnSide)
+                .background(Color.primary.opacity(0.05), in: Capsule())
+                .help("长按导航栏直接拖到屏幕四边或任意位置")
 
             // Back to Home Gallery
             capsuleIconButton(icon: "chevron.left", isActive: false, size: btnSide, fontSize: iconFontSize, help: "返回草稿库") {
@@ -1140,7 +1468,7 @@ struct CanvasWorkspaceView: View {
                 withAnimation(.snappy) { showTimer.toggle() }
             }
 
-            // Classroom Audio Recorder
+            // Classroom Audio Recorder (adapts cleanly to vertical or horizontal)
             Button {
                 withAnimation(.snappy) {
                     let target = !showAudioPopover
@@ -1148,19 +1476,36 @@ struct CanvasWorkspaceView: View {
                     showAudioPopover = target
                 }
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: audioService.isRecording ? "waveform.circle.fill" : "mic.fill")
-                        .font(.system(size: iconFontSize, weight: .semibold))
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(audioService.isRecording ? Color.red : (showAudioPopover ? Color.accentColor : Color.primary))
-                    if audioService.isRecording {
-                        Text(AudioRecorderService.formatDuration(audioService.recordingElapsed))
-                            .font(.caption2.bold().monospacedDigit())
-                            .foregroundStyle(.red)
+                Group {
+                    if isVertical {
+                        VStack(spacing: 1) {
+                            Image(systemName: audioService.isRecording ? "waveform.circle.fill" : "mic.fill")
+                                .font(.system(size: iconFontSize, weight: .semibold))
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(audioService.isRecording ? Color.red : (showAudioPopover ? Color.accentColor : Color.primary))
+                            if audioService.isRecording {
+                                Text(AudioRecorderService.formatDuration(audioService.recordingElapsed))
+                                    .font(.system(size: 8, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                        .frame(width: btnSide, height: btnSide)
+                    } else {
+                        HStack(spacing: 4) {
+                            Image(systemName: audioService.isRecording ? "waveform.circle.fill" : "mic.fill")
+                                .font(.system(size: iconFontSize, weight: .semibold))
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(audioService.isRecording ? Color.red : (showAudioPopover ? Color.accentColor : Color.primary))
+                            if audioService.isRecording {
+                                Text(AudioRecorderService.formatDuration(audioService.recordingElapsed))
+                                    .font(.caption2.bold().monospacedDigit())
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                        .padding(.horizontal, audioService.isRecording ? 8 : 0)
+                        .frame(minWidth: btnSide, minHeight: btnSide)
                     }
                 }
-                .padding(.horizontal, audioService.isRecording ? 8 : 0)
-                .frame(minWidth: btnSide, minHeight: btnSide)
                 .contentShape(Capsule())
                 .background(
                     Capsule().fill(audioService.isRecording ? Color.red.opacity(0.14) : (showAudioPopover ? Color.accentColor.opacity(0.16) : Color.clear))
@@ -1394,13 +1739,13 @@ struct CanvasWorkspaceView: View {
                 }
 
                 Button {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
-                        leftBarCustomCenter = nil
-                        rightBarCustomCenter = nil
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.78)) {
+                        leftDockEdge = .top
+                        rightDockEdge = .top
                         isLeftBarCollapsed = false
                         isRightBarCollapsed = false
                     }
-                    showHandwritingToast("已重置导航栏位置")
+                    showHandwritingToast("已重置导航栏至顶部")
                 } label: {
                     Label("重置导航栏位置", systemImage: "arrow.counterclockwise")
                 }
@@ -1427,51 +1772,17 @@ struct CanvasWorkspaceView: View {
                     .contentShape(Circle())
             }
         }
-        .padding(.horizontal, containerSize.width >= 1180 ? 12 : 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, isVertical ? 6 : (containerSize.width >= 1180 ? 12 : 8))
+        .padding(.vertical, isVertical ? 10 : 6)
         .background(
             GeometryReader { barGeo in
                 Color.clear
                     .onAppear { rightBarMeasuredSize = barGeo.size }
                     .onChange(of: barGeo.size) { _, newSize in
-                        if newSize.width > 60 { rightBarMeasuredSize = newSize }
+                        if newSize.width > 40 && newSize.height > 40 { rightBarMeasuredSize = newSize }
                     }
             }
         )
-        .liquidGlass(
-            in: RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous),
-            interactive: false
-        )
-        .scaleEffect(isDraggingRightBar ? 1.03 : 1.0)
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.45)
-                .onEnded { _ in
-                    collapseRightBar(in: containerSize)
-                }
-        )
-    }
-
-    private func expandedBarGripHandle(
-        onCollapse: @escaping () -> Void,
-        onDragChanged: @escaping (CGSize) -> Void,
-        onDragEnded: @escaping () -> Void
-    ) -> some View {
-        Image(systemName: "circle.grid.2x3.fill")
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(.secondary.opacity(0.82))
-            .frame(width: 28, height: 42)
-            .background(Color.primary.opacity(0.05), in: Capsule())
-            .contentShape(Rectangle())
-            .highPriorityGesture(
-                LongPressGesture(minimumDuration: 0.30, maximumDistance: 8)
-                    .onEnded { _ in onCollapse() }
-                    .exclusively(
-                        before: DragGesture(minimumDistance: 3, coordinateSpace: .named("WorkspaceSpace"))
-                            .onChanged { val in onDragChanged(val.translation) }
-                            .onEnded { _ in onDragEnded() }
-                    )
-            )
-            .help("长按收起为悬浮图标 · 按住拖动可移动导航栏")
     }
 
     private func closeAllTopPopovers() {

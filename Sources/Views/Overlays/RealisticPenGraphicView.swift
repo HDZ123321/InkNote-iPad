@@ -1,17 +1,30 @@
 import SwiftUI
 
-/// Upgraded realistic pen & eraser illustrations with 3D barrel highlights, collar rings, and refined tips.
+/// Upgraded realistic pen & eraser illustrations with 3D barrel highlights, collar rings,
+/// and 4-edge orientation support (tips always point cleanly inward toward the canvas!).
 struct RealisticPenGraphicView: View {
     let tool: CanvasToolKind
     let accentColor: Color
     let isSelected: Bool
     var sizeScale: CGFloat = 1.0
+    /// Rotation angle in degrees: 0 = pointing down (Top dock), 180 = pointing up (Bottom dock),
+    /// -90 = pointing right (Left dock), +90 = pointing left (Right dock).
+    var rotationDegrees: Double = 0
+
+    private var popOffset: CGSize {
+        let delta: CGFloat = isSelected ? 4.5 * sizeScale : 0
+        switch rotationDegrees {
+        case -90: return CGSize(width: delta, height: 0)   // Left edge -> pop right toward canvas
+        case 90:  return CGSize(width: -delta, height: 0)  // Right edge -> pop left toward canvas
+        case 180: return CGSize(width: 0, height: -delta)  // Bottom edge -> pop up toward canvas
+        default:  return CGSize(width: 0, height: delta)   // Top edge -> pop down toward canvas
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             switch tool {
             case .pen:
-                // White gloss barrel ballpoint with colored grip ring & crisp tip
                 ZStack(alignment: .bottom) {
                     RoundedRectangle(cornerRadius: 5 * sizeScale, style: .continuous)
                         .fill(
@@ -47,7 +60,6 @@ struct RealisticPenGraphicView: View {
                     }
 
             case .pencil:
-                // Classic hexagonal graphite pencil with wood cone & colored tint collar
                 ZStack(alignment: .bottom) {
                     RoundedRectangle(cornerRadius: 3.5 * sizeScale, style: .continuous)
                         .fill(
@@ -79,7 +91,6 @@ struct RealisticPenGraphicView: View {
                     }
 
             case .highlighter:
-                // Flat chisel highlighter marker with translucent tip
                 ZStack(alignment: .bottom) {
                     RoundedRectangle(cornerRadius: 4.5 * sizeScale, style: .continuous)
                         .fill(
@@ -103,7 +114,6 @@ struct RealisticPenGraphicView: View {
                     .frame(width: 11 * sizeScale, height: 7 * sizeScale)
 
             case .fountainPen:
-                // Metallic graphite fountain pen with colored ring & polished nib
                 RoundedRectangle(cornerRadius: 5 * sizeScale, style: .continuous)
                     .fill(
                         LinearGradient(
@@ -133,7 +143,6 @@ struct RealisticPenGraphicView: View {
                 }
 
             case .eraser:
-                // Two-tone ergonomic paper-sleeve + coral pink rubber eraser
                 ZStack(alignment: .top) {
                     RoundedRectangle(cornerRadius: 4.5 * sizeScale, style: .continuous)
                         .fill(
@@ -168,10 +177,12 @@ struct RealisticPenGraphicView: View {
                     .font(.system(size: 18 * sizeScale, weight: .semibold))
             }
         }
+        .rotationEffect(.degrees(rotationDegrees))
         .shadow(color: .black.opacity(isSelected ? 0.22 : 0.10), radius: isSelected ? 5 : 2.5, y: 2.5)
-        .offset(y: isSelected ? 4.5 * sizeScale : 0)
+        .offset(popOffset)
         .scaleEffect(isSelected ? 1.12 : 0.95)
-        .animation(.spring(response: 0.24, dampingFraction: 0.72), value: isSelected)
+        .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isSelected)
+        .animation(.spring(response: 0.36, dampingFraction: 0.78), value: rotationDegrees)
     }
 }
 

@@ -836,7 +836,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("3.4.1 (Liquid Glass · 全面体检修复)").foregroundStyle(.secondary)
+                        Text("3.4.2 (Liquid Glass · 四边磁吸竖排导航栏)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")
