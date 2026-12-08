@@ -274,12 +274,16 @@ struct FloatingCalculatorView: View {
     }
 
     private func handleKey(_ key: String) {
+        let binaryOps: Set<String> = ["+", "-", "×", "÷"]
         switch key {
         case "AC":
             expression = ""
             displayText = "0"
         case "⌫":
-            if !expression.isEmpty {
+            if displayText == "格式错误" {
+                expression = ""
+                displayText = "0"
+            } else if !expression.isEmpty {
                 expression.removeLast()
                 displayText = expression.isEmpty ? "0" : expression
             }
@@ -291,15 +295,26 @@ struct FloatingCalculatorView: View {
             }
             displayText = expression.isEmpty ? "0" : expression
         case "=":
-            if let value = MathEvaluator.evaluate(expression) {
+            let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                displayText = "0"
+                return
+            }
+            if let value = MathEvaluator.evaluate(trimmed) {
                 let formatted = MathEvaluator.formatNumber(value)
-                history.append("\(expression) = \(formatted)")
+                history.append("\(trimmed) = \(formatted)")
                 displayText = formatted
                 expression = formatted
             } else {
                 displayText = "格式错误"
             }
         default:
+            if displayText == "格式错误" {
+                expression = ""
+            }
+            if binaryOps.contains(key), let last = expression.last, binaryOps.contains(String(last)) {
+                expression.removeLast()
+            }
             expression += key
             displayText = expression
         }

@@ -20,6 +20,7 @@ struct HomeGalleryView: View {
 
     @State private var backupShareFile: ShareableFile?
     @State private var toastMessage: String?
+    @State private var trashActionDraft: Draft? = nil
 
     private let columns = [
         GridItem(.adaptive(minimum: 175, maximum: 220), spacing: 22)
@@ -223,8 +224,7 @@ struct HomeGalleryView: View {
                                         if isSelectMode {
                                             toggleSelection(draft.id)
                                         } else if draft.isTrashed {
-                                            store.restoreFromTrash(draftId: draft.id)
-                                            toastMessage = "已从废纸篓还原「\(draft.displayTitle)」"
+                                            trashActionDraft = draft
                                         } else {
                                             onOpenDraft(draft.id)
                                         }
@@ -245,8 +245,7 @@ struct HomeGalleryView: View {
                                     if isSelectMode {
                                         toggleSelection(draft.id)
                                     } else if draft.isTrashed {
-                                        store.restoreFromTrash(draftId: draft.id)
-                                        toastMessage = "已还原「\(draft.displayTitle)」"
+                                        trashActionDraft = draft
                                     } else {
                                         onOpenDraft(draft.id)
                                     }
@@ -307,6 +306,30 @@ struct HomeGalleryView: View {
             topLiquidGlassNavBar
                 .padding(.horizontal, 20)
                 .padding(.top, 12)
+                .zIndex(10)
+        }
+        .onChange(of: store.homeTab) { _, _ in
+            isSelectMode = false
+            selectedIds.removeAll()
+        }
+        .confirmationDialog(
+            "废纸篓中的草稿「\(trashActionDraft?.displayTitle ?? "")」",
+            isPresented: Binding(
+                get: { trashActionDraft != nil },
+                set: { if !$0 { trashActionDraft = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = trashActionDraft {
+                Button("还原草稿") {
+                    store.restoreFromTrash(draftId: target.id)
+                    toastMessage = "已还原「\(target.displayTitle)」"
+                }
+                Button("永久删除", role: .destructive) {
+                    store.permanentlyDeleteDraft(draftId: target.id)
+                }
+            }
+            Button("取消", role: .cancel) {}
         }
         .fileImporter(
             isPresented: $isShowingImporter,
@@ -678,17 +701,28 @@ private struct DraftGridCard: View {
                     }
                 }
 
-                // Floating Glass Star Button
+                // Floating Glass Star Button (or Restore badge in Trash)
                 if !isSelectMode {
-                    Button(action: onToggleFavorite) {
-                        Image(systemName: draft.isFavorite ? "star.fill" : "star")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(draft.isFavorite ? Color.orange : Color.primary.opacity(0.75))
-                            .frame(width: 30, height: 30)
-                            .liquidGlassCircle(interactive: true)
+                    if draft.isTrashed {
+                        Text("已删除")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.red)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .liquidGlassPill(interactive: false)
+                            .padding(10)
+                    } else {
+                        Button(action: onToggleFavorite) {
+                            Image(systemName: draft.isFavorite ? "star.fill" : "star")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(draft.isFavorite ? Color.orange : Color.primary.opacity(0.75))
+                                .frame(width: 32, height: 32)
+                                .contentShape(Circle())
+                                .liquidGlassCircle(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(10)
                     }
-                    .buttonStyle(.plain)
-                    .padding(10)
                 } else {
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                         .font(.title3)

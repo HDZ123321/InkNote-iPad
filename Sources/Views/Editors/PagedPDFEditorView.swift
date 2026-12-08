@@ -5,8 +5,31 @@ import UIKit
 
 // MARK: - Single Zoomable Page (PDF or Paper + PencilKit Overlay)
 
+@MainActor
+private final class PagedCanvasController: ObservableObject {
+    weak var pkCanvas: PKCanvasView?
+    @Published var canUndo = false
+    @Published var canRedo = false
+
+    func refresh() {
+        canUndo = pkCanvas?.undoManager?.canUndo ?? false
+        canRedo = pkCanvas?.undoManager?.canRedo ?? false
+    }
+
+    func undo() {
+        pkCanvas?.undoManager?.undo()
+        refresh()
+    }
+
+    func redo() {
+        pkCanvas?.undoManager?.redo()
+        refresh()
+    }
+}
+
 private struct ZoomablePageCanvasView: UIViewRepresentable {
     let pageId: UUID
+    let drawingRevision: Int
     let pageSize: CGSize
     let pdfImage: UIImage?
     let paperStyle: PaperStyle
@@ -17,6 +40,7 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
     let strokeWidth: CGFloat
     let pencilOnly: Bool
     let showNativeToolPicker: Bool
+    let controller: PagedCanvasController
     let onDrawingChanged: (PKDrawing) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -67,7 +91,9 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         context.coordinator.imageView = imgView
         context.coordinator.pkCanvas = pk
         context.coordinator.loadedPageId = pageId
+        context.coordinator.loadedRevision = drawingRevision
         context.coordinator.toolPicker.addObserver(pk)
+        controller.pkCanvas = pk
         applyTool(to: pk)
 
         return scroll
@@ -89,12 +115,17 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         c.imageView?.image = pdfImage
 
         if let pk = c.pkCanvas {
-            if c.loadedPageId != pageId {
+            controller.pkCanvas = pk
+            if c.loadedPageId != pageId || c.loadedRevision != drawingRevision {
                 c.loadedPageId = pageId
+                c.loadedRevision = drawingRevision
                 c.isUpdatingFromModel = true
                 pk.drawing = drawing
                 pk.undoManager?.removeAllActions()
                 c.isUpdatingFromModel = false
+                DispatchQueue.main.async {
+                    controller.refresh()
+                }
             }
 
             pk.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput
@@ -150,6 +181,7 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         var pkCanvas: PKCanvasView?
         let toolPicker = PKToolPicker()
         var loadedPageId: UUID?
+        var loadedRevision: Int = -1
         var isUpdatingFromModel = false
         var lastNativePicker = false
 
@@ -165,6 +197,7 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
             DispatchQueue.main.async {
                 self.parent.drawing = d
                 self.parent.onDrawingChanged(d)
+                self.parent.controller.refresh()
             }
         }
     }
@@ -179,6 +212,8 @@ struct PagedPDFEditorView: View {
 
     @State private var currentPageIndex: Int = 0
     @State private var currentDrawing: PKDrawing = PKDrawing()
+    @State private var drawingRevision: Int = 0
+    @StateObject private var pageController = PagedCanvasController()
     @State private var pdfDocument: PDFDocument? = nil
     @State private var renderedPageImage: UIImage? = nil
 
@@ -221,6 +256,7 @@ struct PagedPDFEditorView: View {
             ZStack {
                 ZoomablePageCanvasView(
                     pageId: activePage.id,
+                    drawingRevision: drawingRevision,
                     pageSize: currentPageSize(),
                     pdfImage: renderedPageImage,
                     paperStyle: activePage.paperStyle,
@@ -231,6 +267,7 @@ struct PagedPDFEditorView: View {
                     strokeWidth: strokeWidth,
                     pencilOnly: store.settings.pencilOnly,
                     showNativeToolPicker: showNativePicker,
+                    controller: pageController,
                     onDrawingChanged: { updated in
                         store.savePageDrawing(updated, draftId: draftId, pageId: activePage.id)
                     }
@@ -272,7 +309,7 @@ struct PagedPDFEditorView: View {
                     }
                     .padding(.horizontal, 20)
                     .padding(.vertical, 10)
-                    .liquidGlassPill(interactive: true)
+                    .liquidGlassPill(interactive: false)
                     .padding(.bottom, 16)
                 }
 
@@ -369,12 +406,37 @@ struct PagedPDFEditorView: View {
                 Image(systemName: "paintpalette")
                     .foregroundStyle(showNativePicker ? Color.accentColor : .primary)
                     .frame(width: 32, height: 32)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
+
+            Divider().frame(height: 18)
+
+            Button {
+                pageController.undo()
+            } label: {
+                Image(systemName: "arrow.uturn.backward")
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!pageController.canUndo)
+            .opacity(pageController.canUndo ? 1 : 0.35)
+
+            Button {
+                pageController.redo()
+            } label: {
+                Image(systemName: "arrow.uturn.forward")
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!pageController.canRedo)
+            .opacity(pageController.canRedo ? 1 : 0.35)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .liquidGlassPill(interactive: true)
+        .liquidGlassPill(interactive: false)
     }
 
     private var rightNavBar: some View {
@@ -425,7 +487,7 @@ struct PagedPDFEditorView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .liquidGlassPill(interactive: true)
+        .liquidGlassPill(interactive: false)
     }
 
     // MARK: - Page Sidebar
@@ -584,6 +646,7 @@ struct PagedPDFEditorView: View {
         currentPageIndex = index
         let page = pages[index]
         currentDrawing = store.loadPageDrawing(draftId: draftId, pageId: page.id)
+        drawingRevision += 1
         if let pdfIdx = page.pdfPageIndex, let pdfPage = pdfDocument?.page(at: pdfIdx) {
             renderedPageImage = PDFDocumentService.renderPage(pdfPage, targetWidth: 1200)
         } else {

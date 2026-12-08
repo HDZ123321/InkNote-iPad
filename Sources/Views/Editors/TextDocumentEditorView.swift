@@ -13,6 +13,8 @@ struct TextDocumentEditorView: View {
     @State private var findQuery = ""
     @State private var replaceText = ""
     @State private var showAI = false
+    @State private var showAISettings = false
+    @State private var isLoadingDocument = false
     @State private var shareFile: ShareableFile?
     @State private var alertMessage: String?
 
@@ -123,7 +125,7 @@ struct TextDocumentEditorView: View {
                                     persistChanges()
                                 },
                                 onOpenAISettings: {
-                                    alertMessage = "请返回首页左上角菜单进入「设置 → AI 设置」配置 API Key。"
+                                    showAISettings = true
                                 },
                                 onClose: { withAnimation(.snappy) { showAI = false } }
                             )
@@ -136,8 +138,21 @@ struct TextDocumentEditorView: View {
             }
         }
         .onAppear {
+            isLoadingDocument = true
             title = draft.title
             markdown = draft.documentMarkdown
+            DispatchQueue.main.async {
+                isLoadingDocument = false
+            }
+        }
+        .onDisappear {
+            store.regenerateThumbnail(for: draft, drawing: store.loadDrawing(for: draftId))
+        }
+        .sheet(isPresented: $showAISettings) {
+            SettingsModalView(initialSection: .ai)
+                .environmentObject(store)
+                .presentationBackground(.ultraThinMaterial)
+                .presentationCornerRadius(32)
         }
         .sheet(item: $shareFile) { file in
             ActivityShareSheet(url: file.url)
@@ -224,24 +239,34 @@ struct TextDocumentEditorView: View {
                 Spacer()
 
                 HStack(spacing: 4) {
-                    Button("编辑") { withAnimation(.snappy) { isPreviewMode = false } }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(!isPreviewMode ? Color.accentColor : .primary)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 7)
-                        .background(!isPreviewMode ? Color.primary.opacity(0.08) : .clear, in: Capsule())
-                        .buttonStyle(.plain)
+                    Button {
+                        withAnimation(.snappy) { isPreviewMode = false }
+                    } label: {
+                        Text("编辑")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(!isPreviewMode ? Color.accentColor : .primary)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 7)
+                            .contentShape(Capsule())
+                            .background(!isPreviewMode ? Color.primary.opacity(0.10) : .clear, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
 
-                    Button("阅读预览") { withAnimation(.snappy) { isPreviewMode = true } }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(isPreviewMode ? Color.accentColor : .primary)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 7)
-                        .background(isPreviewMode ? Color.primary.opacity(0.08) : .clear, in: Capsule())
-                        .buttonStyle(.plain)
+                    Button {
+                        withAnimation(.snappy) { isPreviewMode = true }
+                    } label: {
+                        Text("阅读预览")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(isPreviewMode ? Color.accentColor : .primary)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 7)
+                            .contentShape(Capsule())
+                            .background(isPreviewMode ? Color.primary.opacity(0.10) : .clear, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(3)
-                .liquidGlassPill(interactive: true)
+                .liquidGlassPill(interactive: false)
 
                 Spacer()
 
@@ -385,11 +410,11 @@ struct TextDocumentEditorView: View {
     }
 
     private func persistChanges() {
+        guard !isLoadingDocument else { return }
         var copy = draft
         copy.title = title
         copy.documentMarkdown = markdown
         store.updateDraft(copy)
-        store.regenerateThumbnail(for: copy, drawing: store.loadDrawing(for: draftId))
     }
 
     private func exportPDF() {

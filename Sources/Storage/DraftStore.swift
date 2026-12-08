@@ -227,6 +227,26 @@ final class DraftStore: ObservableObject {
         copy.deletedAt = nil
         copy.createdAt = Date()
         copy.updatedAt = Date()
+
+        // Duplicate PDF file & per-page drawings for pagedPDF drafts
+        if let srcPdf = source.pdfFileName {
+            let newPdf = "\(UUID().uuidString).pdf"
+            if (try? fm.copyItem(at: pdfURL(named: srcPdf), to: pdfURL(named: newPdf))) != nil {
+                copy.pdfFileName = newPdf
+            }
+        }
+        var newPages: [DraftPage] = []
+        for page in source.pages {
+            var newPage = page
+            newPage.id = UUID()
+            let pageDrawing = loadPageDrawing(draftId: source.id, pageId: page.id)
+            if !pageDrawing.strokes.isEmpty {
+                try? pageDrawing.dataRepresentation().write(to: pageDrawingURL(draftId: copy.id, pageId: newPage.id), options: .atomic)
+            }
+            newPages.append(newPage)
+        }
+        copy.pages = newPages
+
         drafts.insert(copy, at: 0)
         let drawing = loadDrawing(for: source.id)
         saveDrawing(drawing, for: copy.id)

@@ -8,6 +8,7 @@ struct CanvasWorkspaceView: View {
     let onBack: () -> Void
 
     @State private var drawing: PKDrawing = PKDrawing()
+    @State private var drawingRevision: Int = 0
     @State private var activeTool: CanvasToolKind = .pen
     @State private var previousPenTool: CanvasToolKind = .pen
     @State private var selectedColorHex: String = "#007AFF"
@@ -67,6 +68,7 @@ struct CanvasWorkspaceView: View {
                 draft: currentDraft,
                 settings: store.settings,
                 drawing: $drawing,
+                drawingRevision: drawingRevision,
                 activeTool: activeTool,
                 strokeColor: UIColor(hex: selectedColorHex),
                 strokeWidth: strokeWidth,
@@ -88,26 +90,22 @@ struct CanvasWorkspaceView: View {
                 }
             )
             .ignoresSafeArea()
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { val in
-                        if store.settings.presentationTouchDots {
-                            touchDotLocation = val.location
+
+            // Presentation Touch Dot indicator (only captures touches when enabled)
+            if store.settings.presentationTouchDots {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .allowsHitTesting(false)
+                    .overlay {
+                        if let pt = touchDotLocation {
+                            Circle()
+                                .fill(Color.accentColor.opacity(0.32))
+                                .overlay(Circle().stroke(Color.accentColor, lineWidth: 2))
+                                .frame(width: 34, height: 34)
+                                .position(pt)
                         }
                     }
-                    .onEnded { _ in
-                        touchDotLocation = nil
-                    }
-            )
-
-            // Presentation Touch Dot indicator (演示模式触碰点)
-            if store.settings.presentationTouchDots, let pt = touchDotLocation {
-                Circle()
-                    .fill(Color.accentColor.opacity(0.32))
-                    .overlay(Circle().stroke(Color.accentColor, lineWidth: 2))
-                    .frame(width: 34, height: 34)
-                    .position(pt)
-                    .allowsHitTesting(false)
+                    .ignoresSafeArea()
             }
 
             // On-Canvas Draggable / Rotatable Ruler (标尺)
@@ -124,20 +122,22 @@ struct CanvasWorkspaceView: View {
                     .ignoresSafeArea()
             }
 
-            // Top Floating Dual Liquid-Glass Capsules (native iPadOS 26 Liquid Glass)
+            // Top Floating Dual Liquid-Glass Capsules (responsive on both landscape & portrait iPad)
             VStack {
-                LiquidGlassContainer(spacing: 14) {
-                    HStack(alignment: .center, spacing: 14) {
-                        Spacer(minLength: 8)
-                        if store.settings.showPenBox {
-                            leftToolCapsule
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LiquidGlassContainer(spacing: 14) {
+                        HStack(alignment: .center, spacing: 14) {
+                            if store.settings.showPenBox {
+                                leftToolCapsule
+                            }
+                            Spacer(minLength: 12)
+                            rightActionCapsule
                         }
-                        Spacer(minLength: 16)
-                        rightActionCapsule
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 4)
                     }
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 10)
+                .padding(.top, 6)
 
                 Spacer()
 
@@ -384,6 +384,7 @@ struct CanvasWorkspaceView: View {
         }
         .onAppear {
             drawing = store.loadDrawing(for: draftId)
+            drawingRevision += 1
             if currentDraft.canvasTheme.isDark && selectedColorHex == "#1C1C1E" {
                 selectedColorHex = "#5AC8FA"
             }
@@ -582,7 +583,7 @@ struct CanvasWorkspaceView: View {
         .padding(.vertical, 6)
         .liquidGlass(
             in: RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous),
-            interactive: true
+            interactive: false
         )
     }
 
@@ -607,11 +608,9 @@ struct CanvasWorkspaceView: View {
             // AI Assistant
             capsuleIconButton(icon: "sparkle", isActive: showAIAssistant, help: "AI 助手") {
                 withAnimation(.snappy) {
-                    showAIAssistant.toggle()
-                    if showAIAssistant {
-                        showMindMapPopover = false
-                        showSearchPopover = false
-                    }
+                    let target = !showAIAssistant
+                    closeAllTopPopovers()
+                    showAIAssistant = target
                 }
             }
 
@@ -628,12 +627,9 @@ struct CanvasWorkspaceView: View {
             // Classroom Audio Recorder
             Button {
                 withAnimation(.snappy) {
-                    showAudioPopover.toggle()
-                    if showAudioPopover {
-                        showAIAssistant = false
-                        showMindMapPopover = false
-                        showSearchPopover = false
-                    }
+                    let target = !showAudioPopover
+                    closeAllTopPopovers()
+                    showAudioPopover = target
                 }
             } label: {
                 HStack(spacing: 4) {
@@ -658,25 +654,18 @@ struct CanvasWorkspaceView: View {
             // Mind Map
             capsuleIconButton(icon: "point.3.connected.trianglepath.dotted", isActive: showMindMapPopover, help: "思维导图") {
                 withAnimation(.snappy) {
-                    showMindMapPopover.toggle()
-                    if showMindMapPopover {
-                        showAIAssistant = false
-                        showSearchPopover = false
-                    }
+                    let target = !showMindMapPopover
+                    closeAllTopPopovers()
+                    showMindMapPopover = target
                 }
             }
 
             // Stickers & Stamps Library
             capsuleIconButton(icon: "face.smiling", isActive: showStickerPopover, help: "贴纸与学科素材库") {
                 withAnimation(.snappy) {
-                    showStickerPopover.toggle()
-                    if showStickerPopover {
-                        showAIAssistant = false
-                        showMindMapPopover = false
-                        showTemplatePopover = false
-                        showSearchPopover = false
-                        showAudioPopover = false
-                    }
+                    let target = !showStickerPopover
+                    closeAllTopPopovers()
+                    showStickerPopover = target
                 }
             }
 
@@ -705,11 +694,9 @@ struct CanvasWorkspaceView: View {
             // Search / OCR
             capsuleIconButton(icon: "magnifyingglass", isActive: showSearchPopover, help: "搜索与手写识别") {
                 withAnimation(.snappy) {
-                    showSearchPopover.toggle()
-                    if showSearchPopover {
-                        showAIAssistant = false
-                        showMindMapPopover = false
-                    }
+                    let target = !showSearchPopover
+                    closeAllTopPopovers()
+                    showSearchPopover = target
                 }
             }
 
@@ -904,8 +891,17 @@ struct CanvasWorkspaceView: View {
         .padding(.vertical, 6)
         .liquidGlass(
             in: RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous),
-            interactive: true
+            interactive: false
         )
+    }
+
+    private func closeAllTopPopovers() {
+        showAIAssistant = false
+        showMindMapPopover = false
+        showStickerPopover = false
+        showTemplatePopover = false
+        showSearchPopover = false
+        showAudioPopover = false
     }
 
     private func capsuleIconButton(icon: String, isActive: Bool, help: String, action: @escaping () -> Void) -> some View {
@@ -914,6 +910,7 @@ struct CanvasWorkspaceView: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(isActive ? Color.accentColor : Color.primary)
                 .frame(width: 34, height: 34)
+                .contentShape(Circle())
                 .background(
                     Circle().fill(isActive ? Color.accentColor.opacity(0.16) : Color.clear)
                 )
@@ -948,7 +945,7 @@ struct CanvasWorkspaceView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .liquidGlassPill(interactive: true)
+        .liquidGlassPill(interactive: false)
     }
 
     private var bookmarksCornerButton: some View {

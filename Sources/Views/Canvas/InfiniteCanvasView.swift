@@ -259,6 +259,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
     let draft: Draft
     let settings: AppSettings
     @Binding var drawing: PKDrawing
+    let drawingRevision: Int
     let activeTool: CanvasToolKind
     let strokeColor: UIColor
     let strokeWidth: CGFloat
@@ -333,6 +334,8 @@ struct InfiniteCanvasView: UIViewRepresentable {
         context.coordinator.objectsHost = hosting
         context.coordinator.pkCanvas = pkCanvas
         context.coordinator.loadedDraftId = draft.id
+        context.coordinator.loadedRevision = drawingRevision
+        context.coordinator.lastSettingsNativeBar = settings.showNativePencilBar
         context.coordinator.toolPicker.addObserver(pkCanvas)
 
         controller.scrollView = scrollView
@@ -384,15 +387,31 @@ struct InfiniteCanvasView: UIViewRepresentable {
             onUpdateDraft: onUpdateDraft
         )
 
-        // Switch draft if needed
-        if coord.loadedDraftId != draft.id, let pkCanvas = coord.pkCanvas {
+        // Switch draft or reload when drawingRevision increments (fixes onAppear load race)
+        if (coord.loadedDraftId != draft.id || coord.loadedRevision != drawingRevision), let pkCanvas = coord.pkCanvas {
             coord.loadedDraftId = draft.id
+            coord.loadedRevision = drawingRevision
             coord.isUpdatingFromModel = true
             pkCanvas.drawing = drawing
             pkCanvas.undoManager?.removeAllActions()
             coord.isUpdatingFromModel = false
             DispatchQueue.main.async {
                 controller.refreshUndoState()
+            }
+        }
+
+        // Sync live "显示原生笔" toggle from Settings
+        if coord.lastSettingsNativeBar != settings.showNativePencilBar, let pkCanvas = coord.pkCanvas {
+            coord.lastSettingsNativeBar = settings.showNativePencilBar
+            let shouldShow = settings.showNativePencilBar && activeTool != .select && activeTool != .laser
+            DispatchQueue.main.async {
+                controller.isNativeToolPickerVisible = shouldShow
+                coord.toolPicker.setVisible(shouldShow, forFirstResponder: pkCanvas)
+                if shouldShow {
+                    pkCanvas.becomeFirstResponder()
+                } else if pkCanvas.isFirstResponder {
+                    pkCanvas.resignFirstResponder()
+                }
             }
         }
 
@@ -448,6 +467,8 @@ struct InfiniteCanvasView: UIViewRepresentable {
 
         let toolPicker = PKToolPicker()
         var loadedDraftId: UUID?
+        var loadedRevision: Int = -1
+        var lastSettingsNativeBar: Bool = false
         var isUpdatingFromModel = false
 
         init(parent: InfiniteCanvasView) {

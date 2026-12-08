@@ -162,7 +162,7 @@ extension View {
     }
 }
 
-/// Animated Liquid Glass Segmented Control (matching iPadOS 26 Prodrafts 草稿 | 收藏夹 pill).
+/// Animated Liquid Glass Segmented Control (matching iPadOS 26 Prodrafts 草稿 | 收藏夹 | 废纸篓 pill).
 struct LiquidGlassSegmentedControl<Item: Identifiable & Hashable>: View {
     let items: [Item]
     @Binding var selection: Item
@@ -176,7 +176,7 @@ struct LiquidGlassSegmentedControl<Item: Identifiable & Hashable>: View {
             ForEach(items) { item in
                 let isSelected = (selection == item)
                 Button {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
                         selection = item
                     }
                 } label: {
@@ -194,11 +194,13 @@ struct LiquidGlassSegmentedControl<Item: Identifiable & Hashable>: View {
                     }
                     .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 9)
+                    .frame(minHeight: 36)
+                    .contentShape(Capsule())
                     .background {
                         if isSelected {
                             Capsule()
-                                .fill(Color.primary.opacity(0.08))
+                                .fill(Color.primary.opacity(0.10))
                                 .matchedGeometryEffect(id: "ActiveGlassSegment", in: pillNamespace)
                         }
                     }
@@ -207,6 +209,7 @@ struct LiquidGlassSegmentedControl<Item: Identifiable & Hashable>: View {
             }
         }
         .padding(4)
-        .liquidGlassPill(interactive: true)
+        // IMPORTANT: Container holding multiple Buttons MUST use interactive: false so iPadOS 26 Liquid Glass does not swallow child taps.
+        .liquidGlassPill(interactive: false)
     }
 }

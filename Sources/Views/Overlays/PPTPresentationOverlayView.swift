@@ -88,6 +88,6 @@ struct PPTPresentationOverlayView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .liquidGlassPill(interactive: true)
+        .liquidGlassPill(interactive: false)
     }
 }
