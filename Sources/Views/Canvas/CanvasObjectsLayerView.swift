@@ -175,8 +175,8 @@ struct CanvasObjectsLayerView: View {
                     },
                     onMove: { dx, dy in
                         updateTape(tape.id) {
-                            $0.x += dx
-                            $0.y += dy
+                            $0.x = snap($0.x + dx)
+                            $0.y = snap($0.y + dy)
                         }
                     },
                     onResize: { dw, dh in
@@ -188,6 +188,75 @@ struct CanvasObjectsLayerView: View {
                     onDelete: {
                         var copy = draft
                         copy.tapeItems.removeAll { $0.id == tape.id }
+                        onUpdateDraft(copy)
+                    }
+                )
+            }
+
+            // 8. Stickers & Stamps (贴纸与学科素材)
+            ForEach(draft.stickerItems) { sticker in
+                CanvasStickerCard(
+                    item: sticker,
+                    isInteractive: isInteractive,
+                    onMove: { dx, dy in
+                        var copy = draft
+                        if let idx = copy.stickerItems.firstIndex(where: { $0.id == sticker.id }) {
+                            copy.stickerItems[idx].x = snap(copy.stickerItems[idx].x + dx)
+                            copy.stickerItems[idx].y = snap(copy.stickerItems[idx].y + dy)
+                            onUpdateDraft(copy)
+                        }
+                    },
+                    onScale: { factor in
+                        var copy = draft
+                        if let idx = copy.stickerItems.firstIndex(where: { $0.id == sticker.id }) {
+                            copy.stickerItems[idx].scale = max(0.5, min(3.0, copy.stickerItems[idx].scale * factor))
+                            onUpdateDraft(copy)
+                        }
+                    },
+                    onDelete: {
+                        var copy = draft
+                        copy.stickerItems.removeAll { $0.id == sticker.id }
+                        onUpdateDraft(copy)
+                    }
+                )
+            }
+
+            // 9. Embedded Live Web Cards (网页卡片)
+            ForEach(draft.webCardItems) { webCard in
+                CanvasWebCardView(
+                    item: webCard,
+                    isInteractive: isInteractive,
+                    onUpdate: { updated in
+                        var copy = draft
+                        if let idx = copy.webCardItems.firstIndex(where: { $0.id == webCard.id }) {
+                            copy.webCardItems[idx] = updated
+                            onUpdateDraft(copy)
+                        }
+                    },
+                    onDelete: {
+                        var copy = draft
+                        copy.webCardItems.removeAll { $0.id == webCard.id }
+                        onUpdateDraft(copy)
+                    }
+                )
+            }
+
+            // 10. Math Formula Cards (数学公式卡片)
+            ForEach(draft.formulaItems) { formula in
+                CanvasFormulaCard(
+                    item: formula,
+                    isDarkCanvas: draft.canvasTheme.isDark,
+                    isInteractive: isInteractive,
+                    onUpdate: { updated in
+                        var copy = draft
+                        if let idx = copy.formulaItems.firstIndex(where: { $0.id == formula.id }) {
+                            copy.formulaItems[idx] = updated
+                            onUpdateDraft(copy)
+                        }
+                    },
+                    onDelete: {
+                        var copy = draft
+                        copy.formulaItems.removeAll { $0.id == formula.id }
                         onUpdateDraft(copy)
                     }
                 )
@@ -223,6 +292,193 @@ struct CanvasObjectsLayerView: View {
         guard let idx = copy.tapeItems.firstIndex(where: { $0.id == id }) else { return }
         mutate(&copy.tapeItems[idx])
         onUpdateDraft(copy)
+    }
+}
+
+// MARK: - Sticker Card (贴纸与学习图章)
+
+private struct CanvasStickerCard: View {
+    let item: CanvasStickerItem
+    let isInteractive: Bool
+    let onMove: (Double, Double) -> Void
+    let onScale: (Double) -> Void
+    let onDelete: () -> Void
+
+    @State private var dragOffset: CGSize = .zero
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Group {
+                if item.isBadge {
+                    HStack(spacing: 6) {
+                        if let sym = item.symbolName, !sym.isEmpty {
+                            Image(systemName: sym)
+                                .font(.body.bold())
+                        }
+                        Text(item.text)
+                            .font(.subheadline.bold())
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(
+                        LinearGradient(
+                            colors: [Color(hex: item.colorHex), Color(hex: item.colorHex).opacity(0.82)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        in: Capsule()
+                    )
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 1))
+                    .shadow(color: Color(hex: item.colorHex).opacity(0.32), radius: 8, y: 4)
+                } else {
+                    Text(item.text)
+                        .font(.system(size: 40))
+                        .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+                }
+            }
+            .scaleEffect(CGFloat(item.scale))
+            .rotationEffect(.degrees(item.rotationDegrees))
+            .padding(isInteractive ? 12 : 0)
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(isInteractive ? Color.accentColor.opacity(0.6) : .clear, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+            )
+
+            if isInteractive {
+                HStack(spacing: 4) {
+                    Button { onScale(0.85) } label: {
+                        Image(systemName: "minus")
+                            .font(.caption2.bold())
+                            .padding(5)
+                            .liquidGlassCircle(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    Button { onScale(1.18) } label: {
+                        Image(systemName: "plus")
+                            .font(.caption2.bold())
+                            .padding(5)
+                            .liquidGlassCircle(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    Button(role: .destructive, action: onDelete) {
+                        Image(systemName: "xmark")
+                            .font(.caption2.bold())
+                            .padding(5)
+                            .liquidGlassCircle(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .offset(x: 10, y: -12)
+            }
+        }
+        .position(x: CGFloat(item.x) + dragOffset.width, y: CGFloat(item.y) + dragOffset.height)
+        .gesture(
+            DragGesture()
+                .onChanged { val in
+                    guard isInteractive else { return }
+                    dragOffset = val.translation
+                }
+                .onEnded { val in
+                    guard isInteractive else { return }
+                    onMove(Double(val.translation.width), Double(val.translation.height))
+                    dragOffset = .zero
+                }
+        )
+    }
+}
+
+// MARK: - Math Formula Card (数学公式卡片)
+
+private struct CanvasFormulaCard: View {
+    let item: CanvasFormulaItem
+    let isDarkCanvas: Bool
+    let isInteractive: Bool
+    let onUpdate: (CanvasFormulaItem) -> Void
+    let onDelete: () -> Void
+
+    @State private var formulaText: String = ""
+    @State private var dragOffset: CGSize = .zero
+
+    private let quickMathSymbols = ["∑", "∫", "√", "π", "α", "β", "θ", "Δ", "∞", "±", "×", "÷", "≤", "≥", "≠", "≈", "²", "³", "→"]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if isInteractive {
+                HStack(spacing: 8) {
+                    Image(systemName: "function")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color(hex: item.accentHex))
+                    Text("公式卡片（拖动移动）")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(role: .destructive, action: onDelete) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture()
+                        .onChanged { dragOffset = $0.translation }
+                        .onEnded { val in
+                            var copy = item
+                            copy.x += Double(val.translation.width)
+                            copy.y += Double(val.translation.height)
+                            onUpdate(copy)
+                            dragOffset = .zero
+                        }
+                )
+            }
+
+            if isInteractive {
+                TextField("输入公式，如 ∫₀^∞ e^(-x²) dx = √π/2", text: $formulaText, axis: .vertical)
+                    .font(.system(size: CGFloat(item.fontSize), weight: .medium, design: .serif))
+                    .italic()
+                    .foregroundStyle(isDarkCanvas ? .white : Color(hex: item.accentHex))
+                    .onChange(of: formulaText) { _, val in
+                        if val != item.formula {
+                            var copy = item
+                            copy.formula = val
+                            onUpdate(copy)
+                        }
+                    }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(quickMathSymbols, id: \.self) { sym in
+                            Button(sym) {
+                                formulaText += sym
+                            }
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            } else {
+                Text(item.formula)
+                    .font(.system(size: CGFloat(item.fontSize), weight: .medium, design: .serif))
+                    .italic()
+                    .foregroundStyle(isDarkCanvas ? .white : Color(hex: item.accentHex))
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .frame(minWidth: 260, maxWidth: 480, alignment: .leading)
+        .liquidGlassCard(cornerRadius: 18, clear: true)
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color(hex: item.accentHex).opacity(isInteractive ? 0.65 : 0.25), lineWidth: 1.4)
+        )
+        .position(x: CGFloat(item.x) + dragOffset.width, y: CGFloat(item.y) + dragOffset.height)
+        .onAppear { formulaText = item.formula }
+        .onChange(of: item.formula) { _, val in if formulaText != val { formulaText = val } }
     }
 }
 

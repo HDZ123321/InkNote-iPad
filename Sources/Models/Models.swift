@@ -89,6 +89,10 @@ enum PaperStyle: String, Codable, CaseIterable, Identifiable {
     case lined
     case grid
     case dotted
+    case cornell
+    case coordinate
+    case musicStaff
+    case todoColumns
 
     var id: String { rawValue }
 
@@ -98,6 +102,10 @@ enum PaperStyle: String, Codable, CaseIterable, Identifiable {
         case .lined: return "横线"
         case .grid: return "方格"
         case .dotted: return "点阵"
+        case .cornell: return "康奈尔"
+        case .coordinate: return "坐标系"
+        case .musicStaff: return "五线谱"
+        case .todoColumns: return "四象限"
         }
     }
 
@@ -107,6 +115,10 @@ enum PaperStyle: String, Codable, CaseIterable, Identifiable {
         case .lined: return "line.3.horizontal"
         case .grid: return "grid"
         case .dotted: return "circle.grid.3x3"
+        case .cornell: return "rectangle.split.2x1"
+        case .coordinate: return "plus.viewfinder"
+        case .musicStaff: return "music.note.list"
+        case .todoColumns: return "square.grid.2x2"
         }
     }
 }
@@ -243,6 +255,50 @@ struct CanvasTableItem: Identifiable, Codable, Hashable {
         ["概念 B", "", ""]
     ]
     var columnWidth: Double = 140
+}
+
+/// Sticker / Stamp placed on canvas (贴纸与学习素材)
+struct CanvasStickerItem: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var text: String
+    var symbolName: String? = nil
+    var colorHex: String = "#FF9500"
+    var isBadge: Bool = true
+    var x: Double
+    var y: Double
+    var scale: Double = 1.0
+    var rotationDegrees: Double = 0
+}
+
+/// Reusable user-created custom sticker in the personal Sticker Pack
+struct CustomStickerPreset: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var text: String
+    var symbolName: String? = nil
+    var colorHex: String = "#007AFF"
+    var isBadge: Bool = true
+}
+
+/// Embedded live Web Card on canvas (画布网页卡片)
+struct CanvasWebCardItem: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var title: String = "网页卡片"
+    var urlString: String = "https://zh.wikipedia.org"
+    var x: Double
+    var y: Double
+    var width: Double = 460
+    var height: Double = 360
+}
+
+/// Math Formula Card on canvas (画布数学公式)
+struct CanvasFormulaItem: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var formula: String = "E = mc²"
+    var caption: String = "公式标注"
+    var x: Double
+    var y: Double
+    var fontSize: Double = 26
+    var accentHex: String = "#5856D6"
 }
 
 struct MindMapNode: Identifiable, Codable, Hashable {
@@ -447,6 +503,9 @@ struct Draft: Identifiable, Codable, Hashable {
     var tapeItems: [CanvasTapeItem] = []
     var shapeItems: [CanvasShapeItem] = []
     var tableItems: [CanvasTableItem] = []
+    var stickerItems: [CanvasStickerItem] = []
+    var webCardItems: [CanvasWebCardItem] = []
+    var formulaItems: [CanvasFormulaItem] = []
     var mindMaps: [MindMapCanvasItem] = []
     var bookmarks: [DraftBookmark] = []
     var recordings: [AudioRecordingItem] = []
@@ -468,6 +527,95 @@ struct Draft: Identifiable, Codable, Hashable {
     }
 
     var isTrashed: Bool { deletedAt != nil }
+
+    init(
+        id: UUID = UUID(),
+        folderId: UUID? = nil,
+        kind: DraftKind = .infinite,
+        title: String = "未命名",
+        isFavorite: Bool = false,
+        deletedAt: Date? = nil,
+        canvasTheme: CanvasTheme = .eyeCareGreen,
+        paperStyle: PaperStyle = .blank,
+        canvasWidth: Double = 3200,
+        canvasHeight: Double = 3200,
+        textItems: [CanvasTextItem] = [],
+        imageItems: [CanvasImageItem] = [],
+        tapeItems: [CanvasTapeItem] = [],
+        shapeItems: [CanvasShapeItem] = [],
+        tableItems: [CanvasTableItem] = [],
+        stickerItems: [CanvasStickerItem] = [],
+        webCardItems: [CanvasWebCardItem] = [],
+        formulaItems: [CanvasFormulaItem] = [],
+        mindMaps: [MindMapCanvasItem] = [],
+        bookmarks: [DraftBookmark] = [],
+        recordings: [AudioRecordingItem] = [],
+        pdfFileName: String? = nil,
+        pages: [DraftPage] = [],
+        documentMarkdown: String = "",
+        recognizedText: String = "",
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.folderId = folderId
+        self.kind = kind
+        self.title = title
+        self.isFavorite = isFavorite
+        self.deletedAt = deletedAt
+        self.canvasTheme = canvasTheme
+        self.paperStyle = paperStyle
+        self.canvasWidth = canvasWidth
+        self.canvasHeight = canvasHeight
+        self.textItems = textItems
+        self.imageItems = imageItems
+        self.tapeItems = tapeItems
+        self.shapeItems = shapeItems
+        self.tableItems = tableItems
+        self.stickerItems = stickerItems
+        self.webCardItems = webCardItems
+        self.formulaItems = formulaItems
+        self.mindMaps = mindMaps
+        self.bookmarks = bookmarks
+        self.recordings = recordings
+        self.pdfFileName = pdfFileName
+        self.pages = pages
+        self.documentMarkdown = documentMarkdown
+        self.recognizedText = recognizedText
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        folderId = try c.decodeIfPresent(UUID.self, forKey: .folderId)
+        kind = try c.decodeIfPresent(DraftKind.self, forKey: .kind) ?? .infinite
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "未命名"
+        isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
+        deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
+        canvasTheme = try c.decodeIfPresent(CanvasTheme.self, forKey: .canvasTheme) ?? .eyeCareGreen
+        paperStyle = try c.decodeIfPresent(PaperStyle.self, forKey: .paperStyle) ?? .blank
+        canvasWidth = try c.decodeIfPresent(Double.self, forKey: .canvasWidth) ?? 3200
+        canvasHeight = try c.decodeIfPresent(Double.self, forKey: .canvasHeight) ?? 3200
+        textItems = try c.decodeIfPresent([CanvasTextItem].self, forKey: .textItems) ?? []
+        imageItems = try c.decodeIfPresent([CanvasImageItem].self, forKey: .imageItems) ?? []
+        tapeItems = try c.decodeIfPresent([CanvasTapeItem].self, forKey: .tapeItems) ?? []
+        shapeItems = try c.decodeIfPresent([CanvasShapeItem].self, forKey: .shapeItems) ?? []
+        tableItems = try c.decodeIfPresent([CanvasTableItem].self, forKey: .tableItems) ?? []
+        stickerItems = try c.decodeIfPresent([CanvasStickerItem].self, forKey: .stickerItems) ?? []
+        webCardItems = try c.decodeIfPresent([CanvasWebCardItem].self, forKey: .webCardItems) ?? []
+        formulaItems = try c.decodeIfPresent([CanvasFormulaItem].self, forKey: .formulaItems) ?? []
+        mindMaps = try c.decodeIfPresent([MindMapCanvasItem].self, forKey: .mindMaps) ?? []
+        bookmarks = try c.decodeIfPresent([DraftBookmark].self, forKey: .bookmarks) ?? []
+        recordings = try c.decodeIfPresent([AudioRecordingItem].self, forKey: .recordings) ?? []
+        pdfFileName = try c.decodeIfPresent(String.self, forKey: .pdfFileName)
+        pages = try c.decodeIfPresent([DraftPage].self, forKey: .pages) ?? []
+        documentMarkdown = try c.decodeIfPresent(String.self, forKey: .documentMarkdown) ?? ""
+        recognizedText = try c.decodeIfPresent(String.self, forKey: .recognizedText) ?? ""
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
 }
 
 // MARK: - Prodrafts Preference Enums
@@ -665,9 +813,11 @@ struct AppSettings: Codable, Equatable {
     var ocrInfiniteEnabled: Bool = false
     var ocrNotesEnabled: Bool = true
 
-    // 其他辅助工具
+    // 其他辅助工具 & 素材收藏
     var showRulerTool: Bool = false
     var enablePPTView: Bool = true
+    var customStickers: [CustomStickerPreset] = []
+    var favoritePaperStyles: [PaperStyle] = [.blank, .lined, .cornell, .coordinate]
 
     // Legacy compatibility aliases
     var twoFingerUndo: Bool {
@@ -730,6 +880,8 @@ struct AppSettings: Codable, Equatable {
         ocrNotesEnabled = try c.decodeIfPresent(Bool.self, forKey: .ocrNotesEnabled) ?? d.ocrNotesEnabled
         showRulerTool = try c.decodeIfPresent(Bool.self, forKey: .showRulerTool) ?? d.showRulerTool
         enablePPTView = try c.decodeIfPresent(Bool.self, forKey: .enablePPTView) ?? d.enablePPTView
+        customStickers = try c.decodeIfPresent([CustomStickerPreset].self, forKey: .customStickers) ?? d.customStickers
+        favoritePaperStyles = try c.decodeIfPresent([PaperStyle].self, forKey: .favoritePaperStyles) ?? d.favoritePaperStyles
     }
 }
 

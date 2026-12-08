@@ -23,11 +23,16 @@ struct CanvasWorkspaceView: View {
     @State private var touchDotLocation: CGPoint? = nil
     @State private var showAIAssistant = false
     @State private var showMindMapPopover = false
+    @State private var showStickerPopover = false
+    @State private var showTemplatePopover = false
     @State private var showBookmarksPopover = false
     @State private var showPenOptionsPopover = false
     @State private var showSearchPopover = false
     @State private var showSettingsModal = false
     @State private var settingsInitialSection: SettingsModalView.SettingsDestination? = nil
+
+    @State private var isPromptingWebURL = false
+    @State private var webURLInput = "https://zh.wikipedia.org"
 
     @StateObject private var audioService = AudioRecorderService()
 
@@ -309,6 +314,60 @@ struct CanvasWorkspaceView: View {
                 .transition(.scale(scale: 0.95, anchor: .topTrailing).combined(with: .opacity))
             }
 
+            // Floating Sticker & Asset Library Popover
+            if showStickerPopover {
+                VStack {
+                    HStack {
+                        Spacer()
+                        StickerLibraryPopoverView(
+                            onSelectSticker: { text, symbol, colorHex, isBadge in
+                                insertStickerItem(text: text, symbol: symbol, colorHex: colorHex, isBadge: isBadge)
+                            },
+                            onClose: {
+                                withAnimation(.snappy) { showStickerPopover = false }
+                            }
+                        )
+                        .environmentObject(store)
+                        .padding(.trailing, 24)
+                        .padding(.top, 64)
+                    }
+                    Spacer()
+                }
+                .transition(.scale(scale: 0.95, anchor: .topTrailing).combined(with: .opacity))
+            }
+
+            // Floating Visual Paper Template & Theme Picker
+            if showTemplatePopover {
+                VStack {
+                    HStack {
+                        Spacer()
+                        PaperTemplatePickerView(
+                            currentTheme: currentDraft.canvasTheme,
+                            currentStyle: currentDraft.paperStyle,
+                            onSelectTheme: { theme in
+                                var copy = currentDraft
+                                copy.canvasTheme = theme
+                                store.updateDraft(copy)
+                                store.regenerateThumbnail(for: copy, drawing: drawing)
+                            },
+                            onSelectStyle: { style in
+                                var copy = currentDraft
+                                copy.paperStyle = style
+                                store.updateDraft(copy)
+                            },
+                            onClose: {
+                                withAnimation(.snappy) { showTemplatePopover = false }
+                            }
+                        )
+                        .environmentObject(store)
+                        .padding(.trailing, 24)
+                        .padding(.top, 64)
+                    }
+                    Spacer()
+                }
+                .transition(.scale(scale: 0.95, anchor: .topTrailing).combined(with: .opacity))
+            }
+
             // Floating Search / OCR Popover
             if showSearchPopover {
                 VStack {
@@ -383,6 +442,15 @@ struct CanvasWorkspaceView: View {
             Button("取消", role: .cancel) {}
             Button("保存") {
                 store.renameDraft(draftId: draftId, newTitle: renameInput)
+            }
+        }
+        .alert("插入网页卡片", isPresented: $isPromptingWebURL) {
+            TextField("输入网址（如 https://zh.wikipedia.org）", text: $webURLInput)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("取消", role: .cancel) {}
+            Button("插入画布") {
+                insertWebCardItem(urlString: webURLInput)
             }
         }
         .alert("提示", isPresented: Binding(
@@ -598,6 +666,20 @@ struct CanvasWorkspaceView: View {
                 }
             }
 
+            // Stickers & Stamps Library
+            capsuleIconButton(icon: "face.smiling", isActive: showStickerPopover, help: "贴纸与学科素材库") {
+                withAnimation(.snappy) {
+                    showStickerPopover.toggle()
+                    if showStickerPopover {
+                        showAIAssistant = false
+                        showMindMapPopover = false
+                        showTemplatePopover = false
+                        showSearchPopover = false
+                        showAudioPopover = false
+                    }
+                }
+            }
+
             // PhotosPicker Insert Image
             PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
                 Image(systemName: "photo.on.rectangle.angled")
@@ -652,6 +734,25 @@ struct CanvasWorkspaceView: View {
                 }
 
                 Button {
+                    withAnimation(.snappy) { showStickerPopover = true }
+                } label: {
+                    Label("插入贴纸与学科素材...", systemImage: "face.smiling")
+                }
+
+                Button {
+                    insertFormulaItem()
+                } label: {
+                    Label("插入数学公式卡片", systemImage: "function")
+                }
+
+                Button {
+                    webURLInput = "https://zh.wikipedia.org"
+                    isPromptingWebURL = true
+                } label: {
+                    Label("插入网页卡片 (Web)...", systemImage: "globe")
+                }
+
+                Button {
                     insertTableItem()
                 } label: {
                     Label("插入画布表格", systemImage: "tablecells")
@@ -699,23 +800,18 @@ struct CanvasWorkspaceView: View {
 
             // More & Settings (...)
             Menu {
-                Menu("画布背景色") {
-                    ForEach(CanvasTheme.allCases) { theme in
-                        Button {
-                            var copy = currentDraft
-                            copy.canvasTheme = theme
-                            store.updateDraft(copy)
-                            store.regenerateThumbnail(for: copy, drawing: drawing)
-                        } label: {
-                            Label(
-                                theme.displayName,
-                                systemImage: currentDraft.canvasTheme == theme ? "checkmark" : "circle.fill"
-                            )
-                        }
+                Button {
+                    withAnimation(.snappy) {
+                        showTemplatePopover = true
+                        showAIAssistant = false
+                        showStickerPopover = false
+                        showMindMapPopover = false
                     }
+                } label: {
+                    Label("画布配色与学科模板（预览）...", systemImage: "square.grid.2x2")
                 }
 
-                Menu("纸张纹理") {
+                Menu("快速切换纸张纹理") {
                     ForEach(PaperStyle.allCases) { style in
                         Button {
                             var copy = currentDraft
@@ -1141,6 +1237,54 @@ struct CanvasWorkspaceView: View {
             CanvasTableItem(
                 x: Double(center.x - 210),
                 y: Double(center.y - 80)
+            )
+        )
+        store.updateDraft(copy)
+        activeTool = .select
+    }
+
+    private func insertStickerItem(text: String, symbol: String?, colorHex: String, isBadge: Bool) {
+        let center = canvasController.currentViewportCenter()
+        var copy = currentDraft
+        copy.stickerItems.append(
+            CanvasStickerItem(
+                text: text,
+                symbolName: symbol,
+                colorHex: colorHex,
+                isBadge: isBadge,
+                x: Double(center.x),
+                y: Double(center.y)
+            )
+        )
+        store.updateDraft(copy)
+        activeTool = .select
+    }
+
+    private func insertWebCardItem(urlString: String) {
+        let center = canvasController.currentViewportCenter()
+        let clean = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        var copy = currentDraft
+        copy.webCardItems.append(
+            CanvasWebCardItem(
+                title: clean.replacingOccurrences(of: "https://", with: ""),
+                urlString: clean,
+                x: Double(center.x - 230),
+                y: Double(center.y - 180)
+            )
+        )
+        store.updateDraft(copy)
+        activeTool = .select
+    }
+
+    private func insertFormulaItem() {
+        let center = canvasController.currentViewportCenter()
+        var copy = currentDraft
+        copy.formulaItems.append(
+            CanvasFormulaItem(
+                formula: "∫₀^∞ e^(-x²) dx = √π / 2",
+                x: Double(center.x),
+                y: Double(center.y)
             )
         )
         store.updateDraft(copy)

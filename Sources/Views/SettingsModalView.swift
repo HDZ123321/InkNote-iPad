@@ -723,7 +723,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("3.0.0 (Liquid Glass · iPadOS 26)").foregroundStyle(.secondary)
+                        Text("3.1.0 (Liquid Glass · 完整素材库)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")

@@ -62,6 +62,81 @@ final class CanvasBackgroundUIView: UIView {
                 }
                 y += step
             }
+        case .cornell:
+            // Lined main body + left cue margin + bottom summary divider
+            let step: CGFloat = 34
+            var y = floor(rect.minY / step) * step
+            while y <= rect.maxY {
+                cg.move(to: CGPoint(x: rect.minX, y: y))
+                cg.addLine(to: CGPoint(x: rect.maxX, y: y))
+                y += step
+            }
+            cg.strokePath()
+
+            let cueColor = (theme.isDark ? UIColor.systemOrange : UIColor.systemRed).withAlphaComponent(0.35)
+            cg.setStrokeColor(cueColor.cgColor)
+            cg.setLineWidth(1.8)
+            let cueX = bounds.width > 1600 ? 1280.0 : bounds.width * 0.28
+            cg.move(to: CGPoint(x: cueX, y: rect.minY))
+            cg.addLine(to: CGPoint(x: cueX, y: rect.maxY))
+            let summaryY = bounds.height > 1600 ? 2200.0 : bounds.height * 0.80
+            cg.move(to: CGPoint(x: rect.minX, y: summaryY))
+            cg.addLine(to: CGPoint(x: rect.maxX, y: summaryY))
+            cg.strokePath()
+
+        case .coordinate:
+            // Fine math grid + bold X/Y coordinate axes
+            let step: CGFloat = 28
+            var x = floor(rect.minX / step) * step
+            while x <= rect.maxX {
+                cg.move(to: CGPoint(x: x, y: rect.minY))
+                cg.addLine(to: CGPoint(x: x, y: rect.maxY))
+                x += step
+            }
+            var y = floor(rect.minY / step) * step
+            while y <= rect.maxY {
+                cg.move(to: CGPoint(x: rect.minX, y: y))
+                cg.addLine(to: CGPoint(x: rect.maxX, y: y))
+                y += step
+            }
+            cg.strokePath()
+
+            let axisColor = (theme.isDark ? UIColor.white : UIColor.black).withAlphaComponent(0.38)
+            cg.setStrokeColor(axisColor.cgColor)
+            cg.setLineWidth(2.0)
+            let midX = bounds.width > 1600 ? 1400.0 : bounds.midX
+            let midY = bounds.height > 1600 ? 1400.0 : bounds.midY
+            cg.move(to: CGPoint(x: rect.minX, y: midY))
+            cg.addLine(to: CGPoint(x: rect.maxX, y: midY))
+            cg.move(to: CGPoint(x: midX, y: rect.minY))
+            cg.addLine(to: CGPoint(x: midX, y: rect.maxY))
+            cg.strokePath()
+
+        case .musicStaff:
+            // Repeating 5-line music staves
+            let lineGap: CGFloat = 10
+            let staffGroupStep: CGFloat = 110
+            var groupY = floor(rect.minY / staffGroupStep) * staffGroupStep + 40
+            while groupY <= rect.maxY {
+                for lineIdx in 0..<5 {
+                    let ly = groupY + CGFloat(lineIdx) * lineGap
+                    cg.move(to: CGPoint(x: rect.minX + 24, y: ly))
+                    cg.addLine(to: CGPoint(x: rect.maxX - 24, y: ly))
+                }
+                groupY += staffGroupStep
+            }
+            cg.strokePath()
+
+        case .todoColumns:
+            // Clean 4-quadrant Eisenhower / planning grid
+            let midX = bounds.width > 1600 ? 1400.0 : bounds.midX
+            let midY = bounds.height > 1600 ? 1400.0 : bounds.midY
+            cg.setLineWidth(1.6)
+            cg.move(to: CGPoint(x: midX, y: rect.minY))
+            cg.addLine(to: CGPoint(x: midX, y: rect.maxY))
+            cg.move(to: CGPoint(x: rect.minX, y: midY))
+            cg.addLine(to: CGPoint(x: rect.maxX, y: midY))
+            cg.strokePath()
         }
     }
 }

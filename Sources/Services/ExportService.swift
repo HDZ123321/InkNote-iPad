@@ -280,6 +280,26 @@ enum ExportService {
                 summary.draw(in: r, withAttributes: attrs)
             }
 
+            // Formula cards
+            for f in draft.formulaItems {
+                let r = CGRect(x: f.x + originOffset.x - 140, y: f.y + originOffset.y - 24, width: 420, height: 80)
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.italicSystemFont(ofSize: CGFloat(f.fontSize)),
+                    .foregroundColor: UIColor(hex: f.accentHex)
+                ]
+                f.formula.draw(in: r, withAttributes: attrs)
+            }
+
+            // Stickers
+            for st in draft.stickerItems {
+                let pt = CGPoint(x: st.x + originOffset.x - 24, y: st.y + originOffset.y - 16)
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.boldSystemFont(ofSize: st.isBadge ? 16 : 32),
+                    .foregroundColor: UIColor(hex: st.colorHex)
+                ]
+                st.text.draw(at: pt, withAttributes: attrs)
+            }
+
             // PencilKit ink
             if !drawing.strokes.isEmpty {
                 let appearance: UIUserInterfaceStyle = draft.canvasTheme.isDark ? .dark : .light
@@ -349,6 +369,63 @@ enum ExportService {
                 }
                 y += step
             }
+        case .cornell:
+            let step: CGFloat = 34
+            var y: CGFloat = step
+            while y < rect.height {
+                cg.move(to: CGPoint(x: 0, y: y))
+                cg.addLine(to: CGPoint(x: rect.width, y: y))
+                y += step
+            }
+            cg.strokePath()
+            cg.setStrokeColor(UIColor.systemRed.withAlphaComponent(0.32).cgColor)
+            cg.setLineWidth(1.6)
+            cg.move(to: CGPoint(x: rect.width * 0.28, y: 0))
+            cg.addLine(to: CGPoint(x: rect.width * 0.28, y: rect.height))
+            cg.move(to: CGPoint(x: 0, y: rect.height * 0.82))
+            cg.addLine(to: CGPoint(x: rect.width, y: rect.height * 0.82))
+            cg.strokePath()
+        case .coordinate:
+            let step: CGFloat = 28
+            var x: CGFloat = step
+            while x < rect.width {
+                cg.move(to: CGPoint(x: x, y: 0))
+                cg.addLine(to: CGPoint(x: x, y: rect.height))
+                x += step
+            }
+            var y: CGFloat = step
+            while y < rect.height {
+                cg.move(to: CGPoint(x: 0, y: y))
+                cg.addLine(to: CGPoint(x: rect.width, y: y))
+                y += step
+            }
+            cg.strokePath()
+            cg.setStrokeColor(UIColor.black.withAlphaComponent(0.35).cgColor)
+            cg.setLineWidth(1.8)
+            cg.move(to: CGPoint(x: 0, y: rect.midY))
+            cg.addLine(to: CGPoint(x: rect.width, y: rect.midY))
+            cg.move(to: CGPoint(x: rect.midX, y: 0))
+            cg.addLine(to: CGPoint(x: rect.midX, y: rect.height))
+            cg.strokePath()
+        case .musicStaff:
+            let lineGap: CGFloat = 10
+            var groupY: CGFloat = 44
+            while groupY < rect.height - 50 {
+                for idx in 0..<5 {
+                    let ly = groupY + CGFloat(idx) * lineGap
+                    cg.move(to: CGPoint(x: 24, y: ly))
+                    cg.addLine(to: CGPoint(x: rect.width - 24, y: ly))
+                }
+                groupY += 110
+            }
+            cg.strokePath()
+        case .todoColumns:
+            cg.setLineWidth(1.5)
+            cg.move(to: CGPoint(x: rect.midX, y: 0))
+            cg.addLine(to: CGPoint(x: rect.midX, y: rect.height))
+            cg.move(to: CGPoint(x: 0, y: rect.midY))
+            cg.addLine(to: CGPoint(x: rect.width, y: rect.midY))
+            cg.strokePath()
         }
     }
 }
