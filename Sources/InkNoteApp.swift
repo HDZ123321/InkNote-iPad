@@ -19,6 +19,8 @@ struct InkNoteApp: App {
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .active {
                         store.consumeDocumentsInboxIfNeeded()
+                    } else if newPhase == .inactive || newPhase == .background {
+                        store.flushPendingSaves()
                     }
                 }
         }

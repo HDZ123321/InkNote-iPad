@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 import WebKit
 
@@ -18,6 +19,7 @@ struct CanvasFileCard: View {
     @State private var liveSizeDelta: CGSize = .zero
     @State private var isResizing = false
     @State private var isRasterizing = false
+    @State private var quickLookURL: URL? = nil
 
     private let handlePad: CGFloat = 20
     private var effectiveW: CGFloat { max(260, min(1400, CGFloat(item.width) + liveSizeDelta.width)) }
@@ -69,6 +71,22 @@ struct CanvasFileCard: View {
                     Spacer()
 
                     if isInteractive {
+                        Button {
+                            quickLookURL = fileURL
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "eye")
+                                    .font(.caption2)
+                                Text("预览")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                            .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(.tactile(0.94))
+
                         Button {
                             isRasterizing = true
                             onRasterizeToImages()
@@ -177,6 +195,7 @@ struct CanvasFileCard: View {
         .transaction { txn in
             if isDragging || isResizing { txn.animation = nil }
         }
+        .quickLookPreview($quickLookURL)
     }
 }
 

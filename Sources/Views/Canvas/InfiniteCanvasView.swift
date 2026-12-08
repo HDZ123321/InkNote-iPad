@@ -870,8 +870,28 @@ struct InfiniteCanvasView: UIViewRepresentable {
             coord.centerFixedPaperIfNeeded(in: scrollView)
         }
 
-        // Update SwiftUI objects layer with current settled renderZoomScale
-        coord.objectsHost?.rootView = coord.makeObjectsLayerView(renderZoomScale: coord.settledRenderZoomScale)
+        // Skip redundant SwiftUI objects-layer tree rebuilds when only unrelated workspace chrome changed!
+        let desiredInteractive = (activeTool == .select)
+        let shouldRebuildObjects =
+            coord.lastObjectsDraft != draft ||
+            coord.lastObjectsInteractive != desiredInteractive ||
+            coord.lastObjectsRenderScale != coord.settledRenderZoomScale ||
+            abs(coord.lastObjectsLiveZoom - coord.liveCanvasZoomScale) > 0.02 ||
+            coord.lastObjectsFont != settings.handwritingFont ||
+            coord.lastObjectsRounded != settings.mediaRoundedCorners ||
+            coord.lastObjectsMindMapConnector != settings.mindMapConnectorStyle ||
+            coord.lastObjectsMindMapDensity != settings.mindMapDensity
+        if shouldRebuildObjects {
+            coord.lastObjectsDraft = draft
+            coord.lastObjectsInteractive = desiredInteractive
+            coord.lastObjectsRenderScale = coord.settledRenderZoomScale
+            coord.lastObjectsLiveZoom = coord.liveCanvasZoomScale
+            coord.lastObjectsFont = settings.handwritingFont
+            coord.lastObjectsRounded = settings.mediaRoundedCorners
+            coord.lastObjectsMindMapConnector = settings.mindMapConnectorStyle
+            coord.lastObjectsMindMapDensity = settings.mindMapDensity
+            coord.objectsHost?.rootView = coord.makeObjectsLayerView(renderZoomScale: coord.settledRenderZoomScale)
+        }
         coord.eraserTracker?.pencilOnly = pencilOnly
         coord.eraserTracker?.isEnabled = (activeTool != .select && activeTool != .laser && activeTool != .lasso)
         coord.canvasLongPressGesture?.isEnabled = (!isCanvasLocked && activeTool != .laser && activeTool != .lasso)
@@ -924,15 +944,19 @@ struct InfiniteCanvasView: UIViewRepresentable {
         }
 
         if isDrawingMode && !controller.isNativeToolPickerVisible {
-            controller.applyTool(
-                kind: activeTool,
-                color: strokeColor,
-                width: strokeWidth,
-                highlighterOpacity: highlighterOpacity,
-                eraserMode: eraserMode,
-                eraserWidth: eraserWidth,
-                markerBlend: settings.markerBlendMode
-            )
+            let toolSig = "\(activeTool.rawValue)|\(strokeColor.description)|\(strokeWidth)|\(highlighterOpacity)|\(eraserMode.rawValue)|\(eraserWidth)|\(settings.markerBlendMode)"
+            if coord.lastAppliedToolSignature != toolSig {
+                coord.lastAppliedToolSignature = toolSig
+                controller.applyTool(
+                    kind: activeTool,
+                    color: strokeColor,
+                    width: strokeWidth,
+                    highlighterOpacity: highlighterOpacity,
+                    eraserMode: eraserMode,
+                    eraserWidth: eraserWidth,
+                    markerBlend: settings.markerBlendMode
+                )
+            }
         }
 
         // Pan & Zoom lock state on BOTH scrollView (Select mode) and pkCanvas (Draw mode)
@@ -983,6 +1007,15 @@ struct InfiniteCanvasView: UIViewRepresentable {
         var settledRenderZoomScale: CGFloat = 1.0
         var liveCanvasZoomScale: CGFloat = 1.0
         var suppressAccidentalLongPressDotUntil: Date = .distantPast
+        var lastAppliedToolSignature: String = ""
+        var lastObjectsDraft: Draft? = nil
+        var lastObjectsInteractive: Bool? = nil
+        var lastObjectsRenderScale: CGFloat = -1
+        var lastObjectsLiveZoom: CGFloat = -1
+        var lastObjectsFont: HandwritingFontOption? = nil
+        var lastObjectsRounded: Bool? = nil
+        var lastObjectsMindMapConnector: MindMapConnectorStyle? = nil
+        var lastObjectsMindMapDensity: MindMapDensity? = nil
 
         let toolPicker = PKToolPicker()
         var loadedDraftId: UUID?

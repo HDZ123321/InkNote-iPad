@@ -883,6 +883,7 @@ struct CanvasWorkspaceView: View {
         }
         .onDisappear {
             store.activeViewportCenter = nil
+            store.flushPendingSaves(for: draftId, latestDrawing: drawing)
         }
         .background {
             Color.clear
@@ -2082,6 +2083,7 @@ struct CanvasWorkspaceView: View {
             displayName: card.displayName,
             fileExtension: card.fileExtension
         )
+        let beforeImageCount = currentDraft.imageItems.count
         isPastingFile = true
         Task {
             let msg = await store.pasteFileOntoCanvas(
@@ -2092,10 +2094,12 @@ struct CanvasWorkspaceView: View {
             )
             await MainActor.run {
                 var copy = currentDraft
-                copy.fileCardItems.removeAll { $0.id == card.id }
-                store.updateDraft(copy)
+                if copy.imageItems.count > beforeImageCount {
+                    copy.fileCardItems.removeAll { $0.id == card.id }
+                    store.updateDraft(copy)
+                }
                 isPastingFile = false
-                alertMessage = msg
+                showHandwritingToast(msg)
             }
         }
     }

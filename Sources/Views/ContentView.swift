@@ -157,9 +157,9 @@ struct ContentView: View {
                         .font(.subheadline.bold())
                         .foregroundStyle(.primary)
                         .frame(width: 32, height: 32)
-                        .liquidGlassCircle(interactive: true)
+                        .liquidGlassCircle(interactive: false)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.tactile(0.90))
                 .disabled(isProcessingIncoming)
             }
 

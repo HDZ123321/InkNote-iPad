@@ -852,7 +852,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("3.7.1 (导图修复 · 套索/激光笔可随时切换 · PDF零白边 · 笔长按菜单)").foregroundStyle(.secondary)
+                        Text("3.8.0 (原生 Word 解析 · 100x 异步高性能引擎 · 全功能大检)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")

@@ -22,6 +22,7 @@ struct HomeGalleryView: View {
     @State private var backupShareFile: ShareableFile?
     @State private var toastMessage: String?
     @State private var trashActionDraft: Draft? = nil
+    @State private var isImportingDocument = false
 
     private let columns = [
         GridItem(.adaptive(minimum: 175, maximum: 220), spacing: 22)
@@ -286,9 +287,9 @@ struct HomeGalleryView: View {
                                             Image(systemName: draft.isFavorite ? "star.fill" : "star")
                                                 .foregroundStyle(draft.isFavorite ? .orange : .secondary)
                                                 .frame(width: 34, height: 34)
-                                                .liquidGlassCircle(interactive: true)
+                                                .liquidGlassCircle(interactive: false)
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(.tactile(0.90))
                                     }
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 12)
@@ -325,6 +326,23 @@ struct HomeGalleryView: View {
                 .padding(.horizontal, 20)
                 .padding(.top, 12)
                 .zIndex(10)
+
+            if isImportingDocument {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在解析文档并生成高清画布页...")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+                    .liquidGlassPill(interactive: false)
+                    .padding(.bottom, 36)
+                }
+                .transition(.inkMaterialize(anchor: .bottom))
+                .zIndex(40)
+            }
         }
         .onChange(of: store.homeTab) { _, _ in
             isSelectMode = false
@@ -562,7 +580,7 @@ struct HomeGalleryView: View {
                             .font(.system(size: 20, weight: .bold))
                             .foregroundStyle(.primary)
                             .frame(width: 48, height: 48)
-                            .liquidGlassCircle(interactive: true)
+                            .liquidGlassCircle(interactive: false)
                     } primaryAction: {
                         isShowingNewDraftSheet = true
                     }
@@ -590,15 +608,24 @@ struct HomeGalleryView: View {
     }
 
     private func handlePickedImportFile(_ url: URL) {
-        do {
-            let imported = try store.importFile(from: url)
-            if let newId = imported.createdDraftId {
-                onOpenDraft(newId)
-            } else {
-                toastMessage = imported.message
+        isImportingDocument = true
+        Task {
+            do {
+                let imported = try await store.importFileAsync(from: url)
+                await MainActor.run {
+                    isImportingDocument = false
+                    if let newId = imported.createdDraftId {
+                        onOpenDraft(newId)
+                    } else {
+                        toastMessage = imported.message
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    isImportingDocument = false
+                    toastMessage = "导入失败：\(error.localizedDescription)"
+                }
             }
-        } catch {
-            toastMessage = "导入失败：\(error.localizedDescription)"
         }
     }
 
