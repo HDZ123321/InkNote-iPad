@@ -598,7 +598,7 @@ struct ProdraftsTextStickyCard: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .frame(width: effectiveWidth, minHeight: effectiveMinHeight, alignment: .topLeading)
+        .frame(minWidth: effectiveWidth, maxWidth: effectiveWidth, minHeight: effectiveMinHeight, alignment: .topLeading)
         .background(
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(fillColor)
