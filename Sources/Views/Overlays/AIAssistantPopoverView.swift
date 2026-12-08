@@ -16,8 +16,14 @@ struct AIAssistantPopoverView: View {
     @State private var errorMessage: String?
     @State private var activeFlashcards: [LearnFlashcard]? = nil
 
-    private let primaryActions: [AIQuickAction] = [.translate, .explainConcept, .summarize, .solveProblem]
-    private let studyActions: [AIQuickAction] = [.dictation, .quiz, .flashcards, .mindMap]
+    private var primaryActions: [AIQuickAction] {
+        [AIQuickAction.translate, .explainConcept, .summarize, .solveProblem]
+            .filter { !settings.aiDisabledActions.contains($0.rawValue) }
+    }
+    private var studyActions: [AIQuickAction] {
+        [AIQuickAction.dictation, .quiz, .flashcards, .mindMap]
+            .filter { !settings.aiDisabledActions.contains($0.rawValue) }
+    }
 
     var body: some View {
         VStack(spacing: 0) {

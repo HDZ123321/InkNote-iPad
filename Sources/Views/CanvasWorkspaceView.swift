@@ -9,6 +9,7 @@ struct CanvasWorkspaceView: View {
 
     @State private var drawing: PKDrawing = PKDrawing()
     @State private var activeTool: CanvasToolKind = .pen
+    @State private var previousPenTool: CanvasToolKind = .pen
     @State private var selectedColorHex: String = "#007AFF"
     @State private var strokeWidth: CGFloat = 3.5
     @State private var isCanvasLocked: Bool = false
@@ -17,6 +18,9 @@ struct CanvasWorkspaceView: View {
     @State private var showCalculator = false
     @State private var showTimer = false
     @State private var showAudioPopover = false
+    @State private var isPPTMode = false
+    @State private var currentPPTSlideIndex = 0
+    @State private var touchDotLocation: CGPoint? = nil
     @State private var showAIAssistant = false
     @State private var showMindMapPopover = false
     @State private var showBookmarksPopover = false
@@ -56,6 +60,7 @@ struct CanvasWorkspaceView: View {
             // Fullscreen Zoomable Infinite Canvas
             InfiniteCanvasView(
                 draft: currentDraft,
+                settings: store.settings,
                 drawing: $drawing,
                 activeTool: activeTool,
                 strokeColor: UIColor(hex: selectedColorHex),
@@ -70,9 +75,43 @@ struct CanvasWorkspaceView: View {
                 },
                 onDrawingChanged: { updatedDrawing in
                     store.saveDrawing(updatedDrawing, for: draftId)
+                },
+                onDidEndStroke: {
+                    if activeTool == .eraser && store.settings.eraserAutoDeselect {
+                        activeTool = previousPenTool
+                    }
                 }
             )
             .ignoresSafeArea()
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { val in
+                        if store.settings.presentationTouchDots {
+                            touchDotLocation = val.location
+                        }
+                    }
+                    .onEnded { _ in
+                        touchDotLocation = nil
+                    }
+            )
+
+            // Presentation Touch Dot indicator (演示模式触碰点)
+            if store.settings.presentationTouchDots, let pt = touchDotLocation {
+                Circle()
+                    .fill(Color.accentColor.opacity(0.32))
+                    .overlay(Circle().stroke(Color.accentColor, lineWidth: 2))
+                    .frame(width: 34, height: 34)
+                    .position(pt)
+                    .allowsHitTesting(false)
+            }
+
+            // On-Canvas Draggable / Rotatable Ruler (标尺)
+            if store.settings.showRulerTool {
+                RulerOverlayView {
+                    store.settings.showRulerTool = false
+                    store.saveSettings()
+                }
+            }
 
             // Disappearing Laser Pointer presentation overlay
             if activeTool == .laser {
@@ -84,7 +123,9 @@ struct CanvasWorkspaceView: View {
             VStack {
                 HStack(alignment: .center, spacing: 14) {
                     Spacer(minLength: 8)
-                    leftToolCapsule
+                    if store.settings.showPenBox {
+                        leftToolCapsule
+                    }
                     Spacer(minLength: 16)
                     rightActionCapsule
                 }
@@ -93,10 +134,37 @@ struct CanvasWorkspaceView: View {
 
                 Spacer()
 
-                // Bottom Floating Corner Pills
+                // Bottom Floating Corner Pills + Optional PPT Presenter Bar
                 HStack(alignment: .bottom) {
                     if store.settings.showZoomBadge {
                         zoomAndLockPill
+                    }
+                    Spacer()
+                    if isPPTMode {
+                        PPTPresentationOverlayView(
+                            slides: currentDraft.bookmarks,
+                            currentSlideIndex: $currentPPTSlideIndex,
+                            isLaserActive: activeTool == .laser,
+                            onGoToSlide: { idx in
+                                if idx < currentDraft.bookmarks.count {
+                                    canvasController.zoomTo(bookmark: currentDraft.bookmarks[idx])
+                                }
+                            },
+                            onCaptureSlide: {
+                                let bm = canvasController.currentBookmark(name: "视图 \(currentDraft.bookmarks.count + 1)")
+                                var copy = currentDraft
+                                copy.bookmarks.append(bm)
+                                store.updateDraft(copy, bumpDate: false)
+                                currentPPTSlideIndex = max(0, copy.bookmarks.count - 1)
+                            },
+                            onToggleLaser: {
+                                activeTool = (activeTool == .laser) ? .pen : .laser
+                            },
+                            onExit: {
+                                withAnimation(.snappy) { isPPTMode = false }
+                                if activeTool == .laser { activeTool = .pen }
+                            }
+                        )
                     }
                     Spacer()
                     bookmarksCornerButton
@@ -262,7 +330,10 @@ struct CanvasWorkspaceView: View {
             Task {
                 if let data = try? await newItem.loadTransferable(type: Data.self),
                    let uiImage = UIImage(data: data),
-                   let fileName = store.saveMediaImage(uiImage) {
+                   let fileName = store.saveMediaImage(
+                       uiImage,
+                       compressed: currentDraft.kind == .infinite ? store.settings.compressImagesInfinite : store.settings.compressImagesNotes
+                   ) {
                     await MainActor.run {
                         let center = canvasController.currentViewportCenter()
                         let aspect = max(0.3, min(2.5, uiImage.size.height / max(1, uiImage.size.width)))
@@ -316,23 +387,43 @@ struct CanvasWorkspaceView: View {
         } message: {
             Text(alertMessage ?? "")
         }
+        .statusBarHidden(!store.settings.showStatusBar)
     }
 
-    // MARK: - Top-Left Drawing Tools Capsule
+    // MARK: - Top-Left Drawing Tools Capsule (Supports Realistic Pens & Corner Style)
+
+    private var toolbarCornerRadius: CGFloat {
+        store.settings.toolbarCornerStyle == .capsule ? 24 : 12
+    }
 
     private var leftToolCapsule: some View {
-        HStack(spacing: 4) {
+        let isRealistic = (store.settings.penBoxStyle == .realistic)
+        return HStack(spacing: 4) {
             ForEach(CanvasToolKind.allCases) { tool in
                 Button {
+                    if tool != .eraser && tool != .select && tool != .laser && tool != .lasso {
+                        previousPenTool = tool
+                    }
                     activeTool = tool
                 } label: {
-                    Image(systemName: tool.systemImage)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(activeTool == tool ? Color.accentColor : Color.primary)
-                        .frame(width: 34, height: 34)
-                        .background(
-                            Circle().fill(activeTool == tool ? Color.accentColor.opacity(0.16) : Color.clear)
-                        )
+                    Group {
+                        if isRealistic && [.pen, .pencil, .highlighter, .fountainPen, .eraser].contains(tool) {
+                            RealisticPenGraphicView(
+                                tool: tool,
+                                accentColor: Color(hex: selectedColorHex),
+                                isSelected: activeTool == tool
+                            )
+                            .frame(width: 28, height: 34)
+                        } else {
+                            Image(systemName: tool.systemImage)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(activeTool == tool ? Color.accentColor : Color.primary)
+                                .frame(width: 34, height: 34)
+                                .background(
+                                    Circle().fill(activeTool == tool ? Color.accentColor.opacity(0.16) : Color.clear)
+                                )
+                        }
+                    }
                 }
                 .buttonStyle(.plain)
                 .help(tool.displayName)
@@ -415,8 +506,8 @@ struct CanvasWorkspaceView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))
         .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
     }
 
@@ -671,6 +762,23 @@ struct CanvasWorkspaceView: View {
                 Divider()
 
                 Button {
+                    store.settings.showRulerTool.toggle()
+                    store.saveSettings()
+                } label: {
+                    Label(store.settings.showRulerTool ? "隐藏标尺" : "显示画布标尺", systemImage: "ruler")
+                }
+
+                if store.settings.enablePPTView {
+                    Button {
+                        withAnimation(.snappy) { isPPTMode.toggle() }
+                    } label: {
+                        Label(isPPTMode ? "退出 PPT 视图" : "进入 PPT 演示视图", systemImage: "play.rectangle")
+                    }
+                }
+
+                Divider()
+
+                Button {
                     settingsInitialSection = nil
                     showSettingsModal = true
                 } label: {
@@ -691,8 +799,8 @@ struct CanvasWorkspaceView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))
         .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
     }
 
@@ -928,7 +1036,8 @@ struct CanvasWorkspaceView: View {
         audioService.stopPlayback()
         canvasController.hideNativeToolPicker()
         store.saveDrawing(drawing, for: draftId)
-        if store.settings.autoOCR && !drawing.strokes.isEmpty {
+        let shouldAutoOCR = (currentDraft.kind == .infinite) ? store.settings.ocrInfiniteEnabled : store.settings.ocrNotesEnabled
+        if shouldAutoOCR && !drawing.strokes.isEmpty {
             let capturedDrawing = drawing
             let draftSnapshot = currentDraft
             Task {

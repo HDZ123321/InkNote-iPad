@@ -2,9 +2,15 @@ import SwiftUI
 
 struct CanvasObjectsLayerView: View {
     let draft: Draft
+    let settings: AppSettings
     let isInteractive: Bool
     let loadImage: (String) -> UIImage?
     let onUpdateDraft: (Draft) -> Void
+
+    private func snap(_ value: Double) -> Double {
+        guard settings.autoAlignSnap else { return value }
+        return (value / 12.0).rounded() * 12.0
+    }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -15,11 +21,13 @@ struct CanvasObjectsLayerView: View {
                 CanvasImageCard(
                     item: item,
                     image: loadImage(item.fileName),
+                    roundedCorners: settings.mediaRoundedCorners,
+                    showGuides: settings.showAlignmentGuides,
                     isInteractive: isInteractive,
                     onMove: { dx, dy in
                         updateImage(item.id) { img in
-                            img.x += dx
-                            img.y += dy
+                            img.x = snap(img.x + dx)
+                            img.y = snap(img.y + dy)
                         }
                     },
                     onScale: { factor in
@@ -90,6 +98,7 @@ struct CanvasObjectsLayerView: View {
             ForEach(draft.textItems) { item in
                 CanvasTextCard(
                     item: item,
+                    fontDesign: settings.handwritingFont.fontDesign,
                     isDarkCanvas: draft.canvasTheme.isDark,
                     isInteractive: isInteractive,
                     onChangeText: { newText in
@@ -97,8 +106,8 @@ struct CanvasObjectsLayerView: View {
                     },
                     onMove: { dx, dy in
                         updateText(item.id) {
-                            $0.x += dx
-                            $0.y += dy
+                            $0.x = snap($0.x + dx)
+                            $0.y = snap($0.y + dy)
                         }
                     },
                     onDelete: {
@@ -113,6 +122,7 @@ struct CanvasObjectsLayerView: View {
             ForEach(draft.mindMaps) { map in
                 MindMapCanvasCard(
                     map: map,
+                    settings: settings,
                     isDarkCanvas: draft.canvasTheme.isDark,
                     isInteractive: isInteractive,
                     onUpdateRoot: { newRoot in
@@ -125,8 +135,8 @@ struct CanvasObjectsLayerView: View {
                     onMove: { dx, dy in
                         var copy = draft
                         if let idx = copy.mindMaps.firstIndex(where: { $0.id == map.id }) {
-                            copy.mindMaps[idx].x += dx
-                            copy.mindMaps[idx].y += dy
+                            copy.mindMaps[idx].x = snap(copy.mindMaps[idx].x + dx)
+                            copy.mindMaps[idx].y = snap(copy.mindMaps[idx].y + dy)
                             onUpdateDraft(copy)
                         }
                     },
@@ -586,6 +596,7 @@ private struct TableCellField: View {
 
 private struct CanvasTextCard: View {
     let item: CanvasTextItem
+    let fontDesign: Font.Design
     let isDarkCanvas: Bool
     let isInteractive: Bool
     let onChangeText: (String) -> Void
@@ -627,7 +638,7 @@ private struct CanvasTextCard: View {
             }
 
             TextField("输入文字...", text: $localText, axis: .vertical)
-                .font(.system(size: CGFloat(item.fontSize)))
+                .font(.system(size: CGFloat(item.fontSize), design: fontDesign))
                 .foregroundStyle(Color(hex: item.colorHex))
                 .textFieldStyle(.plain)
                 .padding(.horizontal, 12)
@@ -664,12 +675,16 @@ private struct CanvasTextCard: View {
 private struct CanvasImageCard: View {
     let item: CanvasImageItem
     let image: UIImage?
+    let roundedCorners: Bool
+    let showGuides: Bool
     let isInteractive: Bool
     let onMove: (Double, Double) -> Void
     let onScale: (Double) -> Void
     let onDelete: () -> Void
 
     @State private var dragOffset: CGSize = .zero
+
+    private var cornerRadius: CGFloat { roundedCorners ? 14 : 0 }
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -688,12 +703,21 @@ private struct CanvasImageCard: View {
                 }
             }
             .frame(width: CGFloat(item.width), height: CGFloat(item.height))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(isInteractive ? Color.accentColor : Color.clear, lineWidth: 2)
             )
+            .overlay {
+                if showGuides && dragOffset != .zero {
+                    ZStack {
+                        Rectangle().fill(Color.cyan.opacity(0.65)).frame(height: 1)
+                        Rectangle().fill(Color.cyan.opacity(0.65)).frame(width: 1)
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
 
             if isInteractive {
                 HStack(spacing: 6) {
@@ -740,6 +764,7 @@ private struct CanvasImageCard: View {
 
 struct MindMapCanvasCard: View {
     let map: MindMapCanvasItem
+    let settings: AppSettings
     let isDarkCanvas: Bool
     let isInteractive: Bool
     let onUpdateRoot: (MindMapNode) -> Void
@@ -780,6 +805,7 @@ struct MindMapCanvasCard: View {
 
             MindMapNodeBranchView(
                 node: map.root,
+                settings: settings,
                 isRoot: true,
                 isDarkCanvas: isDarkCanvas,
                 isInteractive: isInteractive,
@@ -805,6 +831,7 @@ struct MindMapCanvasCard: View {
 
 private struct MindMapNodeBranchView: View {
     let node: MindMapNode
+    let settings: AppSettings
     let isRoot: Bool
     let isDarkCanvas: Bool
     let isInteractive: Bool
@@ -815,7 +842,7 @@ private struct MindMapNodeBranchView: View {
     private let branchPalette = ["#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#5AC8FA", "#007AFF"]
 
     var body: some View {
-        HStack(alignment: .center, spacing: 20) {
+        HStack(alignment: .center, spacing: settings.mindMapDensity.horizontalSpacing) {
             HStack(spacing: 6) {
                 if isInteractive {
                     TextField("主题", text: $editingText)
@@ -852,9 +879,15 @@ private struct MindMapNodeBranchView: View {
                 if isInteractive {
                     Button {
                         var copy = node
-                        let colorHex = isRoot
-                            ? branchPalette[copy.children.count % branchPalette.count]
-                            : node.colorHex
+                        let colorHex: String
+                        switch settings.mindMapNewNodeStyle {
+                        case .duplicateNode:
+                            colorHex = isRoot ? branchPalette[copy.children.count % branchPalette.count] : node.colorHex
+                        case .defaultColor:
+                            colorHex = "#007AFF"
+                        case .rainbow:
+                            colorHex = branchPalette[copy.children.count % branchPalette.count]
+                        }
                         copy.isCollapsed = false
                         copy.children.append(MindMapNode(title: "新节点", colorHex: colorHex))
                         onUpdate(copy)
@@ -888,15 +921,16 @@ private struct MindMapNodeBranchView: View {
             )
 
             if !node.isCollapsed && !node.children.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: settings.mindMapDensity.verticalSpacing) {
                     ForEach(Array(node.children.enumerated()), id: \.element.id) { idx, child in
                         HStack(alignment: .center, spacing: 8) {
-                            RoundedRectangle(cornerRadius: 1)
-                                .fill(Color(hex: child.colorHex).opacity(0.65))
-                                .frame(width: 18, height: 2)
+                            if settings.mindMapShowConnectors {
+                                branchConnectorView(color: Color(hex: child.colorHex))
+                            }
 
                             MindMapNodeBranchView(
                                 node: child,
+                                settings: settings,
                                 isRoot: false,
                                 isDarkCanvas: isDarkCanvas,
                                 isInteractive: isInteractive,
@@ -916,16 +950,42 @@ private struct MindMapNodeBranchView: View {
                         }
                     }
                 }
-                .padding(.leading, 4)
+                .padding(.leading, settings.mindMapShowConnectors ? 4 : 0)
                 .overlay(alignment: .leading) {
-                    Rectangle()
-                        .fill(Color(hex: node.colorHex).opacity(0.35))
-                        .frame(width: 2)
-                        .padding(.vertical, 16)
+                    if settings.mindMapShowConnectors {
+                        Rectangle()
+                            .fill(Color(hex: node.colorHex).opacity(0.35))
+                            .frame(width: 2)
+                            .padding(.vertical, 14)
+                    }
                 }
             }
         }
         .onAppear { editingText = node.title }
         .onChange(of: node.title) { _, val in if editingText != val { editingText = val } }
+    }
+
+    @ViewBuilder
+    private func branchConnectorView(color: Color) -> some View {
+        switch settings.mindMapConnectorStyle {
+        case .curved:
+            Path { p in
+                p.move(to: CGPoint(x: 0, y: 8))
+                p.addCurve(to: CGPoint(x: 20, y: 8), control1: CGPoint(x: 8, y: 2), control2: CGPoint(x: 12, y: 14))
+            }
+            .stroke(color.opacity(0.72), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+            .frame(width: 20, height: 16)
+        case .orthogonal:
+            RoundedRectangle(cornerRadius: 1)
+                .fill(color.opacity(0.7))
+                .frame(width: 18, height: 2)
+        case .straight:
+            HStack(spacing: 2) {
+                Rectangle().fill(color.opacity(0.75)).frame(width: 14, height: 1.5)
+                Image(systemName: "arrowtriangle.right.fill")
+                    .font(.system(size: 6))
+                    .foregroundStyle(color.opacity(0.8))
+            }
+        }
     }
 }

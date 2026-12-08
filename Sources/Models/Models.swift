@@ -470,23 +470,267 @@ struct Draft: Identifiable, Codable, Hashable {
     var isTrashed: Bool { deletedAt != nil }
 }
 
+// MARK: - Prodrafts Preference Enums
+
+enum AppAppearanceMode: String, Codable, CaseIterable, Identifiable {
+    case auto = "自动"
+    case light = "浅色"
+    case dark = "深色"
+    var id: String { rawValue }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .auto: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
+enum PenBoxVisualStyle: String, Codable, CaseIterable, Identifiable {
+    case realistic = "写实"
+    case icon = "图标"
+    var id: String { rawValue }
+}
+
+enum ToolbarCornerStyle: String, Codable, CaseIterable, Identifiable {
+    case capsule = "半圆"
+    case rounded = "圆角"
+    var id: String { rawValue }
+}
+
+enum UndoGestureMode: String, Codable, CaseIterable, Identifiable {
+    case doubleTap = "双击"
+    case off = "关闭"
+    var id: String { rawValue }
+}
+
+enum CanvasScrollSensitivity: String, Codable, CaseIterable, Identifiable {
+    case slow = "慢"
+    case medium = "适中"
+    case fast = "快"
+    var id: String { rawValue }
+}
+
+enum ScribbleEraseMode: String, Codable, CaseIterable, Identifiable {
+    case hold = "按住"
+    case auto = "自动"
+    case off = "关闭"
+    var id: String { rawValue }
+}
+
+enum HandwritingFontChoice: String, Codable, CaseIterable, Identifiable {
+    case classic = "经典手写"
+    case rounded = "圆体"
+    case serif = "宋体衬线"
+    case mono = "等宽字体"
+    var id: String { rawValue }
+
+    var fontDesign: Font.Design {
+        switch self {
+        case .classic: return .default
+        case .rounded: return .rounded
+        case .serif: return .serif
+        case .mono: return .monospaced
+        }
+    }
+}
+
+enum ScanLayoutDirection: String, Codable, CaseIterable, Identifiable {
+    case horizontal = "水平"
+    case vertical = "竖直"
+    var id: String { rawValue }
+}
+
+enum AIReplyStyle: String, Codable, CaseIterable, Identifiable {
+    case standard = "默认"
+    case concise = "简洁重点"
+    case deep = "深入分析"
+    case socratic = "引导讲解"
+    var id: String { rawValue }
+
+    var systemInstruction: String {
+        switch self {
+        case .standard: return "回答简洁突出重点，必要时展开分析。"
+        case .concise: return "请尽量精炼，优先用短句和项目符号直接给出核心结论。"
+        case .deep: return "请进行系统深入的剖析，给出原理、推导步骤与延伸案例。"
+        case .socratic: return "请采用循循善诱的启发式教学方式，分步引导理解而非只丢答案。"
+        }
+    }
+}
+
+enum LassoReferenceMode: String, Codable, CaseIterable, Identifiable {
+    case selectionImage = "选区图片"
+    case ocrText = "识别文字"
+    var id: String { rawValue }
+}
+
+enum MindMapConnectorStyle: String, Codable, CaseIterable, Identifiable {
+    case curved = "曲线"
+    case orthogonal = "折线"
+    case straight = "直线"
+    var id: String { rawValue }
+}
+
+enum MindMapNewNodeStyle: String, Codable, CaseIterable, Identifiable {
+    case duplicateNode = "复制节点"
+    case defaultColor = "默认样式"
+    case rainbow = "彩虹配色"
+    var id: String { rawValue }
+}
+
+enum MindMapDensity: String, Codable, CaseIterable, Identifiable {
+    case compact = "紧凑"
+    case medium = "适中"
+    case spacious = "宽松"
+    var id: String { rawValue }
+
+    var verticalSpacing: CGFloat {
+        switch self {
+        case .compact: return 6
+        case .medium: return 11
+        case .spacious: return 18
+        }
+    }
+
+    var horizontalSpacing: CGFloat {
+        switch self {
+        case .compact: return 14
+        case .medium: return 22
+        case .spacious: return 32
+        }
+    }
+}
+
 // MARK: - App Settings & Persistence Payloads
 
 struct AppSettings: Codable, Equatable {
+    // Core
     var pencilOnly: Bool = true
     var defaultCanvasTheme: CanvasTheme = .eyeCareGreen
     var defaultPaperStyle: PaperStyle = .blank
-    var showZoomBadge: Bool = true
-    var twoFingerUndo: Bool = true
-    var autoOCR: Bool = true
-    var keepScreenAwake: Bool = false
+
+    // 外观与显示
+    var appearanceMode: AppAppearanceMode = .auto
+    var showStatusBar: Bool = false
+    var showPenBox: Bool = true
+    var penBoxStyle: PenBoxVisualStyle = .realistic
+    var toolbarCornerStyle: ToolbarCornerStyle = .capsule
+
+    // 书写与工具
+    var showNativePencilBar: Bool = false
+    var perfectShapeEnabled: Bool = true
+    var handwritingBeautify: Bool = true
+    var markerBlendMode: Bool = true
+    var scribbleEraseMode: ScribbleEraseMode = .hold
+    var eraserAutoDeselect: Bool = false
+    var squeezeTempErase: Bool = false
+    var handwritingFont: HandwritingFontChoice = .classic
+    var smartFontSizeAlign: Bool = true
     var defaultFontSize: Double = 20
 
-    // AI settings (OpenAI-compatible endpoint, user-configurable)
+    // 手势与操作
+    var undoGesture: UndoGestureMode = .doubleTap
+    var presentationTouchDots: Bool = false
+    var lockScaleRatio: Bool = true
+    var scrollSensitivity: CanvasScrollSensitivity = .fast
+    var keepScreenAwake: Bool = false
+    var showZoomBadge: Bool = true
+
+    // 编辑与媒体
+    var autoAlignSnap: Bool = true
+    var showAlignmentGuides: Bool = false
+    var mediaRoundedCorners: Bool = true
+    var compressImagesInfinite: Bool = true
+    var compressImagesNotes: Bool = true
+    var gifPauseByDefault: Bool = true
+    var scanLayoutDirection: ScanLayoutDirection = .horizontal
+
+    // AI 设置
     var aiBaseURL: String = "https://api.openai.com/v1"
     var aiAPIKey: String = ""
     var aiModel: String = "gpt-4o-mini"
-    var aiSendCanvasImage: Bool = false
+    var aiReplyStyle: AIReplyStyle = .standard
+    var aiLassoReferenceMode: LassoReferenceMode = .selectionImage
+    var aiOutlineMaxDepth: Int = 3
+    var aiDisabledActions: [String] = []
+
+    // 思维导图和流程图
+    var mindMapConnectorStyle: MindMapConnectorStyle = .curved
+    var mindMapNewNodeStyle: MindMapNewNodeStyle = .duplicateNode
+    var mindMapDensity: MindMapDensity = .medium
+    var mindMapShowConnectors: Bool = true
+
+    // 手写识别与搜索
+    var ocrInfiniteEnabled: Bool = false
+    var ocrNotesEnabled: Bool = true
+
+    // 其他辅助工具
+    var showRulerTool: Bool = false
+    var enablePPTView: Bool = true
+
+    // Legacy compatibility aliases
+    var twoFingerUndo: Bool {
+        get { undoGesture == .doubleTap }
+        set { undoGesture = newValue ? .doubleTap : .off }
+    }
+    var autoOCR: Bool {
+        get { ocrInfiniteEnabled || ocrNotesEnabled }
+        set { ocrNotesEnabled = newValue }
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppSettings()
+        pencilOnly = try c.decodeIfPresent(Bool.self, forKey: .pencilOnly) ?? d.pencilOnly
+        defaultCanvasTheme = try c.decodeIfPresent(CanvasTheme.self, forKey: .defaultCanvasTheme) ?? d.defaultCanvasTheme
+        defaultPaperStyle = try c.decodeIfPresent(PaperStyle.self, forKey: .defaultPaperStyle) ?? d.defaultPaperStyle
+        appearanceMode = try c.decodeIfPresent(AppAppearanceMode.self, forKey: .appearanceMode) ?? d.appearanceMode
+        showStatusBar = try c.decodeIfPresent(Bool.self, forKey: .showStatusBar) ?? d.showStatusBar
+        showPenBox = try c.decodeIfPresent(Bool.self, forKey: .showPenBox) ?? d.showPenBox
+        penBoxStyle = try c.decodeIfPresent(PenBoxVisualStyle.self, forKey: .penBoxStyle) ?? d.penBoxStyle
+        toolbarCornerStyle = try c.decodeIfPresent(ToolbarCornerStyle.self, forKey: .toolbarCornerStyle) ?? d.toolbarCornerStyle
+        showNativePencilBar = try c.decodeIfPresent(Bool.self, forKey: .showNativePencilBar) ?? d.showNativePencilBar
+        perfectShapeEnabled = try c.decodeIfPresent(Bool.self, forKey: .perfectShapeEnabled) ?? d.perfectShapeEnabled
+        handwritingBeautify = try c.decodeIfPresent(Bool.self, forKey: .handwritingBeautify) ?? d.handwritingBeautify
+        markerBlendMode = try c.decodeIfPresent(Bool.self, forKey: .markerBlendMode) ?? d.markerBlendMode
+        scribbleEraseMode = try c.decodeIfPresent(ScribbleEraseMode.self, forKey: .scribbleEraseMode) ?? d.scribbleEraseMode
+        eraserAutoDeselect = try c.decodeIfPresent(Bool.self, forKey: .eraserAutoDeselect) ?? d.eraserAutoDeselect
+        squeezeTempErase = try c.decodeIfPresent(Bool.self, forKey: .squeezeTempErase) ?? d.squeezeTempErase
+        handwritingFont = try c.decodeIfPresent(HandwritingFontChoice.self, forKey: .handwritingFont) ?? d.handwritingFont
+        smartFontSizeAlign = try c.decodeIfPresent(Bool.self, forKey: .smartFontSizeAlign) ?? d.smartFontSizeAlign
+        defaultFontSize = try c.decodeIfPresent(Double.self, forKey: .defaultFontSize) ?? d.defaultFontSize
+        undoGesture = try c.decodeIfPresent(UndoGestureMode.self, forKey: .undoGesture) ?? d.undoGesture
+        presentationTouchDots = try c.decodeIfPresent(Bool.self, forKey: .presentationTouchDots) ?? d.presentationTouchDots
+        lockScaleRatio = try c.decodeIfPresent(Bool.self, forKey: .lockScaleRatio) ?? d.lockScaleRatio
+        scrollSensitivity = try c.decodeIfPresent(CanvasScrollSensitivity.self, forKey: .scrollSensitivity) ?? d.scrollSensitivity
+        keepScreenAwake = try c.decodeIfPresent(Bool.self, forKey: .keepScreenAwake) ?? d.keepScreenAwake
+        showZoomBadge = try c.decodeIfPresent(Bool.self, forKey: .showZoomBadge) ?? d.showZoomBadge
+        autoAlignSnap = try c.decodeIfPresent(Bool.self, forKey: .autoAlignSnap) ?? d.autoAlignSnap
+        showAlignmentGuides = try c.decodeIfPresent(Bool.self, forKey: .showAlignmentGuides) ?? d.showAlignmentGuides
+        mediaRoundedCorners = try c.decodeIfPresent(Bool.self, forKey: .mediaRoundedCorners) ?? d.mediaRoundedCorners
+        compressImagesInfinite = try c.decodeIfPresent(Bool.self, forKey: .compressImagesInfinite) ?? d.compressImagesInfinite
+        compressImagesNotes = try c.decodeIfPresent(Bool.self, forKey: .compressImagesNotes) ?? d.compressImagesNotes
+        gifPauseByDefault = try c.decodeIfPresent(Bool.self, forKey: .gifPauseByDefault) ?? d.gifPauseByDefault
+        scanLayoutDirection = try c.decodeIfPresent(ScanLayoutDirection.self, forKey: .scanLayoutDirection) ?? d.scanLayoutDirection
+        aiBaseURL = try c.decodeIfPresent(String.self, forKey: .aiBaseURL) ?? d.aiBaseURL
+        aiAPIKey = try c.decodeIfPresent(String.self, forKey: .aiAPIKey) ?? d.aiAPIKey
+        aiModel = try c.decodeIfPresent(String.self, forKey: .aiModel) ?? d.aiModel
+        aiReplyStyle = try c.decodeIfPresent(AIReplyStyle.self, forKey: .aiReplyStyle) ?? d.aiReplyStyle
+        aiLassoReferenceMode = try c.decodeIfPresent(LassoReferenceMode.self, forKey: .aiLassoReferenceMode) ?? d.aiLassoReferenceMode
+        aiOutlineMaxDepth = try c.decodeIfPresent(Int.self, forKey: .aiOutlineMaxDepth) ?? d.aiOutlineMaxDepth
+        aiDisabledActions = try c.decodeIfPresent([String].self, forKey: .aiDisabledActions) ?? d.aiDisabledActions
+        mindMapConnectorStyle = try c.decodeIfPresent(MindMapConnectorStyle.self, forKey: .mindMapConnectorStyle) ?? d.mindMapConnectorStyle
+        mindMapNewNodeStyle = try c.decodeIfPresent(MindMapNewNodeStyle.self, forKey: .mindMapNewNodeStyle) ?? d.mindMapNewNodeStyle
+        mindMapDensity = try c.decodeIfPresent(MindMapDensity.self, forKey: .mindMapDensity) ?? d.mindMapDensity
+        mindMapShowConnectors = try c.decodeIfPresent(Bool.self, forKey: .mindMapShowConnectors) ?? d.mindMapShowConnectors
+        ocrInfiniteEnabled = try c.decodeIfPresent(Bool.self, forKey: .ocrInfiniteEnabled) ?? d.ocrInfiniteEnabled
+        ocrNotesEnabled = try c.decodeIfPresent(Bool.self, forKey: .ocrNotesEnabled) ?? d.ocrNotesEnabled
+        showRulerTool = try c.decodeIfPresent(Bool.self, forKey: .showRulerTool) ?? d.showRulerTool
+        enablePPTView = try c.decodeIfPresent(Bool.self, forKey: .enablePPTView) ?? d.enablePPTView
+    }
 }
 
 enum HomeTab: String, CaseIterable, Identifiable {

@@ -136,7 +136,7 @@ final class InfiniteCanvasController: ObservableObject {
         return CGPoint(x: max(120, centerX), y: max(120, centerY))
     }
 
-    func applyTool(kind: CanvasToolKind, color: UIColor, width: CGFloat) {
+    func applyTool(kind: CanvasToolKind, color: UIColor, width: CGFloat, markerBlend: Bool = true) {
         guard let canvasView else { return }
         switch kind {
         case .select, .laser:
@@ -148,7 +148,8 @@ final class InfiniteCanvasController: ObservableObject {
         case .pencil:
             canvasView.tool = PKInkingTool(.pencil, color: color, width: max(width, 3))
         case .highlighter:
-            canvasView.tool = PKInkingTool(.marker, color: color.withAlphaComponent(0.38), width: max(width * 3.5, 18))
+            let alpha: CGFloat = markerBlend ? 0.36 : 0.62
+            canvasView.tool = PKInkingTool(.marker, color: color.withAlphaComponent(alpha), width: max(width * 3.5, 18))
         case .eraser:
             canvasView.tool = PKEraserTool(.vector)
         case .lasso:
@@ -181,6 +182,7 @@ final class InfiniteCanvasController: ObservableObject {
 
 struct InfiniteCanvasView: UIViewRepresentable {
     let draft: Draft
+    let settings: AppSettings
     @Binding var drawing: PKDrawing
     let activeTool: CanvasToolKind
     let strokeColor: UIColor
@@ -192,6 +194,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
     let loadImage: (String) -> UIImage?
     let onUpdateDraft: (Draft) -> Void
     let onDrawingChanged: (PKDrawing) -> Void
+    let onDidEndStroke: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -221,6 +224,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
         // 2. Interactive SwiftUI objects (text boxes, images, mind maps)
         let objectsRoot = CanvasObjectsLayerView(
             draft: draft,
+            settings: settings,
             isInteractive: activeTool == .select,
             loadImage: loadImage,
             onUpdateDraft: onUpdateDraft
@@ -259,7 +263,12 @@ struct InfiniteCanvasView: UIViewRepresentable {
         controller.scrollView = scrollView
         controller.canvasView = pkCanvas
         controller.toolPicker = context.coordinator.toolPicker
-        controller.applyTool(kind: activeTool, color: strokeColor, width: strokeWidth)
+        controller.applyTool(kind: activeTool, color: strokeColor, width: strokeWidth, markerBlend: settings.markerBlendMode)
+        if settings.showNativePencilBar && activeTool != .select {
+            controller.isNativeToolPickerVisible = true
+            context.coordinator.toolPicker.setVisible(true, forFirstResponder: pkCanvas)
+            DispatchQueue.main.async { pkCanvas.becomeFirstResponder() }
+        }
 
         // Two-finger tap to undo
         let twoFingerTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTwoFingerTap))
@@ -287,12 +296,14 @@ struct InfiniteCanvasView: UIViewRepresentable {
         coord.parent = self
 
         scrollView.backgroundColor = draft.canvasTheme.uiColor
+        scrollView.decelerationRate = (settings.scrollSensitivity == .slow) ? .normal : .fast
         coord.bgView?.theme = draft.canvasTheme
         coord.bgView?.paperStyle = draft.paperStyle
 
         // Update SwiftUI objects layer
         coord.objectsHost?.rootView = CanvasObjectsLayerView(
             draft: draft,
+            settings: settings,
             isInteractive: activeTool == .select,
             loadImage: loadImage,
             onUpdateDraft: onUpdateDraft
@@ -327,7 +338,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
 
             // Apply custom capsule tool when native picker is hidden
             if isDrawingMode && !controller.isNativeToolPickerVisible {
-                controller.applyTool(kind: activeTool, color: strokeColor, width: strokeWidth)
+                controller.applyTool(kind: activeTool, color: strokeColor, width: strokeWidth, markerBlend: settings.markerBlendMode)
             }
         }
 
@@ -386,6 +397,12 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 self.parent.drawing = updated
                 self.parent.onDrawingChanged(updated)
                 self.parent.controller.refreshUndoState()
+            }
+        }
+
+        func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+            DispatchQueue.main.async {
+                self.parent.onDidEndStroke()
             }
         }
 

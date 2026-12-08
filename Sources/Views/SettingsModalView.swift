@@ -17,6 +17,9 @@ struct SettingsModalView: View {
         case gestures
         case media
         case ai
+        case aiProvider
+        case aiCapabilities
+        case aiOutline
         case mindMap
         case handwritingOCR
         case utilities
@@ -43,14 +46,8 @@ struct SettingsModalView: View {
                         Text("只使用 Apple Pencil")
                             .font(.body.weight(.medium))
                         Spacer()
-                        Toggle("", isOn: Binding(
-                            get: { store.settings.pencilOnly },
-                            set: {
-                                store.settings.pencilOnly = $0
-                                store.saveSettings()
-                            }
-                        ))
-                        .labelsHidden()
+                        Toggle("", isOn: settingBinding(\.pencilOnly))
+                            .labelsHidden()
                     }
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
@@ -127,19 +124,16 @@ struct SettingsModalView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(.primary)
-                            .frame(width: 30, height: 30)
-                            .background(Color(uiColor: .tertiarySystemFill), in: Circle())
-                    }
+                    closeButton
                 }
             }
             .navigationDestination(for: SettingsDestination.self) { dest in
                 destinationView(for: dest)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            closeButton
+                        }
+                    }
             }
             .onAppear {
                 cacheSize = store.cacheSizeDescription()
@@ -148,6 +142,28 @@ struct SettingsModalView: View {
                 }
             }
         }
+    }
+
+    private var closeButton: some View {
+        Button {
+            dismiss()
+        } label: {
+            Image(systemName: "xmark")
+                .font(.subheadline.bold())
+                .foregroundStyle(.primary)
+                .frame(width: 30, height: 30)
+                .background(Color(uiColor: .tertiarySystemFill), in: Circle())
+        }
+    }
+
+    private func settingBinding<T>(_ keyPath: WritableKeyPath<AppSettings, T>) -> Binding<T> {
+        Binding(
+            get: { store.settings[keyPath: keyPath] },
+            set: {
+                store.settings[keyPath: keyPath] = $0
+                store.saveSettings()
+            }
+        )
     }
 
     private func sectionHeader(_ text: String) -> some View {
@@ -177,50 +193,132 @@ struct SettingsModalView: View {
         }
     }
 
+    // MARK: - Sub-pages (Matching All 10 Prodrafts Screenshots 1:1)
+
     @ViewBuilder
     private func destinationView(for destination: SettingsDestination) -> some View {
         switch destination {
+
+        // 1. 外观与显示 (Screenshot #6)
         case .appearance:
             Form {
-                Section("新建草稿默认背景色") {
-                    ForEach(CanvasTheme.allCases) { theme in
-                        Button {
-                            store.settings.defaultCanvasTheme = theme
-                            store.saveSettings()
-                        } label: {
-                            HStack {
-                                Circle()
-                                    .fill(theme.color)
-                                    .frame(width: 22, height: 22)
-                                    .overlay(Circle().stroke(Color.primary.opacity(0.2), lineWidth: 1))
-                                Text(theme.displayName)
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                if store.settings.defaultCanvasTheme == theme {
-                                    Image(systemName: "checkmark")
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
+                Section {
+                    Picker("外观与显示", selection: settingBinding(\.appearanceMode)) {
+                        ForEach(AppAppearanceMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
                         }
                     }
-                }
-                Section("屏幕与显示") {
-                    Toggle("保持屏幕常亮（防止笔记时自动息屏）", isOn: Binding(
-                        get: { store.settings.keepScreenAwake },
-                        set: {
-                            store.settings.keepScreenAwake = $0
-                            store.saveSettings()
+                    Toggle("状态栏", isOn: settingBinding(\.showStatusBar))
+                    Toggle("笔盒", isOn: settingBinding(\.showPenBox))
+
+                    Picker("笔样式", selection: settingBinding(\.penBoxStyle)) {
+                        ForEach(PenBoxVisualStyle.allCases) { style in
+                            Text(style.rawValue).tag(style)
                         }
-                    ))
-                }
-                Section("新建草稿默认纸张纹理") {
-                    Picker("纸张样式", selection: Binding(
-                        get: { store.settings.defaultPaperStyle },
-                        set: {
-                            store.settings.defaultPaperStyle = $0
+                    }
+
+                    // Live Visual Pen Style Preview (写实 vs 图标)
+                    HStack(spacing: 16) {
+                        Button {
+                            store.settings.penBoxStyle = .realistic
                             store.saveSettings()
+                        } label: {
+                            VStack(spacing: 8) {
+                                HStack(spacing: 10) {
+                                    RealisticPenGraphicView(tool: .pen, accentColor: .blue, isSelected: true)
+                                    RealisticPenGraphicView(tool: .fountainPen, accentColor: .red, isSelected: false)
+                                    RealisticPenGraphicView(tool: .highlighter, accentColor: .orange, isSelected: false)
+                                }
+                                .frame(height: 44)
+                                Text("写实")
+                                    .font(.caption.weight(store.settings.penBoxStyle == .realistic ? .bold : .regular))
+                                    .foregroundStyle(store.settings.penBoxStyle == .realistic ? Color.accentColor : .secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .strokeBorder(store.settings.penBoxStyle == .realistic ? Color.accentColor : Color.clear, lineWidth: 2)
+                            )
                         }
-                    )) {
+                        .buttonStyle(.plain)
+
+                        Button {
+                            store.settings.penBoxStyle = .icon
+                            store.saveSettings()
+                        } label: {
+                            VStack(spacing: 8) {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "pencil.tip")
+                                        .foregroundStyle(.blue)
+                                        .padding(6)
+                                        .background(Color.blue.opacity(0.12), in: Circle())
+                                    Image(systemName: "scribble.variable")
+                                        .foregroundStyle(.red)
+                                    Image(systemName: "highlighter")
+                                        .foregroundStyle(.orange)
+                                }
+                                .font(.body)
+                                .frame(height: 44)
+                                Text("图标")
+                                    .font(.caption.weight(store.settings.penBoxStyle == .icon ? .bold : .regular))
+                                    .foregroundStyle(store.settings.penBoxStyle == .icon ? Color.accentColor : .secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .strokeBorder(store.settings.penBoxStyle == .icon ? Color.accentColor : Color.clear, lineWidth: 2)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Picker("您喜欢的圆角样式", selection: settingBinding(\.toolbarCornerStyle)) {
+                        ForEach(ToolbarCornerStyle.allCases) { style in
+                            Text(style.rawValue).tag(style)
+                        }
+                    }
+
+                    // Live Corner Style Preview (半圆 vs 圆角)
+                    HStack(spacing: 14) {
+                        Button {
+                            store.settings.toolbarCornerStyle = .capsule
+                            store.saveSettings()
+                        } label: {
+                            Capsule()
+                                .fill(Color.accentColor.opacity(0.18))
+                                .frame(height: 36)
+                                .overlay(
+                                    Capsule().stroke(store.settings.toolbarCornerStyle == .capsule ? Color.accentColor : .clear, lineWidth: 2)
+                                )
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            store.settings.toolbarCornerStyle = .rounded
+                            store.saveSettings()
+                        } label: {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.accentColor.opacity(0.18))
+                                .frame(height: 36)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(store.settings.toolbarCornerStyle == .rounded ? Color.accentColor : .clear, lineWidth: 2)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("新建草稿默认画布与纹理") {
+                    Picker("默认画布配色", selection: settingBinding(\.defaultCanvasTheme)) {
+                        ForEach(CanvasTheme.allCases) { theme in
+                            Text(theme.displayName).tag(theme)
+                        }
+                    }
+                    Picker("默认纸张样式", selection: settingBinding(\.defaultPaperStyle)) {
                         ForEach(PaperStyle.allCases) { style in
                             Label(style.displayName, systemImage: style.systemImage).tag(style)
                         }
@@ -229,164 +327,386 @@ struct SettingsModalView: View {
             }
             .navigationTitle("外观与显示")
 
+        // 2. 书写与工具 (Screenshots #5 & #7)
         case .writingTools:
             Form {
-                Section("Apple Pencil") {
-                    Toggle("只使用 Apple Pencil 书写", isOn: Binding(
-                        get: { store.settings.pencilOnly },
-                        set: {
-                            store.settings.pencilOnly = $0
-                            store.saveSettings()
+                Section("笔与书写") {
+                    Toggle(isOn: settingBinding(\.showNativePencilBar)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("显示原生笔")
+                            Text("是否显示系统 Pencil 工具栏")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                    ))
-                    Text("开启后，单指拖动即可平移无边画布，双指缩放，Apple Pencil 随时落笔书写，防误触体验最佳。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    }
+
+                    Toggle(isOn: settingBinding(\.perfectShapeEnabled)) {
+                        Text("完美形状")
+                    }
+
+                    Toggle(isOn: settingBinding(\.handwritingBeautify)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("手写美化")
+                            Text("自动优化新写入文字的整齐度，并尽量保留原有书写风格")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle("马克笔的混合模式", isOn: settingBinding(\.markerBlendMode))
                 }
-                Section("默认文本框字号") {
-                    Stepper("字号：\(Int(store.settings.defaultFontSize)) pt", value: Binding(
-                        get: { store.settings.defaultFontSize },
-                        set: {
-                            store.settings.defaultFontSize = $0
-                            store.saveSettings()
+
+                Section("橡皮擦") {
+                    Picker("涂抹擦除", selection: settingBinding(\.scribbleEraseMode)) {
+                        ForEach(ScribbleEraseMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
                         }
-                    ), in: 14...36, step: 2)
+                    }
+
+                    Toggle(isOn: settingBinding(\.eraserAutoDeselect)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("自动取消选择")
+                            Text("橡皮擦抹一笔后自动切回上一支常用笔")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle("轻捏时临时擦除", isOn: settingBinding(\.squeezeTempErase))
+                }
+
+                Section("手写字体") {
+                    Picker("手写字体", selection: settingBinding(\.handwritingFont)) {
+                        ForEach(HandwritingFontChoice.allCases) { font in
+                            Text(font.rawValue).tag(font)
+                        }
+                    }
+
+                    Toggle(isOn: settingBinding(\.smartFontSizeAlign)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("智能字号对齐")
+                            Text("美化后的字号与上次相差不超过 5 pt 时，沿用上次的字号。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Stepper("默认字号：\(Int(store.settings.defaultFontSize)) pt", value: settingBinding(\.defaultFontSize), in: 14...36, step: 2)
                 }
             }
             .navigationTitle("书写与工具")
 
+        // 3. 手势与操作 (Screenshot #4)
         case .gestures:
             Form {
-                Toggle("双指轻点画布撤销", isOn: Binding(
-                    get: { store.settings.twoFingerUndo },
-                    set: {
-                        store.settings.twoFingerUndo = $0
-                        store.saveSettings()
+                Section {
+                    HStack {
+                        Text(store.settings.pencilOnly ? "防误触已打开" : "防误触已关闭")
+                        Spacer()
+                        Text("书写时，不允许滑动或缩放画布")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                ))
-                Toggle("左下角显示缩放比例与锁", isOn: Binding(
-                    get: { store.settings.showZoomBadge },
-                    set: {
-                        store.settings.showZoomBadge = $0
-                        store.saveSettings()
+
+                    Picker("画布撤销操作", selection: settingBinding(\.undoGesture)) {
+                        ForEach(UndoGestureMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
                     }
-                ))
+                }
+
+                Section {
+                    Toggle(isOn: settingBinding(\.presentationTouchDots)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("演示模式")
+                            Text("在触摸屏幕时，显示触碰点")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Section("通用") {
+                    Toggle(isOn: settingBinding(\.lockScaleRatio)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("锁定比例尺")
+                            Text("屏幕方向锁定，锁定方向同时锁定缩放比例")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Picker("画布滑动灵敏度", selection: settingBinding(\.scrollSensitivity)) {
+                        ForEach(CanvasScrollSensitivity.allCases) { sens in
+                            Text(sens.rawValue).tag(sens)
+                        }
+                    }
+
+                    Toggle("显示左下角缩放指示器", isOn: settingBinding(\.showZoomBadge))
+                }
+
+                Section {
+                    Toggle(isOn: settingBinding(\.keepScreenAwake)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("保持屏幕活跃")
+                            Text("开启时，会忽略 iOS 睡眠计时器")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
             .navigationTitle("手势与操作")
 
+        // 4. 编辑与媒体 (Screenshots #1 & #3)
         case .media:
             Form {
-                Section("媒体与对象说明") {
-                    Text("在画布顶部左侧切换至「选择与编辑（箭头）」工具后，可以直接拖动文本框、便签、图片与思维导图，或缩放图片与增删导图节点。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                Section {
+                    Toggle("自动对齐矫正", isOn: settingBinding(\.autoAlignSnap))
+                    Toggle(isOn: settingBinding(\.showAlignmentGuides)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("参考线")
+                            Text("打开后，将智能显示对齐参考线")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Section("默认媒体选项") {
+                    Toggle("圆角", isOn: settingBinding(\.mediaRoundedCorners))
+
+                    Toggle(isOn: settingBinding(\.compressImagesInfinite)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("压缩添加的图片 (无限文稿)")
+                            Text("压缩将占用更小的内存，但可能会损失一些清晰度，应用于无限文稿")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: settingBinding(\.compressImagesNotes)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("压缩添加的图片 (笔记)")
+                            Text("压缩将占用更小的内存，但可能会损失一些清晰度，应用于笔记/PDF")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: settingBinding(\.gifPauseByDefault)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("GIF 支持暂停或者播放")
+                            Text("如果打开，默认 GIF 将是暂停")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Section("扫描文稿") {
+                    Picker("图片排布方向", selection: settingBinding(\.scanLayoutDirection)) {
+                        ForEach(ScanLayoutDirection.allCases) { dir in
+                            Text(dir.rawValue).tag(dir)
+                        }
+                    }
                 }
             }
             .navigationTitle("编辑与媒体")
 
+        // 5. AI 设置 (Screenshot #2)
         case .ai:
             Form {
-                Section("OpenAI 兼容接口配置") {
-                    TextField("Base URL", text: Binding(
-                        get: { store.settings.aiBaseURL },
-                        set: { store.settings.aiBaseURL = $0; store.saveSettings() }
-                    ))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-
-                    SecureField("API Key (sk-...)", text: Binding(
-                        get: { store.settings.aiAPIKey },
-                        set: { store.settings.aiAPIKey = $0; store.saveSettings() }
-                    ))
-
-                    TextField("模型名称（如 gpt-4o-mini / deepseek-chat）", text: Binding(
-                        get: { store.settings.aiModel },
-                        set: { store.settings.aiModel = $0; store.saveSettings() }
-                    ))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                Section {
+                    NavigationLink(value: SettingsDestination.aiProvider) {
+                        HStack {
+                            Text("AI 服务")
+                            Spacer()
+                            Text(store.settings.aiAPIKey.isEmpty ? "待配置" : store.settings.aiModel)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
 
+                Section {
+                    Picker("回复风格", selection: settingBinding(\.aiReplyStyle)) {
+                        ForEach(AIReplyStyle.allCases) { style in
+                            Text(style.rawValue).tag(style)
+                        }
+                    }
+                } header: {
+                    Text("聊天偏好")
+                } footer: {
+                    Text("仅影响普通聊天。简洁突出重点，深入展开分析；不会开启深度思考。")
+                }
+
+                Section {
+                    Picker("套索引用方式", selection: settingBinding(\.aiLassoReferenceMode)) {
+                        ForEach(LassoReferenceMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                }
+
+                Section {
+                    NavigationLink(value: SettingsDestination.aiCapabilities) {
+                        Text("管理 AI 能力")
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    NavigationLink(value: SettingsDestination.aiOutline) {
+                        Text("AI 大纲偏好设置")
+                    }
+                }
+
+                Section {
+                    Text("AI 助手支持任何 OpenAI 兼容接口（OpenAI / DeepSeek / Gemini / 本地 Ollama），你的 API Key 与笔记数据均保存在 iPad 本地，不会经过中转服务器。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("AI 服务与隐私")
+                }
+            }
+            .navigationTitle("AI 设置")
+
+        case .aiProvider:
+            Form {
+                Section("OpenAI 兼容接口配置") {
+                    TextField("Base URL", text: settingBinding(\.aiBaseURL))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("API Key (sk-...)", text: settingBinding(\.aiAPIKey))
+                    TextField("模型名称", text: settingBinding(\.aiModel))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
                 Section("快捷预设") {
-                    Button("填入 OpenAI 默认地址") {
+                    Button("OpenAI (gpt-4o-mini)") {
                         store.settings.aiBaseURL = "https://api.openai.com/v1"
                         store.settings.aiModel = "gpt-4o-mini"
                         store.saveSettings()
                     }
-                    Button("填入 DeepSeek 默认地址") {
+                    Button("DeepSeek (deepseek-chat)") {
                         store.settings.aiBaseURL = "https://api.deepseek.com/v1"
                         store.settings.aiModel = "deepseek-chat"
                         store.saveSettings()
                     }
-                    Button("填入 Gemini OpenAI 兼容地址") {
+                    Button("Gemini OpenAI 兼容 (gemini-2.5-flash)") {
                         store.settings.aiBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai"
                         store.settings.aiModel = "gemini-2.5-flash"
                         store.saveSettings()
                     }
                 }
+            }
+            .navigationTitle("AI 服务")
 
-                Section {
-                    Text("所有 API Key 仅存储在你的 iPad 本地，不会上传至任何第三方服务器。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        case .aiCapabilities:
+            Form {
+                Section("选择在 AI 助手中显示的快捷指令") {
+                    ForEach(AIQuickAction.allCases) { action in
+                        Toggle(isOn: Binding(
+                            get: { !store.settings.aiDisabledActions.contains(action.rawValue) },
+                            set: { enabled in
+                                if enabled {
+                                    store.settings.aiDisabledActions.removeAll { $0 == action.rawValue }
+                                } else if !store.settings.aiDisabledActions.contains(action.rawValue) {
+                                    store.settings.aiDisabledActions.append(action.rawValue)
+                                }
+                                store.saveSettings()
+                            }
+                        )) {
+                            Label(action.title, systemImage: action.systemImage)
+                        }
+                    }
                 }
             }
-            .navigationTitle("AI 设置")
+            .navigationTitle("管理 AI 能力")
 
+        case .aiOutline:
+            Form {
+                Stepper("生成大纲最大层级：\(store.settings.aiOutlineMaxDepth) 级", value: settingBinding(\.aiOutlineMaxDepth), in: 2...5)
+            }
+            .navigationTitle("AI 大纲偏好设置")
+
+        // 6. 思维导图和流程图 (Screenshot #10)
         case .mindMap:
             Form {
-                Section("思维导图导入说明") {
-                    Text("支持在画布上新建导图，或直接粘贴/导入 Markdown 标题（#、##）与缩进列表（-）自动排版。AI 助手的回复也可以一键转为思维导图插入画布。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                Section {
+                    Picker("连接样式", selection: settingBinding(\.mindMapConnectorStyle)) {
+                        ForEach(MindMapConnectorStyle.allCases) { s in
+                            Text(s.rawValue).tag(s)
+                        }
+                    }
+
+                    Picker("添加节点样式", selection: settingBinding(\.mindMapNewNodeStyle)) {
+                        ForEach(MindMapNewNodeStyle.allCases) { s in
+                            Text(s.rawValue).tag(s)
+                        }
+                    }
+
+                    Picker("紧凑程度", selection: settingBinding(\.mindMapDensity)) {
+                        ForEach(MindMapDensity.allCases) { d in
+                            Text(d.rawValue).tag(d)
+                        }
+                    }
+                } footer: {
+                    Text("思维导图默认选项")
+                }
+
+                Section {
+                    Toggle("显示连接符", isOn: settingBinding(\.mindMapShowConnectors))
+                } footer: {
+                    Text("脑图选项")
                 }
             }
             .navigationTitle("思维导图和流程图")
 
+        // 7. 手写识别与搜索 (Screenshot #9)
         case .handwritingOCR:
             Form {
-                Toggle("退出画布时自动离线识别手写（用于搜索）", isOn: Binding(
-                    get: { store.settings.autoOCR },
-                    set: { store.settings.autoOCR = $0; store.saveSettings() }
-                ))
+                Section {
+                    Toggle("手写识别与搜索 (无限文稿)", isOn: settingBinding(\.ocrInfiniteEnabled))
+                    Toggle("手写识别与搜索 (笔记)", isOn: settingBinding(\.ocrNotesEnabled))
+                } header: {
+                    Text("该功能可能导致发热和耗电！")
+                } footer: {
+                    Text("⚠️ 重要提示：\n开启后支持搜索手写和拉直笔迹。需要注意的是，启用该功能后，体积较大的手写内容会涉及很多实时计算，可能出现发热或耗电加快甚至闪退的情况，请按需开启。")
+                }
 
                 Section {
                     Button {
                         runBatchOCR()
                     } label: {
                         HStack {
-                            Text("立即对所有草稿建立手写搜索索引")
+                            Text("立即对所有草稿建立离线手写索引")
                             Spacer()
-                            if isRunningBatchOCR {
-                                ProgressView()
-                            }
+                            if isRunningBatchOCR { ProgressView() }
                         }
                     }
                     .disabled(isRunningBatchOCR)
-                } footer: {
-                    Text("使用 Apple 原生 Vision 引擎在 iPad 本地离线识别中文与英文手写笔迹。")
                 }
             }
             .navigationTitle("手写识别与搜索")
 
+        // 8. 其他辅助工具 (Screenshot #8)
         case .utilities:
             Form {
-                Section("已内置辅助工具") {
-                    Label("悬浮科学 & AI 手写算式计算器", systemImage: "plus.forwardslash.minus")
-                    Label("画布视口书签（快速定位超大画布区域）", systemImage: "mappin.and.ellipse")
-                    Label("实时缩放比例指示器与防误触锁定", systemImage: "lock.open")
+                Section {
+                    Toggle("标尺", isOn: settingBinding(\.showRulerTool))
+                    Toggle("PPT 视图", isOn: settingBinding(\.enablePPTView))
+                } footer: {
+                    Text("开启「标尺」会在画布上显示可自由拖动和双指旋转的半透明标尺；开启「PPT 视图」可在画布右上角菜单一键进入基于大头针的逐帧演示模式。")
                 }
             }
             .navigationTitle("其他辅助工具")
 
         case .whatsNew:
             Form {
-                Section("InkNote 2.5 新特性（对标 Prodrafts 官方手册）") {
-                    Label("四种笔记形态：无限画布、竖直文稿、分页 PDF 批注、文本文稿", systemImage: "square.stack.3d.up")
-                    Label("复习遮挡胶带（点击揭示答案）与可视化大头针定位", systemImage: "rectangle.fill.on.rectangle.fill")
-                    Label("激光笔渐隐演示、几何形状工具与可编辑画布表格", systemImage: "wand.and.rays")
-                    Label("课堂录音与多倍速回放 + 悬浮秒表与番茄倒计时", systemImage: "waveform")
-                    Label("AI Learn 互动翻转闪卡练习 + 废纸篓防误删恢复", systemImage: "rectangle.on.rectangle.angled")
+                Section("InkNote 2.6 新特性") {
+                    Label("写实笔盒 vs 图标笔盒实时切换 & 工具栏圆角样式自定义", systemImage: "paintbrush")
+                    Label("完整 8 大 Prodrafts 设置子页面，开关全部真实生效", systemImage: "slider.horizontal.3")
+                    Label("可拖动/旋转画布标尺 & 基于大头针的 PPT 演示视图", systemImage: "ruler")
+                    Label("橡皮擦自动取消选择、演示触碰点、对象网格对齐与参考线", systemImage: "sparkles")
+                    Label("思维导图曲线/折线/直线样式与紧凑度实时调节", systemImage: "point.3.connected.trianglepath.dotted")
                 }
             }
             .navigationTitle("新功能")
@@ -397,20 +717,17 @@ struct SettingsModalView: View {
                     HStack {
                         Text("应用名称")
                         Spacer()
-                        Text("InkNote")
-                            .foregroundStyle(.secondary)
+                        Text("InkNote").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("2.5.0 (iPadOS 原生)")
-                            .foregroundStyle(.secondary)
+                        Text("2.6.0 (iPadOS 原生)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")
                         Spacer()
-                        Text("SwiftUI + PencilKit + Vision")
-                            .foregroundStyle(.secondary)
+                        Text("SwiftUI + PencilKit + PDFKit + Vision").foregroundStyle(.secondary)
                     }
                 }
             }
@@ -420,7 +737,7 @@ struct SettingsModalView: View {
 
     private func runBatchOCR() {
         isRunningBatchOCR = true
-        let allDrafts = store.drafts
+        let allDrafts = store.drafts.filter { !$0.isTrashed }
         Task {
             for draft in allDrafts {
                 let drawing = store.loadDrawing(for: draft.id)

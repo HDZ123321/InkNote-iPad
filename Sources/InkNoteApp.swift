@@ -8,6 +8,7 @@ struct InkNoteApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(store)
+                .preferredColorScheme(store.settings.appearanceMode.colorScheme)
         }
     }
 }

@@ -117,7 +117,7 @@ enum AIService {
         var payloadMessages: [[String: Any]] = [
             [
                 "role": "system",
-                "content": "你是 InkNote iPad 无边草稿笔记应用中的内置学习与效率 AI 助手。回答清晰、结构化，适合在 iPad 侧边悬浮窗口阅读。"
+                "content": "你是 InkNote iPad 无边草稿笔记应用中的内置学习与效率 AI 助手。风格要求：\(settings.aiReplyStyle.systemInstruction) 适合在 iPad 侧边悬浮窗口阅读。"
             ]
         ]
 

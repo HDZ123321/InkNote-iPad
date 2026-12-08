@@ -402,10 +402,11 @@ final class DraftStore: ObservableObject {
 
     // MARK: - Media, PDF & Audio Files
 
-    func saveMediaImage(_ image: UIImage) -> String? {
+    func saveMediaImage(_ image: UIImage, compressed: Bool = true) -> String? {
         let name = "\(UUID().uuidString).jpg"
         let url = mediaDir.appendingPathComponent(name)
-        guard let data = image.jpegData(compressionQuality: 0.85) else { return nil }
+        let quality: CGFloat = compressed ? 0.72 : 0.96
+        guard let data = image.jpegData(compressionQuality: quality) else { return nil }
         do {
             try data.write(to: url, options: .atomic)
             return name
