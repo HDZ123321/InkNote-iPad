@@ -2,6 +2,7 @@
 *.xcodeproj
 *.xcworkspace
 build/
+dist/
 DerivedData/
 *.ipa
 *.dSYM.zip

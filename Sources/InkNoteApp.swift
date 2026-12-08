@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 struct InkNoteApp: App {
-    @StateObject private var store = NoteStore()
+    @StateObject private var store = DraftStore()
 
     var body: some Scene {
         WindowGroup {

@@ -1,0 +1,881 @@
+import SwiftUI
+import PencilKit
+import PhotosUI
+
+struct CanvasWorkspaceView: View {
+    @EnvironmentObject private var store: DraftStore
+    let draftId: UUID
+    let onBack: () -> Void
+
+    @State private var drawing: PKDrawing = PKDrawing()
+    @State private var activeTool: CanvasToolKind = .pen
+    @State private var selectedColorHex: String = "#007AFF"
+    @State private var strokeWidth: CGFloat = 3.5
+    @State private var isCanvasLocked: Bool = false
+
+    // Floating overlays
+    @State private var showCalculator = false
+    @State private var showAIAssistant = false
+    @State private var showMindMapPopover = false
+    @State private var showBookmarksPopover = false
+    @State private var showPenOptionsPopover = false
+    @State private var showSearchPopover = false
+    @State private var showSettingsModal = false
+    @State private var settingsInitialSection: SettingsModalView.SettingsDestination? = nil
+
+    // Search & OCR
+    @State private var canvasSearchQuery = ""
+    @State private var ocrStatusText: String?
+
+    // Photo picker, Rename, Export
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var shareFile: ShareableFile?
+    @State private var isConfirmingClear = false
+    @State private var isRenamingDraft = false
+    @State private var renameInput = ""
+    @State private var newBookmarkName = ""
+    @State private var alertMessage: String?
+
+    @StateObject private var canvasController = InfiniteCanvasController()
+
+    private let quickColors = [
+        "#007AFF", "#1C1C1E", "#FF3B30", "#34C759",
+        "#FF9500", "#AF52DE", "#5AC8FA", "#FFFFFF"
+    ]
+
+    private var currentDraft: Draft {
+        store.draft(for: draftId) ?? Draft(id: draftId)
+    }
+
+    var body: some View {
+        ZStack {
+            // Fullscreen Zoomable Infinite Canvas
+            InfiniteCanvasView(
+                draft: currentDraft,
+                drawing: $drawing,
+                activeTool: activeTool,
+                strokeColor: UIColor(hex: selectedColorHex),
+                strokeWidth: strokeWidth,
+                pencilOnly: store.settings.pencilOnly,
+                isCanvasLocked: isCanvasLocked,
+                twoFingerUndo: store.settings.twoFingerUndo,
+                controller: canvasController,
+                loadImage: { store.loadMediaImage(named: $0) },
+                onUpdateDraft: { updated in
+                    store.updateDraft(updated)
+                },
+                onDrawingChanged: { updatedDrawing in
+                    store.saveDrawing(updatedDrawing, for: draftId)
+                }
+            )
+            .ignoresSafeArea()
+
+            // Top Floating Dual Liquid-Glass Capsules (matching Prodrafts screenshots)
+            VStack {
+                HStack(alignment: .center, spacing: 14) {
+                    Spacer(minLength: 8)
+                    leftToolCapsule
+                    Spacer(minLength: 16)
+                    rightActionCapsule
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+
+                Spacer()
+
+                // Bottom Floating Corner Pills
+                HStack(alignment: .bottom) {
+                    if store.settings.showZoomBadge {
+                        zoomAndLockPill
+                    }
+                    Spacer()
+                    bookmarksCornerButton
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 16)
+            }
+
+            // Floating Calculator Overlay (left side, draggable)
+            if showCalculator {
+                HStack {
+                    FloatingCalculatorView(
+                        onRecognizeHandwrittenMath: {
+                            await recognizeHandwrittenMathOnCanvas()
+                        },
+                        onInsertToCanvas: { text in
+                            insertTextItem(text: text, isSticky: true, stickyColorHex: "#FFF3B0")
+                        },
+                        onClose: {
+                            withAnimation(.snappy) { showCalculator = false }
+                        }
+                    )
+                    .padding(.leading, 22)
+                    .padding(.top, 64)
+                    Spacer()
+                }
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
+
+            // Floating AI Assistant Popover (top-right)
+            if showAIAssistant {
+                VStack {
+                    HStack {
+                        Spacer()
+                        AIAssistantPopoverView(
+                            settings: store.settings,
+                            canvasContextProvider: {
+                                await buildCanvasContextForAI()
+                            },
+                            onInsertTextToCanvas: { text in
+                                insertTextItem(text: text, isSticky: true, stickyColorHex: "#FFFFFF")
+                            },
+                            onInsertMindMapToCanvas: { md in
+                                insertMindMapFromMarkdown(md)
+                            },
+                            onOpenAISettings: {
+                                settingsInitialSection = .ai
+                                showSettingsModal = true
+                            },
+                            onClose: {
+                                withAnimation(.snappy) { showAIAssistant = false }
+                            }
+                        )
+                        .padding(.trailing, 24)
+                        .padding(.top, 64)
+                    }
+                    Spacer()
+                }
+                .transition(.scale(scale: 0.95, anchor: .topTrailing).combined(with: .opacity))
+            }
+
+            // Floating Mind Map Popover (top-right)
+            if showMindMapPopover {
+                VStack {
+                    HStack {
+                        Spacer()
+                        MindMapPopoverView(
+                            onCreateOnCanvas: {
+                                insertDefaultMindMap()
+                            },
+                            onImportMarkdownText: { md in
+                                insertMindMapFromMarkdown(md)
+                            },
+                            onClose: {
+                                withAnimation(.snappy) { showMindMapPopover = false }
+                            }
+                        )
+                        .padding(.trailing, 24)
+                        .padding(.top, 64)
+                    }
+                    Spacer()
+                }
+                .transition(.scale(scale: 0.95, anchor: .topTrailing).combined(with: .opacity))
+            }
+
+            // Floating Search / OCR Popover
+            if showSearchPopover {
+                VStack {
+                    HStack {
+                        Spacer()
+                        searchOCRCard
+                            .padding(.trailing, 24)
+                            .padding(.top, 64)
+                    }
+                    Spacer()
+                }
+                .transition(.opacity)
+            }
+        }
+        .onAppear {
+            drawing = store.loadDrawing(for: draftId)
+            if currentDraft.canvasTheme.isDark && selectedColorHex == "#1C1C1E" {
+                selectedColorHex = "#5AC8FA"
+            }
+        }
+        .onChange(of: selectedPhotoItem) { _, newItem in
+            guard let newItem else { return }
+            Task {
+                if let data = try? await newItem.loadTransferable(type: Data.self),
+                   let uiImage = UIImage(data: data),
+                   let fileName = store.saveMediaImage(uiImage) {
+                    await MainActor.run {
+                        let center = canvasController.currentViewportCenter()
+                        let aspect = max(0.3, min(2.5, uiImage.size.height / max(1, uiImage.size.width)))
+                        var updated = currentDraft
+                        updated.imageItems.append(
+                            CanvasImageItem(
+                                fileName: fileName,
+                                x: Double(center.x - 180),
+                                y: Double(center.y - 120),
+                                width: 360,
+                                height: 360 * aspect
+                            )
+                        )
+                        store.updateDraft(updated)
+                        activeTool = .select
+                    }
+                }
+                await MainActor.run { selectedPhotoItem = nil }
+            }
+        }
+        .sheet(isPresented: $showSettingsModal, onDismiss: {
+            settingsInitialSection = nil
+        }) {
+            SettingsModalView(initialSection: settingsInitialSection)
+                .environmentObject(store)
+        }
+        .sheet(item: $shareFile) { file in
+            ActivityShareSheet(url: file.url)
+        }
+        .confirmationDialog("确定清空本页所有手写笔迹吗？", isPresented: $isConfirmingClear, titleVisibility: .visible) {
+            Button("清空手写", role: .destructive) {
+                canvasController.clearDrawing { empty in
+                    drawing = empty
+                    store.saveDrawing(empty, for: draftId)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .alert("重命名草稿", isPresented: $isRenamingDraft) {
+            TextField("草稿标题", text: $renameInput)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                store.renameDraft(draftId: draftId, newTitle: renameInput)
+            }
+        }
+        .alert("提示", isPresented: Binding(
+            get: { alertMessage != nil },
+            set: { if !$0 { alertMessage = nil } }
+        )) {
+            Button("确定", role: .cancel) {}
+        } message: {
+            Text(alertMessage ?? "")
+        }
+    }
+
+    // MARK: - Top-Left Drawing Tools Capsule
+
+    private var leftToolCapsule: some View {
+        HStack(spacing: 4) {
+            ForEach(CanvasToolKind.allCases) { tool in
+                Button {
+                    activeTool = tool
+                } label: {
+                    Image(systemName: tool.systemImage)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(activeTool == tool ? Color.accentColor : Color.primary)
+                        .frame(width: 34, height: 34)
+                        .background(
+                            Circle().fill(activeTool == tool ? Color.accentColor.opacity(0.16) : Color.clear)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(tool.displayName)
+            }
+
+            Divider()
+                .frame(height: 18)
+                .padding(.horizontal, 2)
+
+            // Color & Stroke Width Popover Button
+            Button {
+                showPenOptionsPopover.toggle()
+            } label: {
+                Circle()
+                    .fill(Color(hex: selectedColorHex))
+                    .frame(width: 20, height: 20)
+                    .overlay(Circle().stroke(Color.primary.opacity(0.25), lineWidth: 1.5))
+                    .frame(width: 34, height: 34)
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $showPenOptionsPopover) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("墨水颜色与笔触粗细")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 10) {
+                        ForEach(quickColors, id: \.self) { hex in
+                            Button {
+                                selectedColorHex = hex
+                                if activeTool == .select || activeTool == .eraser || activeTool == .lasso {
+                                    activeTool = .pen
+                                }
+                            } label: {
+                                Circle()
+                                    .fill(Color(hex: hex))
+                                    .frame(width: 26, height: 26)
+                                    .overlay(
+                                        Circle().stroke(
+                                            selectedColorHex == hex ? Color.accentColor : Color.primary.opacity(0.2),
+                                            lineWidth: selectedColorHex == hex ? 3 : 1
+                                        )
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("粗细")
+                                .font(.caption)
+                            Spacer()
+                            Text("\(String(format: "%.1f", strokeWidth)) pt")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $strokeWidth, in: 1.0...16.0, step: 0.5)
+                    }
+                }
+                .padding(16)
+                .frame(width: 300)
+            }
+
+            // Native Apple PencilKit full floating palette toggle
+            Button {
+                if activeTool == .select { activeTool = .pen }
+                canvasController.toggleNativeToolPicker()
+            } label: {
+                Image(systemName: "paintpalette")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(canvasController.isNativeToolPickerVisible ? Color.accentColor : Color.primary)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        Circle().fill(canvasController.isNativeToolPickerVisible ? Color.accentColor.opacity(0.16) : Color.clear)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("展开/收起 Apple 原生笔刷盘")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))
+        .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
+    }
+
+    // MARK: - Top-Right Smart Tools & Actions Capsule
+
+    private var rightActionCapsule: some View {
+        HStack(spacing: 4) {
+            // Back to Home Gallery
+            capsuleIconButton(icon: "chevron.left", isActive: false, help: "返回草稿库") {
+                exitWorkspace()
+            }
+
+            // Quick toggle between Drawing & Select/Text Edit
+            capsuleIconButton(
+                icon: activeTool == .select ? "cursorarrow" : "pencil.tip",
+                isActive: activeTool != .select,
+                help: activeTool == .select ? "当前：对象编辑模式" : "当前：手写模式"
+            ) {
+                activeTool = (activeTool == .select) ? .pen : .select
+            }
+
+            // AI Assistant
+            capsuleIconButton(icon: "sparkle", isActive: showAIAssistant, help: "AI 助手") {
+                withAnimation(.snappy) {
+                    showAIAssistant.toggle()
+                    if showAIAssistant {
+                        showMindMapPopover = false
+                        showSearchPopover = false
+                    }
+                }
+            }
+
+            // Floating Calculator
+            capsuleIconButton(icon: "plus.forwardslash.minus", isActive: showCalculator, help: "悬浮 AI 计算器") {
+                withAnimation(.snappy) { showCalculator.toggle() }
+            }
+
+            // Mind Map
+            capsuleIconButton(icon: "point.3.connected.trianglepath.dotted", isActive: showMindMapPopover, help: "思维导图") {
+                withAnimation(.snappy) {
+                    showMindMapPopover.toggle()
+                    if showMindMapPopover {
+                        showAIAssistant = false
+                        showSearchPopover = false
+                    }
+                }
+            }
+
+            // PhotosPicker Insert Image
+            PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                Image(systemName: "photo.on.rectangle.angled")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .frame(width: 34, height: 34)
+            }
+            .help("插入图片到画布")
+
+            // Undo / Redo
+            capsuleIconButton(icon: "arrow.uturn.backward", isActive: false, help: "撤销") {
+                canvasController.undo()
+            }
+            .disabled(!canvasController.canUndo)
+            .opacity(canvasController.canUndo ? 1 : 0.35)
+
+            capsuleIconButton(icon: "arrow.uturn.forward", isActive: false, help: "重做") {
+                canvasController.redo()
+            }
+            .disabled(!canvasController.canRedo)
+            .opacity(canvasController.canRedo ? 1 : 0.35)
+
+            // Search / OCR
+            capsuleIconButton(icon: "magnifyingglass", isActive: showSearchPopover, help: "搜索与手写识别") {
+                withAnimation(.snappy) {
+                    showSearchPopover.toggle()
+                    if showSearchPopover {
+                        showAIAssistant = false
+                        showMindMapPopover = false
+                    }
+                }
+            }
+
+            // Quick Insert (+)
+            Menu {
+                Button {
+                    insertTextItem(text: "", isSticky: false, stickyColorHex: "#FFFFFF")
+                } label: {
+                    Label("插入文本框", systemImage: "textformat")
+                }
+
+                Button {
+                    insertTextItem(text: "便利贴内容...", isSticky: true, stickyColorHex: "#FFF3B0")
+                } label: {
+                    Label("插入便利贴", systemImage: "note.text")
+                }
+
+                Button {
+                    insertDefaultMindMap()
+                } label: {
+                    Label("插入思维导图", systemImage: "point.3.connected.trianglepath.dotted")
+                }
+
+                Divider()
+
+                Button {
+                    renameInput = currentDraft.title
+                    isRenamingDraft = true
+                } label: {
+                    Label("重命名草稿", systemImage: "pencil")
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 34, height: 34)
+            }
+
+            // More & Settings (...)
+            Menu {
+                Menu("画布背景色") {
+                    ForEach(CanvasTheme.allCases) { theme in
+                        Button {
+                            var copy = currentDraft
+                            copy.canvasTheme = theme
+                            store.updateDraft(copy)
+                            store.regenerateThumbnail(for: copy, drawing: drawing)
+                        } label: {
+                            Label(
+                                theme.displayName,
+                                systemImage: currentDraft.canvasTheme == theme ? "checkmark" : "circle.fill"
+                            )
+                        }
+                    }
+                }
+
+                Menu("纸张纹理") {
+                    ForEach(PaperStyle.allCases) { style in
+                        Button {
+                            var copy = currentDraft
+                            copy.paperStyle = style
+                            store.updateDraft(copy)
+                        } label: {
+                            Label(
+                                style.displayName,
+                                systemImage: currentDraft.paperStyle == style ? "checkmark" : style.systemImage
+                            )
+                        }
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    exportPDF()
+                } label: {
+                    Label("导出高清 PDF", systemImage: "doc.richtext")
+                }
+
+                Button {
+                    exportMarkdown()
+                } label: {
+                    Label("导出 Markdown (.md)", systemImage: "doc.plaintext")
+                }
+
+                Divider()
+
+                Button {
+                    settingsInitialSection = nil
+                    showSettingsModal = true
+                } label: {
+                    Label("设置", systemImage: "gearshape")
+                }
+
+                Button(role: .destructive) {
+                    isConfirmingClear = true
+                } label: {
+                    Label("清空手写笔迹", systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 34, height: 34)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))
+        .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
+    }
+
+    private func capsuleIconButton(icon: String, isActive: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+                .frame(width: 34, height: 34)
+                .background(
+                    Circle().fill(isActive ? Color.accentColor.opacity(0.16) : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    // MARK: - Bottom Corner Controls (matching Prodrafts screenshots)
+
+    private var zoomAndLockPill: some View {
+        HStack(spacing: 12) {
+            Button {
+                canvasController.resetZoom()
+            } label: {
+                Text("\(Int((canvasController.zoomScale * 100).rounded()))%")
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+            }
+            .buttonStyle(.plain)
+            .help("点击重置缩放为 100%")
+
+            Button {
+                withAnimation(.snappy) { isCanvasLocked.toggle() }
+            } label: {
+                Image(systemName: isCanvasLocked ? "lock.fill" : "lock.open")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(isCanvasLocked ? Color.orange : Color.primary)
+            }
+            .buttonStyle(.plain)
+            .help(isCanvasLocked ? "已锁定画布缩放与拖动" : "点击锁定画布")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))
+        .shadow(color: .black.opacity(0.06), radius: 8, y: 3)
+    }
+
+    private var bookmarksCornerButton: some View {
+        Button {
+            showBookmarksPopover.toggle()
+        } label: {
+            Image(systemName: currentDraft.isFavorite ? "star.square.fill" : "star.square")
+                .font(.title3)
+                .foregroundStyle(currentDraft.isFavorite ? Color.orange : Color.primary)
+                .frame(width: 42, height: 42)
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))
+                .shadow(color: .black.opacity(0.06), radius: 8, y: 3)
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $showBookmarksPopover) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("收藏与画布书签")
+                        .font(.headline)
+                    Spacer()
+                    Button {
+                        store.toggleFavorite(draftId: draftId)
+                    } label: {
+                        Label(
+                            currentDraft.isFavorite ? "已收藏" : "收藏草稿",
+                            systemImage: currentDraft.isFavorite ? "star.fill" : "star"
+                        )
+                        .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                Divider()
+
+                HStack {
+                    TextField("标记当前位置名称...", text: $newBookmarkName)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.subheadline)
+                    Button("添加") {
+                        let label = newBookmarkName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let bm = canvasController.currentBookmark(name: label.isEmpty ? "区域 \(currentDraft.bookmarks.count + 1)" : label)
+                        var copy = currentDraft
+                        copy.bookmarks.append(bm)
+                        store.updateDraft(copy, bumpDate: false)
+                        newBookmarkName = ""
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+
+                if currentDraft.bookmarks.isEmpty {
+                    Text("在超大画布上可将重点区域保存为书签，随时一键跳转。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 8)
+                } else {
+                    ForEach(currentDraft.bookmarks) { bm in
+                        HStack {
+                            Button {
+                                canvasController.zoomTo(bookmark: bm)
+                                showBookmarksPopover = false
+                            } label: {
+                                HStack {
+                                    Image(systemName: "mappin.circle.fill")
+                                        .foregroundStyle(Color.accentColor)
+                                    Text(bm.name)
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Text("\(Int(bm.zoomScale * 100))%")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            Button(role: .destructive) {
+                                var copy = currentDraft
+                                copy.bookmarks.removeAll { $0.id == bm.id }
+                                store.updateDraft(copy, bumpDate: false)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .padding(16)
+            .frame(width: 300)
+        }
+    }
+
+    // MARK: - Search & OCR Popover Card
+
+    private var searchOCRCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("手写识别与内容搜索")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    withAnimation { showSearchPopover = false }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.bold())
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("搜索本页文字或手写内容...", text: $canvasSearchQuery)
+                    .font(.subheadline)
+            }
+            .padding(10)
+            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+
+            Button {
+                ocrStatusText = "正在使用 Vision 识别手写..."
+                Task {
+                    let text = await HandwritingOCRService.recognizeText(from: drawing, darkCanvas: currentDraft.canvasTheme.isDark)
+                    await MainActor.run {
+                        var copy = currentDraft
+                        copy.recognizedText = text
+                        store.updateDraft(copy, bumpDate: false)
+                        ocrStatusText = text.isEmpty ? "未检测到可识别的手写文字。" : "识别完成！"
+                    }
+                }
+            } label: {
+                Label("重新识别本页手写 (Vision OCR)", systemImage: "text.viewfinder")
+                    .font(.subheadline.weight(.medium))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+
+            if let ocrStatusText {
+                Text(ocrStatusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !currentDraft.recognizedText.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("已识别手写文本：")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ScrollView {
+                        Text(currentDraft.recognizedText)
+                            .font(.caption)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 130)
+                    .padding(8)
+                    .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+                }
+            }
+
+            if !canvasSearchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+                let q = canvasSearchQuery.trimmingCharacters(in: .whitespaces)
+                let matchedText = currentDraft.textItems.filter { $0.text.localizedCaseInsensitiveContains(q) }.count
+                let matchedHandwriting = currentDraft.recognizedText.localizedCaseInsensitiveContains(q)
+                Text("匹配结果：文本框 \(matchedText) 处 · 手写内容 \(matchedHandwriting ? "已命中" : "未命中")")
+                    .font(.caption)
+                    .foregroundStyle(matchedText > 0 || matchedHandwriting ? Color.accentColor : .secondary)
+            }
+        }
+        .padding(16)
+        .frame(width: 320)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
+    }
+
+    // MARK: - Helper Actions
+
+    private func exitWorkspace() {
+        canvasController.hideNativeToolPicker()
+        store.saveDrawing(drawing, for: draftId)
+        if store.settings.autoOCR && !drawing.strokes.isEmpty {
+            let capturedDrawing = drawing
+            let draftSnapshot = currentDraft
+            Task {
+                let recognized = await HandwritingOCRService.recognizeText(from: capturedDrawing, darkCanvas: draftSnapshot.canvasTheme.isDark)
+                await MainActor.run {
+                    var updated = draftSnapshot
+                    updated.recognizedText = recognized
+                    store.updateDraft(updated, bumpDate: false)
+                }
+            }
+        }
+        onBack()
+    }
+
+    private func insertTextItem(text: String, isSticky: Bool, stickyColorHex: String) {
+        let center = canvasController.currentViewportCenter()
+        var copy = currentDraft
+        copy.textItems.append(
+            CanvasTextItem(
+                text: text,
+                x: Double(center.x - 150),
+                y: Double(center.y - 60),
+                width: 320,
+                fontSize: store.settings.defaultFontSize,
+                colorHex: isSticky ? "#1C1C1E" : copy.canvasTheme.defaultTextColorHex,
+                isSticky: isSticky,
+                stickyColorHex: stickyColorHex
+            )
+        )
+        store.updateDraft(copy)
+        activeTool = .select
+    }
+
+    private func insertDefaultMindMap() {
+        let center = canvasController.currentViewportCenter()
+        var copy = currentDraft
+        copy.mindMaps.append(MindMapCanvasItem.defaultMap(at: Double(center.x - 220), y: Double(center.y - 120)))
+        store.updateDraft(copy)
+        activeTool = .select
+    }
+
+    private func insertMindMapFromMarkdown(_ markdown: String) {
+        let center = canvasController.currentViewportCenter()
+        var copy = currentDraft
+        copy.mindMaps.append(MindMapCanvasItem.fromMarkdown(markdown, at: Double(center.x - 220), y: Double(center.y - 120)))
+        store.updateDraft(copy)
+        activeTool = .select
+    }
+
+    private func recognizeHandwrittenMathOnCanvas() async -> (formula: String, result: String?) {
+        let text = await HandwritingOCRService.recognizeText(from: drawing, darkCanvas: currentDraft.canvasTheme.isDark)
+        let lines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        // Try evaluating lines from newest/bottom to top
+        for line in lines.reversed() {
+            if let value = MathEvaluator.evaluate(line) {
+                return (MathEvaluator.normalizeExpression(line), MathEvaluator.formatNumber(value))
+            }
+        }
+
+        return (lines.last ?? "", nil)
+    }
+
+    private func buildCanvasContextForAI() async -> String {
+        var parts: [String] = ["草稿标题：\(currentDraft.displayTitle)"]
+
+        let texts = currentDraft.textItems.map(\.text).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if !texts.isEmpty {
+            parts.append("画布文本：\n" + texts.joined(separator: "\n---\n"))
+        }
+
+        if !drawing.strokes.isEmpty {
+            let recognized = await HandwritingOCRService.recognizeText(from: drawing, darkCanvas: currentDraft.canvasTheme.isDark)
+            if !recognized.isEmpty {
+                parts.append("手写识别内容：\n" + recognized)
+                await MainActor.run {
+                    var copy = currentDraft
+                    copy.recognizedText = recognized
+                    store.updateDraft(copy, bumpDate: false)
+                }
+            }
+        }
+
+        return parts.joined(separator: "\n\n")
+    }
+
+    private func exportPDF() {
+        do {
+            let url = try ExportService.exportPDF(
+                draft: currentDraft,
+                drawing: drawing,
+                loadImage: { store.loadMediaImage(named: $0) }
+            )
+            shareFile = ShareableFile(url: url)
+        } catch {
+            alertMessage = "导出 PDF 失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func exportMarkdown() {
+        do {
+            let url = try ExportService.exportMarkdown(draft: currentDraft)
+            shareFile = ShareableFile(url: url)
+        } catch {
+            alertMessage = "导出 Markdown 失败：\(error.localizedDescription)"
+        }
+    }
+}

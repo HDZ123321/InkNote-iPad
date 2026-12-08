@@ -3,7 +3,7 @@ import UIKit
 import PencilKit
 
 enum ExportService {
-    static func sanitizedFileName(_ raw: String, fallback: String = "Note") -> String {
+    static func sanitizedFileName(_ raw: String, fallback: String = "InkNote") -> String {
         let invalid = CharacterSet(charactersIn: "/\\?%*|\"<>:")
         let cleaned = raw
             .components(separatedBy: invalid)
@@ -12,138 +12,200 @@ enum ExportService {
         return cleaned.isEmpty ? fallback : String(cleaned.prefix(60))
     }
 
-    static func exportMarkdown(note: Note) throws -> URL {
-        let title = note.displayTitle
-        let md = """
-        # \(title)
+    static func exportMarkdown(draft: Draft) throws -> URL {
+        var sections: [String] = ["# \(draft.displayTitle)"]
 
-        \(note.bodyText)
-        """
-        let fileName = "\(sanitizedFileName(title)).md"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
-        try md.write(to: url, atomically: true, encoding: .utf8)
+        if !draft.textItems.isEmpty {
+            sections.append("## 文本内容")
+            for item in draft.textItems {
+                sections.append(item.text)
+            }
+        }
+
+        if !draft.mindMaps.isEmpty {
+            sections.append("## 思维导图")
+            for map in draft.mindMaps {
+                sections.append(renderMindMapMarkdown(node: map.root, level: 0))
+            }
+        }
+
+        if !draft.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("## 手写识别文本")
+            sections.append(draft.recognizedText)
+        }
+
+        let content = sections.joined(separator: "\n\n")
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(sanitizedFileName(draft.displayTitle)).md")
+        try content.write(to: url, atomically: true, encoding: .utf8)
         return url
     }
 
-    static func exportPDF(note: Note, drawing: PKDrawing, canvasWidth: CGFloat = 820) throws -> URL {
-        let pageWidth: CGFloat = max(canvasWidth, 612)
-        let drawingBottom = drawing.bounds.isNull ? 0 : drawing.bounds.maxY + 80
-        let pageHeight: CGFloat = max(CGFloat(note.canvasHeight), drawingBottom, 1100)
-        let pageRect = CGRect(x: 0, y: 0, width: pageWidth, height: pageHeight)
+    private static func renderMindMapMarkdown(node: MindMapNode, level: Int) -> String {
+        let indent = String(repeating: "  ", count: level)
+        var lines = ["\(indent)- \(node.title)"]
+        for child in node.children {
+            lines.append(renderMindMapMarkdown(node: child, level: level + 1))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func exportPDF(
+        draft: Draft,
+        drawing: PKDrawing,
+        loadImage: (String) -> UIImage?
+    ) throws -> URL {
+        // Compute tight bounding rect enclosing all ink + objects, with fallback
+        var contentRect = drawing.bounds.isNull ? CGRect.null : drawing.bounds
+
+        for item in draft.textItems {
+            let r = CGRect(x: item.x, y: item.y, width: item.width, height: 180)
+            contentRect = contentRect.isNull ? r : contentRect.union(r)
+        }
+        for img in draft.imageItems {
+            let r = CGRect(x: img.x, y: img.y, width: img.width, height: img.height)
+            contentRect = contentRect.isNull ? r : contentRect.union(r)
+        }
+        for map in draft.mindMaps {
+            let r = CGRect(x: map.x, y: map.y, width: 640, height: 340)
+            contentRect = contentRect.isNull ? r : contentRect.union(r)
+        }
+
+        if contentRect.isNull || contentRect.width < 10 || contentRect.height < 10 {
+            contentRect = CGRect(x: 900, y: 900, width: 1000, height: 1200)
+        } else {
+            contentRect = contentRect.insetBy(dx: -80, dy: -80)
+        }
+
+        let pageSize = CGSize(
+            width: max(contentRect.width, 612),
+            height: max(contentRect.height, 792)
+        )
+        let pageRect = CGRect(origin: .zero, size: pageSize)
+        let originOffset = CGPoint(x: -contentRect.minX, y: -contentRect.minY)
 
         let renderer = UIGraphicsPDFRenderer(bounds: pageRect)
         let data = renderer.pdfData { ctx in
             ctx.beginPage()
             let cg = ctx.cgContext
 
-            // 1. Crisp white paper background
-            UIColor.white.setFill()
+            // Background
+            draft.canvasTheme.uiColor.setFill()
             cg.fill(pageRect)
 
-            // 2. Paper pattern
-            drawPaperPattern(in: cg, rect: pageRect, style: note.paperStyle)
+            // Paper pattern
+            drawPaperPattern(in: cg, rect: pageRect, style: draft.paperStyle, color: draft.canvasTheme.patternStrokeColor)
 
-            // 3. Title & timestamp
-            let marginX: CGFloat = 44
-            var cursorY: CGFloat = 44
-
-            let titleAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 28, weight: .bold),
-                .foregroundColor: UIColor.black
-            ]
-            let titleRect = CGRect(x: marginX, y: cursorY, width: pageWidth - marginX * 2, height: 40)
-            note.displayTitle.draw(in: titleRect, withAttributes: titleAttrs)
-            cursorY += 42
-
-            let df = DateFormatter()
-            df.dateStyle = .medium
-            df.timeStyle = .short
-            let dateStr = df.string(from: note.updatedAt)
-            let metaAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 12, weight: .regular),
-                .foregroundColor: UIColor.darkGray
-            ]
-            dateStr.draw(at: CGPoint(x: marginX, y: cursorY), withAttributes: metaAttrs)
-            cursorY += 28
-
-            // 4. Body text
-            let paragraphStyle = NSMutableParagraphStyle()
-            paragraphStyle.lineSpacing = 8
-            let bodyAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 17, weight: .regular),
-                .foregroundColor: UIColor(white: 0.12, alpha: 1.0),
-                .paragraphStyle: paragraphStyle
-            ]
-            let bodyRect = CGRect(
-                x: marginX,
-                y: cursorY,
-                width: pageWidth - marginX * 2,
-                height: pageHeight - cursorY - 40
-            )
-            note.bodyText.draw(in: bodyRect, withAttributes: bodyAttrs)
-
-            // 5. Handwriting overlay rendered in light appearance so dark ink stays black
-            if !drawing.strokes.isEmpty {
-                var inkImage: UIImage?
-                UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                    inkImage = drawing.image(from: pageRect, scale: 2.0)
+            // Images
+            for imgItem in draft.imageItems {
+                if let uiImage = loadImage(imgItem.fileName) {
+                    let r = CGRect(
+                        x: imgItem.x + originOffset.x,
+                        y: imgItem.y + originOffset.y,
+                        width: imgItem.width,
+                        height: imgItem.height
+                    )
+                    uiImage.draw(in: r)
                 }
-                inkImage?.draw(in: pageRect)
+            }
+
+            // Text items
+            for textItem in draft.textItems {
+                let r = CGRect(
+                    x: textItem.x + originOffset.x,
+                    y: textItem.y + originOffset.y,
+                    width: textItem.width,
+                    height: 600
+                )
+                if textItem.isSticky {
+                    let cardRect = CGRect(x: r.minX - 10, y: r.minY - 8, width: r.width + 20, height: 160)
+                    UIColor(hex: textItem.stickyColorHex).setFill()
+                    UIBezierPath(roundedRect: cardRect, cornerRadius: 12).fill()
+                }
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: CGFloat(textItem.fontSize)),
+                    .foregroundColor: UIColor(hex: textItem.colorHex)
+                ]
+                textItem.text.draw(in: r, withAttributes: attrs)
+            }
+
+            // Mind maps summary outline on PDF
+            for map in draft.mindMaps {
+                let summary = renderMindMapMarkdown(node: map.root, level: 0)
+                let r = CGRect(
+                    x: map.x + originOffset.x,
+                    y: map.y + originOffset.y,
+                    width: 560,
+                    height: 500
+                )
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 16, weight: .medium),
+                    .foregroundColor: draft.canvasTheme.isDark ? UIColor.white : UIColor.black
+                ]
+                summary.draw(in: r, withAttributes: attrs)
+            }
+
+            // PencilKit ink
+            if !drawing.strokes.isEmpty {
+                let appearance: UIUserInterfaceStyle = draft.canvasTheme.isDark ? .dark : .light
+                var inkImage: UIImage?
+                UITraitCollection(userInterfaceStyle: appearance).performAsCurrent {
+                    inkImage = drawing.image(from: contentRect, scale: 2.0)
+                }
+                inkImage?.draw(in: CGRect(origin: .zero, size: contentRect.size))
             }
         }
 
-        let fileName = "\(sanitizedFileName(note.displayTitle)).pdf"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(sanitizedFileName(draft.displayTitle)).pdf")
         try data.write(to: url, options: .atomic)
         return url
     }
 
-    private static func drawPaperPattern(in cg: CGContext, rect: CGRect, style: PaperStyle) {
+    private static func drawPaperPattern(in cg: CGContext, rect: CGRect, style: PaperStyle, color: UIColor) {
         cg.saveGState()
         defer { cg.restoreGState() }
-
-        let lineColor = UIColor(white: 0.86, alpha: 1.0).cgColor
-        cg.setStrokeColor(lineColor)
-        cg.setFillColor(UIColor(white: 0.78, alpha: 1.0).cgColor)
-        cg.setLineWidth(0.75)
+        cg.setStrokeColor(color.cgColor)
+        cg.setFillColor(color.cgColor)
+        cg.setLineWidth(0.8)
 
         switch style {
         case .blank:
             break
         case .lined:
-            let spacing: CGFloat = 34
-            var y: CGFloat = 110
-            while y < rect.height - 20 {
-                cg.move(to: CGPoint(x: 32, y: y))
-                cg.addLine(to: CGPoint(x: rect.width - 32, y: y))
-                y += spacing
-            }
-            cg.strokePath()
-        case .grid:
-            let spacing: CGFloat = 28
-            var x: CGFloat = spacing
-            while x < rect.width {
-                cg.move(to: CGPoint(x: x, y: 0))
-                cg.addLine(to: CGPoint(x: x, y: rect.height))
-                x += spacing
-            }
-            var y: CGFloat = spacing
+            let step: CGFloat = 34
+            var y: CGFloat = step
             while y < rect.height {
                 cg.move(to: CGPoint(x: 0, y: y))
                 cg.addLine(to: CGPoint(x: rect.width, y: y))
-                y += spacing
+                y += step
+            }
+            cg.strokePath()
+        case .grid:
+            let step: CGFloat = 32
+            var x: CGFloat = step
+            while x < rect.width {
+                cg.move(to: CGPoint(x: x, y: 0))
+                cg.addLine(to: CGPoint(x: x, y: rect.height))
+                x += step
+            }
+            var y: CGFloat = step
+            while y < rect.height {
+                cg.move(to: CGPoint(x: 0, y: y))
+                cg.addLine(to: CGPoint(x: rect.width, y: y))
+                y += step
             }
             cg.strokePath()
         case .dotted:
-            let spacing: CGFloat = 28
-            var y: CGFloat = spacing
+            let step: CGFloat = 30
+            var y: CGFloat = step
             while y < rect.height {
-                var x: CGFloat = spacing
+                var x: CGFloat = step
                 while x < rect.width {
-                    cg.fillEllipse(in: CGRect(x: x - 1.1, y: y - 1.1, width: 2.2, height: 2.2))
-                    x += spacing
+                    cg.fillEllipse(in: CGRect(x: x - 1.2, y: y - 1.2, width: 2.4, height: 2.4))
+                    x += step
                 }
-                y += spacing
+                y += step
             }
         }
     }
