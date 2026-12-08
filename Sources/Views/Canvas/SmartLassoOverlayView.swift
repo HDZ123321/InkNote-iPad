@@ -26,6 +26,7 @@ struct SmartLassoOverlayView: View {
     @State private var moveDeltaScreen: CGSize = .zero
     @State private var scaleFactor: CGFloat = 1.0
     @State private var isDraggingSelection = false
+    @State private var isScalingSelection = false
 
     private let quickRecolorPalette = [
         "#1C1C1E", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE", "#5AC8FA", "#FFFFFF"
@@ -116,13 +117,15 @@ struct SmartLassoOverlayView: View {
                                 .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
                                 .offset(x: 12, y: 12)
                                 .gesture(
-                                    DragGesture(minimumDistance: 2)
+                                    DragGesture(minimumDistance: 2, coordinateSpace: .named("SmartLassoSpace"))
                                         .onChanged { val in
+                                            isScalingSelection = true
                                             let baseDiag = max(40, hypot(box.width, box.height))
                                             let delta = (val.translation.width + val.translation.height) * 0.7
                                             scaleFactor = max(0.35, min(3.0, (baseDiag + delta) / baseDiag))
                                         }
                                         .onEnded { _ in
+                                            isScalingSelection = false
                                             if let cb = selectedCanvasBounds, abs(scaleFactor - 1.0) > 0.02 {
                                                 onScaleStrokes(selectedIndices, scaleFactor, CGPoint(x: cb.midX, y: cb.midY))
                                             }
@@ -131,8 +134,11 @@ struct SmartLassoOverlayView: View {
                                 )
                         }
                         .position(x: centerX, y: centerY)
+                        .transaction { txn in
+                            if isDraggingSelection || isScalingSelection { txn.animation = nil }
+                        }
                         .gesture(
-                            DragGesture(minimumDistance: 3)
+                            DragGesture(minimumDistance: 3, coordinateSpace: .named("SmartLassoSpace"))
                                 .onChanged { val in
                                     isDraggingSelection = true
                                     moveDeltaScreen = val.translation
@@ -188,6 +194,7 @@ struct SmartLassoOverlayView: View {
                     .allowsHitTesting(false)
                 }
             }
+            .coordinateSpace(name: "SmartLassoSpace")
         }
         .ignoresSafeArea()
         .onChange(of: drawing.strokes.count) { _, newCount in

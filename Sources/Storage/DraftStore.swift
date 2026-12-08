@@ -23,6 +23,12 @@ final class DraftStore: ObservableObject {
     @Published var activeViewportCenter: CGPoint? = nil
 
     private let fm = FileManager.default
+    private let mediaImageCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 64
+        cache.totalCostLimit = 140 * 1024 * 1024
+        return cache
+    }()
     private let baseDir: URL
     private let drawingsDir: URL
     private let thumbnailsDir: URL
@@ -436,10 +442,11 @@ final class DraftStore: ObservableObject {
     func saveMediaImage(_ image: UIImage, compressed: Bool = true) -> String? {
         let name = "\(UUID().uuidString).jpg"
         let url = mediaDir.appendingPathComponent(name)
-        let quality: CGFloat = compressed ? 0.72 : 0.96
+        let quality: CGFloat = compressed ? 0.78 : 0.96
         guard let data = image.jpegData(compressionQuality: quality) else { return nil }
         do {
             try data.write(to: url, options: .atomic)
+            mediaImageCache.setObject(image, forKey: name as NSString, cost: data.count)
             return name
         } catch {
             return nil
@@ -447,9 +454,14 @@ final class DraftStore: ObservableObject {
     }
 
     func loadMediaImage(named fileName: String) -> UIImage? {
+        let key = fileName as NSString
+        if let cached = mediaImageCache.object(forKey: key) {
+            return cached
+        }
         let url = mediaDir.appendingPathComponent(fileName)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return UIImage(data: data)
+        guard let data = try? Data(contentsOf: url), let image = UIImage(data: data) else { return nil }
+        mediaImageCache.setObject(image, forKey: key, cost: data.count)
+        return image
     }
 
     func pdfURL(named fileName: String) -> URL {

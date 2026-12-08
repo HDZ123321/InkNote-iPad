@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Anchor Preference Key for Pixel-Exact Cubic Bezier Mind Map Branches
+// MARK: - Anchor Preference Key for Pixel-Exact Cubic Bezier Branches & Top-Layer Quick-Add Arrows
 
 private struct MindMapNodeBoundsKey: PreferenceKey {
     static var defaultValue: [UUID: Anchor<CGRect>] = [:]
@@ -10,12 +10,10 @@ private struct MindMapNodeBoundsKey: PreferenceKey {
     }
 }
 
-// MARK: - Prodrafts-Style Minimalist Bezier Mind Map
-// Matches Screenshots 1, 2, 3, 5:
-// - Borderless crisp typography on canvas ("一个概念" -> "任何问题或话题", "一个想法", "一个念头")
-// - Smooth cubic Bezier S-curves from parent edge to child edge (bidirectional left & right branches!)
-// - Whole-map selection: blue bounding box + 4 corner resize dots + whole-map Liquid Glass bar
-// - Individual node selection: blue box around node + green scale dot + blue circular quick-add child/sibling buttons + node styling bar
+// MARK: - Prodrafts-Style Minimalist Vector Bezier Mind Map
+// - True vector typography & Bezier scaling (NO .scaleEffect -> 100% razor-sharp at 240% map scale & 500% canvas zoom!)
+// - Top-overlay quick-add arrows via overlayPreferenceValue (ALWAYS above sibling nodes, 100% hittable!)
+// - Zero-ghosting "CanvasObjectsSpace" move, whole-map 4-corner scale & node green font-size drag!
 
 struct ProdraftsMindMapCard: View {
     let map: MindMapCanvasItem
@@ -23,6 +21,7 @@ struct ProdraftsMindMapCard: View {
     let isDarkCanvas: Bool
     let isCanvasSelectMode: Bool
     let isMapSelected: Bool
+    let hitTestRegistry: CanvasHitTestRegistry?
     let onSelectMap: () -> Void
     let onUpdateMap: (MindMapCanvasItem) -> Void
     let onDuplicateMap: () -> Void
@@ -32,55 +31,74 @@ struct ProdraftsMindMapCard: View {
 
     @State private var selectedNodeId: UUID? = nil
     @State private var moveOffset: CGSize = .zero
+    @State private var isDraggingMap = false
     @State private var liveScaleDelta: CGFloat = 0
+    @State private var isScalingMap = false
+    @State private var liveNodeFontDelta: CGFloat = 0
+    @State private var isScalingNodeFont = false
     @State private var activeNodePanel: NodeSubPanel? = nil
 
     private enum NodeSubPanel { case color, fontSize, style }
 
     private let nodeColors = ["#1C1C1E", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE", "#5AC8FA", "#FFFFFF"]
     private let branchPalette = ["#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#007AFF", "#30B0C7"]
+    private let wholeBoxHandlePad: CGFloat = 24
 
     private var effectiveScale: CGFloat {
-        max(0.55, min(2.4, CGFloat(map.scale) + liveScaleDelta))
+        max(0.55, min(2.6, CGFloat(map.scale) + liveScaleDelta))
     }
 
     private var isWholeMapBoxVisible: Bool {
         isCanvasSelectMode && isMapSelected && selectedNodeId == nil
     }
 
-    private var selectedNode: MindMapNode? {
+    private var isActivelyTransforming: Bool {
+        isDraggingMap || isScalingMap || isScalingNodeFont
+    }
+
+    private var selectedNodeInfo: (node: MindMapNode, isRoot: Bool, isLeftSide: Bool)? {
         guard let id = selectedNodeId else { return nil }
-        return findNode(id: id, in: map.root)
+        return findNodeInfo(id: id, in: map.root, isRoot: true, inheritedLeft: false)
     }
 
     var body: some View {
-        VStack(spacing: 14) {
-            // Mind Map Tree + Bezier Curve Layer + Optional Whole-Map Blue Selection Box
-            mindMapTreeCanvas
-                .scaleEffect(effectiveScale)
-                .padding(isWholeMapBoxVisible ? 16 : 6)
-                .overlay {
-                    if isWholeMapBoxVisible {
-                        ZStack {
-                            Rectangle()
-                                .stroke(Color(hex: "#007AFF"), lineWidth: 1.5)
-                                .allowsHitTesting(false)
-
-                            wholeMapCornerHandle(signX: -1, signY: -1)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                                .offset(x: -14, y: -14)
-                            wholeMapCornerHandle(signX: 1, signY: -1)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                                .offset(x: 14, y: -14)
-                            wholeMapCornerHandle(signX: -1, signY: 1)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                                .offset(x: -14, y: 14)
-                            wholeMapCornerHandle(signX: 1, signY: 1)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                                .offset(x: 14, y: 14)
-                        }
+        VStack(spacing: 12) {
+            mindMapInteractiveStage
+            floatingActionBar
+        }
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        hitTestRegistry?.measuredRects[map.id] = geo.frame(in: .named("CanvasObjectsSpace"))
                     }
-                }
+                    .onChange(of: geo.frame(in: .named("CanvasObjectsSpace"))) { _, newRect in
+                        hitTestRegistry?.measuredRects[map.id] = newRect
+                    }
+            }
+        )
+        .offset(x: CGFloat(map.x) + moveOffset.width, y: CGFloat(map.y) + moveOffset.height)
+        .transaction { txn in
+            if isActivelyTransforming { txn.animation = nil }
+        }
+        .zIndex(isMapSelected ? 55 : 3)
+        .onChange(of: isMapSelected) { _, selected in
+            if !selected {
+                selectedNodeId = nil
+                activeNodePanel = nil
+            }
+        }
+        .onDisappear {
+            hitTestRegistry?.measuredRects.removeValue(forKey: map.id)
+        }
+    }
+
+    // MARK: - Stage (Tree + Whole-Map Blue Selection Box + 100%-Hittable Corner Scale Dots)
+
+    private var mindMapInteractiveStage: some View {
+        ZStack {
+            // Background surface behind tree catches taps on empty mind-map space & whole-map drags
+            Color.clear
                 .contentShape(Rectangle())
                 .onTapGesture {
                     guard isCanvasSelectMode else { return }
@@ -90,80 +108,126 @@ struct ProdraftsMindMapCard: View {
                         activeNodePanel = nil
                     }
                 }
-                .gesture(
-                    DragGesture(minimumDistance: 5)
-                        .onChanged { val in
-                            guard isCanvasSelectMode else { return }
-                            if !isMapSelected { onSelectMap() }
-                            moveOffset = val.translation
-                        }
-                        .onEnded { val in
-                            guard isCanvasSelectMode else { return }
-                            var copy = map
-                            copy.x += Double(val.translation.width)
-                            copy.y += Double(val.translation.height)
-                            onUpdateMap(copy)
-                            moveOffset = .zero
-                        }
-                )
+                .gesture(mapMoveDragGesture)
 
-            // Floating Liquid Glass Bar Below Mind Map (Whole-Map Bar OR Individual Node Bar!)
-            if isCanvasSelectMode && isMapSelected {
-                if let node = selectedNode {
-                    VStack(spacing: 8) {
-                        if let panel = activeNodePanel {
-                            nodeSubPanelView(panel, node: node)
-                                .transition(.inkMaterialize(anchor: .top))
-                        }
-                        nodeActionCapsule(node: node)
-                    }
-                    .transition(.inkMaterialize(anchor: .top))
-                } else {
-                    wholeMapActionCapsule
-                        .transition(.inkMaterialize(anchor: .top))
-                }
+            // Vector-scaled Mind Map Tree + Bezier Curves + Top-Overlay Quick-Add Arrows
+            mindMapTreeCanvas
+                .padding(wholeBoxHandlePad)
+                .gesture(mapMoveDragGesture)
+
+            // Whole-map blue bounding box & 4 corner scale dots (ALL strictly inside padded bounds!)
+            if isWholeMapBoxVisible {
+                wholeMapSelectionOverlay
             }
         }
-        .offset(x: CGFloat(map.x) + moveOffset.width, y: CGFloat(map.y) + moveOffset.height)
-        .zIndex(isMapSelected ? 55 : 3)
-        .onChange(of: isMapSelected) { _, selected in
-            if !selected {
-                selectedNodeId = nil
-                activeNodePanel = nil
+        .overlay(alignment: .top) {
+            if isScalingMap {
+                Text("\(Int((effectiveScale * 100).rounded()))%")
+                    .font(.caption2.bold().monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.74), in: Capsule())
+                    .offset(y: -14)
+                    .allowsHitTesting(false)
             }
         }
     }
 
-    // MARK: - Bidirectional Tree Layout + Smooth Bezier S-Curves
+    private var mapMoveDragGesture: some Gesture {
+        DragGesture(minimumDistance: 6, coordinateSpace: .named("CanvasObjectsSpace"))
+            .onChanged { val in
+                guard isCanvasSelectMode else { return }
+                if !isMapSelected { onSelectMap() }
+                isDraggingMap = true
+                moveOffset = val.translation
+            }
+            .onEnded { val in
+                guard isCanvasSelectMode else { return }
+                isDraggingMap = false
+                var copy = map
+                copy.x += Double(val.translation.width)
+                copy.y += Double(val.translation.height)
+                onUpdateMap(copy)
+                moveOffset = .zero
+            }
+    }
+
+    private var wholeMapSelectionOverlay: some View {
+        ZStack {
+            Rectangle()
+                .stroke(Color(hex: "#007AFF"), lineWidth: 1.5)
+                .padding(wholeBoxHandlePad)
+                .allowsHitTesting(false)
+
+            wholeMapCornerHandle(signX: -1, signY: -1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .offset(x: wholeBoxHandlePad - 19, y: wholeBoxHandlePad - 19)
+
+            wholeMapCornerHandle(signX: 1, signY: -1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .offset(x: -(wholeBoxHandlePad - 19), y: wholeBoxHandlePad - 19)
+
+            wholeMapCornerHandle(signX: -1, signY: 1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                .offset(x: wholeBoxHandlePad - 19, y: -(wholeBoxHandlePad - 19))
+
+            wholeMapCornerHandle(signX: 1, signY: 1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .offset(x: -(wholeBoxHandlePad - 19), y: -(wholeBoxHandlePad - 19))
+        }
+    }
+
+    @ViewBuilder
+    private var floatingActionBar: some View {
+        if isCanvasSelectMode && isMapSelected && !isDraggingMap && !isScalingMap {
+            if let info = selectedNodeInfo {
+                VStack(spacing: 8) {
+                    if let panel = activeNodePanel {
+                        nodeSubPanelView(panel, node: info.node)
+                            .transition(.inkMaterialize(anchor: .top))
+                    }
+                    nodeActionCapsule(node: info.node, isRoot: info.isRoot, isLeftSide: info.isLeftSide)
+                }
+                .transition(.inkMaterialize(anchor: .top))
+            } else {
+                wholeMapActionCapsule
+                    .transition(.inkMaterialize(anchor: .top))
+            }
+        }
+    }
+
+    // MARK: - Bidirectional Vector Tree Layout + Smooth Bezier S-Curves + Top-Overlay Quick-Add Arrows
 
     private var mindMapTreeCanvas: some View {
+        let s = effectiveScale
         let leftChildren = map.root.children.filter { $0.side == "left" }
         let rightChildren = map.root.children.filter { $0.side != "left" }
+        let rootHSpacing = 48 * s
+        let rootVSpacing = max(24, settings.mindMapDensity.verticalSpacing + 12) * s
 
-        return HStack(alignment: .center, spacing: 46) {
-            // Left-side branches (when user taps left '+' on root!)
+        return HStack(alignment: .center, spacing: rootHSpacing) {
             if !map.root.isCollapsed && !leftChildren.isEmpty {
-                VStack(alignment: .trailing, spacing: max(18, settings.mindMapDensity.verticalSpacing + 6)) {
+                VStack(alignment: .trailing, spacing: rootVSpacing) {
                     ForEach(leftChildren) { child in
                         branchSubtree(node: child, isLeftSide: true, depth: 1)
                     }
                 }
             }
 
-            // Root Node ("一个概念")
             nodeView(node: map.root, isRoot: true, isLeftSide: false)
 
-            // Right-side branches (default Prodrafts layout!)
             if !map.root.isCollapsed && !rightChildren.isEmpty {
-                VStack(alignment: .leading, spacing: max(18, settings.mindMapDensity.verticalSpacing + 6)) {
+                VStack(alignment: .leading, spacing: rootVSpacing) {
                     ForEach(rightChildren) { child in
                         branchSubtree(node: child, isLeftSide: false, depth: 1)
                     }
                 }
             }
         }
-        .padding(.horizontal, 36)
-        .padding(.vertical, 26)
+        // Generous inner padding guarantees all floating quick-add arrows stay 100% INSIDE hit-testing bounds!
+        .padding(.horizontal, max(54, 48 * s))
+        .padding(.vertical, max(48, 42 * s))
         .backgroundPreferenceValue(MindMapNodeBoundsKey.self) { anchors in
             GeometryReader { proxy in
                 Canvas { ctx, _ in
@@ -172,14 +236,124 @@ struct ProdraftsMindMapCard: View {
             }
             .allowsHitTesting(false)
         }
+        // CRITICAL: Selected node chrome, green font-scale dot & sky-blue quick-add arrows render in a TOP overlay
+        // above EVERY node in the tree -> NEVER covered by sibling nodes, NEVER clipped, 100% instant tap response!
+        .overlayPreferenceValue(MindMapNodeBoundsKey.self) { anchors in
+            GeometryReader { proxy in
+                if isCanvasSelectMode, isMapSelected,
+                   let info = selectedNodeInfo,
+                   let anchor = anchors[info.node.id] {
+                    let rect = proxy[anchor]
+                    selectedNodeFloatingControls(info: info, rect: rect)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func selectedNodeFloatingControls(
+        info: (node: MindMapNode, isRoot: Bool, isLeftSide: Bool),
+        rect: CGRect
+    ) -> some View {
+        let node = info.node
+        let isRoot = info.isRoot
+        let isLeft = info.isLeftSide
+        let baseFontSize = CGFloat(node.fontSize ?? (isRoot ? 28 : 17))
+        let arrowOffset: CGFloat = 28
+
+        ZStack {
+            // Blue selection frame & left/right anchor dots
+            Rectangle()
+                .stroke(Color(hex: "#007AFF"), lineWidth: 1.5)
+                .frame(width: rect.width, height: rect.height)
+                .position(x: rect.midX, y: rect.midY)
+                .allowsHitTesting(false)
+
+            ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 8)
+                .position(x: rect.minX, y: rect.midY)
+                .allowsHitTesting(false)
+
+            ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 8)
+                .position(x: rect.maxX, y: rect.midY)
+                .allowsHitTesting(false)
+
+            // Bottom-Right Green Dot: drag diagonally in CanvasObjectsSpace to scale this node's font size!
+            ProdraftsSelectionDot(color: Color(hex: "#34C759"), size: 10)
+                .frame(width: 34, height: 34)
+                .contentShape(Circle())
+                .position(x: rect.maxX, y: rect.maxY)
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
+                        .onChanged { val in
+                            isScalingNodeFont = true
+                            liveNodeFontDelta = (val.translation.width + val.translation.height) * 0.14 / max(0.55, effectiveScale)
+                        }
+                        .onEnded { _ in
+                            let committed = max(12, min(52, (baseFontSize + liveNodeFontDelta).rounded()))
+                            updateNode(id: node.id) { $0.fontSize = Double(committed) }
+                            liveNodeFontDelta = 0
+                            isScalingNodeFont = false
+                        }
+                )
+
+            // 1. Outward Child Quick-Add Arrow (Right on root & right-branch; Left on left-branch)
+            quickAddNodeCircle(icon: isLeft ? "arrow.left" : "arrow.right") {
+                addChild(to: node.id, side: isRoot ? "right" : (isLeft ? "left" : "right"))
+            }
+            .position(
+                x: isLeft ? (rect.minX - arrowOffset) : (rect.maxX + arrowOffset),
+                y: rect.midY
+            )
+
+            // 2. Root ALSO gets Left Quick-Add Arrow (bidirectional mind map!)
+            if isRoot {
+                quickAddNodeCircle(icon: "arrow.left") {
+                    addChild(to: node.id, side: "left")
+                }
+                .position(x: rect.minX - arrowOffset, y: rect.midY)
+            }
+
+            // 3. Child nodes get Bottom Sibling Quick-Add Arrow!
+            if !isRoot {
+                quickAddNodeCircle(icon: "arrow.turn.down.right") {
+                    addSibling(after: node.id)
+                }
+                .position(x: rect.midX, y: rect.maxY + 24)
+            }
+        }
+    }
+
+    private func quickAddNodeCircle(icon: String, action: @escaping () -> Void) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(Color(hex: "#589BFF"))
+                    .frame(width: 26, height: 26)
+                    .overlay(Circle().stroke(Color.white, lineWidth: 1.8))
+                    .shadow(color: Color(hex: "#007AFF").opacity(0.32), radius: 5, y: 2)
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 40, height: 40)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.tactile(0.86))
     }
 
     private func branchSubtree(node: MindMapNode, isLeftSide: Bool, depth: Int) -> AnyView {
-        AnyView(
-            HStack(alignment: .center, spacing: 40) {
+        let s = effectiveScale
+        let hSpacing = 42 * s
+        let vSpacing = max(16, settings.mindMapDensity.verticalSpacing + 4) * s
+
+        return AnyView(
+            HStack(alignment: .center, spacing: hSpacing) {
                 if isLeftSide {
                     if !node.isCollapsed && !node.children.isEmpty {
-                        VStack(alignment: .trailing, spacing: max(12, settings.mindMapDensity.verticalSpacing)) {
+                        VStack(alignment: .trailing, spacing: vSpacing) {
                             ForEach(node.children) { child in
                                 branchSubtree(node: child, isLeftSide: true, depth: depth + 1)
                             }
@@ -189,7 +363,7 @@ struct ProdraftsMindMapCard: View {
                 } else {
                     nodeView(node: node, isRoot: false, isLeftSide: false)
                     if !node.isCollapsed && !node.children.isEmpty {
-                        VStack(alignment: .leading, spacing: max(12, settings.mindMapDensity.verticalSpacing)) {
+                        VStack(alignment: .leading, spacing: vSpacing) {
                             ForEach(node.children) { child in
                                 branchSubtree(node: child, isLeftSide: false, depth: depth + 1)
                             }
@@ -200,7 +374,6 @@ struct ProdraftsMindMapCard: View {
         )
     }
 
-    // Draws silky smooth Prodrafts cubic Bezier S-curves from parent edge to every child edge!
     private func drawConnections(
         from parent: MindMapNode,
         anchors: [UUID: Anchor<CGRect>],
@@ -211,6 +384,7 @@ struct ProdraftsMindMapCard: View {
     ) {
         guard !parent.isCollapsed, let parentAnchor = anchors[parent.id] else { return }
         let pRect = proxy[parentAnchor]
+        let strokeW = max(1.5, 1.85 * sqrt(effectiveScale))
 
         for child in parent.children {
             let childLeft = isRoot ? (child.side == "left") : isLeftSide
@@ -248,26 +422,28 @@ struct ProdraftsMindMapCard: View {
 
             let lineColor: Color = {
                 if map.themeStyle == "colorful" {
-                    return Color(hex: child.colorHex).opacity(0.75)
+                    return Color(hex: child.colorHex).opacity(0.78)
                 }
-                return isDarkCanvas ? Color.white.opacity(0.36) : Color.black.opacity(0.28)
+                return isDarkCanvas ? Color.white.opacity(0.38) : Color.black.opacity(0.28)
             }()
 
             ctx.stroke(
                 path,
                 with: .color(lineColor),
-                style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)
+                style: StrokeStyle(lineWidth: strokeW, lineCap: .round, lineJoin: .round)
             )
 
             drawConnections(from: child, anchors: anchors, proxy: proxy, ctx: &ctx, isRoot: false, isLeftSide: childLeft)
         }
     }
 
-    // MARK: - Individual Node View (Screenshots 2, 3, 5)
+    // MARK: - Individual Vector-Scaled Node View
 
     private func nodeView(node: MindMapNode, isRoot: Bool, isLeftSide: Bool) -> some View {
         let isNodeSelected = isCanvasSelectMode && isMapSelected && (selectedNodeId == node.id)
-        let fontSize = CGFloat(node.fontSize ?? (isRoot ? 28 : 17))
+        let baseSize = CGFloat(node.fontSize ?? (isRoot ? 28 : 17))
+        let adjustedBase = isNodeSelected ? max(12, min(52, baseSize + liveNodeFontDelta)) : baseSize
+        let scaledFontSize = adjustedBase * effectiveScale
         let isBold = node.isBold ?? isRoot
         let resolvedTextColor: Color = {
             if map.themeStyle == "minimal" && node.colorHex == "#1C1C1E" {
@@ -283,11 +459,9 @@ struct ProdraftsMindMapCard: View {
 
         return ProdraftsMindMapNodeCell(
             node: node,
-            isRoot: isRoot,
-            isLeftSide: isLeftSide,
             isNodeSelected: isNodeSelected,
-            isCanvasSelectMode: isCanvasSelectMode,
-            fontSize: fontSize,
+            scaledFontSize: scaledFontSize,
+            mapScale: effectiveScale,
             isBold: isBold,
             textColor: resolvedTextColor,
             fillStyle: effectiveFill,
@@ -301,34 +475,20 @@ struct ProdraftsMindMapCard: View {
             },
             onCommitTitle: { newTitle in
                 updateNode(id: node.id) { $0.title = newTitle }
-            },
-            onScaleFontSize: { newSize in
-                updateNode(id: node.id) { $0.fontSize = Double(newSize) }
-            },
-            onAddChildRight: {
-                addChild(to: node.id, side: isRoot ? "right" : (isLeftSide ? "left" : "right"))
-            },
-            onAddChildLeft: {
-                addChild(to: node.id, side: "left")
-            },
-            onAddSiblingBelow: {
-                addSibling(after: node.id)
             }
         )
         .anchorPreference(key: MindMapNodeBoundsKey.self, value: .bounds) { [node.id: $0] }
     }
 
-    // MARK: - Whole-Map Floating Liquid Glass Capsule (Screenshot 1)
+    // MARK: - Whole-Map Floating Liquid Glass Capsule
 
     private var wholeMapActionCapsule: some View {
         HStack(spacing: 2) {
-            // Ask AI to expand this Mind Map
             ProdraftsToolbarIconButton(icon: "sparkle") {
                 onAskAI("请帮我扩展以下思维导图的内容与分支：\n\(renderMarkdown(map.root, level: 0))")
             }
             .help("AI 扩展思维导图")
 
-            // Contrast / Theme Cycle (Minimal Gray <-> Colorful <-> Cards)
             ProdraftsToolbarIconButton(icon: "circle.lefthalf.filled") {
                 var copy = map
                 switch copy.themeStyle {
@@ -342,7 +502,6 @@ struct ProdraftsMindMapCard: View {
             }
             .help("切换导图配色风格")
 
-            // Copy as Markdown / Focus
             ProdraftsToolbarIconButton(icon: "viewfinder") {
                 UIPasteboard.general.string = renderMarkdown(map.root, level: 0)
                 onToast("已复制 Markdown 大纲到剪贴板")
@@ -351,31 +510,26 @@ struct ProdraftsMindMapCard: View {
 
             Divider().frame(height: 18).padding(.horizontal, 4)
 
-            // Copy
             ProdraftsToolbarIconButton(icon: "doc.on.doc") {
                 UIPasteboard.general.string = renderMarkdown(map.root, level: 0)
                 onToast("已复制思维导图内容")
             }
 
-            // Cut
             ProdraftsToolbarIconButton(icon: "scissors") {
                 UIPasteboard.general.string = renderMarkdown(map.root, level: 0)
                 onDeleteMap()
                 onToast("已剪切思维导图")
             }
 
-            // Duplicate
             ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
                 onDuplicateMap()
                 onToast("已创建思维导图副本")
             }
 
-            // Delete (Red)
             ProdraftsToolbarIconButton(icon: "trash", tint: .red) {
                 onDeleteMap()
             }
 
-            // More (...)
             Menu {
                 Button {
                     var copy = map
@@ -417,21 +571,18 @@ struct ProdraftsMindMapCard: View {
         .liquidGlassPill(interactive: false)
     }
 
-    // MARK: - Selected Node Floating Liquid Glass Capsule (Screenshots 2, 3, 5)
+    // MARK: - Selected Node Floating Liquid Glass Capsule
 
-    private func nodeActionCapsule(node: MindMapNode) -> some View {
-        let isRoot = (node.id == map.root.id)
+    private func nodeActionCapsule(node: MindMapNode, isRoot: Bool, isLeftSide: Bool) -> some View {
         let currentSize = Int((node.fontSize ?? (isRoot ? 28 : 17)).rounded())
         let isBold = node.isBold ?? isRoot
 
         return HStack(spacing: 2) {
-            // AI Expand Node
             ProdraftsToolbarIconButton(icon: "sparkle") {
                 onAskAI("请帮我深入拆解思维导图节点「\(node.title)」，给出 3-5 个子要点。")
             }
             .help("AI 展开此节点")
 
-            // Color Dot
             Button {
                 withAnimation(InkMotion.popover) {
                     activeNodePanel = (activeNodePanel == .color) ? nil : .color
@@ -447,7 +598,6 @@ struct ProdraftsMindMapCard: View {
             .buttonStyle(.tactile(0.90))
             .help("节点颜色")
 
-            // Font Size Readout (28 / 17)
             Button {
                 withAnimation(InkMotion.popover) {
                     activeNodePanel = (activeNodePanel == .fontSize) ? nil : .fontSize
@@ -462,7 +612,6 @@ struct ProdraftsMindMapCard: View {
             .buttonStyle(.tactile(0.90))
             .help("调节节点字号")
 
-            // B & U
             Button {
                 updateNode(id: node.id) { $0.isBold = !isBold }
             } label: {
@@ -486,7 +635,6 @@ struct ProdraftsMindMapCard: View {
             }
             .buttonStyle(.tactile(0.90))
 
-            // Style Brush
             ProdraftsToolbarIconButton(icon: "paintbrush", isActive: activeNodePanel == .style) {
                 withAnimation(InkMotion.popover) {
                     activeNodePanel = (activeNodePanel == .style) ? nil : .style
@@ -496,7 +644,6 @@ struct ProdraftsMindMapCard: View {
 
             Divider().frame(height: 18).padding(.horizontal, 4)
 
-            // Select Whole Mind Map (switch to Screenshot 1 box!)
             ProdraftsToolbarIconButton(icon: "viewfinder") {
                 withAnimation(InkMotion.popover) {
                     selectedNodeId = nil
@@ -505,13 +652,12 @@ struct ProdraftsMindMapCard: View {
             }
             .help("选中整个思维导图")
 
-            // Branch / Collapse Toggle
             ProdraftsToolbarIconButton(
                 icon: "point.3.connected.trianglepath.dotted",
                 isActive: node.isCollapsed
             ) {
                 if node.children.isEmpty {
-                    addChild(to: node.id, side: isRoot ? "right" : node.side)
+                    addChild(to: node.id, side: isRoot ? "right" : (isLeftSide ? "left" : "right"))
                 } else {
                     updateNode(id: node.id) { $0.isCollapsed.toggle() }
                 }
@@ -520,13 +666,11 @@ struct ProdraftsMindMapCard: View {
 
             Divider().frame(height: 18).padding(.horizontal, 4)
 
-            // Copy Node Text
             ProdraftsToolbarIconButton(icon: "doc.on.doc") {
                 UIPasteboard.general.string = node.title
                 onToast("已复制「\(node.title)」")
             }
 
-            // Cut Node
             ProdraftsToolbarIconButton(icon: "scissors") {
                 UIPasteboard.general.string = node.title
                 if isRoot {
@@ -537,7 +681,6 @@ struct ProdraftsMindMapCard: View {
                 onToast("已剪切节点")
             }
 
-            // Duplicate Node (adds sibling copy)
             ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
                 if isRoot {
                     onDuplicateMap()
@@ -547,7 +690,6 @@ struct ProdraftsMindMapCard: View {
                 onToast("已复制节点")
             }
 
-            // Delete Node (Red)
             ProdraftsToolbarIconButton(icon: "trash", tint: .red) {
                 if isRoot {
                     onDeleteMap()
@@ -556,10 +698,9 @@ struct ProdraftsMindMapCard: View {
                 }
             }
 
-            // More (...)
             Menu {
                 Button {
-                    addChild(to: node.id, side: isRoot ? "right" : node.side)
+                    addChild(to: node.id, side: isRoot ? "right" : (isLeftSide ? "left" : "right"))
                 } label: {
                     Label("添加子节点", systemImage: "arrow.turn.down.right")
                 }
@@ -632,13 +773,13 @@ struct ProdraftsMindMapCard: View {
                         get: { currentSize },
                         set: { val in updateNode(id: node.id) { $0.fontSize = val.rounded() } }
                     ),
-                    in: 12...48,
+                    in: 12...52,
                     step: 1
                 )
                 .frame(width: 130)
 
                 Button {
-                    updateNode(id: node.id) { $0.fontSize = min(48, currentSize + 2) }
+                    updateNode(id: node.id) { $0.fontSize = min(52, currentSize + 2) }
                 } label: {
                     Image(systemName: "plus")
                         .font(.caption.bold())
@@ -678,16 +819,17 @@ struct ProdraftsMindMapCard: View {
         }
     }
 
-    // MARK: - Whole-Map Corner Scale Handle
+    // MARK: - Whole-Map Corner Scale Handle (High-Priority CanvasObjectsSpace Drag!)
 
     private func wholeMapCornerHandle(signX: CGFloat, signY: CGFloat) -> some View {
-        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 10)
-            .frame(width: 28, height: 28)
+        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11)
+            .frame(width: 38, height: 38)
             .contentShape(Circle())
-            .gesture(
-                DragGesture(minimumDistance: 1)
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
                     .onChanged { val in
-                        let proj = (val.translation.width * signX + val.translation.height * signY) * 0.0032
+                        isScalingMap = true
+                        let proj = (val.translation.width * signX + val.translation.height * signY) * 0.0034
                         liveScaleDelta = proj
                     }
                     .onEnded { _ in
@@ -695,16 +837,27 @@ struct ProdraftsMindMapCard: View {
                         copy.scale = Double(effectiveScale)
                         onUpdateMap(copy)
                         liveScaleDelta = 0
+                        isScalingMap = false
                     }
             )
     }
 
-    // MARK: - Tree Mutation Helpers
+    // MARK: - Tree Query & Mutation Helpers
 
-    private func findNode(id: UUID, in node: MindMapNode) -> MindMapNode? {
-        if node.id == id { return node }
+    private func findNodeInfo(
+        id: UUID,
+        in node: MindMapNode,
+        isRoot: Bool,
+        inheritedLeft: Bool
+    ) -> (node: MindMapNode, isRoot: Bool, isLeftSide: Bool)? {
+        if node.id == id {
+            return (node, isRoot, isRoot ? false : inheritedLeft)
+        }
         for child in node.children {
-            if let found = findNode(id: id, in: child) { return found }
+            let childIsLeft = isRoot ? (child.side == "left") : inheritedLeft
+            if let found = findNodeInfo(id: id, in: child, isRoot: false, inheritedLeft: childIsLeft) {
+                return found
+            }
         }
         return nil
     }
@@ -818,153 +971,64 @@ struct ProdraftsMindMapCard: View {
     }
 }
 
-// MARK: - Individual Interactive Node Cell (Screenshots 2, 3, 5)
+// MARK: - Clean Individual Node Cell (Chrome & Arrows Rendered on Top Layer for 100% Reliability!)
 
 private struct ProdraftsMindMapNodeCell: View {
     let node: MindMapNode
-    let isRoot: Bool
-    let isLeftSide: Bool
     let isNodeSelected: Bool
-    let isCanvasSelectMode: Bool
-    let fontSize: CGFloat
+    let scaledFontSize: CGFloat
+    let mapScale: CGFloat
     let isBold: Bool
     let textColor: Color
     let fillStyle: String
     let isDarkCanvas: Bool
     let onTapSelect: () -> Void
     let onCommitTitle: (String) -> Void
-    let onScaleFontSize: (CGFloat) -> Void
-    let onAddChildRight: () -> Void
-    let onAddChildLeft: () -> Void
-    let onAddSiblingBelow: () -> Void
 
     @State private var editingText: String = ""
-    @State private var liveFontDelta: CGFloat = 0
-
-    private var displayFontSize: CGFloat {
-        max(12, min(48, fontSize + liveFontDelta))
-    }
 
     var body: some View {
-        ZStack {
-            // Node Text (inline editable when selected!)
-            Group {
-                if isNodeSelected {
-                    TextField("输入想法...", text: $editingText)
-                        .font(.system(size: displayFontSize, weight: isBold ? .bold : .regular))
-                        .underline(node.isUnderlined)
-                        .foregroundStyle(textColor)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .onChange(of: editingText) { _, val in
-                            if val != node.title { onCommitTitle(val) }
-                        }
-                } else {
-                    Text(node.title.isEmpty ? "新想法" : node.title)
-                        .font(.system(size: displayFontSize, weight: isBold ? .bold : .regular))
-                        .underline(node.isUnderlined)
-                        .foregroundStyle(textColor)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-            }
-            .padding(.horizontal, fillStyle == "plain" ? 8 : 14)
-            .padding(.vertical, fillStyle == "plain" ? 5 : 8)
-            .background {
-                if fillStyle == "pill" {
-                    Capsule()
-                        .fill(textColor.opacity(0.12))
-                } else if fillStyle == "card" {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(isDarkCanvas ? Color(white: 0.16) : Color.white.opacity(0.92))
-                        .shadow(color: .black.opacity(0.06), radius: 4, y: 2)
-                }
-            }
-            .overlay {
-                if fillStyle == "card" && !isNodeSelected {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(textColor.opacity(0.45), lineWidth: 1.4)
-                }
-            }
-            // Prodrafts Selected Node Chrome: Blue Box + Left/Right Blue Dots + Bottom-Right Green Scale Dot + Blue Quick-Add Circles!
-            .overlay {
-                if isNodeSelected {
-                    ZStack {
-                        Rectangle()
-                            .stroke(Color(hex: "#007AFF"), lineWidth: 1.4)
-                            .allowsHitTesting(false)
-
-                        // Left & Right blue anchor dots
-                        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .offset(x: -4)
-                            .allowsHitTesting(false)
-
-                        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 8)
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                            .offset(x: 4)
-                            .allowsHitTesting(false)
-
-                        // Bottom-Right Green Dot: drag diagonally to scale this node's font size!
-                        ProdraftsSelectionDot(color: Color(hex: "#34C759"), size: 9)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Circle())
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                            .offset(x: 11, y: 11)
-                            .gesture(
-                                DragGesture(minimumDistance: 1)
-                                    .onChanged { val in
-                                        liveFontDelta = (val.translation.width + val.translation.height) * 0.14
-                                    }
-                                    .onEnded { _ in
-                                        onScaleFontSize(displayFontSize.rounded())
-                                        liveFontDelta = 0
-                                    }
-                            )
+        Group {
+            if isNodeSelected {
+                TextField("输入想法...", text: $editingText)
+                    .font(.system(size: scaledFontSize, weight: isBold ? .bold : .regular))
+                    .underline(node.isUnderlined)
+                    .foregroundStyle(textColor)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .onChange(of: editingText) { _, val in
+                        if val != node.title { onCommitTitle(val) }
                     }
-                }
+            } else {
+                Text(node.title.isEmpty ? "新想法" : node.title)
+                    .font(.system(size: scaledFontSize, weight: isBold ? .bold : .regular))
+                    .underline(node.isUnderlined)
+                    .foregroundStyle(textColor)
+                    .fixedSize(horizontal: true, vertical: false)
             }
-            // Floating Sky-Blue Circular Quick-Add Buttons outside node bounds (exact match to Screenshots 2, 3, 5!)
-            .overlay(alignment: isLeftSide ? .leading : .trailing) {
-                if isNodeSelected {
-                    quickAddNodeCircle(
-                        icon: isLeftSide ? "arrow.left" : "arrow.right",
-                        action: isLeftSide ? onAddChildLeft : onAddChildRight
-                    )
-                    .offset(x: isLeftSide ? -36 : 36)
-                }
+        }
+        .padding(.horizontal, (fillStyle == "plain" ? 8 : 14) * mapScale)
+        .padding(.vertical, (fillStyle == "plain" ? 5 : 8) * mapScale)
+        .background {
+            if fillStyle == "pill" {
+                Capsule()
+                    .fill(textColor.opacity(0.12))
+            } else if fillStyle == "card" {
+                RoundedRectangle(cornerRadius: 10 * mapScale, style: .continuous)
+                    .fill(isDarkCanvas ? Color(white: 0.16) : Color.white.opacity(0.92))
+                    .shadow(color: .black.opacity(0.06), radius: 4, y: 2)
             }
-            .overlay(alignment: .leading) {
-                if isNodeSelected && isRoot {
-                    // Root node gets BOTH left & right quick-add buttons (Screenshot 2!)
-                    quickAddNodeCircle(icon: "arrow.left", action: onAddChildLeft)
-                        .offset(x: -36)
-                }
+        }
+        .overlay {
+            if fillStyle == "card" && !isNodeSelected {
+                RoundedRectangle(cornerRadius: 10 * mapScale, style: .continuous)
+                    .strokeBorder(textColor.opacity(0.45), lineWidth: 1.4)
             }
-            .overlay(alignment: .bottom) {
-                if isNodeSelected && !isRoot {
-                    // Child nodes get a bottom quick-add SIBLING button (Screenshots 3 & 5!)
-                    quickAddNodeCircle(icon: "arrow.turn.down.right", action: onAddSiblingBelow)
-                        .offset(y: 34)
-                }
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                onTapSelect()
-            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onTapSelect()
         }
         .onAppear { editingText = node.title }
         .onChange(of: node.title) { _, val in if editingText != val { editingText = val } }
-    }
-
-    private func quickAddNodeCircle(icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(.white)
-                .frame(width: 24, height: 24)
-                .background(Color(hex: "#6EA8FE"), in: Circle())
-                .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
-                .shadow(color: Color(hex: "#007AFF").opacity(0.28), radius: 5, y: 2)
-        }
-        .buttonStyle(.tactile(0.88))
     }
 }

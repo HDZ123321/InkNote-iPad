@@ -38,7 +38,7 @@ struct ProdraftsToolbarIconButton: View {
 }
 
 // MARK: - Prodrafts-Style Interactive Image Card
-// Matches Screenshot 4: blue bounding box, 4 corner blue resize handles, right-side orange rotation handle,
+// Zero-lag "CanvasObjectsSpace" dragging, 100%-hittable 4 corner resize dots, 360-deg vector orange rotation handle,
 // and floating Liquid Glass action capsule above the image.
 
 struct ProdraftsImageCard: View {
@@ -58,17 +58,24 @@ struct ProdraftsImageCard: View {
     let onToast: (String) -> Void
 
     @State private var moveOffset: CGSize = .zero
-    @State private var liveRectDelta: CGRect = .zero // (dx, dy, dw, dh) during active corner resize
+    @State private var isDraggingMove = false
+    @State private var liveRectDelta: CGRect = .zero
     @State private var liveRotationDelta: Double = 0
+    @State private var rotationStartAngle: Double? = nil
     @State private var isRotating = false
     @State private var isResizing = false
     @State private var showStyleBar = false
 
-    private var effectiveW: CGFloat { max(72, min(1800, CGFloat(item.width) + liveRectDelta.width)) }
-    private var effectiveH: CGFloat { max(72, min(1800, CGFloat(item.height) + liveRectDelta.height)) }
+    private let handlePad: CGFloat = 44
+
+    private var effectiveW: CGFloat { max(72, min(2200, CGFloat(item.width) + liveRectDelta.width)) }
+    private var effectiveH: CGFloat { max(72, min(2200, CGFloat(item.height) + liveRectDelta.height)) }
     private var effectiveRotation: Double { item.rotationDegrees + liveRotationDelta }
     private var effectiveRadius: CGFloat {
         globalRoundedCorners ? CGFloat(item.cornerRadius) : 0
+    }
+    private var isActivelyTransforming: Bool {
+        isDraggingMove || isResizing || isRotating
     }
 
     var body: some View {
@@ -76,138 +83,157 @@ struct ProdraftsImageCard: View {
         let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + moveOffset.height + liveRectDelta.origin.y
 
         ZStack {
-            // Rotatable Image + Selection Frame + 4 Corner Handles + Orange Rotation Handle
-            ZStack {
-                Group {
-                    if let image {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        ZStack {
-                            Color.secondary.opacity(0.15)
-                            Image(systemName: "photo")
-                                .font(.largeTitle)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .frame(width: effectiveW, height: effectiveH)
-                .opacity(item.opacity)
-                .clipShape(RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous)
-                        .strokeBorder(
-                            item.hasBorder ? Color.white.opacity(0.92) : Color.clear,
-                            lineWidth: item.hasBorder ? 4 : 0
-                        )
-                )
-                .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
-
-                // Alignment guides during drag
-                if showGuides && moveOffset != .zero {
-                    ZStack {
-                        Rectangle().fill(Color.cyan.opacity(0.65)).frame(height: 1)
-                        Rectangle().fill(Color.cyan.opacity(0.65)).frame(width: 1)
-                    }
-                    .frame(width: effectiveW, height: effectiveH)
-                    .allowsHitTesting(false)
-                }
-
-                // Prodrafts Blue Bounding Box + 4 Blue Corner Dots + Right Orange Rotation Handle
-                if isCanvasSelectMode && isSelected {
-                    Rectangle()
-                        .stroke(Color(hex: "#007AFF"), lineWidth: 1.5)
-                        .frame(width: effectiveW, height: effectiveH)
-                        .allowsHitTesting(false)
-
-                    // 4 Corner Resize Handles
-                    cornerHandle(corner: .topLeading)
-                        .position(x: 0, y: 0)
-                    cornerHandle(corner: .topTrailing)
-                        .position(x: effectiveW, y: 0)
-                    cornerHandle(corner: .bottomLeading)
-                        .position(x: 0, y: effectiveH)
-                    cornerHandle(corner: .bottomTrailing)
-                        .position(x: effectiveW, y: effectiveH)
-
-                    // Right-side Orange Rotation Stem + Handle
-                    rotationHandleView
-                        .position(x: effectiveW + 22, y: effectiveH * 0.5)
-                }
-            }
-            .frame(width: effectiveW, height: effectiveH)
-            .rotationEffect(.degrees(effectiveRotation))
-            .contentShape(Rectangle())
-            .onTapGesture {
-                guard isCanvasSelectMode else { return }
-                withAnimation(InkMotion.popover) {
-                    onSelect()
-                }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 3)
-                    .onChanged { value in
-                        guard isCanvasSelectMode else { return }
-                        if !isSelected { onSelect() }
-                        moveOffset = value.translation
-                    }
-                    .onEnded { value in
-                        guard isCanvasSelectMode else { return }
-                        var copy = item
-                        copy.x += Double(value.translation.width)
-                        copy.y += Double(value.translation.height)
-                        onUpdate(copy)
-                        moveOffset = .zero
-                    }
-            )
-
-            // Live angle / size readout pill during transform
-            if isRotating || isResizing {
-                Text(isRotating ? "\(Int(normalizedDegrees(effectiveRotation).rounded()))°" : "\(Int(effectiveW)) × \(Int(effectiveH))")
-                    .font(.caption2.bold().monospacedDigit())
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.black.opacity(0.72), in: Capsule())
-                    .offset(y: -(effectiveH * 0.5 + 34))
-                    .allowsHitTesting(false)
-            }
-
-            // Floating Liquid Glass Action Capsule ABOVE selected image (matching Prodrafts Screenshot 4!)
-            if isCanvasSelectMode && isSelected && !isRotating && !isResizing {
-                VStack(spacing: 8) {
-                    if showStyleBar {
-                        imageStyleInlineBar
-                            .transition(.inkMaterialize(anchor: .bottom))
-                    }
-                    imageActionCapsule
-                }
-                .offset(y: -(effectiveH * 0.5 + (showStyleBar ? 92 : 46)))
-                .transition(.inkMaterialize(anchor: .bottom))
-            }
+            rotatableImageStage(centerX: centerX, centerY: centerY)
+            transformReadoutPill
+            floatingToolbarOverlay
         }
         .position(x: centerX, y: centerY)
+        .transaction { txn in
+            if isActivelyTransforming { txn.animation = nil }
+        }
         .zIndex(isSelected ? 50 : 1)
     }
 
-    // MARK: - Floating Liquid Glass Action Capsule (Screenshot 4)
+    private func rotatableImageStage(centerX: CGFloat, centerY: CGFloat) -> some View {
+        let stageW = effectiveW + handlePad * 2
+        let stageH = effectiveH + handlePad * 2
+
+        return ZStack {
+            // Core image + tap/move gesture ONLY on image body (never steals handle drags!)
+            imageBodyView
+                .frame(width: effectiveW, height: effectiveH)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard isCanvasSelectMode else { return }
+                    withAnimation(InkMotion.popover) {
+                        onSelect()
+                    }
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 4, coordinateSpace: .named("CanvasObjectsSpace"))
+                        .onChanged { value in
+                            guard isCanvasSelectMode else { return }
+                            if !isSelected { onSelect() }
+                            isDraggingMove = true
+                            moveOffset = value.translation
+                        }
+                        .onEnded { value in
+                            guard isCanvasSelectMode else { return }
+                            isDraggingMove = false
+                            var copy = item
+                            copy.x += Double(value.translation.width)
+                            copy.y += Double(value.translation.height)
+                            onUpdate(copy)
+                            moveOffset = .zero
+                        }
+                )
+
+            // Alignment guides during drag
+            if showGuides && isDraggingMove {
+                ZStack {
+                    Rectangle().fill(Color.cyan.opacity(0.65)).frame(height: 1)
+                    Rectangle().fill(Color.cyan.opacity(0.65)).frame(width: 1)
+                }
+                .frame(width: effectiveW, height: effectiveH)
+                .allowsHitTesting(false)
+            }
+
+            // Blue bounding box + 4 corner handles + right-side orange rotation handle (ALL strictly inside stageW x stageH!)
+            if isCanvasSelectMode && isSelected {
+                Rectangle()
+                    .stroke(Color(hex: "#007AFF"), lineWidth: 1.5)
+                    .frame(width: effectiveW, height: effectiveH)
+                    .allowsHitTesting(false)
+
+                cornerHandle(corner: .topLeading)
+                    .position(x: handlePad, y: handlePad)
+                cornerHandle(corner: .topTrailing)
+                    .position(x: handlePad + effectiveW, y: handlePad)
+                cornerHandle(corner: .bottomLeading)
+                    .position(x: handlePad, y: handlePad + effectiveH)
+                cornerHandle(corner: .bottomTrailing)
+                    .position(x: handlePad + effectiveW, y: handlePad + effectiveH)
+
+                rotationHandleView(centerX: centerX, centerY: centerY)
+                    .position(x: handlePad + effectiveW + 24, y: handlePad + effectiveH * 0.5)
+            }
+        }
+        .frame(width: stageW, height: stageH)
+        .rotationEffect(.degrees(effectiveRotation))
+    }
+
+    private var imageBodyView: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    Color.secondary.opacity(0.15)
+                    Image(systemName: "photo")
+                        .font(.largeTitle)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(width: effectiveW, height: effectiveH)
+        .opacity(item.opacity)
+        .clipShape(RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous)
+                .strokeBorder(
+                    item.hasBorder ? Color.white.opacity(0.92) : Color.clear,
+                    lineWidth: item.hasBorder ? 4 : 0
+                )
+        )
+        .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
+    }
+
+    @ViewBuilder
+    private var transformReadoutPill: some View {
+        if isRotating || isResizing {
+            Text(isRotating ? "\(Int(normalizedDegrees(effectiveRotation).rounded()))°" : "\(Int(effectiveW)) × \(Int(effectiveH))")
+                .font(.caption2.bold().monospacedDigit())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.black.opacity(0.74), in: Capsule())
+                .offset(y: -(effectiveH * 0.5 + 36))
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private var floatingToolbarOverlay: some View {
+        if isCanvasSelectMode && isSelected && !isActivelyTransforming {
+            VStack(spacing: 8) {
+                if showStyleBar {
+                    imageStyleInlineBar
+                        .transition(.inkMaterialize(anchor: .bottom))
+                }
+                imageActionCapsule
+            }
+            .offset(y: -(effectiveH * 0.5 + (showStyleBar ? 94 : 48)))
+            .transition(.inkMaterialize(anchor: .bottom))
+        }
+    }
+
+    // MARK: - Floating Liquid Glass Action Capsule
 
     private var imageActionCapsule: some View {
         HStack(spacing: 2) {
-            // AI / OCR
             ProdraftsToolbarIconButton(icon: "sparkle") {
                 onAskAI()
             }
             .help("AI 识图与讲解")
 
-            // Eye (Full-screen Preview)
             ProdraftsToolbarIconButton(icon: "eye") {
                 if let image { onPreview(image) }
             }
             .help("全屏预览图片")
 
-            // Crop / Rounded Corner Cycle
             ProdraftsToolbarIconButton(icon: "crop", isActive: item.cornerRadius > 0) {
                 var copy = item
                 let nextRadius: Double = (copy.cornerRadius == 0) ? 14 : (copy.cornerRadius < 22 ? 28 : 0)
@@ -217,13 +243,11 @@ struct ProdraftsImageCard: View {
             }
             .help("切换圆角裁剪")
 
-            // Style Brush (Opacity + Border + Aspect Lock)
             ProdraftsToolbarIconButton(icon: "paintbrush", isActive: showStyleBar) {
                 withAnimation(InkMotion.popover) { showStyleBar.toggle() }
             }
             .help("调节透明度与边框样式")
 
-            // Convert to Mind Map
             ProdraftsToolbarIconButton(icon: "point.3.connected.trianglepath.dotted") {
                 onConvertToMindMap()
             }
@@ -231,7 +255,6 @@ struct ProdraftsImageCard: View {
 
             Divider().frame(height: 18).padding(.horizontal, 4)
 
-            // Copy Image
             ProdraftsToolbarIconButton(icon: "doc.on.doc") {
                 if let image {
                     UIPasteboard.general.image = image
@@ -240,7 +263,6 @@ struct ProdraftsImageCard: View {
             }
             .help("复制图片")
 
-            // Cut Image
             ProdraftsToolbarIconButton(icon: "scissors") {
                 if let image { UIPasteboard.general.image = image }
                 onDelete()
@@ -248,20 +270,17 @@ struct ProdraftsImageCard: View {
             }
             .help("剪切图片")
 
-            // Duplicate
             ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
                 onDuplicate()
                 onToast("已创建图片副本")
             }
             .help("创建副本")
 
-            // Delete (Red)
             ProdraftsToolbarIconButton(icon: "trash", tint: .red) {
                 onDelete()
             }
             .help("删除图片")
 
-            // More Menu (...)
             Menu {
                 Button {
                     var copy = item
@@ -361,29 +380,27 @@ struct ProdraftsImageCard: View {
         .liquidGlassPill(interactive: false)
     }
 
-    // MARK: - Corner Resize & Right Orange Rotation Handles
+    // MARK: - Corner Resize & 360-Degree Vector Orange Rotation Handles
 
     private enum ResizeCorner { case topLeading, topTrailing, bottomLeading, bottomTrailing }
 
     private func cornerHandle(corner: ResizeCorner) -> some View {
-        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 10)
-            .frame(width: 30, height: 30)
+        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11)
+            .frame(width: 38, height: 38)
             .contentShape(Circle())
-            .gesture(
-                DragGesture(minimumDistance: 1)
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
                     .onChanged { val in
                         isResizing = true
-                        liveRectDelta = computeResizeDelta(corner: corner, translation: val.translation)
+                        liveRectDelta = computeResizeDelta(corner: corner, canvasTranslation: val.translation)
                     }
                     .onEnded { val in
-                        let delta = computeResizeDelta(corner: corner, translation: val.translation)
+                        let delta = computeResizeDelta(corner: corner, canvasTranslation: val.translation)
                         var copy = item
-                        let newW = max(72, min(1800, item.width + Double(delta.width)))
-                        let newH = max(72, min(1800, item.height + Double(delta.height)))
-                        let centerShiftX = Double(delta.origin.x)
-                        let centerShiftY = Double(delta.origin.y)
-                        let newCenterX = item.x + item.width * 0.5 + centerShiftX
-                        let newCenterY = item.y + item.height * 0.5 + centerShiftY
+                        let newW = max(72, min(2200, item.width + Double(delta.width)))
+                        let newH = max(72, min(2200, item.height + Double(delta.height)))
+                        let newCenterX = item.x + item.width * 0.5 + Double(delta.origin.x)
+                        let newCenterY = item.y + item.height * 0.5 + Double(delta.origin.y)
                         copy.width = newW
                         copy.height = newH
                         copy.x = newCenterX - newW * 0.5
@@ -395,12 +412,19 @@ struct ProdraftsImageCard: View {
             )
     }
 
-    private func computeResizeDelta(corner: ResizeCorner, translation: CGSize) -> CGRect {
+    private func computeResizeDelta(corner: ResizeCorner, canvasTranslation: CGSize) -> CGRect {
+        // Rotate canvas translation into image's local unrotated axes so corner drags feel natural even when rotated!
+        let rad = -item.rotationDegrees * .pi / 180.0
+        let cosR = CGFloat(cos(rad))
+        let sinR = CGFloat(sin(rad))
+        let localDX = canvasTranslation.width * cosR - canvasTranslation.height * sinR
+        let localDY = canvasTranslation.width * sinR + canvasTranslation.height * cosR
+
         let signX: CGFloat = (corner == .topTrailing || corner == .bottomTrailing) ? 1 : -1
         let signY: CGFloat = (corner == .bottomLeading || corner == .bottomTrailing) ? 1 : -1
 
-        var dw = translation.width * signX
-        var dh = translation.height * signY
+        var dw = localDX * signX
+        var dh = localDY * signY
 
         if item.isAspectLocked {
             let aspect = CGFloat(item.width / max(1, item.height))
@@ -411,33 +435,42 @@ struct ProdraftsImageCard: View {
             }
         }
 
-        let clampedW = max(72, min(1800, CGFloat(item.width) + dw))
-        let clampedH = max(72, min(1800, CGFloat(item.height) + dh))
+        let clampedW = max(72, min(2200, CGFloat(item.width) + dw))
+        let clampedH = max(72, min(2200, CGFloat(item.height) + dh))
         let actualDW = clampedW - CGFloat(item.width)
         let actualDH = clampedH - CGFloat(item.height)
 
-        // Keep opposite corner anchored while resizing!
-        let centerShiftX = actualDW * 0.5 * signX
-        let centerShiftY = actualDH * 0.5 * signY
-        return CGRect(x: centerShiftX, y: centerShiftY, width: actualDW, height: actualDH)
+        // Anchor the opposite corner in canvas space
+        let localShiftX = actualDW * 0.5 * signX
+        let localShiftY = actualDH * 0.5 * signY
+        let fwdRad = item.rotationDegrees * .pi / 180.0
+        let fCos = CGFloat(cos(fwdRad))
+        let fSin = CGFloat(sin(fwdRad))
+        let worldShiftX = localShiftX * fCos - localShiftY * fSin
+        let worldShiftY = localShiftX * fSin + localShiftY * fCos
+
+        return CGRect(x: worldShiftX, y: worldShiftY, width: actualDW, height: actualDH)
     }
 
-    private var rotationHandleView: some View {
+    private func rotationHandleView(centerX: CGFloat, centerY: CGFloat) -> some View {
         HStack(spacing: 0) {
             Rectangle()
                 .fill(Color(hex: "#007AFF").opacity(0.45))
                 .frame(width: 14, height: 1.5)
-            ProdraftsSelectionDot(color: Color(hex: "#FF9500"), size: 10)
+            ProdraftsSelectionDot(color: Color(hex: "#FF9500"), size: 11)
         }
-        .frame(width: 34, height: 34)
+        .frame(width: 40, height: 40)
         .contentShape(Circle())
-        .gesture(
-            DragGesture(minimumDistance: 1)
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
                 .onChanged { val in
                     isRotating = true
-                    let radius = max(50, effectiveW * 0.5 + 22)
-                    let deg = Double(atan2(val.translation.height, radius + val.translation.width) * 180 / .pi)
-                    let rawTotal = item.rotationDegrees + deg
+                    let currentAngle = Double(atan2(val.location.y - centerY, val.location.x - centerX) * 180 / .pi)
+                    if rotationStartAngle == nil {
+                        rotationStartAngle = currentAngle
+                    }
+                    let delta = currentAngle - (rotationStartAngle ?? currentAngle)
+                    let rawTotal = item.rotationDegrees + delta
                     liveRotationDelta = snappedAngle(rawTotal) - item.rotationDegrees
                 }
                 .onEnded { _ in
@@ -445,6 +478,7 @@ struct ProdraftsImageCard: View {
                     copy.rotationDegrees = normalizedDegrees(item.rotationDegrees + liveRotationDelta)
                     onUpdate(copy)
                     liveRotationDelta = 0
+                    rotationStartAngle = nil
                     isRotating = false
                 }
         )
@@ -467,9 +501,8 @@ struct ProdraftsImageCard: View {
 }
 
 // MARK: - Prodrafts-Style Resizable Text Box & Sticky Note Card
-// Supports direct drag-to-resize (left/right width dots + bottom-right green width/height dot),
-// orange rotation handle, inline Bold/Underline/FontSize/Color/Sticky-Color Liquid Glass bar,
-// plus AI / Copy / Cut / Duplicate / Delete!
+// Zero-lag "CanvasObjectsSpace" drag, 100%-hittable left/right width dots + 4-corner/green W+H resize dot,
+// inline Bold/Underline/FontSize/Color/Sticky-Color Liquid Glass bar.
 
 struct ProdraftsTextStickyCard: View {
     let item: CanvasTextItem
@@ -486,40 +519,49 @@ struct ProdraftsTextStickyCard: View {
 
     @State private var localText: String = ""
     @State private var moveOffset: CGSize = .zero
+    @State private var isDraggingMove = false
     @State private var liveWidthDelta: CGFloat = 0
     @State private var liveHeightDelta: CGFloat = 0
     @State private var liveCenterShiftX: CGFloat = 0
-    @State private var liveRotationDelta: Double = 0
-    @State private var isTransforming = false
+    @State private var liveCenterShiftY: CGFloat = 0
+    @State private var isResizing = false
     @State private var activeSubPanel: TextSubPanel? = nil
 
     private enum TextSubPanel { case color, fontSize, style }
 
+    private let handlePad: CGFloat = 32
     private let textColors = ["#1C1C1E", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE", "#FFFFFF"]
     private let stickyColors = ["#FFF3B0", "#D8F5E3", "#FFE0EC", "#DCEEFF", "#FFFFFF", "#EDE4FF"]
 
+    private var baseHeight: CGFloat {
+        CGFloat(item.height ?? (item.isSticky ? 120 : 56))
+    }
+
     private var effectiveWidth: CGFloat {
-        max(120, min(960, CGFloat(item.width) + liveWidthDelta))
+        max(120, min(1100, CGFloat(item.width) + liveWidthDelta))
     }
 
     private var effectiveMinHeight: CGFloat {
-        let base = CGFloat(item.height ?? (item.isSticky ? 120 : 54))
-        return max(48, min(900, base + liveHeightDelta))
+        max(48, min(1100, baseHeight + liveHeightDelta))
     }
 
-    private var effectiveRotation: Double {
-        item.rotationDegrees + liveRotationDelta
+    private var isActivelyTransforming: Bool {
+        isDraggingMove || isResizing
     }
 
     var body: some View {
         let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + moveOffset.width + liveCenterShiftX
-        let centerY = CGFloat(item.y) + effectiveMinHeight * 0.5 + moveOffset.height
+        let centerY = CGFloat(item.y) + baseHeight * 0.5 + moveOffset.height + liveCenterShiftY
 
         ZStack {
             cardWithHandlesView
+            sizeReadoutPill
             floatingToolbarOverlay
         }
         .position(x: centerX, y: centerY)
+        .transaction { txn in
+            if isActivelyTransforming { txn.animation = nil }
+        }
         .zIndex(isSelected ? 52 : 2)
         .onAppear { localText = item.text }
         .onChange(of: item.text) { _, newVal in if localText != newVal { localText = newVal } }
@@ -529,35 +571,38 @@ struct ProdraftsTextStickyCard: View {
     private var cardWithHandlesView: some View {
         ZStack {
             textContentBox
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard isCanvasSelectMode else { return }
+                    withAnimation(InkMotion.popover) {
+                        onSelect()
+                    }
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 5, coordinateSpace: .named("CanvasObjectsSpace"))
+                        .onChanged { val in
+                            guard isCanvasSelectMode else { return }
+                            if !isSelected { onSelect() }
+                            isDraggingMove = true
+                            moveOffset = val.translation
+                        }
+                        .onEnded { val in
+                            guard isCanvasSelectMode else { return }
+                            isDraggingMove = false
+                            var copy = item
+                            copy.x += Double(val.translation.width)
+                            copy.y += Double(val.translation.height)
+                            onUpdate(copy)
+                            moveOffset = .zero
+                        }
+                )
+                .padding(handlePad)
+
             if isCanvasSelectMode && isSelected {
                 selectionHandlesOverlay
             }
         }
-        .frame(width: effectiveWidth)
-        .rotationEffect(.degrees(effectiveRotation))
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard isCanvasSelectMode else { return }
-            withAnimation(InkMotion.popover) {
-                onSelect()
-            }
-        }
-        .gesture(
-            DragGesture(minimumDistance: 5)
-                .onChanged { val in
-                    guard isCanvasSelectMode else { return }
-                    if !isSelected { onSelect() }
-                    moveOffset = val.translation
-                }
-                .onEnded { val in
-                    guard isCanvasSelectMode else { return }
-                    var copy = item
-                    copy.x += Double(val.translation.width)
-                    copy.y += Double(val.translation.height)
-                    onUpdate(copy)
-                    moveOffset = .zero
-                }
-        )
+        .rotationEffect(.degrees(item.rotationDegrees))
     }
 
     private var textContentBox: some View {
@@ -610,26 +655,53 @@ struct ProdraftsTextStickyCard: View {
         )
     }
 
+    // All handles sit cleanly inside the padded ZStack -> 100% hittable with zero clipping!
     private var selectionHandlesOverlay: some View {
         ZStack {
             edgeWidthHandle(isRight: false)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .offset(x: -14)
+                .offset(x: handlePad - 19)
 
             edgeWidthHandle(isRight: true)
                 .frame(maxWidth: .infinity, alignment: .trailing)
-                .offset(x: 14)
+                .offset(x: -(handlePad - 19))
 
-            bottomRightResizeHandle
+            boxCornerResizeHandle(signX: -1, signY: -1, dotColor: Color(hex: "#007AFF"))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .offset(x: handlePad - 19, y: handlePad - 19)
+
+            boxCornerResizeHandle(signX: 1, signY: -1, dotColor: Color(hex: "#007AFF"))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .offset(x: -(handlePad - 19), y: handlePad - 19)
+
+            boxCornerResizeHandle(signX: -1, signY: 1, dotColor: Color(hex: "#007AFF"))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                .offset(x: handlePad - 19, y: -(handlePad - 19))
+
+            boxCornerResizeHandle(signX: 1, signY: 1, dotColor: Color(hex: "#34C759"))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                .offset(x: 12, y: 12)
+                .offset(x: -(handlePad - 19), y: -(handlePad - 19))
+        }
+    }
+
+    @ViewBuilder
+    private var sizeReadoutPill: some View {
+        if isResizing {
+            Text("\(Int(effectiveWidth)) × \(Int(effectiveMinHeight))")
+                .font(.caption2.bold().monospacedDigit())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.black.opacity(0.74), in: Capsule())
+                .offset(y: -(effectiveMinHeight * 0.5 + 34))
+                .allowsHitTesting(false)
         }
     }
 
     @ViewBuilder
     private var floatingToolbarOverlay: some View {
-        if isCanvasSelectMode && isSelected && !isTransforming {
-            let offsetY: CGFloat = -(effectiveMinHeight * 0.5 + (activeSubPanel != nil ? 96 : 48))
+        if isCanvasSelectMode && isSelected && !isActivelyTransforming {
+            let offsetY: CGFloat = -(effectiveMinHeight * 0.5 + (activeSubPanel != nil ? 98 : 50))
             VStack(spacing: 8) {
                 if let panel = activeSubPanel {
                     textSubPanelView(panel)
@@ -646,13 +718,11 @@ struct ProdraftsTextStickyCard: View {
 
     private var textActionCapsule: some View {
         HStack(spacing: 2) {
-            // Ask AI
             ProdraftsToolbarIconButton(icon: "sparkle") {
                 onAskAI(item.text)
             }
             .help("问 AI")
 
-            // Text Color Dot
             Button {
                 withAnimation(InkMotion.popover) {
                     activeSubPanel = (activeSubPanel == .color) ? nil : .color
@@ -668,7 +738,6 @@ struct ProdraftsTextStickyCard: View {
             .buttonStyle(.tactile(0.90))
             .help("文字颜色")
 
-            // Font Size Number Button
             Button {
                 withAnimation(InkMotion.popover) {
                     activeSubPanel = (activeSubPanel == .fontSize) ? nil : .fontSize
@@ -683,7 +752,6 @@ struct ProdraftsTextStickyCard: View {
             .buttonStyle(.tactile(0.90))
             .help("调节字号")
 
-            // Bold + Underline toggle
             Button {
                 var copy = item
                 copy.isBold.toggle()
@@ -713,7 +781,6 @@ struct ProdraftsTextStickyCard: View {
             .buttonStyle(.tactile(0.90))
             .help("下划线")
 
-            // Sticky / Card Style Brush
             ProdraftsToolbarIconButton(icon: "paintbrush", isActive: activeSubPanel == .style) {
                 withAnimation(InkMotion.popover) {
                     activeSubPanel = (activeSubPanel == .style) ? nil : .style
@@ -723,26 +790,22 @@ struct ProdraftsTextStickyCard: View {
 
             Divider().frame(height: 18).padding(.horizontal, 4)
 
-            // Copy
             ProdraftsToolbarIconButton(icon: "doc.on.doc") {
                 UIPasteboard.general.string = item.text
                 onToast("已复制文字到剪贴板")
             }
 
-            // Cut
             ProdraftsToolbarIconButton(icon: "scissors") {
                 UIPasteboard.general.string = item.text
                 onDelete()
                 onToast("已剪切文字")
             }
 
-            // Duplicate
             ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
                 onDuplicate()
                 onToast("已创建副本")
             }
 
-            // Delete
             ProdraftsToolbarIconButton(icon: "trash", tint: .red) {
                 onDelete()
             }
@@ -869,24 +932,24 @@ struct ProdraftsTextStickyCard: View {
         }
     }
 
-    // MARK: - Drag Resize Handles
+    // MARK: - Zero-Ghosting High-Priority Resize Handles ("CanvasObjectsSpace")
 
     private func edgeWidthHandle(isRight: Bool) -> some View {
-        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 9)
-            .frame(width: 28, height: 28)
+        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 10)
+            .frame(width: 38, height: 38)
             .contentShape(Circle())
-            .gesture(
-                DragGesture(minimumDistance: 1)
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
                     .onChanged { val in
-                        isTransforming = true
+                        isResizing = true
                         let sign: CGFloat = isRight ? 1 : -1
-                        let targetW = max(120, min(960, CGFloat(item.width) + val.translation.width * sign))
+                        let targetW = max(120, min(1100, CGFloat(item.width) + val.translation.width * sign))
                         liveWidthDelta = targetW - CGFloat(item.width)
                         liveCenterShiftX = liveWidthDelta * 0.5 * sign
                     }
                     .onEnded { val in
                         let sign: CGFloat = isRight ? 1 : -1
-                        let targetW = max(120, min(960, CGFloat(item.width) + val.translation.width * sign))
+                        let targetW = max(120, min(1100, CGFloat(item.width) + val.translation.width * sign))
                         let dw = targetW - CGFloat(item.width)
                         var copy = item
                         let newCenterX = item.x + item.width * 0.5 + Double(dw * 0.5 * sign)
@@ -895,38 +958,42 @@ struct ProdraftsTextStickyCard: View {
                         onUpdate(copy)
                         liveWidthDelta = 0
                         liveCenterShiftX = 0
-                        isTransforming = false
+                        isResizing = false
                     }
             )
     }
 
-    private var bottomRightResizeHandle: some View {
-        ProdraftsSelectionDot(color: Color(hex: "#34C759"), size: 10)
-            .frame(width: 28, height: 28)
+    private func boxCornerResizeHandle(signX: CGFloat, signY: CGFloat, dotColor: Color) -> some View {
+        ProdraftsSelectionDot(color: dotColor, size: 10)
+            .frame(width: 38, height: 38)
             .contentShape(Circle())
-            .gesture(
-                DragGesture(minimumDistance: 1)
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
                     .onChanged { val in
-                        isTransforming = true
-                        let targetW = max(120, min(960, CGFloat(item.width) + val.translation.width))
+                        isResizing = true
+                        let targetW = max(120, min(1100, CGFloat(item.width) + val.translation.width * signX))
+                        let targetH = max(48, min(1100, baseHeight + val.translation.height * signY))
                         liveWidthDelta = targetW - CGFloat(item.width)
-                        liveCenterShiftX = liveWidthDelta * 0.5
-                        let baseH = CGFloat(item.height ?? (item.isSticky ? 120 : 54))
-                        let targetH = max(48, min(900, baseH + val.translation.height))
-                        liveHeightDelta = targetH - baseH
+                        liveHeightDelta = targetH - baseHeight
+                        liveCenterShiftX = liveWidthDelta * 0.5 * signX
+                        liveCenterShiftY = liveHeightDelta * 0.5 * signY
                     }
                     .onEnded { _ in
                         var copy = item
-                        let newW = max(120, min(960, item.width + Double(liveWidthDelta)))
-                        let baseH = item.height ?? (item.isSticky ? 120 : 54)
-                        let newH = max(48, min(900, baseH + Double(liveHeightDelta)))
+                        let newW = max(120, min(1100, item.width + Double(liveWidthDelta)))
+                        let newH = max(48, min(1100, Double(baseHeight) + Double(liveHeightDelta)))
+                        let newCenterX = item.x + item.width * 0.5 + Double(liveCenterShiftX)
+                        let newCenterY = item.y + Double(baseHeight) * 0.5 + Double(liveCenterShiftY)
                         copy.width = newW
                         copy.height = newH
+                        copy.x = newCenterX - newW * 0.5
+                        copy.y = newCenterY - newH * 0.5
                         onUpdate(copy)
                         liveWidthDelta = 0
                         liveHeightDelta = 0
                         liveCenterShiftX = 0
-                        isTransforming = false
+                        liveCenterShiftY = 0
+                        isResizing = false
                     }
             )
     }

@@ -364,7 +364,7 @@ struct CanvasWorkspaceView: View {
                             .liquidGlassPill(interactive: false)
                             .offset(y: topToastSwipeOffsetY)
                             .gesture(
-                                DragGesture(minimumDistance: 4)
+                                DragGesture(minimumDistance: 4, coordinateSpace: .global)
                                     .onChanged { val in
                                         let dy = val.translation.height
                                         topToastSwipeOffsetY = dy <= 0 ? dy : InkPhysics.rubberBand(overshoot: dy, dimension: 70)
@@ -482,7 +482,7 @@ struct CanvasWorkspaceView: View {
                                     pptViewsDrawerCard
                                         .offset(y: pptDrawerSwipeOffsetY)
                                         .gesture(
-                                            DragGesture(minimumDistance: 6)
+                                            DragGesture(minimumDistance: 6, coordinateSpace: .named("WorkspaceSpace"))
                                                 .onChanged { val in
                                                     let dy = val.translation.height
                                                     pptDrawerSwipeOffsetY = dy >= 0 ? dy : InkPhysics.rubberBand(overshoot: dy, dimension: 120)
@@ -1237,12 +1237,8 @@ struct CanvasWorkspaceView: View {
             in: RoundedRectangle(cornerRadius: showCircle ? 30 : toolbarCornerRadius, style: .continuous),
             interactive: false
         )
-        .scaleEffect(isDraggingLeftBar ? 1.10 : (isLeftBarHolding ? 0.96 : 1.0))
-        .shadow(
-            color: .black.opacity(isDraggingLeftBar ? 0.24 : 0.08),
-            radius: isDraggingLeftBar ? 18 : 8,
-            y: isDraggingLeftBar ? 8 : 3
-        )
+        .scaleEffect(isDraggingLeftBar ? 1.08 : (isLeftBarHolding ? 0.96 : 1.0))
+        .compositingGroup()
         .animation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion), value: showCircle)
         .animation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion), value: isDraggingLeftBar)
         .animation(InkMotion.tactilePress, value: isLeftBarHolding)
@@ -1384,12 +1380,8 @@ struct CanvasWorkspaceView: View {
             in: RoundedRectangle(cornerRadius: showCircle ? 30 : toolbarCornerRadius, style: .continuous),
             interactive: false
         )
-        .scaleEffect(isDraggingRightBar ? 1.10 : (isRightBarHolding ? 0.96 : 1.0))
-        .shadow(
-            color: .black.opacity(isDraggingRightBar ? 0.24 : 0.08),
-            radius: isDraggingRightBar ? 18 : 8,
-            y: isDraggingRightBar ? 8 : 3
-        )
+        .scaleEffect(isDraggingRightBar ? 1.08 : (isRightBarHolding ? 0.96 : 1.0))
+        .compositingGroup()
         .animation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion), value: showCircle)
         .animation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion), value: isDraggingRightBar)
         .animation(InkMotion.tactilePress, value: isRightBarHolding)

@@ -27,6 +27,14 @@ private final class PagedCanvasController: ObservableObject {
     }
 }
 
+private final class PagedScrollDelegateProxy: NSObject, UIScrollViewDelegate {
+    weak var owner: ZoomablePageCanvasView.Coordinator?
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { owner?.container }
+    func scrollViewDidZoom(_ scrollView: UIScrollView) { owner?.handleScrollDidZoom(scrollView) }
+    func scrollViewDidScroll(_ scrollView: UIScrollView) { owner?.handleScrollDidScroll(scrollView) }
+}
+
 private struct ZoomablePageCanvasView: UIViewRepresentable {
     let pageId: UUID
     let drawingRevision: Int
@@ -49,16 +57,21 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         Coordinator(parent: self)
     }
 
-    func makeUIView(context: Context) -> UIScrollView {
-        let scroll = InfiniteScrollView()
-        scroll.delegate = context.coordinator
+    func makeUIView(context: Context) -> InfiniteCanvasHostView {
+        let host = InfiniteCanvasHostView()
+        let scroll = host.scrollView
+        let pk = host.pkCanvas
+        let c = context.coordinator
+
+        c.scrollProxy.owner = c
+        scroll.delegate = c.scrollProxy
         scroll.minimumZoomScale = 0.4
-        scroll.maximumZoomScale = 3.5
+        scroll.maximumZoomScale = 4.5
         scroll.bouncesZoom = true
         scroll.backgroundColor = UIColor.secondarySystemBackground
-        scroll.onBoundsSizeChanged = { [weak coord = context.coordinator, weak scroll] in
-            guard let coord, let sv = scroll else { return }
-            coord.centerPageIfNeeded(in: sv)
+        scroll.onBoundsSizeChanged = { [weak c, weak scroll] in
+            guard let c, let sv = scroll else { return }
+            c.centerPageIfNeeded(in: sv)
         }
 
         let container = UIView(frame: CGRect(origin: .zero, size: pageSize))
@@ -78,85 +91,95 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         imgView.image = pdfImage
         container.addSubview(imgView)
 
-        let pk = PKCanvasView(frame: container.bounds)
-        pk.backgroundColor = .clear
-        pk.isOpaque = false
-        pk.isScrollEnabled = false
-        pk.delegate = context.coordinator
-        pk.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput
-        context.coordinator.isUpdatingFromModel = true
-        pk.drawing = drawing
-        context.coordinator.isUpdatingFromModel = false
-        container.addSubview(pk)
-
         scroll.addSubview(container)
         scroll.contentSize = pageSize
 
-        context.coordinator.container = container
-        context.coordinator.bgPattern = bgPattern
-        context.coordinator.imageView = imgView
-        context.coordinator.pkCanvas = pk
-        context.coordinator.loadedPageId = pageId
-        context.coordinator.loadedRevision = drawingRevision
-        context.coordinator.toolPicker.addObserver(pk)
+        // Native-zoom PKCanvasView overlay so PDF annotations stay 100% vector razor-sharp at 450% zoom!
+        pk.minimumZoomScale = 0.4
+        pk.maximumZoomScale = 4.5
+        pk.contentSize = pageSize
+        pk.isScrollEnabled = true
+        pk.delegate = c
+        pk.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput
+        c.isUpdatingFromModel = true
+        pk.drawing = drawing
+        c.isUpdatingFromModel = false
+
+        c.scrollView = scroll
+        c.container = container
+        c.bgPattern = bgPattern
+        c.imageView = imgView
+        c.pkCanvas = pk
+        c.loadedPageId = pageId
+        c.loadedRevision = drawingRevision
+        c.toolPicker.addObserver(pk)
         controller.pkCanvas = pk
         applyTool(to: pk)
 
         DispatchQueue.main.async {
-            context.coordinator.fitAndCenterPage(in: scroll, pageSize: pageSize)
+            c.fitAndCenterPage(in: scroll, pageSize: pageSize)
         }
 
-        return scroll
+        return host
     }
 
-    func updateUIView(_ scroll: UIScrollView, context: Context) {
+    func updateUIView(_ host: InfiniteCanvasHostView, context: Context) {
+        let scroll = host.scrollView
+        let pk = host.pkCanvas
         let c = context.coordinator
         c.parent = self
 
         if let container = c.container, container.bounds.size != pageSize {
             let scale = max(0.1, scroll.zoomScale)
+            c.isSyncing = true
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             container.bounds = CGRect(origin: .zero, size: pageSize)
             container.center = CGPoint(x: pageSize.width * scale * 0.5, y: pageSize.height * scale * 0.5)
             c.bgPattern?.frame = container.bounds
             c.imageView?.frame = container.bounds
-            c.pkCanvas?.frame = container.bounds
             scroll.contentSize = CGSize(width: pageSize.width * scale, height: pageSize.height * scale)
+            pk.zoomScale = 1.0
+            pk.contentSize = pageSize
+            pk.zoomScale = scale
+            CATransaction.commit()
             c.centerPageIfNeeded(in: scroll)
+            c.syncPKFromScroll()
+            c.isSyncing = false
         }
 
         c.bgPattern?.paperStyle = (pdfImage == nil) ? paperStyle : .blank
         c.imageView?.image = pdfImage
 
-        if let pk = c.pkCanvas {
-            controller.pkCanvas = pk
-            if c.loadedPageId != pageId || c.loadedRevision != drawingRevision {
-                c.loadedPageId = pageId
-                c.loadedRevision = drawingRevision
-                c.isUpdatingFromModel = true
-                pk.drawing = drawing
-                pk.undoManager?.removeAllActions()
-                c.isUpdatingFromModel = false
-                DispatchQueue.main.async {
-                    controller.refresh()
-                }
+        controller.pkCanvas = pk
+        if c.loadedPageId != pageId || c.loadedRevision != drawingRevision {
+            c.loadedPageId = pageId
+            c.loadedRevision = drawingRevision
+            c.isUpdatingFromModel = true
+            pk.drawing = drawing
+            pk.undoManager?.removeAllActions()
+            c.isUpdatingFromModel = false
+            DispatchQueue.main.async {
+                controller.refresh()
             }
+        }
 
-            pk.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput
-            scroll.panGestureRecognizer.minimumNumberOfTouches = pencilOnly ? 1 : 2
+        pk.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput
+        scroll.panGestureRecognizer.minimumNumberOfTouches = pencilOnly ? 1 : 2
+        pk.panGestureRecognizer.minimumNumberOfTouches = pencilOnly ? 1 : 2
 
-            if c.lastNativePicker != showNativeToolPicker {
-                c.lastNativePicker = showNativeToolPicker
-                c.toolPicker.setVisible(showNativeToolPicker, forFirstResponder: pk)
-                if showNativeToolPicker {
-                    DispatchQueue.main.async { pk.becomeFirstResponder() }
-                } else if pk.isFirstResponder {
-                    pk.resignFirstResponder()
-                }
+        if c.lastNativePicker != showNativeToolPicker {
+            c.lastNativePicker = showNativeToolPicker
+            c.toolPicker.setVisible(showNativeToolPicker, forFirstResponder: pk)
+            if showNativeToolPicker {
+                DispatchQueue.main.async { pk.becomeFirstResponder() }
+            } else if pk.isFirstResponder {
+                pk.resignFirstResponder()
             }
+        }
 
-            if !showNativeToolPicker {
-                applyTool(to: pk)
-            }
+        if !showNativeToolPicker {
+            applyTool(to: pk)
         }
     }
 
@@ -184,33 +207,80 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         }
     }
 
-    static func dismantleUIView(_ uiView: UIScrollView, coordinator: Coordinator) {
+    static func dismantleUIView(_ uiView: InfiniteCanvasHostView, coordinator: Coordinator) {
         if let pk = coordinator.pkCanvas {
             coordinator.toolPicker.setVisible(false, forFirstResponder: pk)
             coordinator.toolPicker.removeObserver(pk)
         }
     }
 
-    final class Coordinator: NSObject, UIScrollViewDelegate, PKCanvasViewDelegate {
+    final class Coordinator: NSObject, PKCanvasViewDelegate {
         var parent: ZoomablePageCanvasView
+        weak var scrollView: InfiniteScrollView?
         var container: UIView?
         var bgPattern: CanvasBackgroundUIView?
         var imageView: UIImageView?
-        var pkCanvas: PKCanvasView?
+        weak var pkCanvas: PKCanvasView?
+        let scrollProxy = PagedScrollDelegateProxy()
         let toolPicker = PKToolPicker()
         var loadedPageId: UUID?
         var loadedRevision: Int = -1
         var isUpdatingFromModel = false
         var lastNativePicker = false
+        var isSyncing = false
 
         init(parent: ZoomablePageCanvasView) {
             self.parent = parent
         }
 
-        func viewForZooming(in scrollView: UIScrollView) -> UIView? { container }
+        func syncPKFromScroll() {
+            guard let sv = scrollView, let pk = pkCanvas else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if abs(pk.zoomScale - sv.zoomScale) > 0.0005 { pk.zoomScale = sv.zoomScale }
+            if pk.contentInset != sv.contentInset { pk.contentInset = sv.contentInset }
+            if pk.contentOffset != sv.contentOffset { pk.contentOffset = sv.contentOffset }
+            CATransaction.commit()
+        }
+
+        func syncScrollFromPK() {
+            guard let sv = scrollView, let pk = pkCanvas else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if abs(sv.zoomScale - pk.zoomScale) > 0.0005 { sv.zoomScale = pk.zoomScale }
+            centerPageIfNeeded(in: sv)
+            if pk.contentInset != sv.contentInset { pk.contentInset = sv.contentInset }
+            if sv.contentOffset != pk.contentOffset { sv.contentOffset = pk.contentOffset }
+            CATransaction.commit()
+        }
+
+        func handleScrollDidZoom(_ scrollView: UIScrollView) {
+            guard !isSyncing else { return }
+            isSyncing = true
+            centerPageIfNeeded(in: scrollView)
+            syncPKFromScroll()
+            isSyncing = false
+        }
+
+        func handleScrollDidScroll(_ scrollView: UIScrollView) {
+            guard !isSyncing else { return }
+            isSyncing = true
+            syncPKFromScroll()
+            isSyncing = false
+        }
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
-            centerPageIfNeeded(in: scrollView)
+            guard scrollView === pkCanvas, !isSyncing else { return }
+            isSyncing = true
+            syncScrollFromPK()
+            isSyncing = false
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard scrollView === pkCanvas, !isSyncing else { return }
+            isSyncing = true
+            syncScrollFromPK()
+            isSyncing = false
         }
 
         func centerPageIfNeeded(in scrollView: UIScrollView) {
@@ -219,7 +289,13 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
             let contentSize = scrollView.contentSize
             let insetX = max(24, (boundsSize.width - contentSize.width) * 0.5)
             let insetY = max(76, (boundsSize.height - contentSize.height) * 0.5)
-            scrollView.contentInset = UIEdgeInsets(top: insetY, left: insetX, bottom: max(76, insetY), right: insetX)
+            let newInset = UIEdgeInsets(top: insetY, left: insetX, bottom: max(76, insetY), right: insetX)
+            if scrollView.contentInset != newInset {
+                scrollView.contentInset = newInset
+            }
+            if let pk = pkCanvas, pk.contentInset != newInset {
+                pk.contentInset = newInset
+            }
         }
 
         func fitAndCenterPage(in scrollView: UIScrollView, pageSize: CGSize) {
@@ -227,8 +303,11 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
             guard boundsSize.width > 80 && boundsSize.height > 80 else { return }
             let fit = min((boundsSize.width - 64) / max(1, pageSize.width), (boundsSize.height - 150) / max(1, pageSize.height))
             let clamped = max(scrollView.minimumZoomScale, min(1.0, fit))
+            isSyncing = true
             scrollView.setZoomScale(clamped, animated: false)
             centerPageIfNeeded(in: scrollView)
+            syncPKFromScroll()
+            isSyncing = false
         }
 
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {

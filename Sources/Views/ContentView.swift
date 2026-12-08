@@ -97,7 +97,7 @@ struct ContentView: View {
                     .liquidGlassPill(interactive: false)
                     .offset(y: toastSwipeOffsetY)
                     .gesture(
-                        DragGesture(minimumDistance: 4)
+                        DragGesture(minimumDistance: 4, coordinateSpace: .global)
                             .onChanged { val in
                                 let dy = val.translation.height
                                 toastSwipeOffsetY = dy >= 0 ? dy : InkPhysics.rubberBand(overshoot: dy, dimension: 80)

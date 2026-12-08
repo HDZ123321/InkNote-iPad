@@ -852,7 +852,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("3.6.0 (Liquid Glass · Prodrafts 图片/文本框/极简导图)").foregroundStyle(.secondary)
+                        Text("3.7.0 (零残影拖动 · 500% 高清缩放 · 极简矢量导图)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")

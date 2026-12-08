@@ -9,7 +9,7 @@ import WebKit
 enum DocumentCanvasImportService {
 
     /// Renders up to `maxPages` pages of a PDF into crisp UIImages ready to be pasted onto a canvas.
-    static func renderPDFPages(url: URL, maxPages: Int = 12, targetWidth: CGFloat = 1100) -> [UIImage] {
+    static func renderPDFPages(url: URL, maxPages: Int = 12, targetWidth: CGFloat = 1600) -> [UIImage] {
         guard let doc = PDFDocument(url: url), doc.pageCount > 0 else { return [] }
         let count = min(doc.pageCount, maxPages)
         var results: [UIImage] = []
@@ -20,7 +20,7 @@ enum DocumentCanvasImportService {
             let scale = targetWidth / box.width
             let size = CGSize(width: box.width * scale, height: box.height * scale)
             let format = UIGraphicsImageRendererFormat()
-            format.scale = 1.5
+            format.scale = 2.0
             format.opaque = true
             let renderer = UIGraphicsImageRenderer(size: size, format: format)
             let img = renderer.image { ctx in
@@ -40,7 +40,7 @@ enum DocumentCanvasImportService {
 
     /// Uses an offscreen WKWebView (which natively renders .docx, .doc, .pptx, .xlsx, .rtf, .html on iPadOS)
     /// to snapshot the document into high-DPI page slices for direct Apple Pencil annotation on the canvas.
-    static func renderOfficeDocumentImages(url: URL, pageWidth: CGFloat = 820, maxPages: Int = 8) async -> [UIImage] {
+    static func renderOfficeDocumentImages(url: URL, pageWidth: CGFloat = 960, maxPages: Int = 8) async -> [UIImage] {
         await withCheckedContinuation { continuation in
             let helper = OffscreenDocumentSnapshotter(
                 fileURL: url,
@@ -136,7 +136,7 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
 
                 let snapConfig = WKSnapshotConfiguration()
                 snapConfig.rect = CGRect(x: 0, y: 0, width: pageWidth, height: sliceHeight)
-                snapConfig.snapshotWidth = NSNumber(value: Double(pageWidth * 1.5))
+                snapConfig.snapshotWidth = NSNumber(value: Double(pageWidth * 2.0))
 
                 if let image = try? await wv.takeSnapshot(configuration: snapConfig) {
                     images.append(image)

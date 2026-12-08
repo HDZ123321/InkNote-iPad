@@ -11,12 +11,15 @@ struct PDFSearchMatch: Identifiable {
 
 enum PDFDocumentService {
     /// Renders a PDF page cleanly into a UIImage for fast crisp display beneath PKCanvasView.
-    static func renderPage(_ page: PDFPage, targetWidth: CGFloat = 1100) -> UIImage {
+    static func renderPage(_ page: PDFPage, targetWidth: CGFloat = 1800) -> UIImage {
         let bounds = page.bounds(for: .mediaBox)
         let scale = targetWidth / max(bounds.width, 1)
         let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
 
-        let renderer = UIGraphicsImageRenderer(size: size)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { ctx in
             UIColor.white.setFill()
             ctx.fill(CGRect(origin: .zero, size: size))

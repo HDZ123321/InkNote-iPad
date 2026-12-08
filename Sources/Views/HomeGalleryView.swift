@@ -59,9 +59,9 @@ struct HomeGalleryView: View {
                                                 .foregroundStyle(.red)
                                                 .padding(.horizontal, 16)
                                                 .padding(.vertical, 9)
-                                                .liquidGlassPill(interactive: true, tint: .red)
+                                                .liquidGlassPill(interactive: false, tint: .red)
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(.tactile(0.94))
                                     }
                                 } else {
                                     // Kind filter pill
@@ -613,7 +613,7 @@ struct HomeGalleryView: View {
         .foregroundStyle(.primary)
         .padding(.horizontal, 15)
         .padding(.vertical, 9)
-        .liquidGlassPill(interactive: true)
+        .liquidGlassPill(interactive: false)
     }
 
     private var activeFolderName: String {

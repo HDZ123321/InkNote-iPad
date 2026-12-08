@@ -114,9 +114,9 @@ struct StickerLibraryPopoverView: View {
                                 Text(sym)
                                     .font(.title2.weight(.medium))
                                     .frame(maxWidth: .infinity, minHeight: 46)
-                                    .liquidGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous), interactive: true, clear: true, shadowRadius: 3)
+                                    .liquidGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous), interactive: false, clear: true, shadowRadius: 3)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.tactile(0.92))
                         }
                     }
 
@@ -130,9 +130,9 @@ struct StickerLibraryPopoverView: View {
                                 Text(em)
                                     .font(.title)
                                     .frame(maxWidth: .infinity, minHeight: 50)
-                                    .liquidGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous), interactive: true, clear: true, shadowRadius: 3)
+                                    .liquidGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous), interactive: false, clear: true, shadowRadius: 3)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.tactile(0.92))
                         }
                     }
 

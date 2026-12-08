@@ -1,9 +1,12 @@
 import SwiftUI
+import UIKit
 
 struct CanvasObjectsLayerView: View {
     let draft: Draft
     let settings: AppSettings
     let isInteractive: Bool
+    let renderZoomScale: CGFloat
+    let hitTestRegistry: CanvasHitTestRegistry?
     let loadImage: (String) -> UIImage?
     let resolveFileURL: (String) -> URL
     let onRasterizeFileCard: (CanvasFileCardItem) -> Void
@@ -31,9 +34,10 @@ struct CanvasObjectsLayerView: View {
                             selectedObjectId = nil
                         }
                     }
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                 }
 
-            // 1. Prodrafts-Style Interactive Images (4 Corner Blue Resize + Orange Rotate + Floating Liquid Glass Capsule)
+            // 1. Prodrafts-Style Interactive Images
             ForEach(draft.imageItems) { item in
                 ProdraftsImageCard(
                     item: item,
@@ -90,11 +94,19 @@ struct CanvasObjectsLayerView: View {
                             onUpdateDraft(copy)
                         }
                     },
+                    onResize: { newW, newH in
+                        var copy = draft
+                        if let idx = copy.fileCardItems.firstIndex(where: { $0.id == card.id }) {
+                            copy.fileCardItems[idx].width = max(260, min(1400, newW))
+                            copy.fileCardItems[idx].height = max(300, min(1800, newH))
+                            onUpdateDraft(copy)
+                        }
+                    },
                     onScale: { factor in
                         var copy = draft
                         if let idx = copy.fileCardItems.firstIndex(where: { $0.id == card.id }) {
-                            copy.fileCardItems[idx].width = max(280, min(1200, copy.fileCardItems[idx].width * factor))
-                            copy.fileCardItems[idx].height = max(320, min(1600, copy.fileCardItems[idx].height * factor))
+                            copy.fileCardItems[idx].width = max(260, min(1400, copy.fileCardItems[idx].width * factor))
+                            copy.fileCardItems[idx].height = max(300, min(1800, copy.fileCardItems[idx].height * factor))
                             onUpdateDraft(copy)
                         }
                     },
@@ -109,36 +121,34 @@ struct CanvasObjectsLayerView: View {
                 )
             }
 
-            // 2. Geometric Shapes (形状工具)
+            // 2. Resizable Geometric Shapes (4-corner drag resize!)
             ForEach(draft.shapeItems) { shape in
                 CanvasShapeCard(
                     item: shape,
                     isDarkCanvas: draft.canvasTheme.isDark,
                     isInteractive: isInteractive,
-                    onChangeLabel: { newLabel in
-                        updateShape(shape.id) { $0.label = newLabel }
-                    },
-                    onMove: { dx, dy in
-                        updateShape(shape.id) {
-                            $0.x += dx
-                            $0.y += dy
-                        }
-                    },
-                    onScale: { factor in
-                        updateShape(shape.id) {
-                            $0.width = max(60, min(900, $0.width * factor))
-                            $0.height = max(44, min(700, $0.height * factor))
+                    isSelected: selectedObjectId == shape.id,
+                    onSelect: { selectedObjectId = shape.id },
+                    onUpdate: { updated in
+                        var copy = draft
+                        if let idx = copy.shapeItems.firstIndex(where: { $0.id == shape.id }) {
+                            var snapped = updated
+                            snapped.x = snap(snapped.x)
+                            snapped.y = snap(snapped.y)
+                            copy.shapeItems[idx] = snapped
+                            onUpdateDraft(copy)
                         }
                     },
                     onDelete: {
                         var copy = draft
                         copy.shapeItems.removeAll { $0.id == shape.id }
+                        if selectedObjectId == shape.id { selectedObjectId = nil }
                         onUpdateDraft(copy)
                     }
                 )
             }
 
-            // 3. Editable Tables (画布表格)
+            // 3. Editable & Resizable Tables (drag right edge to resize column width!)
             ForEach(draft.tableItems) { table in
                 CanvasTableCard(
                     item: table,
@@ -196,7 +206,7 @@ struct CanvasObjectsLayerView: View {
                 )
             }
 
-            // 5. Prodrafts-Style Minimalist Bezier Mind Maps
+            // 5. Prodrafts-Style Minimalist Vector Bezier Mind Maps
             ForEach(draft.mindMaps) { map in
                 ProdraftsMindMapCard(
                     map: map,
@@ -204,6 +214,7 @@ struct CanvasObjectsLayerView: View {
                     isDarkCanvas: draft.canvasTheme.isDark,
                     isCanvasSelectMode: isInteractive,
                     isMapSelected: selectedObjectId == map.id,
+                    hitTestRegistry: hitTestRegistry,
                     onSelectMap: { selectedObjectId = map.id },
                     onUpdateMap: { updatedMap in
                         var copy = draft
@@ -233,7 +244,7 @@ struct CanvasObjectsLayerView: View {
                 )
             }
 
-            // 6. Visual Canvas Pins (大头针)
+            // 6. Visual Canvas Pins (PPT View Bookmarks)
             ForEach(draft.bookmarks) { pin in
                 HStack(spacing: 4) {
                     Image(systemName: "mappin.circle.fill")
@@ -248,37 +259,39 @@ struct CanvasObjectsLayerView: View {
                 .overlay(Capsule().strokeBorder(Color(hex: pin.colorHex).opacity(0.6), lineWidth: 1))
                 .shadow(color: .black.opacity(0.1), radius: 4, y: 2)
                 .position(x: CGFloat(pin.pinX), y: CGFloat(pin.pinY))
+                .allowsHitTesting(false)
             }
 
-            // 7. Review Occlusion Tape (胶带遮挡与揭示)
+            // 7. Review Occlusion Tape (freely drag-resizable W & H!)
             ForEach(draft.tapeItems) { tape in
                 CanvasTapeCard(
                     item: tape,
                     isInteractive: isInteractive,
+                    isSelected: selectedObjectId == tape.id,
+                    onSelect: { selectedObjectId = tape.id },
                     onToggleReveal: {
                         updateTape(tape.id) { $0.isRevealed.toggle() }
                     },
-                    onMove: { dx, dy in
-                        updateTape(tape.id) {
-                            $0.x = snap($0.x + dx)
-                            $0.y = snap($0.y + dy)
-                        }
-                    },
-                    onResize: { dw, dh in
-                        updateTape(tape.id) {
-                            $0.width = max(80, min(900, $0.width + dw))
-                            $0.height = max(28, min(300, $0.height + dh))
+                    onUpdate: { updated in
+                        var copy = draft
+                        if let idx = copy.tapeItems.firstIndex(where: { $0.id == tape.id }) {
+                            var snapped = updated
+                            snapped.x = snap(snapped.x)
+                            snapped.y = snap(snapped.y)
+                            copy.tapeItems[idx] = snapped
+                            onUpdateDraft(copy)
                         }
                     },
                     onDelete: {
                         var copy = draft
                         copy.tapeItems.removeAll { $0.id == tape.id }
+                        if selectedObjectId == tape.id { selectedObjectId = nil }
                         onUpdateDraft(copy)
                     }
                 )
             }
 
-            // 8. Stickers & Stamps (贴纸与学科素材)
+            // 8. Stickers & Stamps (drag-scalable!)
             ForEach(draft.stickerItems) { sticker in
                 CanvasStickerCard(
                     item: sticker,
@@ -291,10 +304,10 @@ struct CanvasObjectsLayerView: View {
                             onUpdateDraft(copy)
                         }
                     },
-                    onScale: { factor in
+                    onSetScale: { newScale in
                         var copy = draft
                         if let idx = copy.stickerItems.firstIndex(where: { $0.id == sticker.id }) {
-                            copy.stickerItems[idx].scale = max(0.5, min(3.0, copy.stickerItems[idx].scale * factor))
+                            copy.stickerItems[idx].scale = max(0.5, min(3.5, newScale))
                             onUpdateDraft(copy)
                         }
                     },
@@ -306,7 +319,7 @@ struct CanvasObjectsLayerView: View {
                 )
             }
 
-            // 9. Embedded Live Web Cards (网页卡片)
+            // 9. Embedded Live Web Cards (drag-resizable!)
             ForEach(draft.webCardItems) { webCard in
                 CanvasWebCardView(
                     item: webCard,
@@ -326,7 +339,7 @@ struct CanvasObjectsLayerView: View {
                 )
             }
 
-            // 10. Math Formula Cards (数学公式卡片)
+            // 10. Math Formula Cards (drag-scalable font size!)
             ForEach(draft.formulaItems) { formula in
                 CanvasFormulaCard(
                     item: formula,
@@ -348,46 +361,33 @@ struct CanvasObjectsLayerView: View {
             }
         }
         .frame(width: CGFloat(draft.canvasWidth), height: CGFloat(draft.canvasHeight), alignment: .topLeading)
+        .coordinateSpace(name: "CanvasObjectsSpace")
+        .environment(\.displayScale, min(8.0, UIScreen.main.scale * max(1.0, renderZoomScale)))
         .allowsHitTesting(isInteractive)
+        .onChange(of: selectedObjectId) { _, newId in
+            hitTestRegistry?.activeSelectedId = newId
+        }
         .onChange(of: isInteractive) { _, active in
-            if !active { selectedObjectId = nil }
+            if !active {
+                selectedObjectId = nil
+                hitTestRegistry?.activeSelectedId = nil
+            }
         }
         .onChange(of: draft.imageItems.count) { oldCount, newCount in
-            if newCount > oldCount, let last = draft.imageItems.last {
-                selectedObjectId = last.id
-            }
+            if newCount > oldCount, let last = draft.imageItems.last { selectedObjectId = last.id }
         }
         .onChange(of: draft.textItems.count) { oldCount, newCount in
-            if newCount > oldCount, let last = draft.textItems.last {
-                selectedObjectId = last.id
-            }
+            if newCount > oldCount, let last = draft.textItems.last { selectedObjectId = last.id }
         }
         .onChange(of: draft.mindMaps.count) { oldCount, newCount in
-            if newCount > oldCount, let last = draft.mindMaps.last {
-                selectedObjectId = last.id
-            }
+            if newCount > oldCount, let last = draft.mindMaps.last { selectedObjectId = last.id }
         }
-    }
-
-    private func updateText(_ id: UUID, mutate: (inout CanvasTextItem) -> Void) {
-        var copy = draft
-        guard let idx = copy.textItems.firstIndex(where: { $0.id == id }) else { return }
-        mutate(&copy.textItems[idx])
-        onUpdateDraft(copy)
-    }
-
-    private func updateImage(_ id: UUID, mutate: (inout CanvasImageItem) -> Void) {
-        var copy = draft
-        guard let idx = copy.imageItems.firstIndex(where: { $0.id == id }) else { return }
-        mutate(&copy.imageItems[idx])
-        onUpdateDraft(copy)
-    }
-
-    private func updateShape(_ id: UUID, mutate: (inout CanvasShapeItem) -> Void) {
-        var copy = draft
-        guard let idx = copy.shapeItems.firstIndex(where: { $0.id == id }) else { return }
-        mutate(&copy.shapeItems[idx])
-        onUpdateDraft(copy)
+        .onChange(of: draft.shapeItems.count) { oldCount, newCount in
+            if newCount > oldCount, let last = draft.shapeItems.last { selectedObjectId = last.id }
+        }
+        .onChange(of: draft.tapeItems.count) { oldCount, newCount in
+            if newCount > oldCount, let last = draft.tapeItems.last { selectedObjectId = last.id }
+        }
     }
 
     private func updateTape(_ id: UUID, mutate: (inout CanvasTapeItem) -> Void) {
@@ -398,32 +398,40 @@ struct CanvasObjectsLayerView: View {
     }
 }
 
-// MARK: - Sticker Card (贴纸与学习图章)
+// MARK: - Sticker Card (Zero-Ghosting CanvasObjectsSpace Drag + Drag Scale Handle!)
 
 private struct CanvasStickerCard: View {
     let item: CanvasStickerItem
     let isInteractive: Bool
     let onMove: (Double, Double) -> Void
-    let onScale: (Double) -> Void
+    let onSetScale: (Double) -> Void
     let onDelete: () -> Void
 
     @State private var dragOffset: CGSize = .zero
+    @State private var isDragging = false
+    @State private var liveScaleDelta: Double = 0
+    @State private var isScaling = false
+
+    private var effectiveScale: CGFloat {
+        CGFloat(max(0.5, min(3.5, item.scale + liveScaleDelta)))
+    }
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
+            // Vector-sized sticker content (scales real font size -> razor-sharp!)
             Group {
                 if item.isBadge {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 6 * effectiveScale) {
                         if let sym = item.symbolName, !sym.isEmpty {
                             Image(systemName: sym)
-                                .font(.body.bold())
+                                .font(.system(size: 16 * effectiveScale, weight: .bold))
                         }
                         Text(item.text)
-                            .font(.subheadline.bold())
+                            .font(.system(size: 15 * effectiveScale, weight: .bold))
                     }
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 14 * effectiveScale)
+                    .padding(.vertical, 8 * effectiveScale)
                     .background(
                         LinearGradient(
                             colors: [Color(hex: item.colorHex), Color(hex: item.colorHex).opacity(0.82)],
@@ -436,62 +444,91 @@ private struct CanvasStickerCard: View {
                     .shadow(color: Color(hex: item.colorHex).opacity(0.32), radius: 8, y: 4)
                 } else {
                     Text(item.text)
-                        .font(.system(size: 40))
+                        .font(.system(size: 40 * effectiveScale))
                         .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
                 }
             }
-            .scaleEffect(CGFloat(item.scale))
             .rotationEffect(.degrees(item.rotationDegrees))
-            .padding(isInteractive ? 12 : 0)
+            .padding(isInteractive ? 14 : 0)
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(isInteractive ? Color.accentColor.opacity(0.6) : .clear, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    .strokeBorder(isInteractive ? Color(hex: "#007AFF").opacity(0.65) : .clear, style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+                    .allowsHitTesting(false)
             )
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 3, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .onChanged { val in
+                        guard isInteractive else { return }
+                        isDragging = true
+                        dragOffset = val.translation
+                    }
+                    .onEnded { val in
+                        guard isInteractive else { return }
+                        isDragging = false
+                        onMove(Double(val.translation.width), Double(val.translation.height))
+                        dragOffset = .zero
+                    }
+            )
+            .padding(18)
 
             if isInteractive {
                 HStack(spacing: 4) {
-                    Button { onScale(0.85) } label: {
+                    Button { onSetScale(item.scale * 0.85) } label: {
                         Image(systemName: "minus")
                             .font(.caption2.bold())
-                            .padding(5)
-                            .liquidGlassCircle(interactive: true)
+                            .frame(width: 26, height: 26)
+                            .liquidGlassCircle(interactive: false)
                     }
-                    .buttonStyle(.plain)
-                    Button { onScale(1.18) } label: {
+                    .buttonStyle(.tactile(0.90))
+
+                    Button { onSetScale(item.scale * 1.18) } label: {
                         Image(systemName: "plus")
                             .font(.caption2.bold())
-                            .padding(5)
-                            .liquidGlassCircle(interactive: true)
+                            .frame(width: 26, height: 26)
+                            .liquidGlassCircle(interactive: false)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.tactile(0.90))
+
                     Button(role: .destructive, action: onDelete) {
                         Image(systemName: "xmark")
                             .font(.caption2.bold())
-                            .padding(5)
-                            .liquidGlassCircle(interactive: true)
+                            .foregroundStyle(.red)
+                            .frame(width: 26, height: 26)
+                            .liquidGlassCircle(interactive: false)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.tactile(0.90))
                 }
-                .offset(x: 10, y: -12)
+                .padding(.top, 2)
+                .padding(.trailing, 4)
+
+                // Bottom-Right Green Drag-to-Scale Handle
+                ProdraftsSelectionDot(color: Color(hex: "#34C759"), size: 10)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Circle())
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
+                            .onChanged { val in
+                                isScaling = true
+                                liveScaleDelta = Double((val.translation.width + val.translation.height) * 0.008)
+                            }
+                            .onEnded { _ in
+                                onSetScale(Double(effectiveScale))
+                                liveScaleDelta = 0
+                                isScaling = false
+                            }
+                    )
             }
         }
         .position(x: CGFloat(item.x) + dragOffset.width, y: CGFloat(item.y) + dragOffset.height)
-        .gesture(
-            DragGesture()
-                .onChanged { val in
-                    guard isInteractive else { return }
-                    dragOffset = val.translation
-                }
-                .onEnded { val in
-                    guard isInteractive else { return }
-                    onMove(Double(val.translation.width), Double(val.translation.height))
-                    dragOffset = .zero
-                }
-        )
+        .transaction { txn in
+            if isDragging || isScaling { txn.animation = nil }
+        }
     }
 }
 
-// MARK: - Math Formula Card (数学公式卡片)
+// MARK: - Math Formula Card (Zero-Ghosting Drag + Green Drag-to-Scale Font Size!)
 
 private struct CanvasFormulaCard: View {
     let item: CanvasFormulaItem
@@ -502,260 +539,430 @@ private struct CanvasFormulaCard: View {
 
     @State private var formulaText: String = ""
     @State private var dragOffset: CGSize = .zero
+    @State private var isDragging = false
+    @State private var liveFontDelta: Double = 0
+    @State private var isScaling = false
 
     private let quickMathSymbols = ["∑", "∫", "√", "π", "α", "β", "θ", "Δ", "∞", "±", "×", "÷", "≤", "≥", "≠", "≈", "²", "³", "→"]
 
+    private var effectiveFontSize: CGFloat {
+        CGFloat(max(14, min(56, item.fontSize + liveFontDelta)))
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if isInteractive {
-                HStack(spacing: 8) {
-                    Image(systemName: "function")
-                        .font(.caption.bold())
-                        .foregroundStyle(Color(hex: item.accentHex))
-                    Text("公式卡片（拖动移动）")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button(role: .destructive, action: onDelete) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
+        ZStack(alignment: .bottomTrailing) {
+            VStack(alignment: .leading, spacing: 8) {
+                if isInteractive {
+                    HStack(spacing: 8) {
+                        Image(systemName: "function")
+                            .font(.caption.bold())
+                            .foregroundStyle(Color(hex: item.accentHex))
+                        Text("公式卡片（拖动移动 · 绿点放大）")
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture()
-                        .onChanged { dragOffset = $0.translation }
-                        .onEnded { val in
-                            var copy = item
-                            copy.x += Double(val.translation.width)
-                            copy.y += Double(val.translation.height)
-                            onUpdate(copy)
-                            dragOffset = .zero
+                        Spacer()
+                        Button(role: .destructive, action: onDelete) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                )
+                        .buttonStyle(.plain)
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 3, coordinateSpace: .named("CanvasObjectsSpace"))
+                            .onChanged { val in
+                                isDragging = true
+                                dragOffset = val.translation
+                            }
+                            .onEnded { val in
+                                isDragging = false
+                                var copy = item
+                                copy.x += Double(val.translation.width)
+                                copy.y += Double(val.translation.height)
+                                onUpdate(copy)
+                                dragOffset = .zero
+                            }
+                    )
+                }
+
+                if isInteractive {
+                    TextField("输入公式，如 ∫₀^∞ e^(-x²) dx = √π/2", text: $formulaText, axis: .vertical)
+                        .font(.system(size: effectiveFontSize, weight: .medium, design: .serif))
+                        .italic()
+                        .foregroundStyle(isDarkCanvas ? .white : Color(hex: item.accentHex))
+                        .onChange(of: formulaText) { _, val in
+                            if val != item.formula {
+                                var copy = item
+                                copy.formula = val
+                                onUpdate(copy)
+                            }
+                        }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(quickMathSymbols, id: \.self) { sym in
+                                Button(sym) {
+                                    formulaText += sym
+                                }
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.primary.opacity(0.08), in: Capsule())
+                                .buttonStyle(.tactile(0.92))
+                            }
+                        }
+                    }
+                } else {
+                    Text(item.formula)
+                        .font(.system(size: effectiveFontSize, weight: .medium, design: .serif))
+                        .italic()
+                        .foregroundStyle(isDarkCanvas ? .white : Color(hex: item.accentHex))
+                }
             }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
+            .frame(minWidth: 260, maxWidth: 640, alignment: .leading)
+            .liquidGlassCard(cornerRadius: 18, clear: true)
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Color(hex: item.accentHex).opacity(isInteractive ? 0.65 : 0.25), lineWidth: 1.4)
+                    .allowsHitTesting(false)
+            )
+            .padding(18)
 
             if isInteractive {
-                TextField("输入公式，如 ∫₀^∞ e^(-x²) dx = √π/2", text: $formulaText, axis: .vertical)
-                    .font(.system(size: CGFloat(item.fontSize), weight: .medium, design: .serif))
-                    .italic()
-                    .foregroundStyle(isDarkCanvas ? .white : Color(hex: item.accentHex))
-                    .onChange(of: formulaText) { _, val in
-                        if val != item.formula {
-                            var copy = item
-                            copy.formula = val
-                            onUpdate(copy)
-                        }
-                    }
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(quickMathSymbols, id: \.self) { sym in
-                            Button(sym) {
-                                formulaText += sym
+                ProdraftsSelectionDot(color: Color(hex: "#34C759"), size: 10)
+                    .frame(width: 38, height: 38)
+                    .contentShape(Circle())
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
+                            .onChanged { val in
+                                isScaling = true
+                                liveFontDelta = Double((val.translation.width + val.translation.height) * 0.14)
                             }
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            } else {
-                Text(item.formula)
-                    .font(.system(size: CGFloat(item.fontSize), weight: .medium, design: .serif))
-                    .italic()
-                    .foregroundStyle(isDarkCanvas ? .white : Color(hex: item.accentHex))
+                            .onEnded { _ in
+                                var copy = item
+                                copy.fontSize = Double(effectiveFontSize.rounded())
+                                onUpdate(copy)
+                                liveFontDelta = 0
+                                isScaling = false
+                            }
+                    )
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 14)
-        .frame(minWidth: 260, maxWidth: 480, alignment: .leading)
-        .liquidGlassCard(cornerRadius: 18, clear: true)
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color(hex: item.accentHex).opacity(isInteractive ? 0.65 : 0.25), lineWidth: 1.4)
-        )
         .position(x: CGFloat(item.x) + dragOffset.width, y: CGFloat(item.y) + dragOffset.height)
+        .transaction { txn in
+            if isDragging || isScaling { txn.animation = nil }
+        }
         .onAppear { formulaText = item.formula }
         .onChange(of: item.formula) { _, val in if formulaText != val { formulaText = val } }
     }
 }
 
-// MARK: - Review Occlusion Tape Card (胶带遮挡与揭示)
+// MARK: - Review Occlusion Tape Card (Zero-Ghosting Drag + Full Edge & Corner Drag Resize!)
 
 private struct CanvasTapeCard: View {
     let item: CanvasTapeItem
     let isInteractive: Bool
+    let isSelected: Bool
+    let onSelect: () -> Void
     let onToggleReveal: () -> Void
-    let onMove: (Double, Double) -> Void
-    let onResize: (Double, Double) -> Void
+    let onUpdate: (CanvasTapeItem) -> Void
     let onDelete: () -> Void
 
     @State private var dragOffset: CGSize = .zero
+    @State private var isDragging = false
+    @State private var liveRectDelta: CGRect = .zero
+    @State private var isResizing = false
+
+    private let handlePad: CGFloat = 24
+    private var effectiveW: CGFloat { max(72, min(1400, CGFloat(item.width) + liveRectDelta.width)) }
+    private var effectiveH: CGFloat { max(28, min(500, CGFloat(item.height) + liveRectDelta.height)) }
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color(hex: item.colorHex).opacity(item.isRevealed ? 0.14 : 0.94))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(
-                            Color(hex: item.colorHex),
-                            style: StrokeStyle(lineWidth: item.isRevealed ? 1.5 : 1, dash: item.isRevealed ? [6, 4] : [])
-                        )
-                )
-                .shadow(color: item.isRevealed ? .clear : .black.opacity(0.1), radius: 4, y: 2)
+        let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + dragOffset.width + liveRectDelta.origin.x
+        let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + dragOffset.height + liveRectDelta.origin.y
 
-            if !item.isRevealed {
-                HStack(spacing: 6) {
-                    Image(systemName: "eye.slash")
-                        .font(.caption2)
-                    Text(item.label)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
+        ZStack {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color(hex: item.colorHex).opacity(item.isRevealed ? 0.14 : 0.94))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(
+                                (isInteractive && isSelected) ? Color(hex: "#007AFF") : Color(hex: item.colorHex),
+                                style: StrokeStyle(lineWidth: (isInteractive && isSelected) ? 1.8 : (item.isRevealed ? 1.5 : 1), dash: item.isRevealed ? [6, 4] : [])
+                            )
+                    )
+                    .shadow(color: item.isRevealed ? .clear : .black.opacity(0.1), radius: 4, y: 2)
+
+                if !item.isRevealed {
+                    HStack(spacing: 6) {
+                        Image(systemName: "eye.slash")
+                            .font(.caption2)
+                        Text(item.label)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.black.opacity(0.68))
+                    .padding(.horizontal, 8)
                 }
-                .foregroundStyle(.black.opacity(0.68))
-                .padding(.horizontal, 8)
             }
+            .frame(width: effectiveW, height: effectiveH)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if isInteractive { onSelect() }
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    onToggleReveal()
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 4, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .onChanged { val in
+                        guard isInteractive else { return }
+                        if !isSelected { onSelect() }
+                        isDragging = true
+                        dragOffset = val.translation
+                    }
+                    .onEnded { val in
+                        guard isInteractive else { return }
+                        isDragging = false
+                        var copy = item
+                        copy.x += Double(val.translation.width)
+                        copy.y += Double(val.translation.height)
+                        onUpdate(copy)
+                        dragOffset = .zero
+                    }
+            )
+            .padding(handlePad)
 
             if isInteractive {
-                HStack(spacing: 4) {
-                    Spacer()
-                    Button { onResize(48, 0) } label: {
-                        Image(systemName: "arrow.left.and.right")
-                            .font(.caption2)
-                            .padding(5)
-                            .background(.ultraThinMaterial, in: Circle())
-                    }
-                    .buttonStyle(.plain)
+                // Top-right delete pill
+                Button(role: .destructive, action: onDelete) {
+                    Image(systemName: "xmark")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.red)
+                        .frame(width: 24, height: 24)
+                        .liquidGlassCircle(interactive: false)
+                }
+                .buttonStyle(.tactile(0.90))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .offset(x: -(handlePad - 12), y: handlePad - 16)
 
-                    Button(role: .destructive, action: onDelete) {
-                        Image(systemName: "xmark")
-                            .font(.caption2.bold())
-                            .padding(5)
-                            .background(.ultraThinMaterial, in: Circle())
+                // Left & Right blue width handles + Bottom-right green W+H handle (100% inside handlePad!)
+                tapeHandle(signX: -1, signY: 0, color: Color(hex: "#007AFF"))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .offset(x: handlePad - 19)
+
+                tapeHandle(signX: 1, signY: 0, color: Color(hex: "#007AFF"))
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .offset(x: -(handlePad - 19))
+
+                tapeHandle(signX: 1, signY: 1, color: Color(hex: "#34C759"))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .offset(x: -(handlePad - 19), y: -(handlePad - 19))
+            }
+        }
+        .frame(width: effectiveW + handlePad * 2, height: effectiveH + handlePad * 2)
+        .position(x: centerX, y: centerY)
+        .transaction { txn in
+            if isDragging || isResizing { txn.animation = nil }
+        }
+        .zIndex(isSelected ? 48 : 2)
+    }
+
+    private func tapeHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
+        ProdraftsSelectionDot(color: color, size: 10)
+            .frame(width: 38, height: 38)
+            .contentShape(Circle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .onChanged { val in
+                        isResizing = true
+                        liveRectDelta = computeDelta(signX: signX, signY: signY, translation: val.translation)
                     }
-                    .buttonStyle(.plain)
-                }
-                .padding(.trailing, 4)
-            }
-        }
-        .frame(width: CGFloat(item.width), height: CGFloat(item.height))
-        .position(
-            x: CGFloat(item.x) + CGFloat(item.width) / 2 + dragOffset.width,
-            y: CGFloat(item.y) + CGFloat(item.height) / 2 + dragOffset.height
-        )
-        .onTapGesture {
-            withAnimation(.easeInOut(duration: 0.18)) {
-                onToggleReveal()
-            }
-        }
-        .gesture(
-            DragGesture()
-                .onChanged { val in
-                    guard isInteractive else { return }
-                    dragOffset = val.translation
-                }
-                .onEnded { val in
-                    guard isInteractive else { return }
-                    onMove(Double(val.translation.width), Double(val.translation.height))
-                    dragOffset = .zero
-                }
-        )
+                    .onEnded { val in
+                        let delta = computeDelta(signX: signX, signY: signY, translation: val.translation)
+                        var copy = item
+                        let newW = max(72, min(1400, item.width + Double(delta.width)))
+                        let newH = max(28, min(500, item.height + Double(delta.height)))
+                        let newCX = item.x + item.width * 0.5 + Double(delta.origin.x)
+                        let newCY = item.y + item.height * 0.5 + Double(delta.origin.y)
+                        copy.width = newW
+                        copy.height = newH
+                        copy.x = newCX - newW * 0.5
+                        copy.y = newCY - newH * 0.5
+                        onUpdate(copy)
+                        liveRectDelta = .zero
+                        isResizing = false
+                    }
+            )
+    }
+
+    private func computeDelta(signX: CGFloat, signY: CGFloat, translation: CGSize) -> CGRect {
+        let rawW = CGFloat(item.width) + translation.width * signX
+        let rawH = CGFloat(item.height) + translation.height * signY
+        let clampedW = max(72, min(1400, rawW))
+        let clampedH = max(28, min(500, rawH))
+        let dw = signX == 0 ? 0 : (clampedW - CGFloat(item.width))
+        let dh = signY == 0 ? 0 : (clampedH - CGFloat(item.height))
+        return CGRect(x: dw * 0.5 * signX, y: dh * 0.5 * signY, width: dw, height: dh)
     }
 }
 
-// MARK: - Geometric Shape Card
+// MARK: - Geometric Shape Card (Zero-Ghosting Drag + Full 4-Corner Drag Resize!)
 
 private struct CanvasShapeCard: View {
     let item: CanvasShapeItem
     let isDarkCanvas: Bool
     let isInteractive: Bool
-    let onChangeLabel: (String) -> Void
-    let onMove: (Double, Double) -> Void
-    let onScale: (Double) -> Void
+    let isSelected: Bool
+    let onSelect: () -> Void
+    let onUpdate: (CanvasShapeItem) -> Void
     let onDelete: () -> Void
 
     @State private var dragOffset: CGSize = .zero
+    @State private var isDragging = false
+    @State private var liveRectDelta: CGRect = .zero
+    @State private var isResizing = false
     @State private var localLabel: String = ""
 
-    var body: some View {
-        ZStack {
-            shapeVisual
-                .frame(width: CGFloat(item.width), height: CGFloat(item.height))
+    private let handlePad: CGFloat = 30
+    private var effectiveW: CGFloat { max(56, min(1600, CGFloat(item.width) + liveRectDelta.width)) }
+    private var effectiveH: CGFloat { max(40, min(1400, CGFloat(item.height) + liveRectDelta.height)) }
 
-            if item.kind != .arrowRight {
-                if isInteractive {
-                    TextField("标注...", text: $localLabel)
-                        .multilineTextAlignment(.center)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(isDarkCanvas ? .white : .primary)
-                        .padding(.horizontal, 12)
-                        .onChange(of: localLabel) { _, val in
-                            if val != item.label { onChangeLabel(val) }
-                        }
-                } else if !item.label.isEmpty {
-                    Text(item.label)
-                        .multilineTextAlignment(.center)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(isDarkCanvas ? .white : .primary)
-                        .padding(.horizontal, 12)
+    var body: some View {
+        let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + dragOffset.width + liveRectDelta.origin.x
+        let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + dragOffset.height + liveRectDelta.origin.y
+
+        ZStack {
+            ZStack {
+                shapeVisual
+                    .frame(width: effectiveW, height: effectiveH)
+
+                if item.kind != .arrowRight {
+                    if isInteractive && isSelected {
+                        TextField("标注...", text: $localLabel)
+                            .multilineTextAlignment(.center)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(isDarkCanvas ? .white : .primary)
+                            .padding(.horizontal, 12)
+                            .onChange(of: localLabel) { _, val in
+                                if val != item.label {
+                                    var copy = item
+                                    copy.label = val
+                                    onUpdate(copy)
+                                }
+                            }
+                    } else if !item.label.isEmpty {
+                        Text(item.label)
+                            .multilineTextAlignment(.center)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(isDarkCanvas ? .white : .primary)
+                            .padding(.horizontal, 12)
+                    }
                 }
             }
-
-            if isInteractive {
-                VStack {
-                    HStack(spacing: 4) {
-                        Spacer()
-                        Button { onScale(0.85) } label: {
-                            Image(systemName: "minus")
-                                .font(.caption2.bold())
-                                .padding(5)
-                                .background(.ultraThinMaterial, in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        Button { onScale(1.18) } label: {
-                            Image(systemName: "plus")
-                                .font(.caption2.bold())
-                                .padding(5)
-                                .background(.ultraThinMaterial, in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        Button(role: .destructive, action: onDelete) {
-                            Image(systemName: "xmark")
-                                .font(.caption2.bold())
-                                .padding(5)
-                                .background(.ultraThinMaterial, in: Circle())
-                        }
-                        .buttonStyle(.plain)
+            .frame(width: effectiveW, height: effectiveH)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard isInteractive else { return }
+                withAnimation(InkMotion.popover) { onSelect() }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 4, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .onChanged { val in
+                        guard isInteractive else { return }
+                        if !isSelected { onSelect() }
+                        isDragging = true
+                        dragOffset = val.translation
                     }
-                    Spacer()
+                    .onEnded { val in
+                        guard isInteractive else { return }
+                        isDragging = false
+                        var copy = item
+                        copy.x += Double(val.translation.width)
+                        copy.y += Double(val.translation.height)
+                        onUpdate(copy)
+                        dragOffset = .zero
+                    }
+            )
+            .padding(handlePad)
+
+            if isInteractive && isSelected {
+                Rectangle()
+                    .stroke(Color(hex: "#007AFF").opacity(0.85), style: StrokeStyle(lineWidth: 1.4, dash: [5, 3]))
+                    .frame(width: effectiveW, height: effectiveH)
+                    .allowsHitTesting(false)
+
+                shapeCornerHandle(signX: -1, signY: -1, color: Color(hex: "#007AFF"))
+                    .position(x: handlePad, y: handlePad)
+                shapeCornerHandle(signX: 1, signY: -1, color: Color(hex: "#007AFF"))
+                    .position(x: handlePad + effectiveW, y: handlePad)
+                shapeCornerHandle(signX: -1, signY: 1, color: Color(hex: "#007AFF"))
+                    .position(x: handlePad, y: handlePad + effectiveH)
+                shapeCornerHandle(signX: 1, signY: 1, color: Color(hex: "#34C759"))
+                    .position(x: handlePad + effectiveW, y: handlePad + effectiveH)
+
+                // Floating mini action pill above shape
+                if !isDragging && !isResizing {
+                    HStack(spacing: 4) {
+                        ProdraftsToolbarIconButton(icon: "trash", tint: .red) {
+                            onDelete()
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .liquidGlassPill(interactive: false)
+                    .position(x: handlePad + effectiveW * 0.5, y: max(12, handlePad - 26))
                 }
-                .padding(4)
-                .frame(width: CGFloat(item.width), height: CGFloat(item.height))
             }
         }
-        .position(
-            x: CGFloat(item.x) + CGFloat(item.width) / 2 + dragOffset.width,
-            y: CGFloat(item.y) + CGFloat(item.height) / 2 + dragOffset.height
-        )
+        .frame(width: effectiveW + handlePad * 2, height: effectiveH + handlePad * 2)
+        .position(x: centerX, y: centerY)
+        .transaction { txn in
+            if isDragging || isResizing { txn.animation = nil }
+        }
+        .zIndex(isSelected ? 49 : 2)
         .onAppear { localLabel = item.label }
-        .gesture(
-            DragGesture()
-                .onChanged { val in
-                    guard isInteractive else { return }
-                    dragOffset = val.translation
-                }
-                .onEnded { val in
-                    guard isInteractive else { return }
-                    onMove(Double(val.translation.width), Double(val.translation.height))
-                    dragOffset = .zero
-                }
-        )
+        .onChange(of: item.label) { _, v in if localLabel != v { localLabel = v } }
+    }
+
+    private func shapeCornerHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
+        ProdraftsSelectionDot(color: color, size: 10)
+            .frame(width: 38, height: 38)
+            .contentShape(Circle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .onChanged { val in
+                        isResizing = true
+                        liveRectDelta = computeDelta(signX: signX, signY: signY, translation: val.translation)
+                    }
+                    .onEnded { val in
+                        let delta = computeDelta(signX: signX, signY: signY, translation: val.translation)
+                        var copy = item
+                        let newW = max(56, min(1600, item.width + Double(delta.width)))
+                        let newH = max(40, min(1400, item.height + Double(delta.height)))
+                        let newCX = item.x + item.width * 0.5 + Double(delta.origin.x)
+                        let newCY = item.y + item.height * 0.5 + Double(delta.origin.y)
+                        copy.width = newW
+                        copy.height = newH
+                        copy.x = newCX - newW * 0.5
+                        copy.y = newCY - newH * 0.5
+                        onUpdate(copy)
+                        liveRectDelta = .zero
+                        isResizing = false
+                    }
+            )
+    }
+
+    private func computeDelta(signX: CGFloat, signY: CGFloat, translation: CGSize) -> CGRect {
+        let clampedW = max(56, min(1600, CGFloat(item.width) + translation.width * signX))
+        let clampedH = max(40, min(1400, CGFloat(item.height) + translation.height * signY))
+        let dw = clampedW - CGFloat(item.width)
+        let dh = clampedH - CGFloat(item.height)
+        return CGRect(x: dw * 0.5 * signX, y: dh * 0.5 * signY, width: dw, height: dh)
     }
 
     @ViewBuilder
@@ -817,7 +1024,7 @@ private struct ArrowRightShape: Shape {
     }
 }
 
-// MARK: - Editable Canvas Table Card (画布表格)
+// MARK: - Editable & Resizable Canvas Table Card (Zero-Ghosting Drag + Drag Right Edge to Widen Columns!)
 
 private struct CanvasTableCard: View {
     let item: CanvasTableItem
@@ -827,92 +1034,132 @@ private struct CanvasTableCard: View {
     let onDelete: () -> Void
 
     @State private var dragOffset: CGSize = .zero
+    @State private var isDragging = false
+    @State private var liveColWidthDelta: Double = 0
+    @State private var isResizing = false
+
+    private var effectiveColWidth: CGFloat {
+        CGFloat(max(80, min(320, item.columnWidth + liveColWidthDelta)))
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if isInteractive {
-                HStack(spacing: 8) {
-                    Image(systemName: "tablecells")
-                        .foregroundStyle(Color.accentColor)
-                    Text(item.title)
-                        .font(.caption.weight(.semibold))
-                    Spacer()
-                    Button("+行") {
-                        var copy = item
-                        let cols = max(1, copy.rows.first?.count ?? 3)
-                        copy.rows.append(Array(repeating: "", count: cols))
-                        onUpdate(copy)
-                    }
-                    .font(.caption2.bold())
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-
-                    Button("+列") {
-                        var copy = item
-                        for idx in copy.rows.indices {
-                            copy.rows[idx].append(idx == 0 ? "新列" : "")
-                        }
-                        onUpdate(copy)
-                    }
-                    .font(.caption2.bold())
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-
-                    Button(role: .destructive, action: onDelete) {
-                        Image(systemName: "trash")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.red)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.accentColor.opacity(0.08))
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture()
-                        .onChanged { dragOffset = $0.translation }
-                        .onEnded { val in
+        ZStack(alignment: .trailing) {
+            VStack(alignment: .leading, spacing: 0) {
+                if isInteractive {
+                    HStack(spacing: 8) {
+                        Image(systemName: "tablecells")
+                            .foregroundStyle(Color.accentColor)
+                        Text(item.title)
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Button("+行") {
                             var copy = item
-                            copy.x += Double(val.translation.width)
-                            copy.y += Double(val.translation.height)
+                            let cols = max(1, copy.rows.first?.count ?? 3)
+                            copy.rows.append(Array(repeating: "", count: cols))
                             onUpdate(copy)
-                            dragOffset = .zero
                         }
-                )
-            }
+                        .font(.caption2.bold())
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
 
-            VStack(spacing: 0) {
-                ForEach(Array(item.rows.enumerated()), id: \.offset) { rIdx, row in
-                    HStack(spacing: 0) {
-                        ForEach(Array(row.enumerated()), id: \.offset) { cIdx, cell in
-                            TableCellField(
-                                value: cell,
-                                isHeader: rIdx == 0,
-                                isDarkCanvas: isDarkCanvas,
-                                isInteractive: isInteractive,
-                                width: CGFloat(item.columnWidth),
-                                onCommit: { newVal in
-                                    var copy = item
-                                    if rIdx < copy.rows.count && cIdx < copy.rows[rIdx].count {
-                                        copy.rows[rIdx][cIdx] = newVal
-                                        onUpdate(copy)
+                        Button("+列") {
+                            var copy = item
+                            for idx in copy.rows.indices {
+                                copy.rows[idx].append(idx == 0 ? "新列" : "")
+                            }
+                            onUpdate(copy)
+                        }
+                        .font(.caption2.bold())
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Button(role: .destructive, action: onDelete) {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.red)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.accentColor.opacity(0.08))
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 3, coordinateSpace: .named("CanvasObjectsSpace"))
+                            .onChanged { val in
+                                isDragging = true
+                                dragOffset = val.translation
+                            }
+                            .onEnded { val in
+                                isDragging = false
+                                var copy = item
+                                copy.x += Double(val.translation.width)
+                                copy.y += Double(val.translation.height)
+                                onUpdate(copy)
+                                dragOffset = .zero
+                            }
+                    )
+                }
+
+                VStack(spacing: 0) {
+                    ForEach(Array(item.rows.enumerated()), id: \.offset) { rIdx, row in
+                        HStack(spacing: 0) {
+                            ForEach(Array(row.enumerated()), id: \.offset) { cIdx, cell in
+                                TableCellField(
+                                    value: cell,
+                                    isHeader: rIdx == 0,
+                                    isDarkCanvas: isDarkCanvas,
+                                    isInteractive: isInteractive,
+                                    width: effectiveColWidth,
+                                    onCommit: { newVal in
+                                        var copy = item
+                                        if rIdx < copy.rows.count && cIdx < copy.rows[rIdx].count {
+                                            copy.rows[rIdx][cIdx] = newVal
+                                            onUpdate(copy)
+                                        }
                                     }
-                                }
-                            )
+                                )
+                            }
                         }
                     }
                 }
+            }
+            .background(isDarkCanvas ? Color(white: 0.14) : Color.white.opacity(0.95))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+            .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+            .padding(.trailing, 20)
+
+            // Right-edge blue drag handle to widen/narrow all columns smoothly!
+            if isInteractive {
+                let colCount = Double(max(1, item.rows.first?.count ?? 3))
+                ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 10)
+                    .frame(width: 38, height: 38)
+                    .contentShape(Circle())
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
+                            .onChanged { val in
+                                isResizing = true
+                                liveColWidthDelta = Double(val.translation.width) / colCount
+                            }
+                            .onEnded { _ in
+                                var copy = item
+                                copy.columnWidth = Double(effectiveColWidth)
+                                onUpdate(copy)
+                                liveColWidthDelta = 0
+                                isResizing = false
+                            }
+                    )
             }
         }
-        .background(isDarkCanvas ? Color(white: 0.14) : Color.white.opacity(0.95))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
         .offset(x: CGFloat(item.x) + dragOffset.width, y: CGFloat(item.y) + dragOffset.height)
+        .transaction { txn in
+            if isDragging || isResizing { txn.animation = nil }
+        }
     }
 }
 
@@ -948,403 +1195,5 @@ private struct TableCellField: View {
         .overlay(Rectangle().stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
         .onAppear { draftText = value }
         .onChange(of: value) { _, v in if draftText != v { draftText = v } }
-    }
-}
-
-// MARK: - Draggable Text Box Card
-
-private struct CanvasTextCard: View {
-    let item: CanvasTextItem
-    let fontDesign: Font.Design
-    let isDarkCanvas: Bool
-    let isInteractive: Bool
-    let onChangeText: (String) -> Void
-    let onMove: (Double, Double) -> Void
-    let onDelete: () -> Void
-
-    @State private var localText: String = ""
-    @State private var dragOffset: CGSize = .zero
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if isInteractive {
-                HStack(spacing: 8) {
-                    Image(systemName: "line.3.horizontal")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(item.isSticky ? "便签" : "文本框")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button(role: .destructive, action: onDelete) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 10)
-                .padding(.top, 6)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture()
-                        .onChanged { dragOffset = $0.translation }
-                        .onEnded { value in
-                            onMove(Double(value.translation.width), Double(value.translation.height))
-                            dragOffset = .zero
-                        }
-                )
-            }
-
-            TextField("输入文字...", text: $localText, axis: .vertical)
-                .font(.system(size: CGFloat(item.fontSize), design: fontDesign))
-                .foregroundStyle(Color(hex: item.colorHex))
-                .textFieldStyle(.plain)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
-                .padding(.top, isInteractive ? 2 : 10)
-                .onChange(of: localText) { _, newValue in
-                    if newValue != item.text { onChangeText(newValue) }
-                }
-        }
-        .frame(width: CGFloat(item.width), alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(item.isSticky ? Color(hex: item.stickyColorHex).opacity(0.92) : (isInteractive ? Color.primary.opacity(0.05) : Color.clear))
-                .shadow(color: item.isSticky ? Color.black.opacity(0.08) : .clear, radius: 8, y: 3)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(
-                    isInteractive ? Color.accentColor.opacity(0.45) : (item.isSticky ? Color.black.opacity(0.06) : Color.clear),
-                    style: StrokeStyle(lineWidth: 1, dash: isInteractive ? [5, 4] : [])
-                )
-        )
-        .position(
-            x: CGFloat(item.x) + CGFloat(item.width) / 2 + dragOffset.width,
-            y: CGFloat(item.y) + 65 + dragOffset.height
-        )
-        .onAppear { localText = item.text }
-        .onChange(of: item.text) { _, newVal in if localText != newVal { localText = newVal } }
-    }
-}
-
-// MARK: - Draggable / Scalable Image Card
-
-private struct CanvasImageCard: View {
-    let item: CanvasImageItem
-    let image: UIImage?
-    let roundedCorners: Bool
-    let showGuides: Bool
-    let isInteractive: Bool
-    let onMove: (Double, Double) -> Void
-    let onScale: (Double) -> Void
-    let onDelete: () -> Void
-
-    @State private var dragOffset: CGSize = .zero
-
-    private var cornerRadius: CGFloat { roundedCorners ? 14 : 0 }
-
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Group {
-                if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    ZStack {
-                        Color.secondary.opacity(0.15)
-                        Image(systemName: "photo")
-                            .font(.largeTitle)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .frame(width: CGFloat(item.width), height: CGFloat(item.height))
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(isInteractive ? Color.accentColor : Color.clear, lineWidth: 2)
-            )
-            .overlay {
-                if showGuides && dragOffset != .zero {
-                    ZStack {
-                        Rectangle().fill(Color.cyan.opacity(0.65)).frame(height: 1)
-                        Rectangle().fill(Color.cyan.opacity(0.65)).frame(width: 1)
-                    }
-                    .allowsHitTesting(false)
-                }
-            }
-
-            if isInteractive {
-                HStack(spacing: 6) {
-                    Button { onScale(0.85) } label: {
-                        Image(systemName: "minus.magnifyingglass")
-                            .padding(6)
-                            .background(.ultraThinMaterial, in: Circle())
-                    }
-                    Button { onScale(1.18) } label: {
-                        Image(systemName: "plus.magnifyingglass")
-                            .padding(6)
-                            .background(.ultraThinMaterial, in: Circle())
-                    }
-                    Button(role: .destructive, action: onDelete) {
-                        Image(systemName: "trash")
-                            .padding(6)
-                            .background(.ultraThinMaterial, in: Circle())
-                    }
-                }
-                .font(.caption)
-                .padding(8)
-            }
-        }
-        .position(
-            x: CGFloat(item.x) + CGFloat(item.width) / 2 + dragOffset.width,
-            y: CGFloat(item.y) + CGFloat(item.height) / 2 + dragOffset.height
-        )
-        .gesture(
-            DragGesture()
-                .onChanged { value in
-                    guard isInteractive else { return }
-                    dragOffset = value.translation
-                }
-                .onEnded { value in
-                    guard isInteractive else { return }
-                    onMove(Double(value.translation.width), Double(value.translation.height))
-                    dragOffset = .zero
-                }
-        )
-    }
-}
-
-// MARK: - Interactive Mind Map Card
-
-struct MindMapCanvasCard: View {
-    let map: MindMapCanvasItem
-    let settings: AppSettings
-    let isDarkCanvas: Bool
-    let isInteractive: Bool
-    let onUpdateRoot: (MindMapNode) -> Void
-    let onMove: (Double, Double) -> Void
-    let onDelete: () -> Void
-
-    @State private var dragOffset: CGSize = .zero
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if isInteractive {
-                HStack(spacing: 8) {
-                    Image(systemName: "point.3.connected.trianglepath.dotted")
-                        .foregroundStyle(Color.accentColor)
-                    Text("思维导图（拖动此处移动）")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button(role: .destructive, action: onDelete) {
-                        Label("删除导图", systemImage: "trash")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.red)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
-                .gesture(
-                    DragGesture()
-                        .onChanged { value in dragOffset = value.translation }
-                        .onEnded { value in
-                            onMove(Double(value.translation.width), Double(value.translation.height))
-                            dragOffset = .zero
-                        }
-                )
-            }
-
-            MindMapNodeBranchView(
-                node: map.root,
-                settings: settings,
-                isRoot: true,
-                isDarkCanvas: isDarkCanvas,
-                isInteractive: isInteractive,
-                onUpdate: { updated in onUpdateRoot(updated) },
-                onDeleteSelf: nil
-            )
-        }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(isDarkCanvas ? Color.white.opacity(0.04) : Color.white.opacity(0.45))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(
-                    isInteractive ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.06),
-                    lineWidth: 1
-                )
-        )
-        .offset(x: CGFloat(map.x) + dragOffset.width, y: CGFloat(map.y) + dragOffset.height)
-    }
-}
-
-private struct MindMapNodeBranchView: View {
-    let node: MindMapNode
-    let settings: AppSettings
-    let isRoot: Bool
-    let isDarkCanvas: Bool
-    let isInteractive: Bool
-    let onUpdate: (MindMapNode) -> Void
-    let onDeleteSelf: (() -> Void)?
-
-    @State private var editingText: String = ""
-    private let branchPalette = ["#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#5AC8FA", "#007AFF"]
-
-    var body: some View {
-        HStack(alignment: .center, spacing: settings.mindMapDensity.horizontalSpacing) {
-            HStack(spacing: 6) {
-                if isInteractive {
-                    TextField("主题", text: $editingText)
-                        .font(isRoot ? .headline : .subheadline)
-                        .foregroundStyle(isRoot ? Color.white : (isDarkCanvas ? Color.white : Color.primary))
-                        .frame(minWidth: 72, maxWidth: 190)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .onChange(of: editingText) { _, val in
-                            if val != node.title {
-                                var copy = node
-                                copy.title = val
-                                onUpdate(copy)
-                            }
-                        }
-                } else {
-                    Text(node.title.isEmpty ? "未命名节点" : node.title)
-                        .font(isRoot ? .headline : .subheadline)
-                        .foregroundStyle(isRoot ? Color.white : (isDarkCanvas ? Color.white : Color.primary))
-                }
-
-                if !node.children.isEmpty {
-                    Button {
-                        var copy = node
-                        copy.isCollapsed.toggle()
-                        onUpdate(copy)
-                    } label: {
-                        Image(systemName: node.isCollapsed ? "chevron.right.circle.fill" : "chevron.down.circle")
-                            .font(.caption)
-                            .foregroundStyle(isRoot ? Color.white.opacity(0.85) : Color(hex: node.colorHex))
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                if isInteractive {
-                    Button {
-                        var copy = node
-                        let colorHex: String
-                        switch settings.mindMapNewNodeStyle {
-                        case .duplicateNode:
-                            colorHex = isRoot ? branchPalette[copy.children.count % branchPalette.count] : node.colorHex
-                        case .defaultColor:
-                            colorHex = "#007AFF"
-                        case .rainbow:
-                            colorHex = branchPalette[copy.children.count % branchPalette.count]
-                        }
-                        copy.isCollapsed = false
-                        copy.children.append(MindMapNode(title: "新节点", colorHex: colorHex))
-                        onUpdate(copy)
-                    } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(isRoot ? Color.white.opacity(0.9) : Color(hex: node.colorHex))
-                    }
-                    .buttonStyle(.plain)
-
-                    if let onDeleteSelf {
-                        Button(action: onDeleteSelf) {
-                            Image(systemName: "minus.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.red.opacity(0.8))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            .padding(.horizontal, isRoot ? 16 : 12)
-            .padding(.vertical, isRoot ? 10 : 7)
-            .background(
-                RoundedRectangle(cornerRadius: isRoot ? 14 : 10, style: .continuous)
-                    .fill(isRoot ? Color(hex: node.colorHex) : (isDarkCanvas ? Color(white: 0.16) : Color.white))
-                    .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: isRoot ? 14 : 10, style: .continuous)
-                    .strokeBorder(Color(hex: node.colorHex), lineWidth: isRoot ? 0 : 1.6)
-            )
-
-            if !node.isCollapsed && !node.children.isEmpty {
-                VStack(alignment: .leading, spacing: settings.mindMapDensity.verticalSpacing) {
-                    ForEach(Array(node.children.enumerated()), id: \.element.id) { idx, child in
-                        HStack(alignment: .center, spacing: 8) {
-                            if settings.mindMapShowConnectors {
-                                branchConnectorView(color: Color(hex: child.colorHex))
-                            }
-
-                            MindMapNodeBranchView(
-                                node: child,
-                                settings: settings,
-                                isRoot: false,
-                                isDarkCanvas: isDarkCanvas,
-                                isInteractive: isInteractive,
-                                onUpdate: { updatedChild in
-                                    var copy = node
-                                    if idx < copy.children.count {
-                                        copy.children[idx] = updatedChild
-                                        onUpdate(copy)
-                                    }
-                                },
-                                onDeleteSelf: {
-                                    var copy = node
-                                    copy.children.removeAll { $0.id == child.id }
-                                    onUpdate(copy)
-                                }
-                            )
-                        }
-                    }
-                }
-                .padding(.leading, settings.mindMapShowConnectors ? 4 : 0)
-                .overlay(alignment: .leading) {
-                    if settings.mindMapShowConnectors {
-                        Rectangle()
-                            .fill(Color(hex: node.colorHex).opacity(0.35))
-                            .frame(width: 2)
-                            .padding(.vertical, 14)
-                    }
-                }
-            }
-        }
-        .onAppear { editingText = node.title }
-        .onChange(of: node.title) { _, val in if editingText != val { editingText = val } }
-    }
-
-    @ViewBuilder
-    private func branchConnectorView(color: Color) -> some View {
-        switch settings.mindMapConnectorStyle {
-        case .curved:
-            Path { p in
-                p.move(to: CGPoint(x: 0, y: 8))
-                p.addCurve(to: CGPoint(x: 20, y: 8), control1: CGPoint(x: 8, y: 2), control2: CGPoint(x: 12, y: 14))
-            }
-            .stroke(color.opacity(0.72), style: StrokeStyle(lineWidth: 2, lineCap: .round))
-            .frame(width: 20, height: 16)
-        case .orthogonal:
-            RoundedRectangle(cornerRadius: 1)
-                .fill(color.opacity(0.7))
-                .frame(width: 18, height: 2)
-        case .straight:
-            HStack(spacing: 2) {
-                Rectangle().fill(color.opacity(0.75)).frame(width: 14, height: 1.5)
-                Image(systemName: "arrowtriangle.right.fill")
-                    .font(.system(size: 6))
-                    .foregroundStyle(color.opacity(0.8))
-            }
-        }
     }
 }
