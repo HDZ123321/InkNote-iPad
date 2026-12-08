@@ -26,339 +26,10 @@ struct CanvasObjectsLayerView: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            Color.clear
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if selectedObjectId != nil {
-                        withAnimation(InkMotion.popover) {
-                            selectedObjectId = nil
-                        }
-                    }
-                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                }
-
-            // 1. Prodrafts-Style Interactive Images
-            ForEach(draft.imageItems) { item in
-                ProdraftsImageCard(
-                    item: item,
-                    image: loadImage(item.fileName),
-                    globalRoundedCorners: settings.mediaRoundedCorners,
-                    showGuides: settings.showAlignmentGuides,
-                    isCanvasSelectMode: isInteractive,
-                    isSelected: selectedObjectId == item.id,
-                    onSelect: { selectedObjectId = item.id },
-                    onUpdate: { updated in
-                        var copy = draft
-                        if let idx = copy.imageItems.firstIndex(where: { $0.id == item.id }) {
-                            var snapped = updated
-                            snapped.x = snap(snapped.x)
-                            snapped.y = snap(snapped.y)
-                            copy.imageItems[idx] = snapped
-                            onUpdateDraft(copy)
-                        }
-                    },
-                    onDuplicate: {
-                        var copy = draft
-                        var dup = item
-                        dup.id = UUID()
-                        dup.x += 34
-                        dup.y += 34
-                        copy.imageItems.append(dup)
-                        onUpdateDraft(copy)
-                        selectedObjectId = dup.id
-                    },
-                    onDelete: {
-                        var copy = draft
-                        copy.imageItems.removeAll { $0.id == item.id }
-                        if selectedObjectId == item.id { selectedObjectId = nil }
-                        onUpdateDraft(copy)
-                    },
-                    onAskAI: { onAskAIWithImage(item) },
-                    onPreview: onPreviewImage,
-                    onConvertToMindMap: { onConvertImageToMindMap(item) },
-                    onToast: onShowToast
-                )
-            }
-
-            // 1.5 Embedded Local Document Cards (PDF / Word / Office)
-            ForEach(draft.fileCardItems) { card in
-                CanvasFileCard(
-                    item: card,
-                    fileURL: resolveFileURL(card.fileName),
-                    isInteractive: isInteractive,
-                    onMove: { dx, dy in
-                        var copy = draft
-                        if let idx = copy.fileCardItems.firstIndex(where: { $0.id == card.id }) {
-                            copy.fileCardItems[idx].x = snap(copy.fileCardItems[idx].x + dx)
-                            copy.fileCardItems[idx].y = snap(copy.fileCardItems[idx].y + dy)
-                            onUpdateDraft(copy)
-                        }
-                    },
-                    onResize: { newW, newH in
-                        var copy = draft
-                        if let idx = copy.fileCardItems.firstIndex(where: { $0.id == card.id }) {
-                            copy.fileCardItems[idx].width = max(260, min(1400, newW))
-                            copy.fileCardItems[idx].height = max(300, min(1800, newH))
-                            onUpdateDraft(copy)
-                        }
-                    },
-                    onScale: { factor in
-                        var copy = draft
-                        if let idx = copy.fileCardItems.firstIndex(where: { $0.id == card.id }) {
-                            copy.fileCardItems[idx].width = max(260, min(1400, copy.fileCardItems[idx].width * factor))
-                            copy.fileCardItems[idx].height = max(300, min(1800, copy.fileCardItems[idx].height * factor))
-                            onUpdateDraft(copy)
-                        }
-                    },
-                    onRasterizeToImages: {
-                        onRasterizeFileCard(card)
-                    },
-                    onDelete: {
-                        var copy = draft
-                        copy.fileCardItems.removeAll { $0.id == card.id }
-                        onUpdateDraft(copy)
-                    }
-                )
-            }
-
-            // 2. Resizable Geometric Shapes (4-corner drag resize!)
-            ForEach(draft.shapeItems) { shape in
-                CanvasShapeCard(
-                    item: shape,
-                    isDarkCanvas: draft.canvasTheme.isDark,
-                    isInteractive: isInteractive,
-                    isSelected: selectedObjectId == shape.id,
-                    onSelect: { selectedObjectId = shape.id },
-                    onUpdate: { updated in
-                        var copy = draft
-                        if let idx = copy.shapeItems.firstIndex(where: { $0.id == shape.id }) {
-                            var snapped = updated
-                            snapped.x = snap(snapped.x)
-                            snapped.y = snap(snapped.y)
-                            copy.shapeItems[idx] = snapped
-                            onUpdateDraft(copy)
-                        }
-                    },
-                    onDelete: {
-                        var copy = draft
-                        copy.shapeItems.removeAll { $0.id == shape.id }
-                        if selectedObjectId == shape.id { selectedObjectId = nil }
-                        onUpdateDraft(copy)
-                    }
-                )
-            }
-
-            // 3. Editable & Resizable Tables (drag right edge to resize column width!)
-            ForEach(draft.tableItems) { table in
-                CanvasTableCard(
-                    item: table,
-                    isDarkCanvas: draft.canvasTheme.isDark,
-                    isInteractive: isInteractive,
-                    onUpdate: { updated in
-                        var copy = draft
-                        if let idx = copy.tableItems.firstIndex(where: { $0.id == table.id }) {
-                            copy.tableItems[idx] = updated
-                            onUpdateDraft(copy)
-                        }
-                    },
-                    onDelete: {
-                        var copy = draft
-                        copy.tableItems.removeAll { $0.id == table.id }
-                        onUpdateDraft(copy)
-                    }
-                )
-            }
-
-            // 4. Prodrafts-Style Resizable Text Boxes & Sticky Notes
-            ForEach(draft.textItems) { item in
-                ProdraftsTextStickyCard(
-                    item: item,
-                    fontDesign: settings.handwritingFont.fontDesign,
-                    isDarkCanvas: draft.canvasTheme.isDark,
-                    isCanvasSelectMode: isInteractive,
-                    isSelected: selectedObjectId == item.id,
-                    onSelect: { selectedObjectId = item.id },
-                    onUpdate: { updated in
-                        var copy = draft
-                        if let idx = copy.textItems.firstIndex(where: { $0.id == item.id }) {
-                            copy.textItems[idx] = updated
-                            onUpdateDraft(copy)
-                        }
-                    },
-                    onDuplicate: {
-                        var copy = draft
-                        var dup = item
-                        dup.id = UUID()
-                        dup.x += 34
-                        dup.y += 34
-                        copy.textItems.append(dup)
-                        onUpdateDraft(copy)
-                        selectedObjectId = dup.id
-                    },
-                    onDelete: {
-                        var copy = draft
-                        copy.textItems.removeAll { $0.id == item.id }
-                        if selectedObjectId == item.id { selectedObjectId = nil }
-                        onUpdateDraft(copy)
-                    },
-                    onAskAI: onAskAIWithText,
-                    onToast: onShowToast
-                )
-            }
-
-            // 5. Prodrafts-Style Minimalist Vector Bezier Mind Maps
-            ForEach(draft.mindMaps) { map in
-                ProdraftsMindMapCard(
-                    map: map,
-                    settings: settings,
-                    isDarkCanvas: draft.canvasTheme.isDark,
-                    isCanvasSelectMode: isInteractive,
-                    isMapSelected: selectedObjectId == map.id,
-                    hitTestRegistry: hitTestRegistry,
-                    onSelectMap: { selectedObjectId = map.id },
-                    onUpdateMap: { updatedMap in
-                        var copy = draft
-                        if let idx = copy.mindMaps.firstIndex(where: { $0.id == map.id }) {
-                            copy.mindMaps[idx] = updatedMap
-                            onUpdateDraft(copy)
-                        }
-                    },
-                    onDuplicateMap: {
-                        var copy = draft
-                        var dup = map
-                        dup.id = UUID()
-                        dup.x += 44
-                        dup.y += 44
-                        copy.mindMaps.append(dup)
-                        onUpdateDraft(copy)
-                        selectedObjectId = dup.id
-                    },
-                    onDeleteMap: {
-                        var copy = draft
-                        copy.mindMaps.removeAll { $0.id == map.id }
-                        if selectedObjectId == map.id { selectedObjectId = nil }
-                        onUpdateDraft(copy)
-                    },
-                    onAskAI: onAskAIWithText,
-                    onToast: onShowToast
-                )
-            }
-
-            // 6. Visual Canvas Pins (PPT View Bookmarks)
-            ForEach(draft.bookmarks) { pin in
-                HStack(spacing: 4) {
-                    Image(systemName: "mappin.circle.fill")
-                        .foregroundStyle(Color(hex: pin.colorHex))
-                    Text(pin.name)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(Color(hex: pin.colorHex).opacity(0.6), lineWidth: 1))
-                .shadow(color: .black.opacity(0.1), radius: 4, y: 2)
-                .position(x: CGFloat(pin.pinX), y: CGFloat(pin.pinY))
-                .allowsHitTesting(false)
-            }
-
-            // 7. Review Occlusion Tape (freely drag-resizable W & H!)
-            ForEach(draft.tapeItems) { tape in
-                CanvasTapeCard(
-                    item: tape,
-                    isInteractive: isInteractive,
-                    isSelected: selectedObjectId == tape.id,
-                    onSelect: { selectedObjectId = tape.id },
-                    onToggleReveal: {
-                        updateTape(tape.id) { $0.isRevealed.toggle() }
-                    },
-                    onUpdate: { updated in
-                        var copy = draft
-                        if let idx = copy.tapeItems.firstIndex(where: { $0.id == tape.id }) {
-                            var snapped = updated
-                            snapped.x = snap(snapped.x)
-                            snapped.y = snap(snapped.y)
-                            copy.tapeItems[idx] = snapped
-                            onUpdateDraft(copy)
-                        }
-                    },
-                    onDelete: {
-                        var copy = draft
-                        copy.tapeItems.removeAll { $0.id == tape.id }
-                        if selectedObjectId == tape.id { selectedObjectId = nil }
-                        onUpdateDraft(copy)
-                    }
-                )
-            }
-
-            // 8. Stickers & Stamps (drag-scalable!)
-            ForEach(draft.stickerItems) { sticker in
-                CanvasStickerCard(
-                    item: sticker,
-                    isInteractive: isInteractive,
-                    onMove: { dx, dy in
-                        var copy = draft
-                        if let idx = copy.stickerItems.firstIndex(where: { $0.id == sticker.id }) {
-                            copy.stickerItems[idx].x = snap(copy.stickerItems[idx].x + dx)
-                            copy.stickerItems[idx].y = snap(copy.stickerItems[idx].y + dy)
-                            onUpdateDraft(copy)
-                        }
-                    },
-                    onSetScale: { newScale in
-                        var copy = draft
-                        if let idx = copy.stickerItems.firstIndex(where: { $0.id == sticker.id }) {
-                            copy.stickerItems[idx].scale = max(0.5, min(3.5, newScale))
-                            onUpdateDraft(copy)
-                        }
-                    },
-                    onDelete: {
-                        var copy = draft
-                        copy.stickerItems.removeAll { $0.id == sticker.id }
-                        onUpdateDraft(copy)
-                    }
-                )
-            }
-
-            // 9. Embedded Live Web Cards (drag-resizable!)
-            ForEach(draft.webCardItems) { webCard in
-                CanvasWebCardView(
-                    item: webCard,
-                    isInteractive: isInteractive,
-                    onUpdate: { updated in
-                        var copy = draft
-                        if let idx = copy.webCardItems.firstIndex(where: { $0.id == webCard.id }) {
-                            copy.webCardItems[idx] = updated
-                            onUpdateDraft(copy)
-                        }
-                    },
-                    onDelete: {
-                        var copy = draft
-                        copy.webCardItems.removeAll { $0.id == webCard.id }
-                        onUpdateDraft(copy)
-                    }
-                )
-            }
-
-            // 10. Math Formula Cards (drag-scalable font size!)
-            ForEach(draft.formulaItems) { formula in
-                CanvasFormulaCard(
-                    item: formula,
-                    isDarkCanvas: draft.canvasTheme.isDark,
-                    isInteractive: isInteractive,
-                    onUpdate: { updated in
-                        var copy = draft
-                        if let idx = copy.formulaItems.firstIndex(where: { $0.id == formula.id }) {
-                            copy.formulaItems[idx] = updated
-                            onUpdateDraft(copy)
-                        }
-                    },
-                    onDelete: {
-                        var copy = draft
-                        copy.formulaItems.removeAll { $0.id == formula.id }
-                        onUpdateDraft(copy)
-                    }
-                )
-            }
+            backgroundDismissLayer
+            primaryMediaAndDocsGroup
+            shapesTablesTextMindMapsGroup
+            overlaysStickersWebFormulasGroup
         }
         .frame(width: CGFloat(draft.canvasWidth), height: CGFloat(draft.canvasHeight), alignment: .topLeading)
         .coordinateSpace(name: "CanvasObjectsSpace")
@@ -387,6 +58,351 @@ struct CanvasObjectsLayerView: View {
         }
         .onChange(of: draft.tapeItems.count) { oldCount, newCount in
             if newCount > oldCount, let last = draft.tapeItems.last { selectedObjectId = last.id }
+        }
+    }
+
+    private var backgroundDismissLayer: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if selectedObjectId != nil {
+                    withAnimation(InkMotion.popover) {
+                        selectedObjectId = nil
+                    }
+                }
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            }
+    }
+
+    @ViewBuilder
+    private var primaryMediaAndDocsGroup: some View {
+        // 1. Prodrafts-Style Interactive Images
+        ForEach(draft.imageItems) { item in
+            ProdraftsImageCard(
+                item: item,
+                image: loadImage(item.fileName),
+                globalRoundedCorners: settings.mediaRoundedCorners,
+                showGuides: settings.showAlignmentGuides,
+                isCanvasSelectMode: isInteractive,
+                isSelected: selectedObjectId == item.id,
+                onSelect: { selectedObjectId = item.id },
+                onUpdate: { updated in
+                    var copy = draft
+                    if let idx = copy.imageItems.firstIndex(where: { $0.id == item.id }) {
+                        var snapped = updated
+                        snapped.x = snap(snapped.x)
+                        snapped.y = snap(snapped.y)
+                        copy.imageItems[idx] = snapped
+                        onUpdateDraft(copy)
+                    }
+                },
+                onDuplicate: {
+                    var copy = draft
+                    var dup = item
+                    dup.id = UUID()
+                    dup.x += 34
+                    dup.y += 34
+                    copy.imageItems.append(dup)
+                    onUpdateDraft(copy)
+                    selectedObjectId = dup.id
+                },
+                onDelete: {
+                    var copy = draft
+                    copy.imageItems.removeAll { $0.id == item.id }
+                    if selectedObjectId == item.id { selectedObjectId = nil }
+                    onUpdateDraft(copy)
+                },
+                onAskAI: { onAskAIWithImage(item) },
+                onPreview: onPreviewImage,
+                onConvertToMindMap: { onConvertImageToMindMap(item) },
+                onToast: onShowToast
+            )
+        }
+
+        // 1.5 Embedded Local Document Cards (PDF / Word / Office)
+        ForEach(draft.fileCardItems) { card in
+            CanvasFileCard(
+                item: card,
+                fileURL: resolveFileURL(card.fileName),
+                isInteractive: isInteractive,
+                onMove: { dx, dy in
+                    var copy = draft
+                    if let idx = copy.fileCardItems.firstIndex(where: { $0.id == card.id }) {
+                        copy.fileCardItems[idx].x = snap(copy.fileCardItems[idx].x + dx)
+                        copy.fileCardItems[idx].y = snap(copy.fileCardItems[idx].y + dy)
+                        onUpdateDraft(copy)
+                    }
+                },
+                onResize: { newW, newH in
+                    var copy = draft
+                    if let idx = copy.fileCardItems.firstIndex(where: { $0.id == card.id }) {
+                        copy.fileCardItems[idx].width = max(260, min(1400, newW))
+                        copy.fileCardItems[idx].height = max(300, min(1800, newH))
+                        onUpdateDraft(copy)
+                    }
+                },
+                onScale: { factor in
+                    var copy = draft
+                    if let idx = copy.fileCardItems.firstIndex(where: { $0.id == card.id }) {
+                        copy.fileCardItems[idx].width = max(260, min(1400, copy.fileCardItems[idx].width * factor))
+                        copy.fileCardItems[idx].height = max(300, min(1800, copy.fileCardItems[idx].height * factor))
+                        onUpdateDraft(copy)
+                    }
+                },
+                onRasterizeToImages: {
+                    onRasterizeFileCard(card)
+                },
+                onDelete: {
+                    var copy = draft
+                    copy.fileCardItems.removeAll { $0.id == card.id }
+                    onUpdateDraft(copy)
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var shapesTablesTextMindMapsGroup: some View {
+        // 2. Resizable Geometric Shapes (4-corner drag resize!)
+        ForEach(draft.shapeItems) { shape in
+            CanvasShapeCard(
+                item: shape,
+                isDarkCanvas: draft.canvasTheme.isDark,
+                isInteractive: isInteractive,
+                isSelected: selectedObjectId == shape.id,
+                onSelect: { selectedObjectId = shape.id },
+                onUpdate: { updated in
+                    var copy = draft
+                    if let idx = copy.shapeItems.firstIndex(where: { $0.id == shape.id }) {
+                        var snapped = updated
+                        snapped.x = snap(snapped.x)
+                        snapped.y = snap(snapped.y)
+                        copy.shapeItems[idx] = snapped
+                        onUpdateDraft(copy)
+                    }
+                },
+                onDelete: {
+                    var copy = draft
+                    copy.shapeItems.removeAll { $0.id == shape.id }
+                    if selectedObjectId == shape.id { selectedObjectId = nil }
+                    onUpdateDraft(copy)
+                }
+            )
+        }
+
+        // 3. Editable & Resizable Tables (drag right edge to resize column width!)
+        ForEach(draft.tableItems) { table in
+            CanvasTableCard(
+                item: table,
+                isDarkCanvas: draft.canvasTheme.isDark,
+                isInteractive: isInteractive,
+                onUpdate: { updated in
+                    var copy = draft
+                    if let idx = copy.tableItems.firstIndex(where: { $0.id == table.id }) {
+                        copy.tableItems[idx] = updated
+                        onUpdateDraft(copy)
+                    }
+                },
+                onDelete: {
+                    var copy = draft
+                    copy.tableItems.removeAll { $0.id == table.id }
+                    onUpdateDraft(copy)
+                }
+            )
+        }
+
+        // 4. Prodrafts-Style Resizable Text Boxes & Sticky Notes
+        ForEach(draft.textItems) { item in
+            ProdraftsTextStickyCard(
+                item: item,
+                fontDesign: settings.handwritingFont.fontDesign,
+                isDarkCanvas: draft.canvasTheme.isDark,
+                isCanvasSelectMode: isInteractive,
+                isSelected: selectedObjectId == item.id,
+                onSelect: { selectedObjectId = item.id },
+                onUpdate: { updated in
+                    var copy = draft
+                    if let idx = copy.textItems.firstIndex(where: { $0.id == item.id }) {
+                        copy.textItems[idx] = updated
+                        onUpdateDraft(copy)
+                    }
+                },
+                onDuplicate: {
+                    var copy = draft
+                    var dup = item
+                    dup.id = UUID()
+                    dup.x += 34
+                    dup.y += 34
+                    copy.textItems.append(dup)
+                    onUpdateDraft(copy)
+                    selectedObjectId = dup.id
+                },
+                onDelete: {
+                    var copy = draft
+                    copy.textItems.removeAll { $0.id == item.id }
+                    if selectedObjectId == item.id { selectedObjectId = nil }
+                    onUpdateDraft(copy)
+                },
+                onAskAI: onAskAIWithText,
+                onToast: onShowToast
+            )
+        }
+
+        // 5. Prodrafts-Style Minimalist Vector Bezier Mind Maps
+        ForEach(draft.mindMaps) { map in
+            ProdraftsMindMapCard(
+                map: map,
+                settings: settings,
+                isDarkCanvas: draft.canvasTheme.isDark,
+                isCanvasSelectMode: isInteractive,
+                isMapSelected: selectedObjectId == map.id,
+                hitTestRegistry: hitTestRegistry,
+                onSelectMap: { selectedObjectId = map.id },
+                onUpdateMap: { updatedMap in
+                    var copy = draft
+                    if let idx = copy.mindMaps.firstIndex(where: { $0.id == map.id }) {
+                        copy.mindMaps[idx] = updatedMap
+                        onUpdateDraft(copy)
+                    }
+                },
+                onDuplicateMap: {
+                    var copy = draft
+                    var dup = map
+                    dup.id = UUID()
+                    dup.x += 44
+                    dup.y += 44
+                    copy.mindMaps.append(dup)
+                    onUpdateDraft(copy)
+                    selectedObjectId = dup.id
+                },
+                onDeleteMap: {
+                    var copy = draft
+                    copy.mindMaps.removeAll { $0.id == map.id }
+                    if selectedObjectId == map.id { selectedObjectId = nil }
+                    onUpdateDraft(copy)
+                },
+                onAskAI: onAskAIWithText,
+                onToast: onShowToast
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var overlaysStickersWebFormulasGroup: some View {
+        // 6. Visual Canvas Pins (PPT View Bookmarks)
+        ForEach(draft.bookmarks) { pin in
+            HStack(spacing: 4) {
+                Image(systemName: "mappin.circle.fill")
+                    .foregroundStyle(Color(hex: pin.colorHex))
+                Text(pin.name)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color(hex: pin.colorHex).opacity(0.6), lineWidth: 1))
+            .shadow(color: .black.opacity(0.1), radius: 4, y: 2)
+            .position(x: CGFloat(pin.pinX), y: CGFloat(pin.pinY))
+            .allowsHitTesting(false)
+        }
+
+        // 7. Review Occlusion Tape (freely drag-resizable W & H!)
+        ForEach(draft.tapeItems) { tape in
+            CanvasTapeCard(
+                item: tape,
+                isInteractive: isInteractive,
+                isSelected: selectedObjectId == tape.id,
+                onSelect: { selectedObjectId = tape.id },
+                onToggleReveal: {
+                    updateTape(tape.id) { $0.isRevealed.toggle() }
+                },
+                onUpdate: { updated in
+                    var copy = draft
+                    if let idx = copy.tapeItems.firstIndex(where: { $0.id == tape.id }) {
+                        var snapped = updated
+                        snapped.x = snap(snapped.x)
+                        snapped.y = snap(snapped.y)
+                        copy.tapeItems[idx] = snapped
+                        onUpdateDraft(copy)
+                    }
+                },
+                onDelete: {
+                    var copy = draft
+                    copy.tapeItems.removeAll { $0.id == tape.id }
+                    if selectedObjectId == tape.id { selectedObjectId = nil }
+                    onUpdateDraft(copy)
+                }
+            )
+        }
+
+        // 8. Stickers & Stamps (drag-scalable!)
+        ForEach(draft.stickerItems) { sticker in
+            CanvasStickerCard(
+                item: sticker,
+                isInteractive: isInteractive,
+                onMove: { dx, dy in
+                    var copy = draft
+                    if let idx = copy.stickerItems.firstIndex(where: { $0.id == sticker.id }) {
+                        copy.stickerItems[idx].x = snap(copy.stickerItems[idx].x + dx)
+                        copy.stickerItems[idx].y = snap(copy.stickerItems[idx].y + dy)
+                        onUpdateDraft(copy)
+                    }
+                },
+                onSetScale: { newScale in
+                    var copy = draft
+                    if let idx = copy.stickerItems.firstIndex(where: { $0.id == sticker.id }) {
+                        copy.stickerItems[idx].scale = max(0.5, min(3.5, newScale))
+                        onUpdateDraft(copy)
+                    }
+                },
+                onDelete: {
+                    var copy = draft
+                    copy.stickerItems.removeAll { $0.id == sticker.id }
+                    onUpdateDraft(copy)
+                }
+            )
+        }
+
+        // 9. Embedded Live Web Cards (drag-resizable!)
+        ForEach(draft.webCardItems) { webCard in
+            CanvasWebCardView(
+                item: webCard,
+                isInteractive: isInteractive,
+                onUpdate: { updated in
+                    var copy = draft
+                    if let idx = copy.webCardItems.firstIndex(where: { $0.id == webCard.id }) {
+                        copy.webCardItems[idx] = updated
+                        onUpdateDraft(copy)
+                    }
+                },
+                onDelete: {
+                    var copy = draft
+                    copy.webCardItems.removeAll { $0.id == webCard.id }
+                    onUpdateDraft(copy)
+                }
+            )
+        }
+
+        // 10. Math Formula Cards (drag-scalable font size!)
+        ForEach(draft.formulaItems) { formula in
+            CanvasFormulaCard(
+                item: formula,
+                isDarkCanvas: draft.canvasTheme.isDark,
+                isInteractive: isInteractive,
+                onUpdate: { updated in
+                    var copy = draft
+                    if let idx = copy.formulaItems.firstIndex(where: { $0.id == formula.id }) {
+                        copy.formulaItems[idx] = updated
+                        onUpdateDraft(copy)
+                    }
+                },
+                onDelete: {
+                    var copy = draft
+                    copy.formulaItems.removeAll { $0.id == formula.id }
+                    onUpdateDraft(copy)
+                }
+            )
         }
     }
 
