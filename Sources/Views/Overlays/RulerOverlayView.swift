@@ -5,7 +5,8 @@ struct RulerOverlayView: View {
     let onClose: () -> Void
 
     @State private var position: CGSize = .zero
-    @State private var currentDrag: CGSize = .zero
+    @State private var dragStartPosition: CGSize? = nil
+    @State private var isDragging: Bool = false
     @State private var angleDegrees: Double = 0
     @State private var gestureRotation: Angle = .zero
 
@@ -79,14 +80,28 @@ struct RulerOverlayView: View {
         }
         .frame(width: rulerLength, height: rulerHeight)
         .rotationEffect(.degrees(totalAngle))
-        .offset(x: position.width + currentDrag.width, y: position.height + currentDrag.height)
+        .compositingGroup()
+        .offset(x: position.width, y: position.height)
+        .transaction { txn in
+            if isDragging { txn.animation = nil }
+        }
         .gesture(
-            DragGesture()
-                .onChanged { val in currentDrag = val.translation }
-                .onEnded { val in
-                    position.width += val.translation.width
-                    position.height += val.translation.height
-                    currentDrag = .zero
+            DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .onChanged { val in
+                    if dragStartPosition == nil {
+                        dragStartPosition = position
+                        isDragging = true
+                    }
+                    if let start = dragStartPosition {
+                        position = CGSize(
+                            width: start.width + val.translation.width,
+                            height: start.height + val.translation.height
+                        )
+                    }
+                }
+                .onEnded { _ in
+                    dragStartPosition = nil
+                    isDragging = false
                 }
         )
         .simultaneousGesture(

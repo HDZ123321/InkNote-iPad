@@ -101,6 +101,12 @@ struct ContentView: View {
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.82), value: store.pendingIncomingFile?.id)
         .animation(.spring(response: 0.3, dampingFraction: 0.82), value: incomingStatusToast)
+        .onChange(of: store.incomingErrorMessage) { _, err in
+            if let err {
+                showToast(err)
+                store.incomingErrorMessage = nil
+            }
+        }
     }
 
     @ViewBuilder
@@ -264,8 +270,9 @@ struct ContentView: View {
 
     private func performPaste(file: IncomingSharedFile, into draftId: UUID, asCard: Bool) {
         isProcessingIncoming = true
+        let pasteCenter: CGPoint? = (activeDraftId == draftId) ? store.activeViewportCenter : nil
         Task {
-            let msg = await store.pasteFileOntoCanvas(file, draftId: draftId, asInteractiveCard: asCard)
+            let msg = await store.pasteFileOntoCanvas(file, draftId: draftId, at: pasteCenter, asInteractiveCard: asCard)
             await MainActor.run {
                 isProcessingIncoming = false
                 store.pendingIncomingFile = nil

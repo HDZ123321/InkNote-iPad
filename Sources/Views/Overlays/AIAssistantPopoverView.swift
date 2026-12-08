@@ -17,6 +17,9 @@ struct AIAssistantPopoverView: View {
     @State private var isExpanded: Bool = false
     @State private var errorMessage: String?
     @State private var activeFlashcards: [LearnFlashcard]? = nil
+    @State private var panelOffset: CGSize = .zero
+    @State private var dragStartOffset: CGSize? = nil
+    @State private var isDraggingPanel: Bool = false
 
     private var primaryActions: [AIQuickAction] {
         [AIQuickAction.translate, .explainConcept, .summarize, .solveProblem]
@@ -29,50 +32,81 @@ struct AIAssistantPopoverView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header bar (matching Prodrafts AI popover)
-            HStack(spacing: 14) {
-                Button {
-                    messages.removeAll()
-                    errorMessage = nil
-                } label: {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.subheadline.weight(.medium))
-                }
-                .help("清空当前对话")
+            // Draggable Header Bar (uses .global coordinate space for buttery 120Hz repositioning)
+            VStack(spacing: 6) {
+                Capsule()
+                    .fill(Color.primary.opacity(isDraggingPanel ? 0.35 : 0.16))
+                    .frame(width: 44, height: 4)
+                    .padding(.top, 8)
 
-                Spacer()
+                HStack(spacing: 14) {
+                    Button {
+                        messages.removeAll()
+                        errorMessage = nil
+                    } label: {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .buttonStyle(.plain)
+                    .help("清空当前对话")
 
-                Button(action: onOpenAISettings) {
-                    Image(systemName: "ellipsis")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .help("AI 接口设置")
+                    Spacer()
 
-                Button {
-                    includeCanvasContext.toggle()
-                } label: {
-                    Image(systemName: "graduationcap")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(includeCanvasContext ? Color.accentColor : Color.secondary)
-                }
-                .help(includeCanvasContext ? "已开启：自动附带画布手写与文字上下文" : "已关闭画布上下文")
+                    Button(action: onOpenAISettings) {
+                        Image(systemName: "ellipsis")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .help("AI 接口设置")
 
-                Button {
-                    withAnimation(.snappy) { isExpanded.toggle() }
-                } label: {
-                    Image(systemName: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                        .font(.subheadline.weight(.medium))
-                }
+                    Button {
+                        includeCanvasContext.toggle()
+                    } label: {
+                        Image(systemName: "graduationcap")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(includeCanvasContext ? Color.accentColor : Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(includeCanvasContext ? "已开启：自动附带画布手写与文字上下文" : "已关闭画布上下文")
 
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.subheadline.weight(.semibold))
+                    Button {
+                        withAnimation(.snappy) { isExpanded.toggle() }
+                    } label: {
+                        Image(systemName: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
                 }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 18)
+                .padding(.bottom, 10)
             }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 18)
-            .padding(.top, 16)
-            .padding(.bottom, 10)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 3, coordinateSpace: .global)
+                    .onChanged { value in
+                        if dragStartOffset == nil {
+                            dragStartOffset = panelOffset
+                            isDraggingPanel = true
+                        }
+                        if let start = dragStartOffset {
+                            panelOffset = CGSize(
+                                width: start.width + value.translation.width,
+                                height: start.height + value.translation.height
+                            )
+                        }
+                    }
+                    .onEnded { _ in
+                        dragStartOffset = nil
+                        isDraggingPanel = false
+                    }
+            )
 
             // Quoted Smart Lasso Selection Banner (when triggered from Lasso -> 问 AI)
             if let selectionText = selectionBanner, !selectionText.isEmpty {
@@ -177,7 +211,12 @@ struct AIAssistantPopoverView: View {
             .padding(.bottom, 16)
         }
         .frame(width: isExpanded ? 480 : 380, height: isExpanded ? 640 : 548)
-        .liquidGlassCard(cornerRadius: 30)
+        .liquidGlassCard(cornerRadius: 30, interactive: false)
+        .compositingGroup()
+        .offset(x: panelOffset.width, y: panelOffset.height)
+        .transaction { txn in
+            if isDraggingPanel { txn.animation = nil }
+        }
         .sheet(isPresented: Binding(
             get: { activeFlashcards != nil },
             set: { if !$0 { activeFlashcards = nil } }
@@ -187,7 +226,7 @@ struct AIAssistantPopoverView: View {
     }
 
     private var welcomeQuickActionsView: some View {
-        ScrollView {
+        ScrollView(.vertical, showsIndicators: true) {
             VStack(spacing: 16) {
                 Image(systemName: "sparkle")
                     .font(.system(size: 38, weight: .light))
@@ -233,6 +272,7 @@ struct AIAssistantPopoverView: View {
             .padding(.horizontal, 18)
             .padding(.bottom, 14)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func quickActionButton(_ action: AIQuickAction) -> some View {
@@ -252,82 +292,104 @@ struct AIAssistantPopoverView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 11)
-            .liquidGlass(
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous),
-                interactive: true,
-                clear: true,
-                shadowRadius: 4
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color.primary.opacity(0.06))
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.8)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
     }
 
     private var chatScrollView: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                ForEach(messages) { msg in
-                    VStack(alignment: msg.isUser ? .trailing : .leading, spacing: 6) {
-                        Text(msg.content)
-                            .font(.subheadline)
-                            .textSelection(.enabled)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .background(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(msg.isUser ? Color.accentColor : Color(uiColor: .secondarySystemBackground))
-                            )
-                            .foregroundStyle(msg.isUser ? .white : .primary)
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: true) {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(messages) { msg in
+                        VStack(alignment: msg.isUser ? .trailing : .leading, spacing: 6) {
+                            Text(msg.content)
+                                .font(.subheadline)
+                                .textSelection(.enabled)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .fill(msg.isUser ? Color.accentColor : Color(uiColor: .secondarySystemBackground))
+                                )
+                                .foregroundStyle(msg.isUser ? .white : .primary)
 
-                        if !msg.isUser {
-                            HStack(spacing: 8) {
-                                Button {
-                                    onInsertTextToCanvas(msg.content)
-                                } label: {
-                                    Label("插入画布", systemImage: "plus.rectangle.on.rectangle")
-                                        .font(.caption2.weight(.medium))
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-
-                                Button {
-                                    onInsertMindMapToCanvas(msg.content)
-                                } label: {
-                                    Label("生成思维导图", systemImage: "point.3.connected.trianglepath.dotted")
-                                        .font(.caption2.weight(.medium))
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-
-                                let parsedCards = LearnFlashcard.parse(from: msg.content)
-                                if !parsedCards.isEmpty {
+                            if !msg.isUser {
+                                HStack(spacing: 8) {
                                     Button {
-                                        activeFlashcards = parsedCards
+                                        onInsertTextToCanvas(msg.content)
                                     } label: {
-                                        Label("Learn 闪卡(\(parsedCards.count))", systemImage: "rectangle.on.rectangle.angled")
+                                        Label("插入画布", systemImage: "plus.rectangle.on.rectangle")
                                             .font(.caption2.weight(.medium))
                                     }
-                                    .buttonStyle(.borderedProminent)
+                                    .buttonStyle(.bordered)
                                     .controlSize(.mini)
+
+                                    Button {
+                                        onInsertMindMapToCanvas(msg.content)
+                                    } label: {
+                                        Label("生成思维导图", systemImage: "point.3.connected.trianglepath.dotted")
+                                            .font(.caption2.weight(.medium))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+
+                                    let parsedCards = LearnFlashcard.parse(from: msg.content)
+                                    if !parsedCards.isEmpty {
+                                        Button {
+                                            activeFlashcards = parsedCards
+                                        } label: {
+                                            Label("Learn 闪卡(\(parsedCards.count))", systemImage: "rectangle.on.rectangle.angled")
+                                                .font(.caption2.weight(.medium))
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.mini)
+                                    }
                                 }
                             }
                         }
+                        .frame(maxWidth: .infinity, alignment: msg.isUser ? .trailing : .leading)
+                        .id(msg.id)
                     }
-                    .frame(maxWidth: .infinity, alignment: msg.isUser ? .trailing : .leading)
-                }
 
-                if isLoading {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .scaleEffect(0.85)
-                        Text("正在读取画布并思考...")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    if isLoading {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .scaleEffect(0.85)
+                            Text("正在读取画布并思考...")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 6)
+                        .id("loading-indicator")
                     }
-                    .padding(.vertical, 6)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onChange(of: messages.count) { _, _ in
+                if let lastId = messages.last?.id {
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        proxy.scrollTo(lastId, anchor: .bottom)
+                    }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+            .onChange(of: isLoading) { _, loading in
+                if loading {
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        proxy.scrollTo("loading-indicator", anchor: .bottom)
+                    }
+                }
+            }
         }
     }
 

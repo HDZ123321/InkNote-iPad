@@ -34,6 +34,11 @@ private enum ToolbarDockEdge: Equatable {
     }
 }
 
+private struct CanvasLongPressContext: Equatable {
+    let screenPoint: CGPoint
+    let canvasPoint: CGPoint
+}
+
 struct CanvasWorkspaceView: View {
     @EnvironmentObject private var store: DraftStore
     let draftId: UUID
@@ -91,6 +96,13 @@ struct CanvasWorkspaceView: View {
     @State private var isShowingCanvasFileImporter = false
     @State private var isPastingFile = false
 
+    // Finger Long-Press Canvas Context Menu + Target Insertion Point
+    @State private var canvasLongPressContext: CanvasLongPressContext? = nil
+    @State private var pendingInsertCanvasPoint: CGPoint? = nil
+    @State private var isShowingLongPressPhotoPicker = false
+    @State private var renamingBookmark: DraftBookmark? = nil
+    @State private var bookmarkRenameInput: String = ""
+
     @State private var isPromptingWebURL = false
     @State private var webURLInput = "https://zh.wikipedia.org"
 
@@ -114,16 +126,6 @@ struct CanvasWorkspaceView: View {
 
     private var currentDraft: Draft {
         store.draft(for: draftId) ?? Draft(id: draftId)
-    }
-
-    private var allowedDocumentTypes: [UTType] {
-        var types: [UTType] = [.pdf, .image, .plainText, .rtf]
-        for ext in ["docx", "doc", "pptx", "ppt", "xlsx", "xls", "md"] {
-            if let ut = UTType(filenameExtension: ext) {
-                types.append(ut)
-            }
-        }
-        return types
     }
 
     var body: some View {
@@ -191,9 +193,33 @@ struct CanvasWorkspaceView: View {
                             showQuickWheel.toggle()
                         }
                     }
+                },
+                onCanvasLongPress: { screenPt, canvasPt in
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                        closeAllTopPopovers()
+                        showBookmarksPopover = false
+                        canvasLongPressContext = CanvasLongPressContext(screenPoint: screenPt, canvasPoint: canvasPt)
+                    }
+                },
+                onCanvasExpanded: { updatedDraft, shiftedDrawing in
+                    store.updateDraft(updatedDraft, bumpDate: false)
+                    if let shiftedDrawing {
+                        drawing = shiftedDrawing
+                        store.saveDrawing(shiftedDrawing, for: draftId)
+                    }
                 }
             )
             .ignoresSafeArea()
+
+            // Screen-space Animated Eraser & Hold-to-Snap Overlay (uses ~4MB VRAM regardless of infinite canvas size!)
+            EraserAnimationOverlayView(
+                controller: eraserAnimController,
+                canvasController: canvasController,
+                isDarkCanvas: currentDraft.canvasTheme.isDark
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .zIndex(10)
 
             // Smart Freeform Lasso Overlay (shares exact fullscreen coordinate space with InfiniteCanvasView)
             if activeTool == .lasso {
@@ -390,6 +416,59 @@ struct CanvasWorkspaceView: View {
                             value: rightPos
                         )
                         .zIndex(isDraggingRightBar ? 28 : 21)
+
+                    // Bottom-Right Floating Liquid Glass PPT Views Drawer (above bottom-right pill)
+                    if showBookmarksPopover {
+                        ZStack {
+                            Color.black.opacity(0.001)
+                                .ignoresSafeArea()
+                                .onTapGesture {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                        showBookmarksPopover = false
+                                    }
+                                }
+
+                            VStack {
+                                Spacer()
+                                HStack {
+                                    Spacer()
+                                    pptViewsDrawerCard
+                                        .padding(.trailing, 20)
+                                        .padding(.bottom, 76)
+                                }
+                            }
+                        }
+                        .transition(.scale(scale: 0.92, anchor: .bottomTrailing).combined(with: .opacity))
+                        .zIndex(29)
+                    }
+
+                    // Finger Long-Press Canvas Context Menu (Prodrafts-style quick insertion & paste)
+                    if let ctx = canvasLongPressContext {
+                        let localPressPt = CGPoint(
+                            x: ctx.screenPoint.x - geo.safeAreaInsets.leading,
+                            y: ctx.screenPoint.y - geo.safeAreaInsets.top
+                        )
+                        ZStack {
+                            Color.black.opacity(0.001)
+                                .ignoresSafeArea()
+                                .onTapGesture {
+                                    withAnimation(.snappy) { canvasLongPressContext = nil }
+                                }
+
+                            // Subtle target reticle at press location
+                            Circle()
+                                .stroke(Color.accentColor.opacity(0.75), lineWidth: 2)
+                                .background(Circle().fill(Color.accentColor.opacity(0.16)))
+                                .frame(width: 16, height: 16)
+                                .position(localPressPt)
+                                .allowsHitTesting(false)
+
+                            canvasLongPressMenuCard(context: ctx, in: geo.size)
+                                .position(resolvedLongPressMenuCenter(for: localPressPt, in: geo.size))
+                        }
+                        .transition(.scale(scale: 0.90).combined(with: .opacity))
+                        .zIndex(34)
+                    }
 
                     // Long-Press Pen & Eraser Color/Thickness/Animation Inspector Floating Card (smart 4-edge placement)
                     if let inspected = inspectingTool {
@@ -606,27 +685,29 @@ struct CanvasWorkspaceView: View {
                 .transition(.scale(scale: 0.95, anchor: .topTrailing).combined(with: .opacity))
             }
 
-            // Floating Sticker & Asset Library Popover
-            if showStickerPopover {
-                VStack {
-                    HStack {
-                        Spacer()
-                        StickerLibraryPopoverView(
-                            onSelectSticker: { text, symbol, colorHex, isBadge in
-                                insertStickerItem(text: text, symbol: symbol, colorHex: colorHex, isBadge: isBadge)
-                            },
-                            onClose: {
-                                withAnimation(.snappy) { showStickerPopover = false }
+                    if showStickerPopover {
+                        VStack {
+                            HStack {
+                                Spacer()
+                                StickerLibraryPopoverView(
+                                    onSelectSticker: { text, symbol, colorHex, isBadge in
+                                        let pt = pendingInsertCanvasPoint
+                                        pendingInsertCanvasPoint = nil
+                                        insertStickerItem(text: text, symbol: symbol, colorHex: colorHex, isBadge: isBadge, at: pt)
+                                    },
+                                    onClose: {
+                                        pendingInsertCanvasPoint = nil
+                                        withAnimation(.snappy) { showStickerPopover = false }
+                                    }
+                                )
+                                .environmentObject(store)
+                                .padding(.trailing, 24)
+                                .padding(.top, 84)
                             }
-                        )
-                        .environmentObject(store)
-                        .padding(.trailing, 24)
-                        .padding(.top, 84)
+                            Spacer()
+                        }
+                        .transition(.scale(scale: 0.95, anchor: .topTrailing).combined(with: .opacity))
                     }
-                    Spacer()
-                }
-                .transition(.scale(scale: 0.95, anchor: .topTrailing).combined(with: .opacity))
-            }
 
             // Floating Visual Paper Template & Theme Picker
             if showTemplatePopover {
@@ -684,32 +765,33 @@ struct CanvasWorkspaceView: View {
             if currentDraft.canvasTheme.isDark && selectedColorHex == "#1C1C1E" {
                 selectedColorHex = "#5AC8FA"
             }
-        }
-        .fileImporter(
-            isPresented: $isShowingCanvasFileImporter,
-            allowedContentTypes: allowedDocumentTypes,
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard let url = urls.first, let staged = store.stageIncomingSharedFile(url) else { return }
-                // Clear global modal because we directly paste onto this active canvas
-                store.pendingIncomingFile = nil
-                isPastingFile = true
-                let center = canvasController.currentViewportCenter()
-                Task {
-                    let msg = await store.pasteFileOntoCanvas(staged, draftId: draftId, at: center, asInteractiveCard: false)
-                    await MainActor.run {
-                        isPastingFile = false
-                        alertMessage = msg
-                    }
-                }
-            case .failure(let error):
-                alertMessage = "选择文件失败：\(error.localizedDescription)"
+            canvasController.onViewportCenterChanged = { pt in
+                store.activeViewportCenter = pt
             }
         }
+        .onDisappear {
+            store.activeViewportCenter = nil
+        }
+        .background {
+            Color.clear
+                .sheet(isPresented: $isShowingCanvasFileImporter) {
+                    NativeDocumentPickerSheet(
+                        onPicked: { url in
+                            isShowingCanvasFileImporter = false
+                            handlePickedCanvasFile(url)
+                        },
+                        onCancelled: {
+                            isShowingCanvasFileImporter = false
+                            pendingInsertCanvasPoint = nil
+                        }
+                    )
+                }
+        }
+        .photosPicker(isPresented: $isShowingLongPressPhotoPicker, selection: $selectedPhotoItem, matching: .images)
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
+            let targetCenter = pendingInsertCanvasPoint ?? canvasController.currentViewportCenter()
+            pendingInsertCanvasPoint = nil
             Task {
                 if let data = try? await newItem.loadTransferable(type: Data.self),
                    let uiImage = UIImage(data: data),
@@ -718,14 +800,13 @@ struct CanvasWorkspaceView: View {
                        compressed: currentDraft.kind == .infinite ? store.settings.compressImagesInfinite : store.settings.compressImagesNotes
                    ) {
                     await MainActor.run {
-                        let center = canvasController.currentViewportCenter()
                         let aspect = max(0.3, min(2.5, uiImage.size.height / max(1, uiImage.size.width)))
                         var updated = currentDraft
                         updated.imageItems.append(
                             CanvasImageItem(
                                 fileName: fileName,
-                                x: Double(center.x - 180),
-                                y: Double(center.y - 120),
+                                x: Double(targetCenter.x - 180),
+                                y: Double(targetCenter.y - 120),
                                 width: 360,
                                 height: 360 * aspect
                             )
@@ -764,13 +845,35 @@ struct CanvasWorkspaceView: View {
                 store.renameDraft(draftId: draftId, newTitle: renameInput)
             }
         }
+        .alert("重命名 PPT 视图", isPresented: Binding(
+            get: { renamingBookmark != nil },
+            set: { if !$0 { renamingBookmark = nil } }
+        )) {
+            TextField("视图名称", text: $bookmarkRenameInput)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                if let target = renamingBookmark {
+                    let clean = bookmarkRenameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    var copy = currentDraft
+                    if let idx = copy.bookmarks.firstIndex(where: { $0.id == target.id }) {
+                        copy.bookmarks[idx].name = clean.isEmpty ? target.name : clean
+                        store.updateDraft(copy, bumpDate: false)
+                    }
+                }
+                renamingBookmark = nil
+            }
+        }
         .alert("插入网页卡片", isPresented: $isPromptingWebURL) {
             TextField("输入网址（如 https://zh.wikipedia.org）", text: $webURLInput)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-            Button("取消", role: .cancel) {}
+            Button("取消", role: .cancel) {
+                pendingInsertCanvasPoint = nil
+            }
             Button("插入画布") {
-                insertWebCardItem(urlString: webURLInput)
+                let pt = pendingInsertCanvasPoint
+                pendingInsertCanvasPoint = nil
+                insertWebCardItem(urlString: webURLInput, at: pt)
             }
         }
         .alert("提示", isPresented: Binding(
@@ -2045,7 +2148,7 @@ struct CanvasWorkspaceView: View {
         showHandwritingToast("已转为图片贴纸")
     }
 
-    // MARK: - Bottom Corner Controls (matching Prodrafts screenshots)
+    // MARK: - Bottom Corner Controls (Zoom/Lock Left + One-Tap PPT Views Right)
 
     private var zoomAndLockPill: some View {
         HStack(spacing: 12) {
@@ -2084,92 +2187,532 @@ struct CanvasWorkspaceView: View {
     }
 
     private var bookmarksCornerButton: some View {
-        Button {
-            showBookmarksPopover.toggle()
-        } label: {
-            Image(systemName: currentDraft.isFavorite ? "star.square.fill" : "star.square")
-                .font(.title3)
-                .foregroundStyle(currentDraft.isFavorite ? Color.orange : Color.primary)
-                .frame(width: 44, height: 44)
-                .liquidGlassCircle(interactive: true, tint: currentDraft.isFavorite ? .orange : nil)
+        let views = currentDraft.bookmarks
+        return HStack(spacing: 6) {
+            if !views.isEmpty {
+                Button {
+                    let prev = (currentPPTSlideIndex - 1 + views.count) % views.count
+                    currentPPTSlideIndex = prev
+                    canvasController.zoomTo(bookmark: views[prev])
+                    triggerLightHaptic()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.caption.bold())
+                        .foregroundStyle(.primary)
+                        .frame(width: 30, height: 36)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("上一个 PPT 视图")
+
+                Button {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+                        closeAllTopPopovers()
+                        canvasLongPressContext = nil
+                        showBookmarksPopover.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "play.rectangle.on.rectangle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.accentColor)
+                        Text("\(min(currentPPTSlideIndex + 1, views.count))/\(views.count)")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.primary)
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 36)
+                    .background(Color.accentColor.opacity(showBookmarksPopover ? 0.18 : 0.10), in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("展开 PPT 视图列表（点击直达）")
+
+                Button {
+                    let next = (currentPPTSlideIndex + 1) % views.count
+                    currentPPTSlideIndex = next
+                    canvasController.zoomTo(bookmark: views[next])
+                    triggerLightHaptic()
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.bold())
+                        .foregroundStyle(.primary)
+                        .frame(width: 30, height: 36)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("下一个 PPT 视图")
+            } else {
+                Button {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+                        closeAllTopPopovers()
+                        canvasLongPressContext = nil
+                        showBookmarksPopover.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: currentDraft.isFavorite ? "star.square.fill" : "star.square")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(currentDraft.isFavorite ? Color.orange : Color.primary)
+                        Text("视图")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("打开视图与收藏面板")
+            }
+
+            Divider().frame(height: 18)
+
+            // Direct one-tap '+' button to add a PPT View at the current canvas position!
+            Button {
+                addPPTViewAtCurrentViewport()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(Color.accentColor.gradient, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("在当前位置添加 PPT 视图")
         }
-        .buttonStyle(.plain)
-        .popover(isPresented: $showBookmarksPopover) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("收藏与画布书签")
-                        .font(.headline)
-                    Spacer()
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .liquidGlassPill(interactive: false)
+    }
+
+    private var pptViewsDrawerCard: some View {
+        let views = currentDraft.bookmarks
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "play.rectangle.on.rectangle.fill")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(Color.accentColor)
+                Text("PPT 视图与定位")
+                    .font(.headline)
+
+                Spacer()
+
+                Button {
+                    store.toggleFavorite(draftId: draftId)
+                } label: {
+                    Image(systemName: currentDraft.isFavorite ? "star.fill" : "star")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(currentDraft.isFavorite ? Color.orange : Color.secondary)
+                        .frame(width: 30, height: 30)
+                        .background(Color.primary.opacity(0.06), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help(currentDraft.isFavorite ? "取消收藏草稿" : "收藏此草稿")
+
+                if !views.isEmpty {
                     Button {
-                        store.toggleFavorite(draftId: draftId)
+                        withAnimation(.snappy) {
+                            showBookmarksPopover = false
+                            isPPTMode.toggle()
+                        }
                     } label: {
-                        Label(
-                            currentDraft.isFavorite ? "已收藏" : "收藏草稿",
-                            systemImage: currentDraft.isFavorite ? "star.fill" : "star"
-                        )
-                        .font(.caption.weight(.semibold))
+                        Label(isPPTMode ? "退出演示" : "演示", systemImage: "play.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.accentColor.gradient, in: Capsule())
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                 }
 
-                Divider()
-
-                HStack {
-                    TextField("标记当前位置名称...", text: $newBookmarkName)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.subheadline)
-                    Button("添加") {
-                        let label = newBookmarkName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let bm = canvasController.currentBookmark(name: label.isEmpty ? "区域 \(currentDraft.bookmarks.count + 1)" : label)
-                        var copy = currentDraft
-                        copy.bookmarks.append(bm)
-                        store.updateDraft(copy, bumpDate: false)
-                        newBookmarkName = ""
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                Button {
+                    withAnimation(.snappy) { showBookmarksPopover = false }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(Color.primary.opacity(0.06), in: Circle())
                 }
+                .buttonStyle(.plain)
+            }
 
-                if currentDraft.bookmarks.isEmpty {
-                    Text("在超大画布上可将重点区域保存为书签，随时一键跳转。")
+            // Quick add row with optional custom name
+            HStack(spacing: 8) {
+                TextField("自定义视图名称（留空自动编号）", text: $newBookmarkName)
+                    .font(.subheadline)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                Button {
+                    let custom = newBookmarkName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    addPPTViewAtCurrentViewport(customName: custom.isEmpty ? nil : custom)
+                    newBookmarkName = ""
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                        Text("添加视图")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.accentColor.gradient, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if views.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "viewfinder.circle")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    Text("点击右下角「+」即可将当前画布位置保存为 PPT 视图，随时一键直达。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .padding(.vertical, 8)
-                } else {
-                    ForEach(currentDraft.bookmarks) { bm in
-                        HStack {
-                            Button {
-                                canvasController.zoomTo(bookmark: bm)
-                                showBookmarksPopover = false
-                            } label: {
-                                HStack {
-                                    Image(systemName: "mappin.circle.fill")
-                                        .foregroundStyle(Color.accentColor)
-                                    Text(bm.name)
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    Text("\(Int(bm.zoomScale * 100))%")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .buttonStyle(.plain)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(spacing: 8) {
+                        ForEach(Array(views.enumerated()), id: \.element.id) { idx, bm in
+                            let isCurrent = (idx == currentPPTSlideIndex)
+                            HStack(spacing: 10) {
+                                Button {
+                                    currentPPTSlideIndex = idx
+                                    canvasController.zoomTo(bookmark: bm)
+                                    triggerLightHaptic()
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Text("\(idx + 1)")
+                                            .font(.caption.bold().monospacedDigit())
+                                            .foregroundStyle(.white)
+                                            .frame(width: 24, height: 24)
+                                            .background((isCurrent ? Color.accentColor : Color(hex: bm.colorHex)).gradient, in: Circle())
 
-                            Button(role: .destructive) {
-                                var copy = currentDraft
-                                copy.bookmarks.removeAll { $0.id == bm.id }
-                                store.updateDraft(copy, bumpDate: false)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.caption)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(bm.name)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Text("缩放 \(Int((bm.zoomScale * 100).rounded()))% · 点击直达")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    renamingBookmark = bm
+                                    bookmarkRenameInput = bm.name
+                                } label: {
+                                    Image(systemName: "pencil")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 28, height: 28)
+                                }
+                                .buttonStyle(.plain)
+                                .help("重命名视图")
+
+                                Button {
+                                    // Update this view's saved viewport to the current screen position
+                                    let updatedBm = canvasController.currentBookmark(name: bm.name, colorHex: bm.colorHex)
+                                    var copy = currentDraft
+                                    if idx < copy.bookmarks.count {
+                                        copy.bookmarks[idx].pinX = updatedBm.pinX
+                                        copy.bookmarks[idx].pinY = updatedBm.pinY
+                                        copy.bookmarks[idx].offsetX = updatedBm.offsetX
+                                        copy.bookmarks[idx].offsetY = updatedBm.offsetY
+                                        copy.bookmarks[idx].zoomScale = updatedBm.zoomScale
+                                        store.updateDraft(copy, bumpDate: false)
+                                        showHandwritingToast("已更新「\(bm.name)」为当前位置")
+                                    }
+                                } label: {
+                                    Image(systemName: "scope")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 28, height: 28)
+                                }
+                                .buttonStyle(.plain)
+                                .help("更新为当前画布位置")
+
+                                Button(role: .destructive) {
+                                    var copy = currentDraft
+                                    copy.bookmarks.removeAll { $0.id == bm.id }
+                                    store.updateDraft(copy, bumpDate: false)
+                                    if currentPPTSlideIndex >= copy.bookmarks.count {
+                                        currentPPTSlideIndex = max(0, copy.bookmarks.count - 1)
+                                    }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                        .foregroundStyle(.red.opacity(0.85))
+                                        .frame(width: 28, height: 28)
+                                }
+                                .buttonStyle(.plain)
+                                .help("删除视图")
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(isCurrent ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.05))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(isCurrent ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.06), lineWidth: 1)
+                            )
                         }
                     }
                 }
+                .frame(maxHeight: 270)
             }
-            .padding(16)
-            .frame(width: 300)
+        }
+        .padding(16)
+        .frame(width: 344)
+        .liquidGlassCard(cornerRadius: 26, interactive: false)
+    }
+
+    // MARK: - Finger Long-Press Canvas Quick Context Menu
+
+    private func resolvedLongPressMenuCenter(for screenPt: CGPoint, in containerSize: CGSize) -> CGPoint {
+        let menuW: CGFloat = 330
+        let menuH: CGFloat = 254
+        let preferY = screenPt.y - menuH / 2 - 22
+        let y = (preferY > 80) ? preferY : min(containerSize.height - menuH / 2 - 24, screenPt.y + menuH / 2 + 22)
+        return clampCenter(CGPoint(x: screenPt.x, y: y), itemSize: CGSize(width: menuW, height: menuH), in: containerSize)
+    }
+
+    private func canvasLongPressMenuCard(context: CanvasLongPressContext, in containerSize: CGSize) -> some View {
+        let pt = context.canvasPoint
+        let hasClipboard = UIPasteboard.general.hasImages || UIPasteboard.general.hasStrings
+
+        return VStack(alignment: .leading, spacing: 10) {
+            // Top bar: Paste + Primary Insert actions
+            HStack(spacing: 8) {
+                longPressActionTile(
+                    icon: "doc.on.clipboard",
+                    title: hasClipboard ? "粘贴" : "粘贴",
+                    tint: hasClipboard ? .accentColor : .secondary
+                ) {
+                    canvasLongPressContext = nil
+                    pasteFromClipboard(at: pt)
+                }
+
+                longPressActionTile(icon: "textformat", title: "文本框", tint: .blue) {
+                    canvasLongPressContext = nil
+                    insertTextItem(text: "", isSticky: false, stickyColorHex: "#FFFFFF", at: pt)
+                }
+
+                longPressActionTile(icon: "note.text", title: "便利贴", tint: .orange) {
+                    canvasLongPressContext = nil
+                    insertTextItem(text: "便利贴...", isSticky: true, stickyColorHex: "#FFF3B0", at: pt)
+                }
+
+                longPressActionTile(icon: "photo.on.rectangle", title: "图片", tint: .purple) {
+                    canvasLongPressContext = nil
+                    pendingInsertCanvasPoint = pt
+                    isShowingLongPressPhotoPicker = true
+                }
+            }
+
+            Divider().opacity(0.35)
+
+            // Secondary rich canvas objects grid (2 rows x 4)
+            HStack(spacing: 8) {
+                longPressActionTile(icon: "doc.badge.plus", title: "导入文件", tint: .red) {
+                    canvasLongPressContext = nil
+                    pendingInsertCanvasPoint = pt
+                    isShowingCanvasFileImporter = true
+                }
+
+                longPressActionTile(icon: "rectangle.fill.on.rectangle.fill", title: "遮挡胶带", tint: .yellow) {
+                    canvasLongPressContext = nil
+                    insertTapeItem(at: pt)
+                }
+
+                longPressActionTile(icon: "point.3.connected.trianglepath.dotted", title: "思维导图", tint: .green) {
+                    canvasLongPressContext = nil
+                    insertDefaultMindMap(at: pt)
+                }
+
+                longPressActionTile(icon: "face.smiling", title: "贴纸", tint: .pink) {
+                    canvasLongPressContext = nil
+                    pendingInsertCanvasPoint = pt
+                    withAnimation(.snappy) { showStickerPopover = true }
+                }
+            }
+
+            HStack(spacing: 8) {
+                longPressActionTile(icon: "app", title: "形状", tint: .cyan) {
+                    canvasLongPressContext = nil
+                    insertShapeItem(kind: .roundedRect, at: pt)
+                }
+
+                longPressActionTile(icon: "tablecells", title: "表格", tint: .teal) {
+                    canvasLongPressContext = nil
+                    insertTableItem(at: pt)
+                }
+
+                longPressActionTile(icon: "function", title: "公式", tint: .indigo) {
+                    canvasLongPressContext = nil
+                    insertFormulaItem(at: pt)
+                }
+
+                longPressActionTile(icon: "globe", title: "网页", tint: .blue) {
+                    canvasLongPressContext = nil
+                    pendingInsertCanvasPoint = pt
+                    webURLInput = "https://zh.wikipedia.org"
+                    isPromptingWebURL = true
+                }
+            }
+
+            Divider().opacity(0.35)
+
+            // Bottom quick PPT view & Pin row
+            HStack(spacing: 8) {
+                Button {
+                    canvasLongPressContext = nil
+                    addPPTViewAtCurrentViewport(customPoint: pt)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus.viewfinder")
+                            .font(.caption.bold())
+                        Text("在此添加 PPT 视图")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    canvasLongPressContext = nil
+                    addPPTViewAtCurrentViewport(customName: "大头针 \(currentDraft.bookmarks.count + 1)", customPoint: pt)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "mappin.and.ellipse")
+                            .font(.caption.bold())
+                        Text("插大头针")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .frame(width: 330)
+        .liquidGlassCard(cornerRadius: 24, interactive: false)
+    }
+
+    private func longPressActionTile(icon: String, title: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 34, height: 30)
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 7)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func addPPTViewAtCurrentViewport(customName: String? = nil, customPoint: CGPoint? = nil) {
+        let nextNum = currentDraft.bookmarks.count + 1
+        let palette = ["#007AFF", "#FF9500", "#34C759", "#AF52DE", "#FF3B30", "#5AC8FA"]
+        let colorHex = palette[(nextNum - 1) % palette.count]
+        var bm = canvasController.currentBookmark(
+            name: customName ?? "PPT 视图 \(nextNum)",
+            colorHex: colorHex
+        )
+        if let customPoint {
+            bm.pinX = Double(customPoint.x)
+            bm.pinY = Double(customPoint.y)
+        }
+        var copy = currentDraft
+        copy.bookmarks.append(bm)
+        store.updateDraft(copy, bumpDate: false)
+        currentPPTSlideIndex = max(0, copy.bookmarks.count - 1)
+        triggerLightHaptic()
+        showHandwritingToast("已添加「\(bm.name)」，点击右下角即可直达")
+    }
+
+    private func pasteFromClipboard(at canvasPoint: CGPoint) {
+        if let pastedImage = UIPasteboard.general.image,
+           let fileName = store.saveMediaImage(
+               pastedImage,
+               compressed: currentDraft.kind == .infinite ? store.settings.compressImagesInfinite : store.settings.compressImagesNotes
+           ) {
+            let aspect = max(0.3, min(2.5, pastedImage.size.height / max(1, pastedImage.size.width)))
+            let w: Double = 360
+            let h = w * aspect
+            var updated = currentDraft
+            updated.imageItems.append(
+                CanvasImageItem(
+                    fileName: fileName,
+                    x: Double(canvasPoint.x) - w / 2,
+                    y: Double(canvasPoint.y) - h / 2,
+                    width: w,
+                    height: h
+                )
+            )
+            store.updateDraft(updated)
+            activeTool = .select
+            showHandwritingToast("已粘贴图片到画布")
+        } else if let str = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
+            if str.lowercased().hasPrefix("http://") || str.lowercased().hasPrefix("https://") {
+                insertWebCardItem(urlString: str, at: canvasPoint)
+                showHandwritingToast("已粘贴网页卡片")
+            } else {
+                insertTextItem(text: str, isSticky: false, stickyColorHex: "#FFFFFF", at: canvasPoint)
+                showHandwritingToast("已粘贴文本到画布")
+            }
+        } else {
+            showHandwritingToast("剪贴板暂无可粘贴的文字或图片")
+        }
+    }
+
+    private func handlePickedCanvasFile(_ url: URL) {
+        guard let staged = store.stageIncomingSharedFile(url) else {
+            pendingInsertCanvasPoint = nil
+            alertMessage = store.incomingErrorMessage ?? "无法读取所选文件"
+            return
+        }
+        store.pendingIncomingFile = nil
+        isPastingFile = true
+        let targetCenter = pendingInsertCanvasPoint ?? canvasController.currentViewportCenter()
+        pendingInsertCanvasPoint = nil
+        Task {
+            let msg = await store.pasteFileOntoCanvas(staged, draftId: draftId, at: targetCenter, asInteractiveCard: false)
+            await MainActor.run {
+                isPastingFile = false
+                showHandwritingToast(msg)
+            }
         }
     }
 
@@ -2283,8 +2826,8 @@ struct CanvasWorkspaceView: View {
         onBack()
     }
 
-    private func insertTextItem(text: String, isSticky: Bool, stickyColorHex: String) {
-        let center = canvasController.currentViewportCenter()
+    private func insertTextItem(text: String, isSticky: Bool, stickyColorHex: String, at point: CGPoint? = nil) {
+        let center = point ?? canvasController.currentViewportCenter()
         var copy = currentDraft
         copy.textItems.append(
             CanvasTextItem(
@@ -2302,24 +2845,24 @@ struct CanvasWorkspaceView: View {
         activeTool = .select
     }
 
-    private func insertDefaultMindMap() {
-        let center = canvasController.currentViewportCenter()
+    private func insertDefaultMindMap(at point: CGPoint? = nil) {
+        let center = point ?? canvasController.currentViewportCenter()
         var copy = currentDraft
         copy.mindMaps.append(MindMapCanvasItem.defaultMap(at: Double(center.x - 220), y: Double(center.y - 120)))
         store.updateDraft(copy)
         activeTool = .select
     }
 
-    private func insertMindMapFromMarkdown(_ markdown: String) {
-        let center = canvasController.currentViewportCenter()
+    private func insertMindMapFromMarkdown(_ markdown: String, at point: CGPoint? = nil) {
+        let center = point ?? canvasController.currentViewportCenter()
         var copy = currentDraft
         copy.mindMaps.append(MindMapCanvasItem.fromMarkdown(markdown, at: Double(center.x - 220), y: Double(center.y - 120)))
         store.updateDraft(copy)
         activeTool = .select
     }
 
-    private func insertTapeItem() {
-        let center = canvasController.currentViewportCenter()
+    private func insertTapeItem(at point: CGPoint? = nil) {
+        let center = point ?? canvasController.currentViewportCenter()
         let palette = ["#FFCC00", "#FF9500", "#5AC8FA", "#A7F3D0", "#FBCFE8"]
         let color = palette[currentDraft.tapeItems.count % palette.count]
         var copy = currentDraft
@@ -2345,15 +2888,15 @@ struct CanvasWorkspaceView: View {
         store.updateDraft(copy, bumpDate: false)
     }
 
-    private func insertShapeItem(kind: CanvasShapeKind) {
-        let center = canvasController.currentViewportCenter()
+    private func insertShapeItem(kind: CanvasShapeKind, at point: CGPoint? = nil) {
+        let center = point ?? canvasController.currentViewportCenter()
         var copy = currentDraft
         copy.shapeItems.append(
             CanvasShapeItem(
                 kind: kind,
                 x: Double(center.x - 90),
                 y: Double(center.y - 55),
-                width: kind == .arrowRight ? 180 : 180,
+                width: 180,
                 height: kind == .arrowRight ? 48 : 110,
                 strokeColorHex: selectedColorHex
             )
@@ -2362,8 +2905,8 @@ struct CanvasWorkspaceView: View {
         activeTool = .select
     }
 
-    private func insertTableItem() {
-        let center = canvasController.currentViewportCenter()
+    private func insertTableItem(at point: CGPoint? = nil) {
+        let center = point ?? canvasController.currentViewportCenter()
         var copy = currentDraft
         copy.tableItems.append(
             CanvasTableItem(
@@ -2375,8 +2918,8 @@ struct CanvasWorkspaceView: View {
         activeTool = .select
     }
 
-    private func insertStickerItem(text: String, symbol: String?, colorHex: String, isBadge: Bool) {
-        let center = canvasController.currentViewportCenter()
+    private func insertStickerItem(text: String, symbol: String?, colorHex: String, isBadge: Bool, at point: CGPoint? = nil) {
+        let center = point ?? canvasController.currentViewportCenter()
         var copy = currentDraft
         copy.stickerItems.append(
             CanvasStickerItem(
@@ -2392,8 +2935,8 @@ struct CanvasWorkspaceView: View {
         activeTool = .select
     }
 
-    private func insertWebCardItem(urlString: String) {
-        let center = canvasController.currentViewportCenter()
+    private func insertWebCardItem(urlString: String, at point: CGPoint? = nil) {
+        let center = point ?? canvasController.currentViewportCenter()
         let clean = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         var copy = currentDraft
@@ -2409,8 +2952,8 @@ struct CanvasWorkspaceView: View {
         activeTool = .select
     }
 
-    private func insertFormulaItem() {
-        let center = canvasController.currentViewportCenter()
+    private func insertFormulaItem(at point: CGPoint? = nil) {
+        let center = point ?? canvasController.currentViewportCenter()
         var copy = currentDraft
         copy.formulaItems.append(
             CanvasFormulaItem(

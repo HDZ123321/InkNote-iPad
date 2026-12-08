@@ -81,13 +81,20 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
         Self.retainedHelpers[id] = self
 
         let config = WKWebViewConfiguration()
-        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: pageWidth, height: pageHeight), configuration: config)
+        let wv = WKWebView(frame: CGRect(x: -pageWidth - 40, y: 0, width: pageWidth, height: pageHeight), configuration: config)
         wv.navigationDelegate = self
         wv.isOpaque = true
+        wv.alpha = 0.01
+        wv.isUserInteractionEnabled = false
         wv.backgroundColor = .white
         wv.scrollView.backgroundColor = .white
         wv.scrollView.showsVerticalScrollIndicator = false
         wv.scrollView.showsHorizontalScrollIndicator = false
+        // Attach invisibly to active window so iPadOS 26 WebKit actually renders Office documents for takeSnapshot!
+        if let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
+           let window = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first {
+            window.addSubview(wv)
+        }
         self.webView = wv
 
         wv.loadFileURL(fileURL, allowingReadAccessTo: fileURL.deletingLastPathComponent())
@@ -143,6 +150,7 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
         guard !finished else { return }
         finished = true
         webView?.navigationDelegate = nil
+        webView?.removeFromSuperview()
         webView = nil
         let cb = completion
         Self.retainedHelpers.removeValue(forKey: id)

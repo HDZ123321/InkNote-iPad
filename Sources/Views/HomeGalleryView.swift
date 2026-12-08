@@ -331,27 +331,19 @@ struct HomeGalleryView: View {
             }
             Button("取消", role: .cancel) {}
         }
-        .fileImporter(
-            isPresented: $isShowingImporter,
-            allowedContentTypes: allowedImportTypes,
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard let url = urls.first else { return }
-                do {
-                    let imported = try store.importFile(from: url)
-                    if let newId = imported.createdDraftId {
-                        onOpenDraft(newId)
-                    } else {
-                        toastMessage = imported.message
-                    }
-                } catch {
-                    toastMessage = "导入失败：\(error.localizedDescription)"
+        .background {
+            Color.clear
+                .sheet(isPresented: $isShowingImporter) {
+                    NativeDocumentPickerSheet(
+                        onPicked: { url in
+                            isShowingImporter = false
+                            handlePickedImportFile(url)
+                        },
+                        onCancelled: {
+                            isShowingImporter = false
+                        }
+                    )
                 }
-            case .failure(let error):
-                toastMessage = "选择文件失败：\(error.localizedDescription)"
-            }
         }
         .sheet(isPresented: $isShowingNewDraftSheet) {
             NewDraftSheetView { createdId in
@@ -479,7 +471,8 @@ struct HomeGalleryView: View {
                             .symbolRenderingMode(.hierarchical)
                             .foregroundStyle(isSelectMode ? Color.accentColor : .primary)
                             .frame(width: 48, height: 48)
-                            .liquidGlassCircle(interactive: true, tint: isSelectMode ? .accentColor : nil)
+                            .contentShape(Circle())
+                            .liquidGlassCircle(interactive: false, tint: isSelectMode ? .accentColor : nil)
                     }
                     .buttonStyle(.plain)
 
@@ -491,7 +484,8 @@ struct HomeGalleryView: View {
                             .foregroundStyle(.primary)
                             .padding(.horizontal, 20)
                             .frame(height: 48)
-                            .liquidGlassPill(interactive: true)
+                            .contentShape(Capsule())
+                            .liquidGlassPill(interactive: false)
                     }
                     .buttonStyle(.plain)
 
@@ -577,14 +571,17 @@ struct HomeGalleryView: View {
         }
     }
 
-    private var allowedImportTypes: [UTType] {
-        var types: [UTType] = [.pdf, .json, .plainText, .image, .rtf]
-        for ext in ["docx", "doc", "pptx", "ppt", "xlsx", "xls", "md"] {
-            if let ut = UTType(filenameExtension: ext) {
-                types.append(ut)
+    private func handlePickedImportFile(_ url: URL) {
+        do {
+            let imported = try store.importFile(from: url)
+            if let newId = imported.createdDraftId {
+                onOpenDraft(newId)
+            } else {
+                toastMessage = imported.message
             }
+        } catch {
+            toastMessage = "导入失败：\(error.localizedDescription)"
         }
-        return types
     }
 
     private func glassFilterLabel(_ text: String) -> some View {

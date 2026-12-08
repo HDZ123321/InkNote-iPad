@@ -126,10 +126,9 @@ struct DarkLiquidGlassCardModifier: ViewModifier {
         if #available(iOS 26.0, *) {
             content
                 .glassEffect(
-                    .regular.tint(Color(red: 0.06, green: 0.06, blue: 0.08).opacity(0.82)),
+                    .regular.tint(Color(red: 0.06, green: 0.06, blue: 0.08).opacity(0.84)),
                     in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 )
-                .shadow(color: .black.opacity(0.28), radius: 22, y: 12)
         } else {
             content
                 .background(

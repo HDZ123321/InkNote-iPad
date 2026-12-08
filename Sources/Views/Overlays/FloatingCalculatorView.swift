@@ -13,7 +13,8 @@ struct FloatingCalculatorView: View {
     @State private var isRecognizingAI = false
     @State private var aiHintText: String? = "点一下「AI」，就能识别画布手写算式并计算结果。"
     @State private var positionOffset: CGSize = .zero
-    @State private var currentDrag: CGSize = .zero
+    @State private var dragStartOffset: CGSize? = nil
+    @State private var isDragging: Bool = false
 
     private let sciKeys: [[String]] = [
         ["(", ")", "^", "√"],
@@ -49,7 +50,14 @@ struct FloatingCalculatorView: View {
             }
 
             VStack(spacing: 10) {
-                // Top control bar (draggable handle)
+                // Smooth drag grabber pill
+                Capsule()
+                    .fill(Color.white.opacity(isDragging ? 0.55 : 0.28))
+                    .frame(width: 42, height: 4)
+                    .padding(.top, 2)
+                    .padding(.bottom, -2)
+
+                // Top control bar (draggable handle in global coordinate space -> zero jitter or ghosting!)
                 HStack(spacing: 8) {
                     calcTopPill(icon: "x.squareroot", isActive: showScientific) {
                         withAnimation(.snappy) { showScientific.toggle() }
@@ -105,15 +113,7 @@ struct FloatingCalculatorView: View {
                     .background(Color.white.opacity(0.14), in: Capsule())
                 }
                 .contentShape(Rectangle())
-                .gesture(
-                    DragGesture()
-                        .onChanged { value in currentDrag = value.translation }
-                        .onEnded { value in
-                            positionOffset.width += value.translation.width
-                            positionOffset.height += value.translation.height
-                            currentDrag = .zero
-                        }
-                )
+                .gesture(calculatorDragGesture)
 
                 if showHistory {
                     ScrollView {
@@ -167,6 +167,8 @@ struct FloatingCalculatorView: View {
                 .padding(.horizontal, 6)
                 .padding(.top, 10)
                 .padding(.bottom, 4)
+                .contentShape(Rectangle())
+                .gesture(calculatorDragGesture)
 
                 // Optional scientific row
                 if showScientific {
@@ -203,10 +205,31 @@ struct FloatingCalculatorView: View {
             .frame(width: 274)
             .darkLiquidGlassCard(cornerRadius: 30)
         }
-        .offset(
-            x: positionOffset.width + currentDrag.width,
-            y: positionOffset.height + currentDrag.height
-        )
+        .compositingGroup()
+        .offset(x: positionOffset.width, y: positionOffset.height)
+        .transaction { txn in
+            if isDragging { txn.animation = nil }
+        }
+    }
+
+    private var calculatorDragGesture: some Gesture {
+        DragGesture(minimumDistance: 2, coordinateSpace: .global)
+            .onChanged { value in
+                if dragStartOffset == nil {
+                    dragStartOffset = positionOffset
+                    isDragging = true
+                }
+                if let start = dragStartOffset {
+                    positionOffset = CGSize(
+                        width: start.width + value.translation.width,
+                        height: start.height + value.translation.height
+                    )
+                }
+            }
+            .onEnded { _ in
+                dragStartOffset = nil
+                isDragging = false
+            }
     }
 
     private func calcTopPill(icon: String, isActive: Bool, action: @escaping () -> Void) -> some View {

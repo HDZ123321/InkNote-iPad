@@ -16,7 +16,8 @@ struct FloatingTimerView: View {
     @State private var isRunning: Bool = false
 
     @State private var offset: CGSize = .zero
-    @State private var drag: CGSize = .zero
+    @State private var dragStartOffset: CGSize? = nil
+    @State private var isDragging: Bool = false
 
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -45,12 +46,22 @@ struct FloatingTimerView: View {
             }
             .contentShape(Rectangle())
             .gesture(
-                DragGesture()
-                    .onChanged { drag = $0.translation }
-                    .onEnded { val in
-                        offset.width += val.translation.width
-                        offset.height += val.translation.height
-                        drag = .zero
+                DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                    .onChanged { val in
+                        if dragStartOffset == nil {
+                            dragStartOffset = offset
+                            isDragging = true
+                        }
+                        if let start = dragStartOffset {
+                            offset = CGSize(
+                                width: start.width + val.translation.width,
+                                height: start.height + val.translation.height
+                            )
+                        }
+                    }
+                    .onEnded { _ in
+                        dragStartOffset = nil
+                        isDragging = false
                     }
             )
 
@@ -113,7 +124,11 @@ struct FloatingTimerView: View {
         .padding(16)
         .frame(width: 268)
         .darkLiquidGlassCard(cornerRadius: 28)
-        .offset(x: offset.width + drag.width, y: offset.height + drag.height)
+        .compositingGroup()
+        .offset(x: offset.width, y: offset.height)
+        .transaction { txn in
+            if isDragging { txn.animation = nil }
+        }
         .onReceive(ticker) { _ in
             guard isRunning else { return }
             if mode == .countdown {

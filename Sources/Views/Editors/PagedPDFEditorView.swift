@@ -39,6 +39,8 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
     let strokeColor: UIColor
     let strokeWidth: CGFloat
     let pencilOnly: Bool
+    let eraserMode: EraserBehaviorMode
+    let eraserWidth: CGFloat
     let showNativeToolPicker: Bool
     let controller: PagedCanvasController
     let onDrawingChanged: (PKDrawing) -> Void
@@ -48,12 +50,16 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> UIScrollView {
-        let scroll = UIScrollView()
+        let scroll = InfiniteScrollView()
         scroll.delegate = context.coordinator
-        scroll.minimumZoomScale = 0.5
+        scroll.minimumZoomScale = 0.4
         scroll.maximumZoomScale = 3.5
         scroll.bouncesZoom = true
         scroll.backgroundColor = UIColor.secondarySystemBackground
+        scroll.onBoundsSizeChanged = { [weak coord = context.coordinator, weak scroll] in
+            guard let coord, let sv = scroll else { return }
+            coord.centerPageIfNeeded(in: sv)
+        }
 
         let container = UIView(frame: CGRect(origin: .zero, size: pageSize))
         container.backgroundColor = .white
@@ -96,6 +102,10 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         controller.pkCanvas = pk
         applyTool(to: pk)
 
+        DispatchQueue.main.async {
+            context.coordinator.fitAndCenterPage(in: scroll, pageSize: pageSize)
+        }
+
         return scroll
     }
 
@@ -104,11 +114,14 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         c.parent = self
 
         if let container = c.container, container.bounds.size != pageSize {
-            container.frame = CGRect(origin: .zero, size: pageSize)
+            let scale = max(0.1, scroll.zoomScale)
+            container.bounds = CGRect(origin: .zero, size: pageSize)
+            container.center = CGPoint(x: pageSize.width * scale * 0.5, y: pageSize.height * scale * 0.5)
             c.bgPattern?.frame = container.bounds
             c.imageView?.frame = container.bounds
             c.pkCanvas?.frame = container.bounds
-            scroll.contentSize = pageSize
+            scroll.contentSize = CGSize(width: pageSize.width * scale, height: pageSize.height * scale)
+            c.centerPageIfNeeded(in: scroll)
         }
 
         c.bgPattern?.paperStyle = (pdfImage == nil) ? paperStyle : .blank
@@ -158,7 +171,12 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         case .highlighter:
             pk.tool = PKInkingTool(.marker, color: strokeColor.withAlphaComponent(0.35), width: max(strokeWidth * 3.5, 18))
         case .eraser:
-            pk.tool = PKEraserTool(.vector)
+            switch eraserMode {
+            case .pixel:
+                pk.tool = PKEraserTool(.bitmap, width: max(10, eraserWidth))
+            case .stroke:
+                pk.tool = PKEraserTool(.vector)
+            }
         case .lasso:
             pk.tool = PKLassoTool()
         case .select, .laser:
@@ -190,6 +208,28 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { container }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            centerPageIfNeeded(in: scrollView)
+        }
+
+        func centerPageIfNeeded(in scrollView: UIScrollView) {
+            let boundsSize = scrollView.bounds.size
+            guard boundsSize.width > 50 && boundsSize.height > 50 else { return }
+            let contentSize = scrollView.contentSize
+            let insetX = max(24, (boundsSize.width - contentSize.width) * 0.5)
+            let insetY = max(76, (boundsSize.height - contentSize.height) * 0.5)
+            scrollView.contentInset = UIEdgeInsets(top: insetY, left: insetX, bottom: max(76, insetY), right: insetX)
+        }
+
+        func fitAndCenterPage(in scrollView: UIScrollView, pageSize: CGSize) {
+            let boundsSize = scrollView.bounds.size
+            guard boundsSize.width > 80 && boundsSize.height > 80 else { return }
+            let fit = min((boundsSize.width - 64) / max(1, pageSize.width), (boundsSize.height - 150) / max(1, pageSize.height))
+            let clamped = max(scrollView.minimumZoomScale, min(1.0, fit))
+            scrollView.setZoomScale(clamped, animated: false)
+            centerPageIfNeeded(in: scrollView)
+        }
 
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
             guard !isUpdatingFromModel else { return }
@@ -266,6 +306,8 @@ struct PagedPDFEditorView: View {
                     strokeColor: UIColor(hex: selectedColorHex),
                     strokeWidth: strokeWidth,
                     pencilOnly: store.settings.pencilOnly,
+                    eraserMode: store.settings.eraserMode,
+                    eraserWidth: CGFloat(store.settings.eraserWidth),
                     showNativeToolPicker: showNativePicker,
                     controller: pageController,
                     onDrawingChanged: { updated in

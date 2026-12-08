@@ -212,8 +212,8 @@ enum CanvasSizePreset: String, Codable, CaseIterable, Identifiable {
 
     var dimensions: CGSize {
         switch self {
-        case .infinite: return CGSize(width: 4000, height: 4000)
-        case .verticalInfinite: return CGSize(width: 1080, height: 4400)
+        case .infinite: return CGSize(width: 6000, height: 6000)
+        case .verticalInfinite: return CGSize(width: 1080, height: 4800)
         case .a4Portrait: return CGSize(width: 1190, height: 1684)
         case .a4Landscape: return CGSize(width: 1684, height: 1190)
         case .a5Portrait: return CGSize(width: 840, height: 1190)
@@ -654,6 +654,28 @@ struct Draft: Identifiable, Codable, Hashable {
     }
 
     var isTrashed: Bool { deletedAt != nil }
+
+    /// Shifts every canvas object & saved view/bookmark when an infinite canvas dynamically expands left or upward.
+    mutating func shiftAllCanvasContent(dx: Double, dy: Double) {
+        guard dx != 0 || dy != 0 else { return }
+        for i in textItems.indices { textItems[i].x += dx; textItems[i].y += dy }
+        for i in imageItems.indices { imageItems[i].x += dx; imageItems[i].y += dy }
+        for i in fileCardItems.indices { fileCardItems[i].x += dx; fileCardItems[i].y += dy }
+        for i in tapeItems.indices { tapeItems[i].x += dx; tapeItems[i].y += dy }
+        for i in shapeItems.indices { shapeItems[i].x += dx; shapeItems[i].y += dy }
+        for i in tableItems.indices { tableItems[i].x += dx; tableItems[i].y += dy }
+        for i in stickerItems.indices { stickerItems[i].x += dx; stickerItems[i].y += dy }
+        for i in webCardItems.indices { webCardItems[i].x += dx; webCardItems[i].y += dy }
+        for i in formulaItems.indices { formulaItems[i].x += dx; formulaItems[i].y += dy }
+        for i in mindMaps.indices { mindMaps[i].x += dx; mindMaps[i].y += dy }
+        for i in bookmarks.indices {
+            bookmarks[i].pinX += dx
+            bookmarks[i].pinY += dy
+            let s = max(0.1, bookmarks[i].zoomScale)
+            bookmarks[i].offsetX += dx * s
+            bookmarks[i].offsetY += dy * s
+        }
+    }
 
     init(
         id: UUID = UUID(),

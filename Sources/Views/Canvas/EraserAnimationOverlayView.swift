@@ -179,17 +179,20 @@ final class EraserAnimationController: ObservableObject {
     }
 }
 
-/// Transparent Canvas-space overlay rendered right over PKCanvasView to animate erasing with zero latency.
+/// Transparent Screen-space overlay rendered over InfiniteCanvasView to animate erasing with zero latency & minimal VRAM.
 struct EraserAnimationOverlayView: View {
     @ObservedObject var controller: EraserAnimationController
+    let canvasController: InfiniteCanvasController
     let isDarkCanvas: Bool
 
     var body: some View {
         TimelineView(.animation(paused: !controller.isActive && controller.holdSnapPoint == nil && controller.ghosts.isEmpty && controller.particles.isEmpty && controller.trailPoints.isEmpty)) { timeline in
             let now = timeline.date.timeIntervalSinceReferenceDate
+            let zoom = max(0.15, canvasController.zoomScale)
             Canvas { ctx, _ in
                 // 0. Perfect-Shape Hold-to-Snap luminous pulse ring
-                if let snapPt = controller.holdSnapPoint {
+                if let snapCanvasPt = controller.holdSnapPoint {
+                    let snapPt = canvasController.canvasToScreen(snapCanvasPt)
                     let pulse = 0.5 + 0.5 * sin((now - controller.holdSnapTimestamp) * 8.0)
                     let r: CGFloat = 15 + CGFloat(pulse) * 6
                     let rect = CGRect(x: snapPt.x - r, y: snapPt.y - r, width: r * 2, height: r * 2)
@@ -207,19 +210,21 @@ struct EraserAnimationOverlayView: View {
 
                     var path = Path()
                     if ghost.points.count == 1 {
-                        let p = ghost.points[0]
-                        let r = ghost.lineWidth * (0.5 + CGFloat(t) * 0.4)
+                        let p = canvasController.canvasToScreen(ghost.points[0])
+                        let r = max(2.0, ghost.lineWidth * zoom) * (0.5 + CGFloat(t) * 0.4)
                         path.addEllipse(in: CGRect(x: p.x - r, y: p.y - r + driftY, width: r * 2, height: r * 2))
                         ctx.fill(path, with: .color(ghost.color.opacity(alpha * 0.85)))
                     } else {
-                        path.move(to: CGPoint(x: ghost.points[0].x, y: ghost.points[0].y + driftY))
+                        let first = canvasController.canvasToScreen(ghost.points[0])
+                        path.move(to: CGPoint(x: first.x, y: first.y + driftY))
                         for pt in ghost.points.dropFirst() {
-                            path.addLine(to: CGPoint(x: pt.x, y: pt.y + driftY))
+                            let sp = canvasController.canvasToScreen(pt)
+                            path.addLine(to: CGPoint(x: sp.x, y: sp.y + driftY))
                         }
                         ctx.stroke(
                             path,
                             with: .color(ghost.color.opacity(alpha * 0.88)),
-                            style: StrokeStyle(lineWidth: ghost.lineWidth * (1.0 - CGFloat(t) * 0.35), lineCap: .round, lineJoin: .round)
+                            style: StrokeStyle(lineWidth: max(1.5, ghost.lineWidth * zoom) * (1.0 - CGFloat(t) * 0.35), lineCap: .round, lineJoin: .round)
                         )
                     }
                 }
@@ -231,8 +236,9 @@ struct EraserAnimationOverlayView: View {
                     guard age >= 0 && age < 0.24 else { continue }
                     let t = age / 0.24
                     let alpha = (1.0 - t) * 0.20
-                    let r = tp.radius * (1.0 - CGFloat(t) * 0.35)
-                    let rect = CGRect(x: tp.point.x - r, y: tp.point.y - r, width: r * 2, height: r * 2)
+                    let sp = canvasController.canvasToScreen(tp.point)
+                    let r = tp.radius * zoom * (1.0 - CGFloat(t) * 0.35)
+                    let rect = CGRect(x: sp.x - r, y: sp.y - r, width: r * 2, height: r * 2)
                     ctx.fill(Path(ellipseIn: rect), with: .color(trailColor.opacity(alpha)))
                 }
 
@@ -242,21 +248,24 @@ struct EraserAnimationOverlayView: View {
                     guard age >= 0 && age < p.lifetime else { continue }
                     let t = age / p.lifetime
                     let alpha = (1.0 - t)
-                    let x = p.origin.x + p.velocity.dx * CGFloat(age)
-                    let y = p.origin.y + p.velocity.dy * CGFloat(age) + CGFloat(0.5 * 95.0 * age * age)
-                    let s = p.size * (1.0 - CGFloat(t) * 0.45)
-                    let rect = CGRect(x: x - s / 2, y: y - s / 2, width: s, height: s)
+                    let canvasX = p.origin.x + p.velocity.dx * CGFloat(age)
+                    let canvasY = p.origin.y + p.velocity.dy * CGFloat(age) + CGFloat(0.5 * 95.0 * age * age)
+                    let sp = canvasController.canvasToScreen(CGPoint(x: canvasX, y: canvasY))
+                    let s = max(1.8, p.size * zoom) * (1.0 - CGFloat(t) * 0.45)
+                    let rect = CGRect(x: sp.x - s / 2, y: sp.y - s / 2, width: s, height: s)
                     ctx.fill(Path(ellipseIn: rect), with: .color(p.color.opacity(alpha)))
                 }
 
                 // 4. Live translucent circular eraser ring right under the tip
                 if controller.isActive {
-                    let r = controller.eraserDiameter / 2
+                    let sp = canvasController.canvasToScreen(controller.currentPoint)
+                    let diameter = max(14, controller.eraserDiameter * zoom)
+                    let r = diameter / 2
                     let rect = CGRect(
-                        x: controller.currentPoint.x - r,
-                        y: controller.currentPoint.y - r,
-                        width: controller.eraserDiameter,
-                        height: controller.eraserDiameter
+                        x: sp.x - r,
+                        y: sp.y - r,
+                        width: diameter,
+                        height: diameter
                     )
                     ctx.fill(
                         Path(ellipseIn: rect),

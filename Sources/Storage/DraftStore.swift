@@ -17,6 +17,8 @@ final class DraftStore: ObservableObject {
     @Published var searchText: String = ""
     @Published var thumbnailVersion: [UUID: Int] = [:]
     @Published var pendingIncomingFile: IncomingSharedFile? = nil
+    @Published var incomingErrorMessage: String? = nil
+    @Published var activeViewportCenter: CGPoint? = nil
 
     private let fm = FileManager.default
     private let baseDir: URL
@@ -400,7 +402,9 @@ final class DraftStore: ObservableObject {
                 let side = max(inset.width, inset.height, 600)
                 sourceRect = CGRect(x: inset.midX - side / 2, y: inset.midY - side / 2, width: side, height: side)
             } else {
-                sourceRect = CGRect(x: 900, y: 900, width: 1000, height: 1000)
+                let cx = max(0, draft.canvasWidth * 0.5 - 500)
+                let cy = max(0, draft.canvasHeight * 0.5 - 500)
+                sourceRect = CGRect(x: cx, y: cy, width: 1000, height: 1000)
             }
 
             let style: UIUserInterfaceStyle = draft.canvasTheme.isDark ? .dark : .light
@@ -471,9 +475,30 @@ final class DraftStore: ObservableObject {
         filesDir.appendingPathComponent(fileName)
     }
 
+    /// Checks Documents/Inbox (where iPadOS & third-party apps like WeChat/WPS drop shared files) and stages them.
+    func consumeDocumentsInboxIfNeeded() {
+        guard pendingIncomingFile == nil else { return }
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let inbox = docs.appendingPathComponent("Inbox", isDirectory: true)
+        guard let files = try? fm.contentsOfDirectory(
+            at: inbox,
+            includingPropertiesForKeys: [.creationDateKey],
+            options: [.skipsHiddenFiles]
+        ), !files.isEmpty else { return }
+
+        if let newest = files.sorted(by: {
+            let d1 = (try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+            let d2 = (try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+            return d1 > d2
+        }).first {
+            stageIncomingSharedFile(newest)
+        }
+    }
+
     /// Stages an incoming file received via iPadOS Share / "Open In InkNote" into our local sandbox immediately.
     @discardableResult
     func stageIncomingSharedFile(_ url: URL) -> IncomingSharedFile? {
+        guard url.isFileURL else { return nil }
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
 
@@ -483,23 +508,62 @@ final class DraftStore: ObservableObject {
         let storedName = "\(UUID().uuidString).\(safeExt)"
         let dest = fileURL(named: storedName)
 
-        do {
-            if fm.fileExists(atPath: dest.path) {
-                try fm.removeItem(at: dest)
+        var stagedSuccess = false
+        var lastError: Error? = nil
+
+        // Coordinate reading so iCloud Drive / WPS / Files Provider files materialize cleanly before copy
+        let fileManager = self.fm
+        var coordError: NSError?
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &coordError) { coordinatedURL in
+            do {
+                if fileManager.fileExists(atPath: dest.path) {
+                    try fileManager.removeItem(at: dest)
+                }
+                do {
+                    try fileManager.copyItem(at: coordinatedURL, to: dest)
+                    stagedSuccess = true
+                } catch {
+                    let rawData = try Data(contentsOf: coordinatedURL)
+                    try rawData.write(to: dest, options: .atomic)
+                    stagedSuccess = true
+                }
+            } catch {
+                lastError = error
             }
-            try fm.copyItem(at: url, to: dest)
-            let incoming = IncomingSharedFile(
-                stagedURL: dest,
-                fileName: storedName,
-                displayName: displayName.isEmpty ? "导入文件" : displayName,
-                fileExtension: safeExt
-            )
-            pendingIncomingFile = incoming
-            return incoming
-        } catch {
-            print("[DraftStore] Failed to stage shared file: \(error)")
+        }
+
+        if !stagedSuccess {
+            // Direct fallback if NSFileCoordinator failed on a temporary sandbox path
+            do {
+                let rawData = try Data(contentsOf: url)
+                try rawData.write(to: dest, options: .atomic)
+                stagedSuccess = true
+            } catch {
+                lastError = lastError ?? coordError ?? error
+            }
+        }
+
+        guard stagedSuccess else {
+            let msg = lastError?.localizedDescription ?? "权限不足或文件尚未从云端下载"
+            print("[DraftStore] Failed to stage shared file: \(msg)")
+            incomingErrorMessage = "接收分享文件失败：\(msg)"
             return nil
         }
+
+        // Remove Inbox copy so it won't re-trigger on next foreground
+        if url.path.contains("/Documents/Inbox/") {
+            try? fm.removeItem(at: url)
+        }
+
+        let incoming = IncomingSharedFile(
+            stagedURL: dest,
+            fileName: storedName,
+            displayName: displayName.isEmpty ? "导入文件" : displayName,
+            fileExtension: safeExt
+        )
+        pendingIncomingFile = incoming
+        return incoming
     }
 
     /// Pastes a PDF, Word (.docx/.doc), Office doc, image, or text file directly onto the target canvas as annotatable pages/items.
@@ -678,10 +742,28 @@ final class DraftStore: ObservableObject {
         let ext = url.pathExtension.lowercased()
         let baseName = url.deletingPathExtension().lastPathComponent
 
+        // Materialize coordinated copy if needed so iCloud / WPS files never fail with Error 257
+        let fileManager = self.fm
+        var readableURL = url
+        let tempCopy = fileManager.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).\(ext.isEmpty ? "dat" : ext)")
+        var coordErr: NSError?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordErr) { coordinated in
+            if (try? fileManager.copyItem(at: coordinated, to: tempCopy)) != nil {
+                readableURL = tempCopy
+            } else if let data = try? Data(contentsOf: coordinated), (try? data.write(to: tempCopy, options: .atomic)) != nil {
+                readableURL = tempCopy
+            }
+        }
+        defer {
+            if readableURL == tempCopy {
+                try? fm.removeItem(at: tempCopy)
+            }
+        }
+
         if ext == "pdf" {
             let savedName = "\(UUID().uuidString).pdf"
             let dest = pdfURL(named: savedName)
-            try fm.copyItem(at: url, to: dest)
+            try fm.copyItem(at: readableURL, to: dest)
 
             guard let doc = PDFDocument(url: dest), doc.pageCount > 0 else {
                 try? fm.removeItem(at: dest)
@@ -714,7 +796,7 @@ final class DraftStore: ObservableObject {
             return ("已导入 PDF「\(baseName)」（共 \(doc.pageCount) 页）", draft.id)
 
         } else if ext == "json" {
-            let data = try Data(contentsOf: url)
+            let data = try Data(contentsOf: readableURL)
             let payload = try decoder.decode(BackupPayload.self, from: data)
             var existingFolderIds = Set(folders.map(\.id))
             for folder in payload.folders where !existingFolderIds.contains(folder.id) {
@@ -741,40 +823,52 @@ final class DraftStore: ObservableObject {
             persistMetadata()
             return ("已恢复 \(count) 篇草稿", nil)
 
-        } else if ext == "md" || ext == "txt" {
-            let content = try String(contentsOf: url, encoding: .utf8)
+        } else if ext == "md" || ext == "markdown" || ext == "txt" {
+            let content = try String(contentsOf: readableURL, encoding: .utf8)
             var draft = createDraft(kind: .document, title: baseName)
             draft.documentMarkdown = content
             updateDraft(draft)
             regenerateThumbnail(for: draft, drawing: PKDrawing())
             return ("已将「\(baseName)」导入为文本文稿", draft.id)
 
-        } else if ["png", "jpg", "jpeg", "heic"].contains(ext) {
-            let data = try Data(contentsOf: url)
+        } else if ["png", "jpg", "jpeg", "heic", "webp", "gif", "bmp", "tiff"].contains(ext) {
+            let data = try Data(contentsOf: readableURL)
             guard let img = UIImage(data: data), let fileName = saveMediaImage(img) else {
                 throw NSError(domain: "InkNote", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法读取图片文件"])
             }
             var draft = createDraft(kind: .infinite, title: baseName)
             let aspect = max(0.3, min(3.0, img.size.height / max(1, img.size.width)))
-            draft.imageItems.append(CanvasImageItem(fileName: fileName, x: 1150, y: 1150, width: 460, height: 460 * aspect))
+            let w = 520.0
+            let h = w * aspect
+            draft.imageItems.append(
+                CanvasImageItem(
+                    fileName: fileName,
+                    x: draft.canvasWidth * 0.5 - w * 0.5,
+                    y: draft.canvasHeight * 0.5 - h * 0.5,
+                    width: w,
+                    height: h
+                )
+            )
             updateDraft(draft)
             regenerateThumbnail(for: draft, drawing: PKDrawing())
             return ("已将图片导入为新草稿「\(baseName)」", draft.id)
 
-        } else if ["docx", "doc", "rtf", "pptx", "ppt", "xlsx", "xls"].contains(ext) {
+        } else if ["docx", "doc", "rtf", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm"].contains(ext) {
             let storedName = "\(UUID().uuidString).\(ext)"
             let dest = fileURL(named: storedName)
-            try fm.copyItem(at: url, to: dest)
+            try fm.copyItem(at: readableURL, to: dest)
             var draft = createDraft(kind: .infinite, title: baseName)
+            let cardW = 640.0
+            let cardH = 840.0
             draft.fileCardItems.append(
                 CanvasFileCardItem(
                     fileName: storedName,
                     displayName: baseName,
                     fileExtension: ext,
-                    x: 1120,
-                    y: 1050,
-                    width: 620,
-                    height: 820
+                    x: draft.canvasWidth * 0.5 - cardW * 0.5,
+                    y: draft.canvasHeight * 0.5 - cardH * 0.5,
+                    width: cardW,
+                    height: cardH
                 )
             )
             updateDraft(draft)

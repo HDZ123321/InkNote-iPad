@@ -807,6 +807,14 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 3.5 真无限画布 · PPT 视图直达 · 长按画布菜单") {
+                    Label("真正动态扩展的无限画布：向四面任意滑动或书写自动无缝延展（CATiledLayer 零卡顿低内存），竖向画布自动向下延展", systemImage: "infinity")
+                    Label("右下角一键「+」添加 PPT 视图：随时保存当前画布位置，点击视图列表即可平滑飞跃直达该位置", systemImage: "play.rectangle.on.rectangle.fill")
+                    Label("手指长按画布弹出液态玻璃快捷菜单：就地粘贴图片/文本、插入文本框/便利贴/文件/胶带/导图/表格/公式/PPT 视图", systemImage: "hand.tap.fill")
+                    Label("全面修复：彻底消除计算器/计时器/标尺拖拽残影，修复 AI 界面上下滑动与自由拖动，修复首页导入按钮与系统分享导入", systemImage: "wrench.and.screwdriver.fill")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 3.4 手写核心体验大升级") {
                     Label("画完停顿自动变完美形状：支持直线、箭头、正圆、椭圆、三角形、矩形/正方形与平滑曲线", systemImage: "hexagon.fill")
                     Label("智能套索悬浮菜单：圈选手写即可移动、缩放、一键改色、转文字、直接问 AI、转贴纸或动画删除", systemImage: "lasso.badge.sparkles")
@@ -836,7 +844,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("3.4.2 (Liquid Glass · 四边磁吸竖排导航栏)").foregroundStyle(.secondary)
+                        Text("3.5.0 (Liquid Glass · 真无限画布 · PPT 视图直达)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")
