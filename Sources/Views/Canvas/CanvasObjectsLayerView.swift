@@ -24,6 +24,22 @@ struct CanvasObjectsLayerView: View {
         return (value / 12.0).rounded() * 12.0
     }
 
+    private var computedDisplayScale: CGFloat {
+        let clampedZoom: CGFloat = max(1.0, renderZoomScale)
+        let scaled: CGFloat = UIScreen.main.scale * clampedZoom
+        return min(8.0, scaled)
+    }
+
+    private var itemCountSignature: [Int] {
+        [
+            draft.imageItems.count,
+            draft.textItems.count,
+            draft.mindMaps.count,
+            draft.shapeItems.count,
+            draft.tapeItems.count
+        ]
+    }
+
     var body: some View {
         ZStack(alignment: .topLeading) {
             backgroundDismissLayer
@@ -33,7 +49,7 @@ struct CanvasObjectsLayerView: View {
         }
         .frame(width: CGFloat(draft.canvasWidth), height: CGFloat(draft.canvasHeight), alignment: .topLeading)
         .coordinateSpace(name: "CanvasObjectsSpace")
-        .environment(\.displayScale, min(8.0, UIScreen.main.scale * max(1.0, renderZoomScale)))
+        .environment(\.displayScale, computedDisplayScale)
         .allowsHitTesting(isInteractive)
         .onChange(of: selectedObjectId) { _, newId in
             hitTestRegistry?.activeSelectedId = newId
@@ -44,20 +60,13 @@ struct CanvasObjectsLayerView: View {
                 hitTestRegistry?.activeSelectedId = nil
             }
         }
-        .onChange(of: draft.imageItems.count) { oldCount, newCount in
-            if newCount > oldCount, let last = draft.imageItems.last { selectedObjectId = last.id }
-        }
-        .onChange(of: draft.textItems.count) { oldCount, newCount in
-            if newCount > oldCount, let last = draft.textItems.last { selectedObjectId = last.id }
-        }
-        .onChange(of: draft.mindMaps.count) { oldCount, newCount in
-            if newCount > oldCount, let last = draft.mindMaps.last { selectedObjectId = last.id }
-        }
-        .onChange(of: draft.shapeItems.count) { oldCount, newCount in
-            if newCount > oldCount, let last = draft.shapeItems.last { selectedObjectId = last.id }
-        }
-        .onChange(of: draft.tapeItems.count) { oldCount, newCount in
-            if newCount > oldCount, let last = draft.tapeItems.last { selectedObjectId = last.id }
+        .onChange(of: itemCountSignature) { oldCounts, newCounts in
+            guard oldCounts.count == 5, newCounts.count == 5 else { return }
+            if newCounts[0] > oldCounts[0], let id = draft.imageItems.last?.id { selectedObjectId = id }
+            else if newCounts[1] > oldCounts[1], let id = draft.textItems.last?.id { selectedObjectId = id }
+            else if newCounts[2] > oldCounts[2], let id = draft.mindMaps.last?.id { selectedObjectId = id }
+            else if newCounts[3] > oldCounts[3], let id = draft.shapeItems.last?.id { selectedObjectId = id }
+            else if newCounts[4] > oldCounts[4], let id = draft.tapeItems.last?.id { selectedObjectId = id }
         }
     }
 
