@@ -48,6 +48,7 @@ struct ProdraftsImageCard: View {
     let showGuides: Bool
     let isCanvasSelectMode: Bool
     let isSelected: Bool
+    let canvasZoomScale: CGFloat
     let onSelect: () -> Void
     let onUpdate: (CanvasImageItem) -> Void
     let onDuplicate: () -> Void
@@ -208,6 +209,12 @@ struct ProdraftsImageCard: View {
     @ViewBuilder
     private var floatingToolbarOverlay: some View {
         if isCanvasSelectMode && isSelected && !isActivelyTransforming {
+            let rad = effectiveRotation * .pi / 180.0
+            let visualHalfH = abs(CGFloat(cos(rad))) * effectiveH * 0.5 + abs(CGFloat(sin(rad))) * effectiveW * 0.5
+            let barScale = max(0.42, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
+            let unscaledHalfH: CGFloat = showStyleBar ? 48 : 24
+            let gapInCanvasPts: CGFloat = 16 * barScale
+
             VStack(spacing: 8) {
                 if showStyleBar {
                     imageStyleInlineBar
@@ -215,7 +222,8 @@ struct ProdraftsImageCard: View {
                 }
                 imageActionCapsule
             }
-            .offset(y: -(effectiveH * 0.5 + (showStyleBar ? 94 : 48)))
+            .scaleEffect(barScale, anchor: .bottom)
+            .offset(y: -(visualHalfH + unscaledHalfH + gapInCanvasPts))
             .transition(.inkMaterialize(anchor: .bottom))
         }
     }
@@ -510,6 +518,7 @@ struct ProdraftsTextStickyCard: View {
     let isDarkCanvas: Bool
     let isCanvasSelectMode: Bool
     let isSelected: Bool
+    let canvasZoomScale: CGFloat
     let onSelect: () -> Void
     let onUpdate: (CanvasTextItem) -> Void
     let onDuplicate: () -> Void
@@ -568,41 +577,42 @@ struct ProdraftsTextStickyCard: View {
         .onChange(of: isSelected) { _, sel in if !sel { activeSubPanel = nil } }
     }
 
+    // CRITICAL: selectionHandlesOverlay is attached via .overlay on the padded textContentBox
+    // so .frame(maxWidth: .infinity, maxHeight: .infinity) constrains strictly to the text box, NEVER 6000x6000!
     private var cardWithHandlesView: some View {
-        ZStack {
-            textContentBox
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    guard isCanvasSelectMode else { return }
-                    withAnimation(InkMotion.popover) {
-                        onSelect()
-                    }
+        textContentBox
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard isCanvasSelectMode else { return }
+                withAnimation(InkMotion.popover) {
+                    onSelect()
                 }
-                .gesture(
-                    DragGesture(minimumDistance: 5, coordinateSpace: .named("CanvasObjectsSpace"))
-                        .onChanged { val in
-                            guard isCanvasSelectMode else { return }
-                            if !isSelected { onSelect() }
-                            isDraggingMove = true
-                            moveOffset = val.translation
-                        }
-                        .onEnded { val in
-                            guard isCanvasSelectMode else { return }
-                            isDraggingMove = false
-                            var copy = item
-                            copy.x += Double(val.translation.width)
-                            copy.y += Double(val.translation.height)
-                            onUpdate(copy)
-                            moveOffset = .zero
-                        }
-                )
-                .padding(handlePad)
-
-            if isCanvasSelectMode && isSelected {
-                selectionHandlesOverlay
             }
-        }
-        .rotationEffect(.degrees(item.rotationDegrees))
+            .gesture(
+                DragGesture(minimumDistance: 5, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .onChanged { val in
+                        guard isCanvasSelectMode else { return }
+                        if !isSelected { onSelect() }
+                        isDraggingMove = true
+                        moveOffset = val.translation
+                    }
+                    .onEnded { val in
+                        guard isCanvasSelectMode else { return }
+                        isDraggingMove = false
+                        var copy = item
+                        copy.x += Double(val.translation.width)
+                        copy.y += Double(val.translation.height)
+                        onUpdate(copy)
+                        moveOffset = .zero
+                    }
+            )
+            .padding(handlePad)
+            .overlay {
+                if isCanvasSelectMode && isSelected {
+                    selectionHandlesOverlay
+                }
+            }
+            .rotationEffect(.degrees(item.rotationDegrees))
     }
 
     private var textContentBox: some View {
@@ -701,7 +711,9 @@ struct ProdraftsTextStickyCard: View {
     @ViewBuilder
     private var floatingToolbarOverlay: some View {
         if isCanvasSelectMode && isSelected && !isActivelyTransforming {
-            let offsetY: CGFloat = -(effectiveMinHeight * 0.5 + (activeSubPanel != nil ? 98 : 50))
+            let barScale = max(0.42, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
+            let unscaledHalfH: CGFloat = activeSubPanel != nil ? 48 : 24
+            let offsetY: CGFloat = -(effectiveMinHeight * 0.5 + unscaledHalfH + 16 * barScale)
             VStack(spacing: 8) {
                 if let panel = activeSubPanel {
                     textSubPanelView(panel)
@@ -709,6 +721,7 @@ struct ProdraftsTextStickyCard: View {
                 }
                 textActionCapsule
             }
+            .scaleEffect(barScale, anchor: .bottom)
             .offset(y: offsetY)
             .transition(.inkMaterialize(anchor: .bottom))
         }

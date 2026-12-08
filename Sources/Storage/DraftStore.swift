@@ -685,7 +685,7 @@ final class DraftStore: ObservableObject {
 
         for img in images {
             guard let saved = saveMediaImage(img, compressed: false) else { continue }
-            let aspect = max(0.35, min(2.4, Double(img.size.height / max(1, img.size.width))))
+            let aspect = max(0.25, min(3.2, Double(img.size.height / max(1, img.size.width))))
             let pageH = pageW * aspect
             draft.imageItems.append(
                 CanvasImageItem(fileName: saved, x: cursorX, y: cursorY, width: pageW, height: pageH)

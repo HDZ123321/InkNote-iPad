@@ -6,6 +6,7 @@ struct CanvasObjectsLayerView: View {
     let settings: AppSettings
     let isInteractive: Bool
     let renderZoomScale: CGFloat
+    let canvasZoomScale: CGFloat
     let hitTestRegistry: CanvasHitTestRegistry?
     let loadImage: (String) -> UIImage?
     let resolveFileURL: (String) -> URL
@@ -94,6 +95,7 @@ struct CanvasObjectsLayerView: View {
                 showGuides: settings.showAlignmentGuides,
                 isCanvasSelectMode: isInteractive,
                 isSelected: selectedObjectId == item.id,
+                canvasZoomScale: canvasZoomScale,
                 onSelect: { selectedObjectId = item.id },
                 onUpdate: { updated in
                     var copy = draft
@@ -228,6 +230,7 @@ struct CanvasObjectsLayerView: View {
                 isDarkCanvas: draft.canvasTheme.isDark,
                 isCanvasSelectMode: isInteractive,
                 isSelected: selectedObjectId == item.id,
+                canvasZoomScale: canvasZoomScale,
                 onSelect: { selectedObjectId = item.id },
                 onUpdate: { updated in
                     var copy = draft
@@ -265,6 +268,7 @@ struct CanvasObjectsLayerView: View {
                 isDarkCanvas: draft.canvasTheme.isDark,
                 isCanvasSelectMode: isInteractive,
                 isMapSelected: selectedObjectId == map.id,
+                canvasZoomScale: canvasZoomScale,
                 hitTestRegistry: hitTestRegistry,
                 onSelectMap: { selectedObjectId = map.id },
                 onUpdateMap: { updatedMap in
@@ -526,12 +530,14 @@ private struct CanvasStickerCard: View {
                 }
                 .padding(.top, 2)
                 .padding(.trailing, 4)
-
-                // Bottom-Right Green Drag-to-Scale Handle
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if isInteractive {
+                // Bottom-Right Green Drag-to-Scale Handle (strictly constrained to sticker bounds!)
                 ProdraftsSelectionDot(color: Color(hex: "#34C759"), size: 10)
                     .frame(width: 36, height: 36)
                     .contentShape(Circle())
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                     .highPriorityGesture(
                         DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
                             .onChanged { val in

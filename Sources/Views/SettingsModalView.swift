@@ -852,7 +852,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("3.7.0 (零残影拖动 · 500% 高清缩放 · 极简矢量导图)").foregroundStyle(.secondary)
+                        Text("3.7.1 (导图修复 · 套索/激光笔可随时切换 · PDF零白边 · 笔长按菜单)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")

@@ -250,9 +250,9 @@ struct CanvasWorkspaceView: View {
             )
             .ignoresSafeArea()
             .allowsHitTesting(false)
-            .zIndex(10)
+            .zIndex(5)
 
-            // Smart Freeform Lasso Overlay (shares exact fullscreen coordinate space with InfiniteCanvasView)
+            // Smart Freeform Lasso Overlay (sits BELOW zIndex(20) Navigation Bars so user can ALWAYS switch pens/tools!)
             if activeTool == .lasso {
                 SmartLassoOverlayView(
                     drawing: drawing,
@@ -284,14 +284,14 @@ struct CanvasWorkspaceView: View {
                     }
                 )
                 .ignoresSafeArea()
-                .zIndex(12)
+                .zIndex(9)
             }
 
-            // Disappearing Laser Pointer presentation overlay
+            // Disappearing Laser Pointer presentation overlay (sits BELOW zIndex(20) Navigation Bars!)
             if activeTool == .laser {
                 LaserPointerOverlayView(laserColor: Color(hex: selectedColorHex == "#1C1C1E" ? "#FF3B30" : selectedColorHex))
                     .ignoresSafeArea()
-                    .zIndex(11)
+                    .zIndex(8)
             }
 
             // Safe-Area Aware UI Chrome, Draggable Toolbars & Floating Popovers
@@ -826,6 +826,7 @@ struct CanvasWorkspaceView: View {
                 } // end inner ZStack
                 .coordinateSpace(name: "WorkspaceSpace")
             } // end GeometryReader
+            .zIndex(20)
 
             // Full-Screen Liquid Glass Image Preview Lightbox (triggered by Eye button on selected image)
             if let img = previewingImage {

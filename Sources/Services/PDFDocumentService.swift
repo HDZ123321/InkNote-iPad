@@ -10,14 +10,18 @@ struct PDFSearchMatch: Identifiable {
 }
 
 enum PDFDocumentService {
-    /// Renders a PDF page cleanly into a UIImage for fast crisp display beneath PKCanvasView.
-    static func renderPage(_ page: PDFPage, targetWidth: CGFloat = 1800) -> UIImage {
-        let bounds = page.bounds(for: .mediaBox)
-        let scale = targetWidth / max(bounds.width, 1)
-        let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+    /// Renders a PDF page cleanly into a UIImage for fast crisp display beneath PKCanvasView (handles cropBox + rotation cleanly!).
+    static func renderPage(_ page: PDFPage, targetWidth: CGFloat = 1600) -> UIImage {
+        let cropBox = page.bounds(for: .cropBox)
+        let rot = ((page.rotation % 360) + 360) % 360
+        let isQuarterTurn = (rot == 90 || rot == 270)
+        let displayW = max(1, isQuarterTurn ? cropBox.height : cropBox.width)
+        let displayH = max(1, isQuarterTurn ? cropBox.width : cropBox.height)
+        let scale = targetWidth / displayW
+        let size = CGSize(width: (displayW * scale).rounded(), height: (displayH * scale).rounded())
 
         let format = UIGraphicsImageRendererFormat()
-        format.scale = 2.0
+        format.scale = 1.5
         format.opaque = true
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { ctx in
@@ -27,7 +31,8 @@ enum PDFDocumentService {
             ctx.cgContext.saveGState()
             ctx.cgContext.translateBy(x: 0, y: size.height)
             ctx.cgContext.scaleBy(x: scale, y: -scale)
-            page.draw(with: .mediaBox, to: ctx.cgContext)
+            ctx.cgContext.concatenate(page.transform(for: .cropBox))
+            page.draw(with: .cropBox, to: ctx.cgContext)
             ctx.cgContext.restoreGState()
         }
     }

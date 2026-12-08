@@ -21,6 +21,7 @@ struct ProdraftsMindMapCard: View {
     let isDarkCanvas: Bool
     let isCanvasSelectMode: Bool
     let isMapSelected: Bool
+    let canvasZoomScale: CGFloat
     let hitTestRegistry: CanvasHitTestRegistry?
     let onSelectMap: () -> Void
     let onUpdateMap: (MindMapCanvasItem) -> Void
@@ -94,44 +95,43 @@ struct ProdraftsMindMapCard: View {
     }
 
     // MARK: - Stage (Tree + Whole-Map Blue Selection Box + 100%-Hittable Corner Scale Dots)
+    // CRITICAL: Background tap/drag and selection handles are attached via .background / .overlay
+    // on mindMapTreeCanvas so they NEVER expand greedily to 6000x6000!
 
     private var mindMapInteractiveStage: some View {
-        ZStack {
-            // Background surface behind tree catches taps on empty mind-map space & whole-map drags
-            Color.clear
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    guard isCanvasSelectMode else { return }
-                    withAnimation(InkMotion.popover) {
-                        onSelectMap()
-                        selectedNodeId = nil
-                        activeNodePanel = nil
+        mindMapTreeCanvas
+            .background {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        guard isCanvasSelectMode else { return }
+                        withAnimation(InkMotion.popover) {
+                            onSelectMap()
+                            selectedNodeId = nil
+                            activeNodePanel = nil
+                        }
                     }
+                    .gesture(mapMoveDragGesture)
+            }
+            .padding(wholeBoxHandlePad)
+            .gesture(mapMoveDragGesture)
+            .overlay {
+                if isWholeMapBoxVisible {
+                    wholeMapSelectionOverlay
                 }
-                .gesture(mapMoveDragGesture)
-
-            // Vector-scaled Mind Map Tree + Bezier Curves + Top-Overlay Quick-Add Arrows
-            mindMapTreeCanvas
-                .padding(wholeBoxHandlePad)
-                .gesture(mapMoveDragGesture)
-
-            // Whole-map blue bounding box & 4 corner scale dots (ALL strictly inside padded bounds!)
-            if isWholeMapBoxVisible {
-                wholeMapSelectionOverlay
             }
-        }
-        .overlay(alignment: .top) {
-            if isScalingMap {
-                Text("\(Int((effectiveScale * 100).rounded()))%")
-                    .font(.caption2.bold().monospacedDigit())
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.black.opacity(0.74), in: Capsule())
-                    .offset(y: -14)
-                    .allowsHitTesting(false)
+            .overlay(alignment: .top) {
+                if isScalingMap {
+                    Text("\(Int((effectiveScale * 100).rounded()))%")
+                        .font(.caption2.bold().monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.black.opacity(0.74), in: Capsule())
+                        .offset(y: -14)
+                        .allowsHitTesting(false)
+                }
             }
-        }
     }
 
     private var mapMoveDragGesture: some Gesture {
@@ -181,19 +181,23 @@ struct ProdraftsMindMapCard: View {
     @ViewBuilder
     private var floatingActionBar: some View {
         if isCanvasSelectMode && isMapSelected && !isDraggingMap && !isScalingMap {
-            if let info = selectedNodeInfo {
-                VStack(spacing: 8) {
-                    if let panel = activeNodePanel {
-                        nodeSubPanelView(panel, node: info.node)
-                            .transition(.inkMaterialize(anchor: .top))
+            let barScale = max(0.42, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
+            Group {
+                if let info = selectedNodeInfo {
+                    VStack(spacing: 8) {
+                        if let panel = activeNodePanel {
+                            nodeSubPanelView(panel, node: info.node)
+                                .transition(.inkMaterialize(anchor: .top))
+                        }
+                        nodeActionCapsule(node: info.node, isRoot: info.isRoot, isLeftSide: info.isLeftSide)
                     }
-                    nodeActionCapsule(node: info.node, isRoot: info.isRoot, isLeftSide: info.isLeftSide)
-                }
-                .transition(.inkMaterialize(anchor: .top))
-            } else {
-                wholeMapActionCapsule
                     .transition(.inkMaterialize(anchor: .top))
+                } else {
+                    wholeMapActionCapsule
+                        .transition(.inkMaterialize(anchor: .top))
+                }
             }
+            .scaleEffect(barScale, anchor: .top)
         }
     }
 

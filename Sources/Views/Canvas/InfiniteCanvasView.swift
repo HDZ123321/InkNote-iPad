@@ -726,12 +726,17 @@ struct InfiniteCanvasView: UIViewRepresentable {
         pkCanvas.addGestureRecognizer(strokeTracker)
         coord.eraserTracker = strokeTracker
 
-        // Finger-only Long-Press on Host View (works in BOTH Draw & Select modes without colliding with Apple Pencil!)
+        // Finger + Apple Pencil Stationary Long-Press on Host View (works in BOTH Draw & Select modes!)
+        // When Apple Pencil is held still (<9pt movement for 0.48s), opens Canvas Menu cleanly without colliding with Hold-to-Snap Perfect Shapes!
         let longPress = UILongPressGestureRecognizer(target: coord, action: #selector(Coordinator.handleCanvasLongPress(_:)))
-        longPress.minimumPressDuration = 0.45
-        longPress.allowableMovement = 12
-        longPress.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        longPress.minimumPressDuration = 0.48
+        longPress.allowableMovement = 9
+        longPress.allowedTouchTypes = [
+            NSNumber(value: UITouch.TouchType.direct.rawValue),
+            NSNumber(value: UITouch.TouchType.pencil.rawValue)
+        ]
         longPress.cancelsTouchesInView = false
+        longPress.delegate = coord
         hostView.addGestureRecognizer(longPress)
         coord.canvasLongPressGesture = longPress
 
@@ -958,7 +963,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
     // NOTE: Coordinator intentionally does NOT implement `viewForZooming(in:)` so PKCanvasView uses
     // its own native PKTiledView zoom engine for razor-sharp 500% vector ink!
 
-    final class Coordinator: NSObject, PKCanvasViewDelegate, UIPencilInteractionDelegate {
+    final class Coordinator: NSObject, PKCanvasViewDelegate, UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
         var parent: InfiniteCanvasView
         weak var hostView: InfiniteCanvasHostView?
         weak var scrollView: InfiniteScrollView?
@@ -976,6 +981,8 @@ struct InfiniteCanvasView: UIViewRepresentable {
         var isExpandingCanvas = false
         var isSyncingScroll = false
         var settledRenderZoomScale: CGFloat = 1.0
+        var liveCanvasZoomScale: CGFloat = 1.0
+        var suppressAccidentalLongPressDotUntil: Date = .distantPast
 
         let toolPicker = PKToolPicker()
         var loadedDraftId: UUID?
@@ -1005,6 +1012,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 settings: parent.settings,
                 isInteractive: parent.activeTool == .select,
                 renderZoomScale: renderZoomScale,
+                canvasZoomScale: liveCanvasZoomScale,
                 hitTestRegistry: hitTestRegistry,
                 loadImage: parent.loadImage,
                 resolveFileURL: parent.resolveFileURL,
@@ -1016,6 +1024,13 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 onConvertImageToMindMap: parent.onConvertImageToMindMap,
                 onShowToast: parent.onHandwritingFeedback
             )
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === canvasLongPressGesture {
+                return true
+            }
+            return false
         }
 
         // MARK: - Smart Single-Finger Pan Arbitration (Prevents UIScrollView From Stealing Object/Handle Drags!)
@@ -1130,37 +1145,14 @@ struct InfiniteCanvasView: UIViewRepresentable {
             return false
         }
 
-        // MARK: - High-DPI Sharpness Refresh on Zoom End (Eliminates Blurriness at 200%-500% Zoom!)
+        // MARK: - High-DPI Sharpness Refresh on Zoom End (Safe SwiftUI displayScale Update — NEVER Wipes CALayer.contents!)
 
         func refreshObjectsLayerSharpness(zoomScale: CGFloat) {
-            let quantized = max(1.0, min(4.0, (zoomScale * 2.0).rounded() / 2.0))
-            let targetContentsScale = min(8.0, UIScreen.main.scale * quantized)
-
-            if abs(settledRenderZoomScale - quantized) > 0.05 {
-                settledRenderZoomScale = quantized
-                DispatchQueue.main.async {
-                    self.objectsHost?.rootView = self.makeObjectsLayerView(renderZoomScale: quantized)
-                    if let rootLayer = self.objectsHost?.view.layer {
-                        self.applyCrispContentsScale(targetContentsScale, to: rootLayer)
-                    }
-                }
-            } else if let rootLayer = objectsHost?.view.layer {
-                applyCrispContentsScale(targetContentsScale, to: rootLayer)
-            }
-        }
-
-        private func applyCrispContentsScale(_ scale: CGFloat, to layer: CALayer) {
-            // Skip oversized container layers (>2400pt) so we never allocate giant backing bitmaps
-            if layer.bounds.width > 1 && layer.bounds.height > 1 && layer.bounds.width <= 2400 && layer.bounds.height <= 2400 {
-                if abs(layer.contentsScale - scale) > 0.1 {
-                    layer.contentsScale = scale
-                    layer.setNeedsDisplay()
-                }
-            }
-            if let sublayers = layer.sublayers {
-                for sub in sublayers {
-                    applyCrispContentsScale(scale, to: sub)
-                }
+            liveCanvasZoomScale = max(0.15, zoomScale)
+            let quantized = max(1.0, min(3.5, (zoomScale * 2.0).rounded() / 2.0))
+            settledRenderZoomScale = quantized
+            DispatchQueue.main.async {
+                self.objectsHost?.rootView = self.makeObjectsLayerView(renderZoomScale: quantized)
             }
         }
 
@@ -1224,6 +1216,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             isSyncingScroll = false
 
             let scale = sv.zoomScale
+            liveCanvasZoomScale = max(0.15, scale)
             DispatchQueue.main.async {
                 self.parent.controller.zoomScale = scale
                 self.parent.controller.onViewportCenterChanged?(self.parent.controller.currentViewportCenter())
@@ -1267,6 +1260,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             isSyncingScroll = false
 
             let scale = scrollView.zoomScale
+            liveCanvasZoomScale = max(0.15, scale)
             DispatchQueue.main.async {
                 self.parent.controller.zoomScale = scale
                 self.parent.controller.onViewportCenterChanged?(self.parent.controller.currentViewportCenter())
@@ -1504,11 +1498,19 @@ struct InfiniteCanvasView: UIViewRepresentable {
         @objc func handleCanvasLongPress(_ gesture: UILongPressGestureRecognizer) {
             guard gesture.state == .began, let host = hostView, let sv = scrollView, let container = containerView else { return }
             guard !parent.isCanvasLocked, parent.activeTool != .laser, parent.activeTool != .lasso else { return }
+            // If Apple Pencil actually drew a stroke (>16pt), do NOT open canvas menu (reserve for Hold-to-Snap Perfect Shape!)
+            if isPenToolActive && strokeTravelDistance > 16 {
+                return
+            }
             let canvasPt = gesture.location(in: container)
             // Don't hijack long-presses on top of an interactive object in Select mode
             if parent.activeTool == .select && hitTestsAnyInteractiveObject(atCanvasPoint: canvasPt, zoomScale: max(0.15, sv.zoomScale)) {
                 return
             }
+            // Mark short window so any accidental 1-dot tap left by Apple Pencil during stationary hold gets auto-removed!
+            suppressAccidentalLongPressDotUntil = Date().addingTimeInterval(0.75)
+            cancelHoldTimer()
+            holdSnapArmed = false
             let screenPt = gesture.location(in: host)
             let gen = UIImpactFeedbackGenerator(style: .medium)
             gen.impactOccurred()
@@ -1524,6 +1526,17 @@ struct InfiniteCanvasView: UIViewRepresentable {
             var updated = canvasView.drawing
             let prev = previousDrawing
             let didAddStroke = updated.strokes.count > prev.strokes.count
+
+            // 0. Remove accidental tiny dot stroke created when holding Apple Pencil still for Canvas Long-Press Menu
+            if didAddStroke && Date() < suppressAccidentalLongPressDotUntil,
+               let lastStroke = updated.strokes.last,
+               lastStroke.renderBounds.width < 16 && lastStroke.renderBounds.height < 16 {
+                suppressAccidentalLongPressDotUntil = .distantPast
+                isUpdatingFromModel = true
+                canvasView.drawing = prev
+                isUpdatingFromModel = false
+                return
+            }
 
             // 1. Hold-to-Snap Perfect Shape
             if holdSnapArmed && didAddStroke && isPenToolActive && parent.settings.perfectShapeEnabled,

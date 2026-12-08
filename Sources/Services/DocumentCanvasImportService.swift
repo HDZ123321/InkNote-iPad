@@ -9,18 +9,23 @@ import WebKit
 enum DocumentCanvasImportService {
 
     /// Renders up to `maxPages` pages of a PDF into crisp UIImages ready to be pasted onto a canvas.
-    static func renderPDFPages(url: URL, maxPages: Int = 12, targetWidth: CGFloat = 1600) -> [UIImage] {
+    /// Uses `.cropBox` + `page.transform(for: .cropBox)` so rotated (90/270) & cropped PDFs have ZERO blank top gaps or clipped edges!
+    static func renderPDFPages(url: URL, maxPages: Int = 12, targetWidth: CGFloat = 1400) -> [UIImage] {
         guard let doc = PDFDocument(url: url), doc.pageCount > 0 else { return [] }
         let count = min(doc.pageCount, maxPages)
         var results: [UIImage] = []
         for idx in 0..<count {
             guard let page = doc.page(at: idx) else { continue }
-            let box = page.bounds(for: .mediaBox)
-            guard box.width > 1 && box.height > 1 else { continue }
-            let scale = targetWidth / box.width
-            let size = CGSize(width: box.width * scale, height: box.height * scale)
+            let cropBox = page.bounds(for: .cropBox)
+            guard cropBox.width > 1 && cropBox.height > 1 else { continue }
+            let rot = ((page.rotation % 360) + 360) % 360
+            let isQuarterTurn = (rot == 90 || rot == 270)
+            let displayW = isQuarterTurn ? cropBox.height : cropBox.width
+            let displayH = isQuarterTurn ? cropBox.width : cropBox.height
+            let scale = targetWidth / max(1, displayW)
+            let size = CGSize(width: (displayW * scale).rounded(), height: (displayH * scale).rounded())
             let format = UIGraphicsImageRendererFormat()
-            format.scale = 2.0
+            format.scale = 1.5
             format.opaque = true
             let renderer = UIGraphicsImageRenderer(size: size, format: format)
             let img = renderer.image { ctx in
@@ -29,8 +34,8 @@ enum DocumentCanvasImportService {
                 ctx.cgContext.saveGState()
                 ctx.cgContext.translateBy(x: 0, y: size.height)
                 ctx.cgContext.scaleBy(x: scale, y: -scale)
-                ctx.cgContext.translateBy(x: -box.minX, y: -box.minY)
-                page.draw(with: .mediaBox, to: ctx.cgContext)
+                ctx.cgContext.concatenate(page.transform(for: .cropBox))
+                page.draw(with: .cropBox, to: ctx.cgContext)
                 ctx.cgContext.restoreGState()
             }
             results.append(img)
