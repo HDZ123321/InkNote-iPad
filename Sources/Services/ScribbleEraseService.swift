@@ -30,8 +30,8 @@ enum ScribbleEraseService {
 
         let pathLen = polylineLength(pts)
         let densityRatio = pathLen / max(1, diag)
-        let minReversals = (mode == .immediate) ? 3 : 4
-        let minDensity: CGFloat = (mode == .immediate) ? 2.45 : 2.95
+        let minReversals = (mode == .auto) ? 3 : 4
+        let minDensity: CGFloat = (mode == .auto) ? 2.45 : 2.95
 
         guard densityRatio >= minDensity else { return nil }
 
