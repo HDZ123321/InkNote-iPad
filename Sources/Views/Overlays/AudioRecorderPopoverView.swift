@@ -135,9 +135,8 @@ struct AudioRecorderPopoverView: View {
                 .frame(maxHeight: 200)
             }
         }
-        .padding(16)
-        .frame(width: 340)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
+        .padding(18)
+        .frame(width: 344)
+        .liquidGlassCard(cornerRadius: 26)
     }
 }

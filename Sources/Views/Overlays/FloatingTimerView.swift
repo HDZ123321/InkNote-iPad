@@ -112,11 +112,7 @@ struct FloatingTimerView: View {
         }
         .padding(16)
         .frame(width: 268)
-        .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(Color(red: 0.10, green: 0.10, blue: 0.12))
-        )
-        .shadow(color: .black.opacity(0.25), radius: 16, y: 8)
+        .darkLiquidGlassCard(cornerRadius: 28)
         .offset(x: offset.width + drag.width, y: offset.height + drag.height)
         .onReceive(ticker) { _ in
             guard isRunning else { return }

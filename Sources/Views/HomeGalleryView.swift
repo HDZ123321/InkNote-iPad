@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct HomeGalleryView: View {
     @EnvironmentObject private var store: DraftStore
+    @Environment(\.colorScheme) private var colorScheme
     let onOpenDraft: (UUID) -> Void
 
     @State private var isGridView = true
@@ -21,280 +22,292 @@ struct HomeGalleryView: View {
     @State private var toastMessage: String?
 
     private let columns = [
-        GridItem(.adaptive(minimum: 175, maximum: 220), spacing: 20)
+        GridItem(.adaptive(minimum: 175, maximum: 220), spacing: 22)
     ]
 
     var body: some View {
-        VStack(spacing: 0) {
-            topNavigationBar
-                .padding(.horizontal, 20)
-                .padding(.top, 12)
-                .padding(.bottom, 8)
+        ZStack(alignment: .top) {
+            // Subtle iPadOS 26 luminous ambient backdrop so Liquid Glass refracts beautifully
+            ambientBackdrop
+                .ignoresSafeArea()
 
-            // Header row: Bold title + filter/sort pills (matching Prodrafts home screen)
-            HStack(alignment: .firstTextBaseline) {
-                Text("InkNote")
-                    .font(.system(size: 36, weight: .bold))
+            // Main scrollable content passing beneath the floating Liquid Glass header
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    // Spacer for floating top glass bar
+                    Color.clear.frame(height: 68)
 
-                Spacer()
+                    // Bold Title + Filter/Sort Liquid Glass Pills
+                    HStack(alignment: .center) {
+                        Text("InkNote")
+                            .font(.system(size: 38, weight: .bold, design: .rounded))
 
-                HStack(spacing: 10) {
-                    if store.homeTab == .trash {
-                        if store.trashCount > 0 {
-                            Button(role: .destructive) {
-                                store.emptyTrash()
-                            } label: {
-                                Label("清空废纸篓", systemImage: "trash")
-                                    .font(.subheadline.weight(.semibold))
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.red)
-                        }
-                    } else {
-                        // Draft Kind filter pill (4 Prodrafts note types)
-                        Menu {
-                            Button {
-                                store.selectedKindFilter = nil
-                            } label: {
-                                Label("全部类型", systemImage: store.selectedKindFilter == nil ? "checkmark" : "square.stack")
-                            }
-                            Divider()
-                            ForEach(DraftKind.allCases) { kind in
-                                Button {
-                                    store.selectedKindFilter = kind
-                                } label: {
-                                    Label(kind.displayName, systemImage: store.selectedKindFilter == kind ? "checkmark" : kind.systemImage)
+                        Spacer()
+
+                        LiquidGlassContainer(spacing: 10) {
+                            HStack(spacing: 10) {
+                                if store.homeTab == .trash {
+                                    if store.trashCount > 0 {
+                                        Button(role: .destructive) {
+                                            store.emptyTrash()
+                                        } label: {
+                                            Label("清空废纸篓", systemImage: "trash")
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.red)
+                                                .padding(.horizontal, 16)
+                                                .padding(.vertical, 9)
+                                                .liquidGlassPill(interactive: true, tint: .red)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                } else {
+                                    // Kind filter pill
+                                    Menu {
+                                        Button {
+                                            store.selectedKindFilter = nil
+                                        } label: {
+                                            Label("全部类型", systemImage: store.selectedKindFilter == nil ? "checkmark" : "square.stack")
+                                        }
+                                        Divider()
+                                        ForEach(DraftKind.allCases) { kind in
+                                            Button {
+                                                store.selectedKindFilter = kind
+                                            } label: {
+                                                Label(kind.displayName, systemImage: store.selectedKindFilter == kind ? "checkmark" : kind.systemImage)
+                                            }
+                                        }
+                                    } label: {
+                                        glassFilterLabel(store.selectedKindFilter?.shortName ?? "类型")
+                                    }
+
+                                    // Folder filter pill
+                                    Menu {
+                                        Button {
+                                            store.selectedFolderId = nil
+                                        } label: {
+                                            Label("全部", systemImage: store.selectedFolderId == nil ? "checkmark" : "tray.full")
+                                        }
+                                        if !store.folders.isEmpty {
+                                            Divider()
+                                            ForEach(store.folders) { folder in
+                                                Button {
+                                                    store.selectedFolderId = folder.id
+                                                } label: {
+                                                    Label(folder.name, systemImage: store.selectedFolderId == folder.id ? "checkmark" : folder.icon)
+                                                }
+                                            }
+                                        }
+                                        Divider()
+                                        Button {
+                                            newFolderName = ""
+                                            isShowingFolderSheet = true
+                                        } label: {
+                                            Label("新建分类...", systemImage: "folder.badge.plus")
+                                        }
+                                    } label: {
+                                        glassFilterLabel(activeFolderName)
+                                    }
+
+                                    // Sort pill
+                                    Menu {
+                                        ForEach(DraftSortOption.allCases) { opt in
+                                            Button {
+                                                store.sortOption = opt
+                                            } label: {
+                                                Label(opt.displayName, systemImage: store.sortOption == opt ? "checkmark" : "arrow.up.arrow.down")
+                                            }
+                                        }
+                                    } label: {
+                                        glassFilterLabel(store.sortOption.displayName)
+                                    }
+
+                                    // Grid / List toggle circle
+                                    Button {
+                                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                            isGridView.toggle()
+                                        }
+                                    } label: {
+                                        Image(systemName: isGridView ? "square.grid.2x2" : "list.bullet")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .frame(width: 38, height: 38)
+                                            .liquidGlassCircle(interactive: true)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                             }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Text(store.selectedKindFilter?.shortName ?? "类型")
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.caption2)
-                            }
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
                         }
+                    }
+                    .padding(.horizontal, 26)
+                    .padding(.top, 12)
+                    .padding(.bottom, 18)
 
-                        // Folder filter pill
-                        Menu {
-                            Button {
-                                store.selectedFolderId = nil
-                            } label: {
-                                Label("全部", systemImage: store.selectedFolderId == nil ? "checkmark" : "tray.full")
+                    // Batch selection glass bar
+                    if isSelectMode {
+                        HStack(spacing: 14) {
+                            Text("已选择 \(selectedIds.count) 项")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            if store.homeTab != .trash {
+                                Button("收藏") {
+                                    for id in selectedIds { store.toggleFavorite(draftId: id) }
+                                    selectedIds.removeAll()
+                                    isSelectMode = false
+                                }
+                                .disabled(selectedIds.isEmpty)
                             }
-                            if !store.folders.isEmpty {
-                                Divider()
-                                ForEach(store.folders) { folder in
-                                    Button {
-                                        store.selectedFolderId = folder.id
-                                    } label: {
-                                        Label(folder.name, systemImage: store.selectedFolderId == folder.id ? "checkmark" : folder.icon)
+                            Button(store.homeTab == .trash ? "永久删除" : "移到废纸篓", role: .destructive) {
+                                for id in selectedIds {
+                                    if store.homeTab == .trash {
+                                        store.permanentlyDeleteDraft(draftId: id)
+                                    } else {
+                                        store.moveToTrash(draftId: id)
                                     }
                                 }
+                                selectedIds.removeAll()
+                                isSelectMode = false
                             }
-                            Divider()
-                            Button {
-                                newFolderName = ""
-                                isShowingFolderSheet = true
-                            } label: {
-                                Label("新建分类...", systemImage: "folder.badge.plus")
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Text(activeFolderName)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.caption2)
-                            }
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
-                        }
+                            .disabled(selectedIds.isEmpty)
 
-                        // Sort pill
-                        Menu {
-                            ForEach(DraftSortOption.allCases) { opt in
-                                Button {
-                                    store.sortOption = opt
-                                } label: {
-                                    Label(opt.displayName, systemImage: store.sortOption == opt ? "checkmark" : "")
+                            Button("完成") {
+                                selectedIds.removeAll()
+                                isSelectMode = false
+                            }
+                            .bold()
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 11)
+                        .liquidGlassPill(interactive: false)
+                        .padding(.horizontal, 26)
+                        .padding(.bottom, 16)
+                    }
+
+                    // Drafts grid or list
+                    if store.filteredDrafts.isEmpty {
+                        VStack(spacing: 16) {
+                            ContentUnavailableView {
+                                Label(
+                                    store.searchText.isEmpty ? (store.homeTab == .trash ? "废纸篓为空" : "暂无草稿") : "未找到匹配草稿",
+                                    systemImage: store.searchText.isEmpty ? (store.homeTab == .trash ? "trash" : "scribble.variable") : "magnifyingglass"
+                                )
+                            } description: {
+                                Text(store.searchText.isEmpty ? "点击右上角 + 创建一张新的无边草稿纸、PDF 批注或文本文稿" : "支持搜索标题、文本框、导图和已识别的手写内容")
+                            } actions: {
+                                if store.searchText.isEmpty && store.homeTab != .trash {
+                                    Button {
+                                        let created = store.createDraft()
+                                        onOpenDraft(created.id)
+                                    } label: {
+                                        Label("新建草稿", systemImage: "plus")
+                                            .font(.subheadline.weight(.semibold))
+                                            .padding(.horizontal, 18)
+                                            .padding(.vertical, 10)
+                                            .liquidGlassPill(interactive: true, tint: .accentColor)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                             }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Text(store.sortOption.displayName)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.caption2)
-                            }
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
                         }
-
-                        // Grid / List toggle
-                        Button {
-                            withAnimation(.snappy) { isGridView.toggle() }
-                        } label: {
-                            Image(systemName: isGridView ? "square.grid.2x2" : "list.bullet")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .frame(width: 36, height: 36)
-                                .background(Color(uiColor: .secondarySystemBackground), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 8)
-            .padding(.bottom, 16)
-
-            // Batch selection action bar
-            if isSelectMode {
-                HStack(spacing: 14) {
-                    Text("已选择 \(selectedIds.count) 项")
-                        .font(.subheadline.weight(.medium))
-                    Spacer()
-                    Button("收藏") {
-                        for id in selectedIds { store.toggleFavorite(draftId: id) }
-                        selectedIds.removeAll()
-                        isSelectMode = false
-                    }
-                    .disabled(selectedIds.isEmpty)
-
-                    Button("删除", role: .destructive) {
-                        for id in selectedIds {
-                            if store.homeTab == .trash {
-                                store.permanentlyDeleteDraft(draftId: id)
-                            } else {
-                                store.moveToTrash(draftId: id)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 90)
+                    } else if isGridView {
+                        LazyVGrid(columns: columns, alignment: .leading, spacing: 26) {
+                            ForEach(store.filteredDrafts) { draft in
+                                DraftGridCard(
+                                    draft: draft,
+                                    thumbnail: store.thumbnailImage(for: draft.id),
+                                    thumbVersion: store.thumbnailVersion[draft.id] ?? 0,
+                                    isSelectMode: isSelectMode,
+                                    isSelected: selectedIds.contains(draft.id),
+                                    onTap: {
+                                        if isSelectMode {
+                                            toggleSelection(draft.id)
+                                        } else if draft.isTrashed {
+                                            store.restoreFromTrash(draftId: draft.id)
+                                            toastMessage = "已从废纸篓还原「\(draft.displayTitle)」"
+                                        } else {
+                                            onOpenDraft(draft.id)
+                                        }
+                                    },
+                                    onToggleFavorite: {
+                                        store.toggleFavorite(draftId: draft.id)
+                                    }
+                                )
+                                .contextMenu { draftContextMenu(for: draft) }
                             }
                         }
-                        selectedIds.removeAll()
-                        isSelectMode = false
-                    }
-                    .disabled(selectedIds.isEmpty)
-
-                    Button("完成") {
-                        selectedIds.removeAll()
-                        isSelectMode = false
-                    }
-                    .bold()
-                }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 10)
-                .background(Color(uiColor: .secondarySystemBackground))
-            }
-
-            // Main content area
-            if store.filteredDrafts.isEmpty {
-                Spacer()
-                ContentUnavailableView {
-                    Label(
-                        store.searchText.isEmpty ? "暂无草稿" : "未找到匹配草稿",
-                        systemImage: store.searchText.isEmpty ? "scribble.variable" : "magnifyingglass"
-                    )
-                } description: {
-                    Text(store.searchText.isEmpty ? "点击右上角 + 创建一张新的无边草稿纸" : "支持搜索标题、文本框、导图和已识别的手写内容")
-                } actions: {
-                    if store.searchText.isEmpty {
-                        Button {
-                            let created = store.createDraft()
-                            onOpenDraft(created.id)
-                        } label: {
-                            Label("新建草稿", systemImage: "plus")
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                }
-                Spacer()
-            } else if isGridView {
-                ScrollView {
-                    LazyVGrid(columns: columns, alignment: .leading, spacing: 24) {
-                        ForEach(store.filteredDrafts) { draft in
-                            DraftGridCard(
-                                draft: draft,
-                                thumbnail: store.thumbnailImage(for: draft.id),
-                                thumbVersion: store.thumbnailVersion[draft.id] ?? 0,
-                                isSelectMode: isSelectMode,
-                                isSelected: selectedIds.contains(draft.id),
-                                onTap: {
+                        .padding(.horizontal, 26)
+                        .padding(.bottom, 40)
+                    } else {
+                        LazyVStack(spacing: 12) {
+                            ForEach(store.filteredDrafts) { draft in
+                                Button {
                                     if isSelectMode {
                                         toggleSelection(draft.id)
                                     } else if draft.isTrashed {
                                         store.restoreFromTrash(draftId: draft.id)
-                                        toastMessage = "已从废纸篓还原「\(draft.displayTitle)」"
+                                        toastMessage = "已还原「\(draft.displayTitle)」"
                                     } else {
                                         onOpenDraft(draft.id)
                                     }
-                                },
-                                onToggleFavorite: {
-                                    store.toggleFavorite(draftId: draft.id)
-                                }
-                            )
-                            .contextMenu {
-                                draftContextMenu(for: draft)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 8)
-                }
-            } else {
-                List {
-                    ForEach(store.filteredDrafts) { draft in
-                        Button {
-                            if isSelectMode {
-                                toggleSelection(draft.id)
-                            } else {
-                                onOpenDraft(draft.id)
-                            }
-                        } label: {
-                            HStack(spacing: 14) {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(draft.canvasTheme.color)
-                                    .frame(width: 48, height: 48)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10)
-                                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                                    )
-
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(draft.displayTitle)
-                                        .font(.headline)
-                                        .foregroundStyle(.primary)
-                                    Text(Self.formatCardDate(draft.updatedAt))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                Spacer()
-
-                                Button {
-                                    store.toggleFavorite(draftId: draft.id)
                                 } label: {
-                                    Image(systemName: draft.isFavorite ? "star.fill" : "star")
-                                        .foregroundStyle(draft.isFavorite ? .orange : .secondary)
+                                    HStack(spacing: 14) {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(draft.canvasTheme.color)
+                                            .frame(width: 50, height: 50)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 12)
+                                                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                                            )
+
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack(spacing: 6) {
+                                                Text(draft.displayTitle)
+                                                    .font(.headline)
+                                                    .foregroundStyle(.primary)
+                                                Text(draft.kind.shortName)
+                                                    .font(.caption2.bold())
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                                    .foregroundStyle(Color.accentColor)
+                                            }
+                                            Text(Self.formatCardDate(draft.updatedAt))
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+
+                                        Spacer()
+
+                                        Button {
+                                            store.toggleFavorite(draftId: draft.id)
+                                        } label: {
+                                            Image(systemName: draft.isFavorite ? "star.fill" : "star")
+                                                .foregroundStyle(draft.isFavorite ? .orange : .secondary)
+                                                .frame(width: 34, height: 34)
+                                                .liquidGlassCircle(interactive: true)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 12)
+                                    .liquidGlassCard(cornerRadius: 20)
                                 }
                                 .buttonStyle(.plain)
+                                .contextMenu { draftContextMenu(for: draft) }
                             }
                         }
-                        .contextMenu { draftContextMenu(for: draft) }
+                        .padding(.horizontal, 26)
+                        .padding(.bottom, 40)
                     }
                 }
-                .listStyle(.plain)
             }
+
+            // Floating iPadOS 26 Liquid Glass Navigation Bar (floats over scrolled content!)
+            topLiquidGlassNavBar
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
         }
-        .background(Color(uiColor: .systemBackground))
         .fileImporter(
             isPresented: $isShowingImporter,
             allowedContentTypes: [.pdf, .json, .plainText, .image],
@@ -320,6 +333,8 @@ struct HomeGalleryView: View {
         .sheet(isPresented: $isShowingSettings) {
             SettingsModalView()
                 .environmentObject(store)
+                .presentationBackground(.ultraThinMaterial)
+                .presentationCornerRadius(32)
         }
         .sheet(item: $backupShareFile) { file in
             ActivityShareSheet(url: file.url)
@@ -354,164 +369,171 @@ struct HomeGalleryView: View {
         }
     }
 
-    // MARK: - Top Floating Capsule Bar (matching Screenshot #5)
+    // MARK: - Ambient Backdrop
 
-    private var topNavigationBar: some View {
-        HStack(spacing: 12) {
-            // Left menu circle
-            Menu {
-                Button {
-                    isShowingSettings = true
-                } label: {
-                    Label("设置与 AI 配置", systemImage: "gearshape")
-                }
+    private var ambientBackdrop: some View {
+        ZStack {
+            Color(uiColor: .systemBackground)
 
-                Button {
-                    do {
-                        let url = try store.exportBackupJSON()
-                        backupShareFile = ShareableFile(url: url)
-                    } catch {
-                        toastMessage = "导出备份失败：\(error.localizedDescription)"
+            LinearGradient(
+                colors: colorScheme == .dark
+                    ? [Color.indigo.opacity(0.14), Color.teal.opacity(0.06), Color.clear]
+                    : [Color(red: 0.88, green: 0.96, blue: 0.92).opacity(0.45), Color(red: 0.90, green: 0.94, blue: 1.0).opacity(0.28), Color.clear],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+    }
+
+    // MARK: - Top Floating Liquid Glass Navigation Bar
+
+    private var topLiquidGlassNavBar: some View {
+        LiquidGlassContainer(spacing: 12) {
+            HStack(spacing: 12) {
+                // Left Menu Circle
+                Menu {
+                    Button { isShowingSettings = true } label: {
+                        Label("设置与外观", systemImage: "gearshape")
+                    }
+                    Button {
+                        do {
+                            let url = try store.exportBackupJSON()
+                            backupShareFile = ShareableFile(url: url)
+                        } catch {
+                            toastMessage = "导出备份失败：\(error.localizedDescription)"
+                        }
+                    } label: {
+                        Label("导出全量备份 (JSON)", systemImage: "square.and.arrow.up")
+                    }
+                    Button { isShowingImporter = true } label: {
+                        Label("导入 PDF / 备份 / Markdown / 图片", systemImage: "square.and.arrow.down")
+                    }
+                    Divider()
+                    Button {
+                        newFolderName = ""
+                        isShowingFolderSheet = true
+                    } label: {
+                        Label("新建分类", systemImage: "folder.badge.plus")
                     }
                 } label: {
-                    Label("导出全量备份 (JSON)", systemImage: "square.and.arrow.up")
+                    Image(systemName: "line.3.horizontal")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .liquidGlassCircle(interactive: true)
                 }
 
-                Button {
-                    isShowingImporter = true
-                } label: {
-                    Label("导入备份 / Markdown / 图片", systemImage: "square.and.arrow.down")
-                }
+                Spacer()
 
-                Divider()
+                // Center Segmented Liquid Glass Pill: 草稿 | 收藏夹 | 废纸篓
+                LiquidGlassSegmentedControl(
+                    items: HomeTab.allCases,
+                    selection: $store.homeTab,
+                    title: \.displayName,
+                    badgeCount: { tab in tab == .trash ? store.trashCount : 0 }
+                )
 
-                Button {
-                    newFolderName = ""
-                    isShowingFolderSheet = true
-                } label: {
-                    Label("新建分类", systemImage: "folder.badge.plus")
-                }
-            } label: {
-                Image(systemName: "line.3.horizontal")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 40, height: 40)
-                    .background(Color(uiColor: .secondarySystemBackground), in: Circle())
-            }
+                Spacer()
 
-            Spacer()
-
-            // Center Segmented Pill: 草稿 | 收藏夹
-            HStack(spacing: 4) {
-                ForEach(HomeTab.allCases) { tab in
+                // Right Liquid Glass Controls: Select, 导入, +, 搜索
+                HStack(spacing: 10) {
                     Button {
-                        withAnimation(.snappy) { store.homeTab = tab }
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                            isSelectMode.toggle()
+                            if !isSelectMode { selectedIds.removeAll() }
+                        }
                     } label: {
-                        Text(tab.displayName)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(store.homeTab == tab ? Color.accentColor : Color.primary)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(
-                                Capsule().fill(store.homeTab == tab ? Color(uiColor: .systemBackground) : Color.clear)
-                                    .shadow(color: store.homeTab == tab ? .black.opacity(0.06) : .clear, radius: 4, y: 1)
-                            )
+                        Image(systemName: isSelectMode ? "checkmark.circle.fill" : "checkmark.circle")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(isSelectMode ? Color.accentColor : .primary)
+                            .frame(width: 44, height: 44)
+                            .liquidGlassCircle(interactive: true, tint: isSelectMode ? .accentColor : nil)
                     }
                     .buttonStyle(.plain)
-                }
-            }
-            .padding(4)
-            .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
 
-            Spacer()
-
-            // Right utility pills: Select, 导入, +, 搜索
-            HStack(spacing: 10) {
-                Button {
-                    withAnimation(.snappy) {
-                        isSelectMode.toggle()
-                        if !isSelectMode { selectedIds.removeAll() }
+                    Button {
+                        isShowingImporter = true
+                    } label: {
+                        Text("导入")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 18)
+                            .frame(height: 44)
+                            .liquidGlassPill(interactive: true)
                     }
-                } label: {
-                    Image(systemName: isSelectMode ? "checkmark.circle.fill" : "checkmark.circle")
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(isSelectMode ? Color.accentColor : .primary)
-                        .frame(width: 40, height: 40)
-                        .background(Color(uiColor: .secondarySystemBackground), in: Circle())
-                }
-                .buttonStyle(.plain)
+                    .buttonStyle(.plain)
 
-                Button {
-                    isShowingImporter = true
-                } label: {
-                    Text("导入")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 16)
-                        .frame(height: 40)
-                        .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Menu {
-                    Section("新建四种文稿") {
-                        ForEach(DraftKind.allCases) { kind in
-                            Button {
-                                let d = store.createDraft(kind: kind)
-                                onOpenDraft(d.id)
-                            } label: {
-                                Label("新建\(kind.displayName)", systemImage: kind.systemImage)
+                    Menu {
+                        Section("新建四种文稿") {
+                            ForEach(DraftKind.allCases) { kind in
+                                Button {
+                                    let d = store.createDraft(kind: kind)
+                                    onOpenDraft(d.id)
+                                } label: {
+                                    Label("新建\(kind.displayName)", systemImage: kind.systemImage)
+                                }
                             }
                         }
-                    }
-                    Section("快速导入") {
-                        Button {
-                            isShowingImporter = true
-                        } label: {
-                            Label("导入 PDF 进行批注...", systemImage: "doc.richtext")
-                        }
-                    }
-                    Section("无限画布配色") {
-                        ForEach(CanvasTheme.allCases) { theme in
-                            Button {
-                                let d = store.createDraft(kind: .infinite, theme: theme)
-                                onOpenDraft(d.id)
-                            } label: {
-                                Label("无限画布 · \(theme.displayName)", systemImage: "square.fill")
+                        Section("快速导入") {
+                            Button { isShowingImporter = true } label: {
+                                Label("导入 PDF 进行批注...", systemImage: "doc.richtext")
                             }
                         }
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 40, height: 40)
-                        .background(Color(uiColor: .secondarySystemBackground), in: Circle())
-                } primaryAction: {
-                    let d = store.createDraft(kind: .infinite)
-                    onOpenDraft(d.id)
-                }
-
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    TextField("搜索", text: $store.searchText)
-                        .font(.subheadline)
-                    if !store.searchText.isEmpty {
-                        Button {
-                            store.searchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
+                        Section("无限画布配色") {
+                            ForEach(CanvasTheme.allCases) { theme in
+                                Button {
+                                    let d = store.createDraft(kind: .infinite, theme: theme)
+                                    onOpenDraft(d.id)
+                                } label: {
+                                    Label("无限画布 · \(theme.displayName)", systemImage: "square.fill")
+                                }
+                            }
                         }
-                        .buttonStyle(.plain)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 44, height: 44)
+                            .liquidGlassCircle(interactive: true)
+                    } primaryAction: {
+                        let d = store.createDraft(kind: .infinite)
+                        onOpenDraft(d.id)
                     }
+
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        TextField("搜索", text: $store.searchText)
+                            .font(.subheadline)
+                        if !store.searchText.isEmpty {
+                            Button { store.searchText = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 15)
+                    .frame(width: 215, height: 44)
+                    .liquidGlassPill(interactive: false)
                 }
-                .padding(.horizontal, 14)
-                .frame(width: 210, height: 40)
-                .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
             }
         }
+    }
+
+    private func glassFilterLabel(_ text: String) -> some View {
+        HStack(spacing: 5) {
+            Text(text)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 15)
+        .padding(.vertical, 9)
+        .liquidGlassPill(interactive: true)
     }
 
     private var activeFolderName: String {
@@ -602,7 +624,7 @@ struct HomeGalleryView: View {
     }
 }
 
-// MARK: - Thumbnail Grid Card
+// MARK: - Liquid Glass Draft Card
 
 private struct DraftGridCard: View {
     let draft: Draft
@@ -614,7 +636,7 @@ private struct DraftGridCard: View {
     let onToggleFavorite: () -> Void
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             ZStack(alignment: .bottomTrailing) {
                 Group {
                     if let thumbnail {
@@ -627,42 +649,51 @@ private struct DraftGridCard: View {
                 }
                 .id(thumbVersion)
                 .aspectRatio(1.0, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
                         .strokeBorder(
-                            isSelected ? Color.accentColor : Color.primary.opacity(0.08),
+                            isSelected
+                            ? AnyShapeStyle(Color.accentColor)
+                            : AnyShapeStyle(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.7), Color.primary.opacity(0.08)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            ),
                             lineWidth: isSelected ? 3 : 1
                         )
                 )
-                .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
+                .shadow(color: .black.opacity(0.08), radius: 12, y: 5)
                 .overlay(alignment: .topLeading) {
                     if draft.kind != .infinite {
                         Text(draft.kind == .pagedPDF && draft.pdfFileName != nil ? "PDF" : draft.kind.shortName)
                             .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.black.opacity(0.55), in: Capsule())
-                            .padding(8)
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .liquidGlassPill(interactive: false)
+                            .padding(10)
                     }
                 }
 
-                // Star favorite button at bottom-right (matching Prodrafts screenshot)
+                // Floating Glass Star Button
                 if !isSelectMode {
                     Button(action: onToggleFavorite) {
                         Image(systemName: draft.isFavorite ? "star.fill" : "star")
-                            .font(.body)
-                            .foregroundStyle(draft.isFavorite ? Color.orange : Color.white.opacity(0.9))
-                            .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
-                            .padding(10)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(draft.isFavorite ? Color.orange : Color.primary.opacity(0.75))
+                            .frame(width: 30, height: 30)
+                            .liquidGlassCircle(interactive: true)
                     }
                     .buttonStyle(.plain)
+                    .padding(10)
                 } else {
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                         .font(.title3)
                         .foregroundStyle(isSelected ? Color.accentColor : .white)
-                        .shadow(color: .black.opacity(0.3), radius: 2)
+                        .shadow(color: .black.opacity(0.3), radius: 3)
                         .padding(10)
                 }
             }

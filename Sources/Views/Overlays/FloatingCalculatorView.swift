@@ -42,11 +42,10 @@ struct FloatingCalculatorView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
                 .frame(width: 274)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .shadow(color: .black.opacity(0.08), radius: 8, y: 4)
+                .liquidGlassCard(cornerRadius: 18)
             }
 
             VStack(spacing: 10) {
@@ -202,11 +201,7 @@ struct FloatingCalculatorView: View {
             }
             .padding(14)
             .frame(width: 274)
-            .background(
-                RoundedRectangle(cornerRadius: 28, style: .continuous)
-                    .fill(Color(red: 0.08, green: 0.08, blue: 0.095))
-            )
-            .shadow(color: .black.opacity(0.28), radius: 18, y: 10)
+            .darkLiquidGlassCard(cornerRadius: 30)
         }
         .offset(
             x: positionOffset.width + currentDrag.width,

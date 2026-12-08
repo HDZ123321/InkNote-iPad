@@ -237,19 +237,21 @@ struct PagedPDFEditorView: View {
                 )
                 .ignoresSafeArea(edges: .bottom)
 
-                // Top floating toolbar
+                // Top floating Liquid Glass toolbar
                 VStack {
-                    HStack(spacing: 12) {
-                        leftToolsBar
-                        Spacer()
-                        rightNavBar
+                    LiquidGlassContainer(spacing: 12) {
+                        HStack(spacing: 12) {
+                            leftToolsBar
+                            Spacer()
+                            rightNavBar
+                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 10)
 
                     Spacer()
 
-                    // Bottom quick page switcher capsule
+                    // Bottom quick page switcher Liquid Glass capsule
                     HStack(spacing: 16) {
                         Button {
                             goToPage(currentPageIndex - 1)
@@ -268,10 +270,9 @@ struct PagedPDFEditorView: View {
                         }
                         .disabled(currentPageIndex >= pages.count - 1)
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 9)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                    .liquidGlassPill(interactive: true)
                     .padding(.bottom, 16)
                 }
 
@@ -371,10 +372,9 @@ struct PagedPDFEditorView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: Capsule())
-        .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+        .liquidGlassPill(interactive: true)
     }
 
     private var rightNavBar: some View {
@@ -423,10 +423,9 @@ struct PagedPDFEditorView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: Capsule())
-        .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+        .liquidGlassPill(interactive: true)
     }
 
     // MARK: - Page Sidebar
@@ -560,10 +559,9 @@ struct PagedPDFEditorView: View {
                 .frame(maxHeight: 240)
             }
         }
-        .padding(14)
-        .frame(width: 310)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
-        .shadow(color: .black.opacity(0.15), radius: 14, y: 6)
+        .padding(16)
+        .frame(width: 320)
+        .liquidGlassCard(cornerRadius: 24)
     }
 
     // MARK: - Actions

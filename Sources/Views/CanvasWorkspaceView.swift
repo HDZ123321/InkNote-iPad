@@ -119,15 +119,17 @@ struct CanvasWorkspaceView: View {
                     .ignoresSafeArea()
             }
 
-            // Top Floating Dual Liquid-Glass Capsules (matching Prodrafts screenshots)
+            // Top Floating Dual Liquid-Glass Capsules (native iPadOS 26 Liquid Glass)
             VStack {
-                HStack(alignment: .center, spacing: 14) {
-                    Spacer(minLength: 8)
-                    if store.settings.showPenBox {
-                        leftToolCapsule
+                LiquidGlassContainer(spacing: 14) {
+                    HStack(alignment: .center, spacing: 14) {
+                        Spacer(minLength: 8)
+                        if store.settings.showPenBox {
+                            leftToolCapsule
+                        }
+                        Spacer(minLength: 16)
+                        rightActionCapsule
                     }
-                    Spacer(minLength: 16)
-                    rightActionCapsule
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 10)
@@ -135,39 +137,41 @@ struct CanvasWorkspaceView: View {
                 Spacer()
 
                 // Bottom Floating Corner Pills + Optional PPT Presenter Bar
-                HStack(alignment: .bottom) {
-                    if store.settings.showZoomBadge {
-                        zoomAndLockPill
-                    }
-                    Spacer()
-                    if isPPTMode {
-                        PPTPresentationOverlayView(
-                            slides: currentDraft.bookmarks,
-                            currentSlideIndex: $currentPPTSlideIndex,
-                            isLaserActive: activeTool == .laser,
-                            onGoToSlide: { idx in
-                                if idx < currentDraft.bookmarks.count {
-                                    canvasController.zoomTo(bookmark: currentDraft.bookmarks[idx])
+                LiquidGlassContainer(spacing: 16) {
+                    HStack(alignment: .bottom) {
+                        if store.settings.showZoomBadge {
+                            zoomAndLockPill
+                        }
+                        Spacer()
+                        if isPPTMode {
+                            PPTPresentationOverlayView(
+                                slides: currentDraft.bookmarks,
+                                currentSlideIndex: $currentPPTSlideIndex,
+                                isLaserActive: activeTool == .laser,
+                                onGoToSlide: { idx in
+                                    if idx < currentDraft.bookmarks.count {
+                                        canvasController.zoomTo(bookmark: currentDraft.bookmarks[idx])
+                                    }
+                                },
+                                onCaptureSlide: {
+                                    let bm = canvasController.currentBookmark(name: "视图 \(currentDraft.bookmarks.count + 1)")
+                                    var copy = currentDraft
+                                    copy.bookmarks.append(bm)
+                                    store.updateDraft(copy, bumpDate: false)
+                                    currentPPTSlideIndex = max(0, copy.bookmarks.count - 1)
+                                },
+                                onToggleLaser: {
+                                    activeTool = (activeTool == .laser) ? .pen : .laser
+                                },
+                                onExit: {
+                                    withAnimation(.snappy) { isPPTMode = false }
+                                    if activeTool == .laser { activeTool = .pen }
                                 }
-                            },
-                            onCaptureSlide: {
-                                let bm = canvasController.currentBookmark(name: "视图 \(currentDraft.bookmarks.count + 1)")
-                                var copy = currentDraft
-                                copy.bookmarks.append(bm)
-                                store.updateDraft(copy, bumpDate: false)
-                                currentPPTSlideIndex = max(0, copy.bookmarks.count - 1)
-                            },
-                            onToggleLaser: {
-                                activeTool = (activeTool == .laser) ? .pen : .laser
-                            },
-                            onExit: {
-                                withAnimation(.snappy) { isPPTMode = false }
-                                if activeTool == .laser { activeTool = .pen }
-                            }
-                        )
+                            )
+                        }
+                        Spacer()
+                        bookmarksCornerButton
                     }
-                    Spacer()
-                    bookmarksCornerButton
                 }
                 .padding(.horizontal, 18)
                 .padding(.bottom, 16)
@@ -359,6 +363,8 @@ struct CanvasWorkspaceView: View {
         }) {
             SettingsModalView(initialSection: settingsInitialSection)
                 .environmentObject(store)
+                .presentationBackground(.ultraThinMaterial)
+                .presentationCornerRadius(32)
         }
         .sheet(item: $shareFile) { file in
             ActivityShareSheet(url: file.url)
@@ -504,11 +510,12 @@ struct CanvasWorkspaceView: View {
             .buttonStyle(.plain)
             .help("展开/收起 Apple 原生笔刷盘")
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))
-        .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .liquidGlass(
+            in: RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous),
+            interactive: true
+        )
     }
 
     // MARK: - Top-Right Smart Tools & Actions Capsule
@@ -797,11 +804,12 @@ struct CanvasWorkspaceView: View {
                     .frame(width: 34, height: 34)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))
-        .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .liquidGlass(
+            in: RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous),
+            interactive: true
+        )
     }
 
     private func capsuleIconButton(icon: String, isActive: Bool, help: String, action: @escaping () -> Void) -> some View {
@@ -842,11 +850,9 @@ struct CanvasWorkspaceView: View {
             .buttonStyle(.plain)
             .help(isCanvasLocked ? "已锁定画布缩放与拖动" : "点击锁定画布")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))
-        .shadow(color: .black.opacity(0.06), radius: 8, y: 3)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .liquidGlassPill(interactive: true)
     }
 
     private var bookmarksCornerButton: some View {
@@ -856,10 +862,8 @@ struct CanvasWorkspaceView: View {
             Image(systemName: currentDraft.isFavorite ? "star.square.fill" : "star.square")
                 .font(.title3)
                 .foregroundStyle(currentDraft.isFavorite ? Color.orange : Color.primary)
-                .frame(width: 42, height: 42)
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))
-                .shadow(color: .black.opacity(0.06), radius: 8, y: 3)
+                .frame(width: 44, height: 44)
+                .liquidGlassCircle(interactive: true, tint: currentDraft.isFavorite ? .orange : nil)
         }
         .buttonStyle(.plain)
         .popover(isPresented: $showBookmarksPopover) {
@@ -1017,10 +1021,9 @@ struct CanvasWorkspaceView: View {
                     .foregroundStyle(matchedText > 0 || matchedHandwriting ? Color.accentColor : .secondary)
             }
         }
-        .padding(16)
-        .frame(width: 320)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
+        .padding(18)
+        .frame(width: 330)
+        .liquidGlassCard(cornerRadius: 26)
     }
 
     // MARK: - Helper Actions

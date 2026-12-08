@@ -88,8 +88,6 @@ struct PPTPresentationOverlayView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.8))
-        .shadow(color: .black.opacity(0.14), radius: 14, y: 5)
+        .liquidGlassPill(interactive: true)
     }
 }

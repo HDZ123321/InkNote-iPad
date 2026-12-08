@@ -58,9 +58,8 @@ struct MindMapPopoverView: View {
             .buttonStyle(.plain)
         }
         .padding(18)
-        .frame(width: 230)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .shadow(color: .black.opacity(0.14), radius: 16, y: 8)
+        .frame(width: 236)
+        .liquidGlassCard(cornerRadius: 26)
         .sheet(isPresented: $isShowingMarkdownSheet) {
             NavigationStack {
                 VStack(alignment: .leading, spacing: 12) {

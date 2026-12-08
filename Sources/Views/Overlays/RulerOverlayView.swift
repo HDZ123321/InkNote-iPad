@@ -16,13 +16,9 @@ struct RulerOverlayView: View {
         let totalAngle = angleDegrees + gestureRotation.degrees
 
         ZStack {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.22), lineWidth: 1)
-                )
-                .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.clear)
+                .liquidGlassCard(cornerRadius: 14, clear: true)
 
             // Crisp measurement ticks along top & bottom edges
             Canvas { ctx, size in

@@ -143,16 +143,12 @@ struct AIAssistantPopoverView: View {
                 }
             }
             .padding(12)
-            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .liquidGlassCard(cornerRadius: 22, clear: true)
             .padding(.horizontal, 16)
             .padding(.bottom, 16)
         }
-        .frame(width: isExpanded ? 480 : 376, height: isExpanded ? 640 : 540)
-        .background(
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .fill(Color(uiColor: .systemBackground))
-        )
-        .shadow(color: .black.opacity(0.18), radius: 22, y: 10)
+        .frame(width: isExpanded ? 480 : 380, height: isExpanded ? 640 : 548)
+        .liquidGlassCard(cornerRadius: 30)
         .sheet(isPresented: Binding(
             get: { activeFlashcards != nil },
             set: { if !$0 { activeFlashcards = nil } }
@@ -227,13 +223,11 @@ struct AIAssistantPopoverView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 11)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(uiColor: .secondarySystemBackground).opacity(0.65))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+            .liquidGlass(
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous),
+                interactive: true,
+                clear: true,
+                shadowRadius: 4
             )
         }
         .buttonStyle(.plain)

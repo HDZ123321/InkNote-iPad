@@ -200,58 +200,88 @@ struct TextDocumentEditorView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 12) {
-            Button(action: onBack) {
-                Label("返回", systemImage: "chevron.left")
-                    .font(.subheadline.weight(.semibold))
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                withAnimation(.snappy) { showOutline.toggle() }
-            } label: {
-                Image(systemName: "sidebar.left")
-                    .foregroundStyle(showOutline ? Color.accentColor : .primary)
-            }
-            .buttonStyle(.plain)
-
-            Spacer()
-
-            Picker("视图", selection: $isPreviewMode) {
-                Text("编辑").tag(false)
-                Text("阅读预览").tag(true)
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 170)
-
-            Spacer()
-
-            Button {
-                withAnimation(.snappy) { showFindReplace.toggle() }
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(showFindReplace ? Color.accentColor : .primary)
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                withAnimation(.snappy) { showAI.toggle() }
-            } label: {
-                Image(systemName: "sparkle")
-                    .foregroundStyle(showAI ? Color.accentColor : .primary)
-            }
-            .buttonStyle(.plain)
-
-            Menu {
-                Button { exportPDF() } label: {
-                    Label("导出 PDF", systemImage: "doc.richtext")
+        LiquidGlassContainer(spacing: 10) {
+            HStack(spacing: 12) {
+                Button(action: onBack) {
+                    Image(systemName: "chevron.left")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 38, height: 38)
+                        .liquidGlassCircle(interactive: true)
                 }
-                Button { exportMD() } label: {
-                    Label("导出 Markdown (.md)", systemImage: "doc.plaintext")
+                .buttonStyle(.plain)
+
+                Button {
+                    withAnimation(.snappy) { showOutline.toggle() }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .foregroundStyle(showOutline ? Color.accentColor : .primary)
+                        .frame(width: 38, height: 38)
+                        .liquidGlassCircle(interactive: true, tint: showOutline ? .accentColor : nil)
                 }
-            } label: {
-                Label("导出", systemImage: "square.and.arrow.up")
-                    .font(.subheadline.weight(.medium))
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                HStack(spacing: 4) {
+                    Button("编辑") { withAnimation(.snappy) { isPreviewMode = false } }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(!isPreviewMode ? Color.accentColor : .primary)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 7)
+                        .background(!isPreviewMode ? Color.primary.opacity(0.08) : .clear, in: Capsule())
+                        .buttonStyle(.plain)
+
+                    Button("阅读预览") { withAnimation(.snappy) { isPreviewMode = true } }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isPreviewMode ? Color.accentColor : .primary)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 7)
+                        .background(isPreviewMode ? Color.primary.opacity(0.08) : .clear, in: Capsule())
+                        .buttonStyle(.plain)
+                }
+                .padding(3)
+                .liquidGlassPill(interactive: true)
+
+                Spacer()
+
+                HStack(spacing: 8) {
+                    Button {
+                        withAnimation(.snappy) { showFindReplace.toggle() }
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(showFindReplace ? Color.accentColor : .primary)
+                            .frame(width: 38, height: 38)
+                            .liquidGlassCircle(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        withAnimation(.snappy) { showAI.toggle() }
+                    } label: {
+                        Image(systemName: "sparkle")
+                            .foregroundStyle(showAI ? Color.accentColor : .primary)
+                            .frame(width: 38, height: 38)
+                            .liquidGlassCircle(interactive: true, tint: showAI ? .accentColor : nil)
+                    }
+                    .buttonStyle(.plain)
+
+                    Menu {
+                        Button { exportPDF() } label: {
+                            Label("导出 PDF", systemImage: "doc.richtext")
+                        }
+                        Button { exportMD() } label: {
+                            Label("导出 Markdown (.md)", systemImage: "doc.plaintext")
+                        }
+                    } label: {
+                        Label("导出", systemImage: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 14)
+                            .frame(height: 38)
+                            .liquidGlassPill(interactive: true)
+                    }
+                }
             }
         }
         .padding(.horizontal, 18)
@@ -279,11 +309,11 @@ struct TextDocumentEditorView: View {
     private func formatButton(_ label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(label)
-                .font(.caption.weight(.medium))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color(uiColor: .systemBackground), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 7)
+                .liquidGlassPill(interactive: true)
         }
         .buttonStyle(.plain)
     }

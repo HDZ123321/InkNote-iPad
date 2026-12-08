@@ -119,7 +119,7 @@ struct SettingsModalView: View {
                 }
                 .padding(20)
             }
-            .background(Color(uiColor: .secondarySystemBackground))
+            .background(Color(uiColor: .secondarySystemBackground).opacity(0.45))
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -151,9 +151,10 @@ struct SettingsModalView: View {
             Image(systemName: "xmark")
                 .font(.subheadline.bold())
                 .foregroundStyle(.primary)
-                .frame(width: 30, height: 30)
-                .background(Color(uiColor: .tertiarySystemFill), in: Circle())
+                .frame(width: 32, height: 32)
+                .liquidGlassCircle(interactive: true)
         }
+        .buttonStyle(.plain)
     }
 
     private func settingBinding<T>(_ keyPath: WritableKeyPath<AppSettings, T>) -> Binding<T> {
@@ -701,12 +702,12 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
-                Section("InkNote 2.6 新特性") {
+                Section("InkNote 3.0 液态玻璃版") {
+                    Label("原生 iPadOS 26 Liquid Glass 实时折射工具栏与悬浮卡片", systemImage: "sparkles.rectangle.stack")
                     Label("写实笔盒 vs 图标笔盒实时切换 & 工具栏圆角样式自定义", systemImage: "paintbrush")
                     Label("完整 8 大 Prodrafts 设置子页面，开关全部真实生效", systemImage: "slider.horizontal.3")
-                    Label("可拖动/旋转画布标尺 & 基于大头针的 PPT 演示视图", systemImage: "ruler")
-                    Label("橡皮擦自动取消选择、演示触碰点、对象网格对齐与参考线", systemImage: "sparkles")
-                    Label("思维导图曲线/折线/直线样式与紧凑度实时调节", systemImage: "point.3.connected.trianglepath.dotted")
+                    Label("可拖动/旋转玻璃标尺 & 基于大头针的 PPT 演示视图", systemImage: "ruler")
+                    Label("四大文稿形态（无限/竖直/分页 PDF/文本文稿）全支持", systemImage: "square.stack.3d.up")
                 }
             }
             .navigationTitle("新功能")
@@ -722,7 +723,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("2.6.0 (iPadOS 原生)").foregroundStyle(.secondary)
+                        Text("3.0.0 (Liquid Glass · iPadOS 26)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")
