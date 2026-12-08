@@ -36,7 +36,57 @@ struct CanvasObjectsLayerView: View {
                 )
             }
 
-            // 2. Text boxes & sticky notes
+            // 2. Geometric Shapes (形状工具)
+            ForEach(draft.shapeItems) { shape in
+                CanvasShapeCard(
+                    item: shape,
+                    isDarkCanvas: draft.canvasTheme.isDark,
+                    isInteractive: isInteractive,
+                    onChangeLabel: { newLabel in
+                        updateShape(shape.id) { $0.label = newLabel }
+                    },
+                    onMove: { dx, dy in
+                        updateShape(shape.id) {
+                            $0.x += dx
+                            $0.y += dy
+                        }
+                    },
+                    onScale: { factor in
+                        updateShape(shape.id) {
+                            $0.width = max(60, min(900, $0.width * factor))
+                            $0.height = max(44, min(700, $0.height * factor))
+                        }
+                    },
+                    onDelete: {
+                        var copy = draft
+                        copy.shapeItems.removeAll { $0.id == shape.id }
+                        onUpdateDraft(copy)
+                    }
+                )
+            }
+
+            // 3. Editable Tables (画布表格)
+            ForEach(draft.tableItems) { table in
+                CanvasTableCard(
+                    item: table,
+                    isDarkCanvas: draft.canvasTheme.isDark,
+                    isInteractive: isInteractive,
+                    onUpdate: { updated in
+                        var copy = draft
+                        if let idx = copy.tableItems.firstIndex(where: { $0.id == table.id }) {
+                            copy.tableItems[idx] = updated
+                            onUpdateDraft(copy)
+                        }
+                    },
+                    onDelete: {
+                        var copy = draft
+                        copy.tableItems.removeAll { $0.id == table.id }
+                        onUpdateDraft(copy)
+                    }
+                )
+            }
+
+            // 4. Text boxes & sticky notes
             ForEach(draft.textItems) { item in
                 CanvasTextCard(
                     item: item,
@@ -59,7 +109,7 @@ struct CanvasObjectsLayerView: View {
                 )
             }
 
-            // 3. Interactive Mind Maps
+            // 5. Interactive Mind Maps
             ForEach(draft.mindMaps) { map in
                 MindMapCanvasCard(
                     map: map,
@@ -87,6 +137,51 @@ struct CanvasObjectsLayerView: View {
                     }
                 )
             }
+
+            // 6. Visual Canvas Pins (大头针)
+            ForEach(draft.bookmarks) { pin in
+                HStack(spacing: 4) {
+                    Image(systemName: "mappin.circle.fill")
+                        .foregroundStyle(Color(hex: pin.colorHex))
+                    Text(pin.name)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color(hex: pin.colorHex).opacity(0.6), lineWidth: 1))
+                .shadow(color: .black.opacity(0.1), radius: 4, y: 2)
+                .position(x: CGFloat(pin.pinX), y: CGFloat(pin.pinY))
+            }
+
+            // 7. Review Occlusion Tape (胶带遮挡与揭示)
+            ForEach(draft.tapeItems) { tape in
+                CanvasTapeCard(
+                    item: tape,
+                    isInteractive: isInteractive,
+                    onToggleReveal: {
+                        updateTape(tape.id) { $0.isRevealed.toggle() }
+                    },
+                    onMove: { dx, dy in
+                        updateTape(tape.id) {
+                            $0.x += dx
+                            $0.y += dy
+                        }
+                    },
+                    onResize: { dw, dh in
+                        updateTape(tape.id) {
+                            $0.width = max(80, min(900, $0.width + dw))
+                            $0.height = max(28, min(300, $0.height + dh))
+                        }
+                    },
+                    onDelete: {
+                        var copy = draft
+                        copy.tapeItems.removeAll { $0.id == tape.id }
+                        onUpdateDraft(copy)
+                    }
+                )
+            }
         }
         .frame(width: CGFloat(draft.canvasWidth), height: CGFloat(draft.canvasHeight), alignment: .topLeading)
         .allowsHitTesting(isInteractive)
@@ -104,6 +199,386 @@ struct CanvasObjectsLayerView: View {
         guard let idx = copy.imageItems.firstIndex(where: { $0.id == id }) else { return }
         mutate(&copy.imageItems[idx])
         onUpdateDraft(copy)
+    }
+
+    private func updateShape(_ id: UUID, mutate: (inout CanvasShapeItem) -> Void) {
+        var copy = draft
+        guard let idx = copy.shapeItems.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&copy.shapeItems[idx])
+        onUpdateDraft(copy)
+    }
+
+    private func updateTape(_ id: UUID, mutate: (inout CanvasTapeItem) -> Void) {
+        var copy = draft
+        guard let idx = copy.tapeItems.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&copy.tapeItems[idx])
+        onUpdateDraft(copy)
+    }
+}
+
+// MARK: - Review Occlusion Tape Card (胶带遮挡与揭示)
+
+private struct CanvasTapeCard: View {
+    let item: CanvasTapeItem
+    let isInteractive: Bool
+    let onToggleReveal: () -> Void
+    let onMove: (Double, Double) -> Void
+    let onResize: (Double, Double) -> Void
+    let onDelete: () -> Void
+
+    @State private var dragOffset: CGSize = .zero
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color(hex: item.colorHex).opacity(item.isRevealed ? 0.14 : 0.94))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            Color(hex: item.colorHex),
+                            style: StrokeStyle(lineWidth: item.isRevealed ? 1.5 : 1, dash: item.isRevealed ? [6, 4] : [])
+                        )
+                )
+                .shadow(color: item.isRevealed ? .clear : .black.opacity(0.1), radius: 4, y: 2)
+
+            if !item.isRevealed {
+                HStack(spacing: 6) {
+                    Image(systemName: "eye.slash")
+                        .font(.caption2)
+                    Text(item.label)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.black.opacity(0.68))
+                .padding(.horizontal, 8)
+            }
+
+            if isInteractive {
+                HStack(spacing: 4) {
+                    Spacer()
+                    Button { onResize(48, 0) } label: {
+                        Image(systemName: "arrow.left.and.right")
+                            .font(.caption2)
+                            .padding(5)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(role: .destructive, action: onDelete) {
+                        Image(systemName: "xmark")
+                            .font(.caption2.bold())
+                            .padding(5)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.trailing, 4)
+            }
+        }
+        .frame(width: CGFloat(item.width), height: CGFloat(item.height))
+        .position(
+            x: CGFloat(item.x) + CGFloat(item.width) / 2 + dragOffset.width,
+            y: CGFloat(item.y) + CGFloat(item.height) / 2 + dragOffset.height
+        )
+        .onTapGesture {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                onToggleReveal()
+            }
+        }
+        .gesture(
+            DragGesture()
+                .onChanged { val in
+                    guard isInteractive else { return }
+                    dragOffset = val.translation
+                }
+                .onEnded { val in
+                    guard isInteractive else { return }
+                    onMove(Double(val.translation.width), Double(val.translation.height))
+                    dragOffset = .zero
+                }
+        )
+    }
+}
+
+// MARK: - Geometric Shape Card
+
+private struct CanvasShapeCard: View {
+    let item: CanvasShapeItem
+    let isDarkCanvas: Bool
+    let isInteractive: Bool
+    let onChangeLabel: (String) -> Void
+    let onMove: (Double, Double) -> Void
+    let onScale: (Double) -> Void
+    let onDelete: () -> Void
+
+    @State private var dragOffset: CGSize = .zero
+    @State private var localLabel: String = ""
+
+    var body: some View {
+        ZStack {
+            shapeVisual
+                .frame(width: CGFloat(item.width), height: CGFloat(item.height))
+
+            if item.kind != .arrowRight {
+                if isInteractive {
+                    TextField("标注...", text: $localLabel)
+                        .multilineTextAlignment(.center)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(isDarkCanvas ? .white : .primary)
+                        .padding(.horizontal, 12)
+                        .onChange(of: localLabel) { _, val in
+                            if val != item.label { onChangeLabel(val) }
+                        }
+                } else if !item.label.isEmpty {
+                    Text(item.label)
+                        .multilineTextAlignment(.center)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(isDarkCanvas ? .white : .primary)
+                        .padding(.horizontal, 12)
+                }
+            }
+
+            if isInteractive {
+                VStack {
+                    HStack(spacing: 4) {
+                        Spacer()
+                        Button { onScale(0.85) } label: {
+                            Image(systemName: "minus")
+                                .font(.caption2.bold())
+                                .padding(5)
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        Button { onScale(1.18) } label: {
+                            Image(systemName: "plus")
+                                .font(.caption2.bold())
+                                .padding(5)
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        Button(role: .destructive, action: onDelete) {
+                            Image(systemName: "xmark")
+                                .font(.caption2.bold())
+                                .padding(5)
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                }
+                .padding(4)
+                .frame(width: CGFloat(item.width), height: CGFloat(item.height))
+            }
+        }
+        .position(
+            x: CGFloat(item.x) + CGFloat(item.width) / 2 + dragOffset.width,
+            y: CGFloat(item.y) + CGFloat(item.height) / 2 + dragOffset.height
+        )
+        .onAppear { localLabel = item.label }
+        .gesture(
+            DragGesture()
+                .onChanged { val in
+                    guard isInteractive else { return }
+                    dragOffset = val.translation
+                }
+                .onEnded { val in
+                    guard isInteractive else { return }
+                    onMove(Double(val.translation.width), Double(val.translation.height))
+                    dragOffset = .zero
+                }
+        )
+    }
+
+    @ViewBuilder
+    private var shapeVisual: some View {
+        let stroke = Color(hex: item.strokeColorHex)
+        let fill = stroke.opacity(item.fillOpacity)
+
+        switch item.kind {
+        case .rectangle:
+            Rectangle().fill(fill).overlay(Rectangle().stroke(stroke, lineWidth: 2.5))
+        case .roundedRect:
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(fill)
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(stroke, lineWidth: 2.5))
+        case .circle:
+            Ellipse().fill(fill).overlay(Ellipse().stroke(stroke, lineWidth: 2.5))
+        case .diamond:
+            DiamondShape().fill(fill).overlay(DiamondShape().stroke(stroke, lineWidth: 2.5))
+        case .triangle:
+            TriangleShape().fill(fill).overlay(TriangleShape().stroke(stroke, lineWidth: 2.5))
+        case .arrowRight:
+            ArrowRightShape().stroke(stroke, style: StrokeStyle(lineWidth: 3.5, lineCap: .round, lineJoin: .round))
+        }
+    }
+}
+
+private struct DiamondShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: rect.midX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
+        p.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.midY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+private struct TriangleShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: rect.midX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+private struct ArrowRightShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX + 6, y: rect.midY))
+        p.addLine(to: CGPoint(x: rect.maxX - 10, y: rect.midY))
+        p.move(to: CGPoint(x: rect.maxX - 24, y: rect.midY - 14))
+        p.addLine(to: CGPoint(x: rect.maxX - 6, y: rect.midY))
+        p.addLine(to: CGPoint(x: rect.maxX - 24, y: rect.midY + 14))
+        return p
+    }
+}
+
+// MARK: - Editable Canvas Table Card (画布表格)
+
+private struct CanvasTableCard: View {
+    let item: CanvasTableItem
+    let isDarkCanvas: Bool
+    let isInteractive: Bool
+    let onUpdate: (CanvasTableItem) -> Void
+    let onDelete: () -> Void
+
+    @State private var dragOffset: CGSize = .zero
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if isInteractive {
+                HStack(spacing: 8) {
+                    Image(systemName: "tablecells")
+                        .foregroundStyle(Color.accentColor)
+                    Text(item.title)
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Button("+行") {
+                        var copy = item
+                        let cols = max(1, copy.rows.first?.count ?? 3)
+                        copy.rows.append(Array(repeating: "", count: cols))
+                        onUpdate(copy)
+                    }
+                    .font(.caption2.bold())
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    Button("+列") {
+                        var copy = item
+                        for idx in copy.rows.indices {
+                            copy.rows[idx].append(idx == 0 ? "新列" : "")
+                        }
+                        onUpdate(copy)
+                    }
+                    .font(.caption2.bold())
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    Button(role: .destructive, action: onDelete) {
+                        Image(systemName: "trash")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.red)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.accentColor.opacity(0.08))
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture()
+                        .onChanged { dragOffset = $0.translation }
+                        .onEnded { val in
+                            var copy = item
+                            copy.x += Double(val.translation.width)
+                            copy.y += Double(val.translation.height)
+                            onUpdate(copy)
+                            dragOffset = .zero
+                        }
+                )
+            }
+
+            VStack(spacing: 0) {
+                ForEach(Array(item.rows.enumerated()), id: \.offset) { rIdx, row in
+                    HStack(spacing: 0) {
+                        ForEach(Array(row.enumerated()), id: \.offset) { cIdx, cell in
+                            TableCellField(
+                                value: cell,
+                                isHeader: rIdx == 0,
+                                isDarkCanvas: isDarkCanvas,
+                                isInteractive: isInteractive,
+                                width: CGFloat(item.columnWidth),
+                                onCommit: { newVal in
+                                    var copy = item
+                                    if rIdx < copy.rows.count && cIdx < copy.rows[rIdx].count {
+                                        copy.rows[rIdx][cIdx] = newVal
+                                        onUpdate(copy)
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        .background(isDarkCanvas ? Color(white: 0.14) : Color.white.opacity(0.95))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+        .offset(x: CGFloat(item.x) + dragOffset.width, y: CGFloat(item.y) + dragOffset.height)
+    }
+}
+
+private struct TableCellField: View {
+    let value: String
+    let isHeader: Bool
+    let isDarkCanvas: Bool
+    let isInteractive: Bool
+    let width: CGFloat
+    let onCommit: (String) -> Void
+
+    @State private var draftText: String = ""
+
+    var body: some View {
+        Group {
+            if isInteractive {
+                TextField(isHeader ? "列标题" : "内容", text: $draftText)
+                    .font(isHeader ? .subheadline.bold() : .subheadline)
+                    .onChange(of: draftText) { _, val in
+                        if val != value { onCommit(val) }
+                    }
+            } else {
+                Text(value.isEmpty ? " " : value)
+                    .font(isHeader ? .subheadline.bold() : .subheadline)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .foregroundStyle(isDarkCanvas ? .white : .primary)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(width: width, alignment: .leading)
+        .background(isHeader ? Color.accentColor.opacity(0.12) : Color.clear)
+        .overlay(Rectangle().stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
+        .onAppear { draftText = value }
+        .onChange(of: value) { _, v in if draftText != v { draftText = v } }
     }
 }
 
@@ -143,9 +618,7 @@ private struct CanvasTextCard: View {
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture()
-                        .onChanged { value in
-                            dragOffset = value.translation
-                        }
+                        .onChanged { dragOffset = $0.translation }
                         .onEnded { value in
                             onMove(Double(value.translation.width), Double(value.translation.height))
                             dragOffset = .zero
@@ -161,9 +634,7 @@ private struct CanvasTextCard: View {
                 .padding(.bottom, 10)
                 .padding(.top, isInteractive ? 2 : 10)
                 .onChange(of: localText) { _, newValue in
-                    if newValue != item.text {
-                        onChangeText(newValue)
-                    }
+                    if newValue != item.text { onChangeText(newValue) }
                 }
         }
         .frame(width: CGFloat(item.width), alignment: .topLeading)
@@ -184,9 +655,7 @@ private struct CanvasTextCard: View {
             y: CGFloat(item.y) + 65 + dragOffset.height
         )
         .onAppear { localText = item.text }
-        .onChange(of: item.text) { _, newVal in
-            if localText != newVal { localText = newVal }
-        }
+        .onChange(of: item.text) { _, newVal in if localText != newVal { localText = newVal } }
     }
 }
 
@@ -343,12 +812,10 @@ private struct MindMapNodeBranchView: View {
     let onDeleteSelf: (() -> Void)?
 
     @State private var editingText: String = ""
-
     private let branchPalette = ["#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#5AC8FA", "#007AFF"]
 
     var body: some View {
         HStack(alignment: .center, spacing: 20) {
-            // Node pill
             HStack(spacing: 6) {
                 if isInteractive {
                     TextField("主题", text: $editingText)
@@ -420,7 +887,6 @@ private struct MindMapNodeBranchView: View {
                     .strokeBorder(Color(hex: node.colorHex), lineWidth: isRoot ? 0 : 1.6)
             )
 
-            // Children column with visual connector line
             if !node.isCollapsed && !node.children.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(Array(node.children.enumerated()), id: \.element.id) { idx, child in
@@ -460,8 +926,6 @@ private struct MindMapNodeBranchView: View {
             }
         }
         .onAppear { editingText = node.title }
-        .onChange(of: node.title) { _, val in
-            if editingText != val { editingText = val }
-        }
+        .onChange(of: node.title) { _, val in if editingText != val { editingText = val } }
     }
 }

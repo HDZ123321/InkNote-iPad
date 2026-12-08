@@ -204,6 +204,15 @@ struct SettingsModalView: View {
                         }
                     }
                 }
+                Section("屏幕与显示") {
+                    Toggle("保持屏幕常亮（防止笔记时自动息屏）", isOn: Binding(
+                        get: { store.settings.keepScreenAwake },
+                        set: {
+                            store.settings.keepScreenAwake = $0
+                            store.saveSettings()
+                        }
+                    ))
+                }
                 Section("新建草稿默认纸张纹理") {
                     Picker("纸张样式", selection: Binding(
                         get: { store.settings.defaultPaperStyle },
@@ -372,12 +381,12 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
-                Section("InkNote 2.0 新特性") {
-                    Label("全新 Prodrafts 风格无边草稿库与护眼绿画布", systemImage: "rectangle.grid.2x2")
-                    Label("顶部液态玻璃双悬浮工具栏 + 原生 PencilKit", systemImage: "pencil.and.outline")
-                    Label("悬浮可拖拽计算器 + 离线手写算式识别", systemImage: "function")
-                    Label("悬浮 AI 学习助手（8 大快捷指令 + 一键导图）", systemImage: "sparkle")
-                    Label("画布思维导图 + Markdown 一键导入", systemImage: "point.3.connected.trianglepath.dotted")
+                Section("InkNote 2.5 新特性（对标 Prodrafts 官方手册）") {
+                    Label("四种笔记形态：无限画布、竖直文稿、分页 PDF 批注、文本文稿", systemImage: "square.stack.3d.up")
+                    Label("复习遮挡胶带（点击揭示答案）与可视化大头针定位", systemImage: "rectangle.fill.on.rectangle.fill")
+                    Label("激光笔渐隐演示、几何形状工具与可编辑画布表格", systemImage: "wand.and.rays")
+                    Label("课堂录音与多倍速回放 + 悬浮秒表与番茄倒计时", systemImage: "waveform")
+                    Label("AI Learn 互动翻转闪卡练习 + 废纸篓防误删恢复", systemImage: "rectangle.on.rectangle.angled")
                 }
             }
             .navigationTitle("新功能")
@@ -394,7 +403,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("2.0.0 (iPadOS 原生)")
+                        Text("2.5.0 (iPadOS 原生)")
                             .foregroundStyle(.secondary)
                     }
                     HStack {

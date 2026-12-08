@@ -1,6 +1,44 @@
 import Foundation
 import SwiftUI
 
+// MARK: - Four Core Note Types (Matching Prodrafts Manual)
+
+enum DraftKind: String, Codable, CaseIterable, Identifiable {
+    case infinite
+    case vertical
+    case pagedPDF
+    case document
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .infinite: return "无限文稿"
+        case .vertical: return "竖直文稿"
+        case .pagedPDF: return "分页 / PDF"
+        case .document: return "文本文稿"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .infinite: return "无限"
+        case .vertical: return "竖直"
+        case .pagedPDF: return "分页"
+        case .document: return "文档"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .infinite: return "infinity"
+        case .vertical: return "arrow.up.and.down.text.horizontal"
+        case .pagedPDF: return "doc.on.doc"
+        case .document: return "doc.text"
+        }
+    }
+}
+
 // MARK: - Canvas Appearance
 
 enum CanvasTheme: String, Codable, CaseIterable, Identifiable {
@@ -33,7 +71,6 @@ enum CanvasTheme: String, Codable, CaseIterable, Identifiable {
     }
 
     var color: Color { Color(uiColor: uiColor) }
-
     var isDark: Bool { self == .midnightBlack }
 
     var patternStrokeColor: UIColor {
@@ -84,6 +121,7 @@ enum CanvasToolKind: String, CaseIterable, Identifiable {
     case highlighter
     case eraser
     case lasso
+    case laser
 
     var id: String { rawValue }
 
@@ -96,6 +134,7 @@ enum CanvasToolKind: String, CaseIterable, Identifiable {
         case .highlighter: return "荧光笔"
         case .eraser: return "橡皮擦"
         case .lasso: return "套索"
+        case .laser: return "激光笔"
         }
     }
 
@@ -108,6 +147,7 @@ enum CanvasToolKind: String, CaseIterable, Identifiable {
         case .highlighter: return "highlighter"
         case .eraser: return "eraser"
         case .lasso: return "lasso"
+        case .laser: return "wand.and.rays"
         }
     }
 }
@@ -133,6 +173,76 @@ struct CanvasImageItem: Identifiable, Codable, Hashable {
     var y: Double
     var width: Double = 320
     var height: Double = 240
+}
+
+/// Review occlusion tape (胶带遮挡与揭示)
+struct CanvasTapeItem: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var x: Double
+    var y: Double
+    var width: Double = 220
+    var height: Double = 46
+    var colorHex: String = "#FFCC00"
+    var label: String = "轻点揭示"
+    var isRevealed: Bool = false
+}
+
+enum CanvasShapeKind: String, Codable, CaseIterable, Identifiable {
+    case rectangle
+    case roundedRect
+    case circle
+    case diamond
+    case triangle
+    case arrowRight
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .rectangle: return "矩形"
+        case .roundedRect: return "圆角矩形"
+        case .circle: return "椭圆 / 圆"
+        case .diamond: return "菱形"
+        case .triangle: return "三角形"
+        case .arrowRight: return "箭头"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .rectangle: return "rectangle"
+        case .roundedRect: return "app"
+        case .circle: return "circle"
+        case .diamond: return "diamond"
+        case .triangle: return "triangle"
+        case .arrowRight: return "arrow.right"
+        }
+    }
+}
+
+struct CanvasShapeItem: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var kind: CanvasShapeKind = .roundedRect
+    var x: Double
+    var y: Double
+    var width: Double = 180
+    var height: Double = 110
+    var strokeColorHex: String = "#007AFF"
+    var fillOpacity: Double = 0.14
+    var label: String = ""
+}
+
+struct CanvasTableItem: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var x: Double
+    var y: Double
+    var title: String = "对比表格"
+    var rows: [[String]] = [
+        ["项目", "要点", "备注"],
+        ["概念 A", "", ""],
+        ["概念 B", "", ""]
+    ]
+    var columnWidth: Double = 140
 }
 
 struct MindMapNode: Identifiable, Codable, Hashable {
@@ -169,7 +279,6 @@ struct MindMapCanvasItem: Identifiable, Codable, Hashable {
         )
     }
 
-    /// Parses Markdown headings (`#`, `##`) or indented bullet lists (`-`, `*`) into a MindMap tree.
     static func fromMarkdown(_ text: String, at x: Double, y: Double) -> MindMapCanvasItem {
         let palette = ["#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#5AC8FA", "#007AFF"]
         let rawLines = text
@@ -213,10 +322,7 @@ struct MindMapCanvasItem: Identifiable, Codable, Hashable {
 
         var rootTitle = "思维导图"
         var startIndex = 0
-        if parsed[0].level == 0 {
-            rootTitle = parsed[0].title
-            startIndex = 1
-        } else if parsed.count == 1 {
+        if parsed[0].level == 0 || parsed.count == 1 {
             rootTitle = parsed[0].title
             startIndex = 1
         }
@@ -226,11 +332,9 @@ struct MindMapCanvasItem: Identifiable, Codable, Hashable {
         func insert(node: MindMapNode, atDepth depth: Int, into parent: inout MindMapNode, currentDepth: Int) {
             if currentDepth + 1 >= depth || parent.children.isEmpty {
                 var colored = node
-                if currentDepth == 0 {
-                    colored.colorHex = palette[parent.children.count % palette.count]
-                } else {
-                    colored.colorHex = parent.colorHex
-                }
+                colored.colorHex = (currentDepth == 0)
+                    ? palette[parent.children.count % palette.count]
+                    : parent.colorHex
                 parent.children.append(colored)
             } else {
                 let lastIdx = parent.children.count - 1
@@ -240,21 +344,79 @@ struct MindMapCanvasItem: Identifiable, Codable, Hashable {
 
         for idx in startIndex..<parsed.count {
             let item = parsed[idx]
-            let newNode = MindMapNode(title: item.title)
-            insert(node: newNode, atDepth: max(1, item.level), into: &root, currentDepth: 0)
+            insert(node: MindMapNode(title: item.title), atDepth: max(1, item.level), into: &root, currentDepth: 0)
         }
 
         return MindMapCanvasItem(x: x, y: y, root: root)
     }
 }
 
+/// Visual canvas pin (大头针) + viewport bookmark
 struct DraftBookmark: Identifiable, Codable, Hashable {
     var id: UUID = UUID()
     var name: String
+    var pinX: Double = 1200
+    var pinY: Double = 1200
+    var colorHex: String = "#FF3B30"
     var offsetX: Double
     var offsetY: Double
     var zoomScale: Double
     var createdAt: Date = Date()
+}
+
+/// Audio recording attached to a draft
+struct AudioRecordingItem: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var title: String
+    var fileName: String
+    var duration: Double
+    var createdAt: Date = Date()
+}
+
+/// Page item for Paged Notes & Imported PDFs
+struct DraftPage: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var pdfPageIndex: Int? = nil // non-nil when backed by imported PDF file
+    var paperStyle: PaperStyle = .lined
+    var rotationDegrees: Int = 0
+    var isBookmarked: Bool = false
+    var label: String = ""
+}
+
+// MARK: - Flashcard (Learn Mode)
+
+struct LearnFlashcard: Identifiable, Hashable {
+    let id = UUID()
+    let front: String
+    let back: String
+
+    static func parse(from aiReply: String) -> [LearnFlashcard] {
+        let lines = aiReply.components(separatedBy: .newlines)
+        var cards: [LearnFlashcard] = []
+        var currentFront: String?
+
+        for raw in lines {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+
+            let lower = line.lowercased()
+            if line.hasPrefix("Q:") || line.hasPrefix("Q：") || line.hasPrefix("问：") || line.hasPrefix("正面：") || lower.hasPrefix("front:") || line.contains("正面") && line.contains("：") {
+                if let idx = line.firstIndex(where: { $0 == ":" || $0 == "：" }) {
+                    currentFront = String(line[line.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+                }
+            } else if let front = currentFront,
+                      (line.hasPrefix("A:") || line.hasPrefix("A：") || line.hasPrefix("答：") || line.hasPrefix("背面：") || lower.hasPrefix("back:") || (line.contains("背面") && line.contains("："))) {
+                if let idx = line.firstIndex(where: { $0 == ":" || $0 == "：" }) {
+                    let back = String(line[line.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+                    if !front.isEmpty && !back.isEmpty {
+                        cards.append(LearnFlashcard(front: front, back: back))
+                    }
+                    currentFront = nil
+                }
+            }
+        }
+        return cards
+    }
 }
 
 // MARK: - Folder & Draft
@@ -269,16 +431,33 @@ struct Folder: Identifiable, Codable, Hashable {
 struct Draft: Identifiable, Codable, Hashable {
     var id: UUID = UUID()
     var folderId: UUID?
+    var kind: DraftKind = .infinite
     var title: String = "未命名"
     var isFavorite: Bool = false
+    var deletedAt: Date? = nil // Non-nil means in Trash (废纸篓)
+
     var canvasTheme: CanvasTheme = .eyeCareGreen
     var paperStyle: PaperStyle = .blank
     var canvasWidth: Double = 3200
     var canvasHeight: Double = 3200
+
+    // Infinite / Vertical canvas objects
     var textItems: [CanvasTextItem] = []
     var imageItems: [CanvasImageItem] = []
+    var tapeItems: [CanvasTapeItem] = []
+    var shapeItems: [CanvasShapeItem] = []
+    var tableItems: [CanvasTableItem] = []
     var mindMaps: [MindMapCanvasItem] = []
     var bookmarks: [DraftBookmark] = []
+    var recordings: [AudioRecordingItem] = []
+
+    // Paged / PDF fields
+    var pdfFileName: String? = nil
+    var pages: [DraftPage] = []
+
+    // Rich Text Document fields
+    var documentMarkdown: String = ""
+
     var recognizedText: String = ""
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
@@ -287,6 +466,8 @@ struct Draft: Identifiable, Codable, Hashable {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "未命名" : trimmed
     }
+
+    var isTrashed: Bool { deletedAt != nil }
 }
 
 // MARK: - App Settings & Persistence Payloads
@@ -298,6 +479,7 @@ struct AppSettings: Codable, Equatable {
     var showZoomBadge: Bool = true
     var twoFingerUndo: Bool = true
     var autoOCR: Bool = true
+    var keepScreenAwake: Bool = false
     var defaultFontSize: Double = 20
 
     // AI settings (OpenAI-compatible endpoint, user-configurable)
@@ -310,12 +492,14 @@ struct AppSettings: Codable, Equatable {
 enum HomeTab: String, CaseIterable, Identifiable {
     case drafts
     case favorites
+    case trash
 
     var id: String { rawValue }
     var displayName: String {
         switch self {
         case .drafts: return "草稿"
         case .favorites: return "收藏夹"
+        case .trash: return "废纸篓"
         }
     }
 }
@@ -341,7 +525,7 @@ struct StoreSnapshot: Codable {
 }
 
 struct BackupPayload: Codable {
-    var version: Int = 2
+    var version: Int = 3
     var exportedAt: Date = Date()
     var folders: [Folder]
     var drafts: [Draft]

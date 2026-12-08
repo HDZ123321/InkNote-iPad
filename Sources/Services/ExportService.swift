@@ -1,6 +1,8 @@
 import Foundation
 import UIKit
 import PencilKit
+import PDFKit
+import CoreText
 
 enum ExportService {
     static func sanitizedFileName(_ raw: String, fallback: String = "InkNote") -> String {
@@ -13,31 +15,105 @@ enum ExportService {
     }
 
     static func exportMarkdown(draft: Draft) throws -> URL {
-        var sections: [String] = ["# \(draft.displayTitle)"]
+        let content: String
+        if draft.kind == .document {
+            content = draft.documentMarkdown
+        } else {
+            var sections: [String] = ["# \(draft.displayTitle)"]
 
-        if !draft.textItems.isEmpty {
-            sections.append("## 文本内容")
-            for item in draft.textItems {
-                sections.append(item.text)
+            if !draft.textItems.isEmpty {
+                sections.append("## 文本内容")
+                for item in draft.textItems {
+                    sections.append(item.text)
+                }
             }
-        }
 
-        if !draft.mindMaps.isEmpty {
-            sections.append("## 思维导图")
-            for map in draft.mindMaps {
-                sections.append(renderMindMapMarkdown(node: map.root, level: 0))
+            if !draft.tableItems.isEmpty {
+                sections.append("## 表格内容")
+                for tbl in draft.tableItems {
+                    var lines: [String] = ["### \(tbl.title)"]
+                    for (rIdx, row) in tbl.rows.enumerated() {
+                        lines.append("| " + row.joined(separator: " | ") + " |")
+                        if rIdx == 0 {
+                            lines.append("| " + row.map { _ in "---" }.joined(separator: " | ") + " |")
+                        }
+                    }
+                    sections.append(lines.joined(separator: "\n"))
+                }
             }
+
+            if !draft.mindMaps.isEmpty {
+                sections.append("## 思维导图")
+                for map in draft.mindMaps {
+                    sections.append(renderMindMapMarkdown(node: map.root, level: 0))
+                }
+            }
+
+            if !draft.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sections.append("## 手写 / PDF 文本")
+                sections.append(draft.recognizedText)
+            }
+
+            content = sections.joined(separator: "\n\n")
         }
 
-        if !draft.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            sections.append("## 手写识别文本")
-            sections.append(draft.recognizedText)
-        }
-
-        let content = sections.joined(separator: "\n\n")
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(sanitizedFileName(draft.displayTitle)).md")
         try content.write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+
+    static func exportDocumentPDF(draft: Draft) throws -> URL {
+        let pageRect = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let renderer = UIGraphicsPDFRenderer(bounds: pageRect)
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 6
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 13.5),
+            .foregroundColor: UIColor.black,
+            .paragraphStyle: paragraph
+        ]
+
+        let fullText = NSAttributedString(string: draft.documentMarkdown, attributes: attrs)
+        let framesetter = CTFramesetterCreateWithAttributedString(fullText)
+
+        let data = renderer.pdfData { ctx in
+            var currentRange = CFRange(location: 0, length: 0)
+            let printableRect = pageRect.insetBy(dx: 48, dy: 52)
+
+            repeat {
+                ctx.beginPage()
+                let cg = ctx.cgContext
+                UIColor.white.setFill()
+                cg.fill(pageRect)
+
+                cg.saveGState()
+                cg.textMatrix = .identity
+                cg.translateBy(x: 0, y: pageRect.height)
+                cg.scaleBy(x: 1.0, y: -1.0)
+
+                let path = CGMutablePath()
+                path.addRect(CGRect(
+                    x: printableRect.minX,
+                    y: pageRect.height - printableRect.maxY,
+                    width: printableRect.width,
+                    height: printableRect.height
+                ))
+
+                let frame = CTFramesetterCreateFrame(framesetter, currentRange, path, nil)
+                CTFrameDraw(frame, cg)
+                cg.restoreGState()
+
+                let visibleRange = CTFrameGetVisibleStringRange(frame)
+                if visibleRange.length == 0 { break }
+                currentRange.location += visibleRange.length
+            } while currentRange.location < fullText.length
+        }
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(sanitizedFileName(draft.displayTitle)).pdf")
+        try data.write(to: url, options: .atomic)
         return url
     }
 
@@ -55,7 +131,10 @@ enum ExportService {
         drawing: PKDrawing,
         loadImage: (String) -> UIImage?
     ) throws -> URL {
-        // Compute tight bounding rect enclosing all ink + objects, with fallback
+        if draft.kind == .document {
+            return try exportDocumentPDF(draft: draft)
+        }
+
         var contentRect = drawing.bounds.isNull ? CGRect.null : drawing.bounds
 
         for item in draft.textItems {
@@ -64,6 +143,16 @@ enum ExportService {
         }
         for img in draft.imageItems {
             let r = CGRect(x: img.x, y: img.y, width: img.width, height: img.height)
+            contentRect = contentRect.isNull ? r : contentRect.union(r)
+        }
+        for shape in draft.shapeItems {
+            let r = CGRect(x: shape.x, y: shape.y, width: shape.width, height: shape.height)
+            contentRect = contentRect.isNull ? r : contentRect.union(r)
+        }
+        for table in draft.tableItems {
+            let w = Double(max(1, table.rows.first?.count ?? 3)) * table.columnWidth
+            let h = Double(max(1, table.rows.count)) * 42 + 40
+            let r = CGRect(x: table.x, y: table.y, width: w, height: h)
             contentRect = contentRect.isNull ? r : contentRect.union(r)
         }
         for map in draft.mindMaps {
@@ -89,34 +178,62 @@ enum ExportService {
             ctx.beginPage()
             let cg = ctx.cgContext
 
-            // Background
             draft.canvasTheme.uiColor.setFill()
             cg.fill(pageRect)
 
-            // Paper pattern
-            drawPaperPattern(in: cg, rect: pageRect, style: draft.paperStyle, color: draft.canvasTheme.patternStrokeColor)
+            drawPaperPatternPublic(in: cg, rect: pageRect, style: draft.paperStyle, color: draft.canvasTheme.patternStrokeColor)
 
             // Images
             for imgItem in draft.imageItems {
                 if let uiImage = loadImage(imgItem.fileName) {
-                    let r = CGRect(
-                        x: imgItem.x + originOffset.x,
-                        y: imgItem.y + originOffset.y,
-                        width: imgItem.width,
-                        height: imgItem.height
-                    )
+                    let r = CGRect(x: imgItem.x + originOffset.x, y: imgItem.y + originOffset.y, width: imgItem.width, height: imgItem.height)
                     uiImage.draw(in: r)
                 }
             }
 
+            // Shapes
+            for shape in draft.shapeItems {
+                let r = CGRect(x: shape.x + originOffset.x, y: shape.y + originOffset.y, width: shape.width, height: shape.height)
+                let strokeCol = UIColor(hex: shape.strokeColorHex)
+                strokeCol.withAlphaComponent(CGFloat(shape.fillOpacity)).setFill()
+                strokeCol.setStroke()
+                let path: UIBezierPath
+                switch shape.kind {
+                case .rectangle:
+                    path = UIBezierPath(rect: r)
+                case .roundedRect:
+                    path = UIBezierPath(roundedRect: r, cornerRadius: 14)
+                case .circle:
+                    path = UIBezierPath(ovalIn: r)
+                case .diamond:
+                    path = UIBezierPath()
+                    path.move(to: CGPoint(x: r.midX, y: r.minY))
+                    path.addLine(to: CGPoint(x: r.maxX, y: r.midY))
+                    path.addLine(to: CGPoint(x: r.midX, y: r.maxY))
+                    path.addLine(to: CGPoint(x: r.minX, y: r.midY))
+                    path.close()
+                case .triangle:
+                    path = UIBezierPath()
+                    path.move(to: CGPoint(x: r.midX, y: r.minY))
+                    path.addLine(to: CGPoint(x: r.maxX, y: r.maxY))
+                    path.addLine(to: CGPoint(x: r.minX, y: r.maxY))
+                    path.close()
+                case .arrowRight:
+                    path = UIBezierPath()
+                    path.move(to: CGPoint(x: r.minX, y: r.midY))
+                    path.addLine(to: CGPoint(x: r.maxX - 18, y: r.midY))
+                    path.move(to: CGPoint(x: r.maxX - 24, y: r.midY - 14))
+                    path.addLine(to: CGPoint(x: r.maxX, y: r.midY))
+                    path.addLine(to: CGPoint(x: r.maxX - 24, y: r.midY + 14))
+                }
+                path.lineWidth = 2.5
+                if shape.kind != .arrowRight { path.fill() }
+                path.stroke()
+            }
+
             // Text items
             for textItem in draft.textItems {
-                let r = CGRect(
-                    x: textItem.x + originOffset.x,
-                    y: textItem.y + originOffset.y,
-                    width: textItem.width,
-                    height: 600
-                )
+                let r = CGRect(x: textItem.x + originOffset.x, y: textItem.y + originOffset.y, width: textItem.width, height: 600)
                 if textItem.isSticky {
                     let cardRect = CGRect(x: r.minX - 10, y: r.minY - 8, width: r.width + 20, height: 160)
                     UIColor(hex: textItem.stickyColorHex).setFill()
@@ -129,15 +246,33 @@ enum ExportService {
                 textItem.text.draw(in: r, withAttributes: attrs)
             }
 
-            // Mind maps summary outline on PDF
+            // Tables
+            for tbl in draft.tableItems {
+                let startX = tbl.x + originOffset.x
+                var y = tbl.y + originOffset.y
+                let cellH: CGFloat = 34
+                let cellW = CGFloat(tbl.columnWidth)
+                for (rIdx, row) in tbl.rows.enumerated() {
+                    for (cIdx, cell) in row.enumerated() {
+                        let cellRect = CGRect(x: startX + CGFloat(cIdx) * cellW, y: y, width: cellW, height: cellH)
+                        (rIdx == 0 ? UIColor.systemBlue.withAlphaComponent(0.12) : UIColor.white.withAlphaComponent(0.8)).setFill()
+                        UIBezierPath(rect: cellRect).fill()
+                        UIColor.gray.withAlphaComponent(0.4).setStroke()
+                        UIBezierPath(rect: cellRect).stroke()
+                        let attrs: [NSAttributedString.Key: Any] = [
+                            .font: UIFont.systemFont(ofSize: 13, weight: rIdx == 0 ? .semibold : .regular),
+                            .foregroundColor: UIColor.black
+                        ]
+                        cell.draw(in: cellRect.insetBy(dx: 6, dy: 7), withAttributes: attrs)
+                    }
+                    y += cellH
+                }
+            }
+
+            // Mind maps
             for map in draft.mindMaps {
                 let summary = renderMindMapMarkdown(node: map.root, level: 0)
-                let r = CGRect(
-                    x: map.x + originOffset.x,
-                    y: map.y + originOffset.y,
-                    width: 560,
-                    height: 500
-                )
+                let r = CGRect(x: map.x + originOffset.x, y: map.y + originOffset.y, width: 560, height: 500)
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: UIFont.systemFont(ofSize: 16, weight: .medium),
                     .foregroundColor: draft.canvasTheme.isDark ? UIColor.white : UIColor.black
@@ -154,6 +289,13 @@ enum ExportService {
                 }
                 inkImage?.draw(in: CGRect(origin: .zero, size: contentRect.size))
             }
+
+            // Unrevealed Tape items stay opaque over ink
+            for tape in draft.tapeItems where !tape.isRevealed {
+                let r = CGRect(x: tape.x + originOffset.x, y: tape.y + originOffset.y, width: tape.width, height: tape.height)
+                UIColor(hex: tape.colorHex).setFill()
+                UIBezierPath(roundedRect: r, cornerRadius: 8).fill()
+            }
         }
 
         let url = FileManager.default.temporaryDirectory
@@ -162,7 +304,7 @@ enum ExportService {
         return url
     }
 
-    private static func drawPaperPattern(in cg: CGContext, rect: CGRect, style: PaperStyle, color: UIColor) {
+    static func drawPaperPatternPublic(in cg: CGContext, rect: CGRect, style: PaperStyle, color: UIColor) {
         cg.saveGState()
         defer { cg.restoreGState() }
         cg.setStrokeColor(color.cgColor)

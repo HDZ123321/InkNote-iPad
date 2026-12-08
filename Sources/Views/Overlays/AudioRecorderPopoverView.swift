@@ -1,0 +1,143 @@
+import SwiftUI
+
+struct AudioRecorderPopoverView: View {
+    @ObservedObject var audioService: AudioRecorderService
+    let recordings: [AudioRecordingItem]
+    let onStartRecording: () -> Void
+    let onStopRecording: () -> Void
+    let onTogglePlay: (AudioRecordingItem) -> Void
+    let onDelete: (AudioRecordingItem) -> Void
+    let onClose: () -> Void
+
+    private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("课堂录音与回放", systemImage: "waveform")
+                    .font(.headline)
+                Spacer()
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.caption.bold())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if let err = audioService.lastError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            // Record button bar
+            HStack(spacing: 12) {
+                Button {
+                    if audioService.isRecording {
+                        onStopRecording()
+                    } else {
+                        onStartRecording()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: audioService.isRecording ? "stop.circle.fill" : "record.circle")
+                            .font(.title3)
+                        Text(audioService.isRecording ? "停止录音" : "开始录音")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(audioService.isRecording ? Color.red : Color.accentColor, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if audioService.isRecording {
+                    Text(AudioRecorderService.formatDuration(audioService.recordingElapsed))
+                        .font(.headline.monospacedDigit())
+                        .foregroundStyle(.red)
+                }
+
+                Spacer()
+            }
+
+            // Playback rate selector
+            HStack(spacing: 6) {
+                Text("倍速:")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(rates, id: \.self) { r in
+                    Button("\(String(format: "%g", r))x") {
+                        audioService.setRate(r)
+                    }
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule().fill(audioService.playbackRate == r ? Color.accentColor : Color(uiColor: .secondarySystemBackground))
+                    )
+                    .foregroundStyle(audioService.playbackRate == r ? .white : .primary)
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Divider()
+
+            if recordings.isEmpty {
+                Text("暂无录音。可以一边在画布上记笔记，一边录制课堂讲解。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(recordings) { item in
+                            let isPlaying = (audioService.playingRecordingId == item.id)
+                            HStack(spacing: 10) {
+                                Button {
+                                    onTogglePlay(item)
+                                } label: {
+                                    Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                        .font(.title2)
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                                .buttonStyle(.plain)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.title)
+                                        .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                    Text(
+                                        isPlaying
+                                        ? "\(AudioRecorderService.formatDuration(audioService.playbackProgress)) / \(AudioRecorderService.formatDuration(item.duration))"
+                                        : AudioRecorderService.formatDuration(item.duration)
+                                    )
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                }
+
+                                Spacer()
+
+                                Button(role: .destructive) {
+                                    onDelete(item)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(10)
+                            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                        }
+                    }
+                }
+                .frame(maxHeight: 200)
+            }
+        }
+        .padding(16)
+        .frame(width: 340)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
+    }
+}

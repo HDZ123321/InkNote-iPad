@@ -14,6 +14,7 @@ struct AIAssistantPopoverView: View {
     @State private var includeCanvasContext: Bool = true
     @State private var isExpanded: Bool = false
     @State private var errorMessage: String?
+    @State private var activeFlashcards: [LearnFlashcard]? = nil
 
     private let primaryActions: [AIQuickAction] = [.translate, .explainConcept, .summarize, .solveProblem]
     private let studyActions: [AIQuickAction] = [.dictation, .quiz, .flashcards, .mindMap]
@@ -146,6 +147,12 @@ struct AIAssistantPopoverView: View {
                 .fill(Color(uiColor: .systemBackground))
         )
         .shadow(color: .black.opacity(0.18), radius: 22, y: 10)
+        .sheet(isPresented: Binding(
+            get: { activeFlashcards != nil },
+            set: { if !$0 { activeFlashcards = nil } }
+        )) {
+            LearnFlashcardsView(cards: activeFlashcards ?? [])
+        }
     }
 
     private var welcomeQuickActionsView: some View {
@@ -261,6 +268,18 @@ struct AIAssistantPopoverView: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
+
+                                let parsedCards = LearnFlashcard.parse(from: msg.content)
+                                if !parsedCards.isEmpty {
+                                    Button {
+                                        activeFlashcards = parsedCards
+                                    } label: {
+                                        Label("Learn 闪卡(\(parsedCards.count))", systemImage: "rectangle.on.rectangle.angled")
+                                            .font(.caption2.weight(.medium))
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.mini)
+                                }
                             }
                         }
                     }

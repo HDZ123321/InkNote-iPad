@@ -1,0 +1,154 @@
+import Foundation
+import AVFoundation
+
+@MainActor
+final class AudioRecorderService: NSObject, ObservableObject {
+    @Published var isRecording = false
+    @Published var recordingElapsed: TimeInterval = 0
+    @Published var playingRecordingId: UUID? = nil
+    @Published var playbackProgress: TimeInterval = 0
+    @Published var playbackDuration: TimeInterval = 0
+    @Published var playbackRate: Float = 1.0
+    @Published var lastError: String? = nil
+
+    private var recorder: AVAudioRecorder?
+    private var player: AVAudioPlayer?
+    private var timer: Timer?
+    private var activeFileName: String?
+
+    func startRecording(targetURL: URL, fileName: String) {
+        stopPlayback()
+        lastError = nil
+
+        let session = AVAudioSession.sharedInstance()
+        session.requestRecordPermission { [weak self] granted in
+            Task { @MainActor in
+                guard let self else { return }
+                guard granted else {
+                    self.lastError = "未获得麦克风权限，请在 iPad「设置 → 隐私与安全性 → 麦克风」中允许 InkNote 访问。"
+                    return
+                }
+                do {
+                    try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+                    try session.setActive(true)
+
+                    let settings: [String: Any] = [
+                        AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                        AVSampleRateKey: 44100,
+                        AVNumberOfChannelsKey: 1,
+                        AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
+                    ]
+
+                    let rec = try AVAudioRecorder(url: targetURL, settings: settings)
+                    rec.prepareToRecord()
+                    rec.record()
+
+                    self.recorder = rec
+                    self.activeFileName = fileName
+                    self.recordingElapsed = 0
+                    self.isRecording = true
+                    self.startTickTimer()
+                } catch {
+                    self.lastError = "无法开始录音：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func stopRecording() -> AudioRecordingItem? {
+        guard isRecording, let rec = recorder, let fileName = activeFileName else { return nil }
+        let duration = max(rec.currentTime, recordingElapsed)
+        rec.stop()
+        recorder = nil
+        activeFileName = nil
+        isRecording = false
+        stopTickTimer()
+
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        return AudioRecordingItem(
+            title: "课堂录音 \(df.string(from: Date()))",
+            fileName: fileName,
+            duration: duration
+        )
+    }
+
+    func togglePlayback(recording: AudioRecordingItem, fileURL: URL) {
+        if playingRecordingId == recording.id {
+            stopPlayback()
+            return
+        }
+
+        stopPlayback()
+        lastError = nil
+
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default)
+            try session.setActive(true)
+
+            let p = try AVAudioPlayer(contentsOf: fileURL)
+            p.enableRate = true
+            p.rate = playbackRate
+            p.prepareToPlay()
+            p.play()
+
+            self.player = p
+            self.playingRecordingId = recording.id
+            self.playbackDuration = p.duration
+            self.playbackProgress = 0
+            self.startTickTimer()
+        } catch {
+            self.lastError = "无法播放录音：\(error.localizedDescription)"
+        }
+    }
+
+    func setRate(_ rate: Float) {
+        playbackRate = rate
+        if let p = player {
+            p.enableRate = true
+            p.rate = rate
+        }
+    }
+
+    func stopPlayback() {
+        player?.stop()
+        player = nil
+        playingRecordingId = nil
+        playbackProgress = 0
+        playbackDuration = 0
+        if !isRecording {
+            stopTickTimer()
+        }
+    }
+
+    private func startTickTimer() {
+        stopTickTimer()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.isRecording, let rec = self.recorder {
+                    self.recordingElapsed = rec.currentTime
+                } else if let p = self.player {
+                    if p.isPlaying {
+                        self.playbackProgress = p.currentTime
+                    } else {
+                        self.stopPlayback()
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopTickTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    static func formatDuration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        let mins = total / 60
+        let secs = total % 60
+        return String(format: "%02d:%02d", mins, secs)
+    }
+}

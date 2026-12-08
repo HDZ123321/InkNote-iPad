@@ -1,0 +1,637 @@
+import SwiftUI
+import PDFKit
+import PencilKit
+import UIKit
+
+// MARK: - Single Zoomable Page (PDF or Paper + PencilKit Overlay)
+
+private struct ZoomablePageCanvasView: UIViewRepresentable {
+    let pageId: UUID
+    let pageSize: CGSize
+    let pdfImage: UIImage?
+    let paperStyle: PaperStyle
+    let rotationDegrees: Int
+    @Binding var drawing: PKDrawing
+    let activeTool: CanvasToolKind
+    let strokeColor: UIColor
+    let strokeWidth: CGFloat
+    let pencilOnly: Bool
+    let showNativeToolPicker: Bool
+    let onDrawingChanged: (PKDrawing) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UIScrollView {
+        let scroll = UIScrollView()
+        scroll.delegate = context.coordinator
+        scroll.minimumZoomScale = 0.5
+        scroll.maximumZoomScale = 3.5
+        scroll.bouncesZoom = true
+        scroll.backgroundColor = UIColor.secondarySystemBackground
+
+        let container = UIView(frame: CGRect(origin: .zero, size: pageSize))
+        container.backgroundColor = .white
+        container.layer.shadowColor = UIColor.black.cgColor
+        container.layer.shadowOpacity = 0.14
+        container.layer.shadowRadius = 12
+        container.layer.shadowOffset = CGSize(width: 0, height: 4)
+
+        let bgPattern = CanvasBackgroundUIView(frame: container.bounds)
+        bgPattern.theme = .pureWhite
+        bgPattern.paperStyle = (pdfImage == nil) ? paperStyle : .blank
+        container.addSubview(bgPattern)
+
+        let imgView = UIImageView(frame: container.bounds)
+        imgView.contentMode = .scaleAspectFit
+        imgView.image = pdfImage
+        container.addSubview(imgView)
+
+        let pk = PKCanvasView(frame: container.bounds)
+        pk.backgroundColor = .clear
+        pk.isOpaque = false
+        pk.isScrollEnabled = false
+        pk.delegate = context.coordinator
+        pk.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput
+        context.coordinator.isUpdatingFromModel = true
+        pk.drawing = drawing
+        context.coordinator.isUpdatingFromModel = false
+        container.addSubview(pk)
+
+        scroll.addSubview(container)
+        scroll.contentSize = pageSize
+
+        context.coordinator.container = container
+        context.coordinator.bgPattern = bgPattern
+        context.coordinator.imageView = imgView
+        context.coordinator.pkCanvas = pk
+        context.coordinator.loadedPageId = pageId
+        context.coordinator.toolPicker.addObserver(pk)
+        applyTool(to: pk)
+
+        return scroll
+    }
+
+    func updateUIView(_ scroll: UIScrollView, context: Context) {
+        let c = context.coordinator
+        c.parent = self
+
+        if let container = c.container, container.bounds.size != pageSize {
+            container.frame = CGRect(origin: .zero, size: pageSize)
+            c.bgPattern?.frame = container.bounds
+            c.imageView?.frame = container.bounds
+            c.pkCanvas?.frame = container.bounds
+            scroll.contentSize = pageSize
+        }
+
+        c.bgPattern?.paperStyle = (pdfImage == nil) ? paperStyle : .blank
+        c.imageView?.image = pdfImage
+
+        if let pk = c.pkCanvas {
+            if c.loadedPageId != pageId {
+                c.loadedPageId = pageId
+                c.isUpdatingFromModel = true
+                pk.drawing = drawing
+                pk.undoManager?.removeAllActions()
+                c.isUpdatingFromModel = false
+            }
+
+            pk.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput
+            scroll.panGestureRecognizer.minimumNumberOfTouches = pencilOnly ? 1 : 2
+
+            if c.lastNativePicker != showNativeToolPicker {
+                c.lastNativePicker = showNativeToolPicker
+                c.toolPicker.setVisible(showNativeToolPicker, forFirstResponder: pk)
+                if showNativeToolPicker {
+                    DispatchQueue.main.async { pk.becomeFirstResponder() }
+                } else if pk.isFirstResponder {
+                    pk.resignFirstResponder()
+                }
+            }
+
+            if !showNativeToolPicker {
+                applyTool(to: pk)
+            }
+        }
+    }
+
+    private func applyTool(to pk: PKCanvasView) {
+        switch activeTool {
+        case .pen:
+            pk.tool = PKInkingTool(.pen, color: strokeColor, width: strokeWidth)
+        case .fountainPen:
+            pk.tool = PKInkingTool(.fountainPen, color: strokeColor, width: strokeWidth)
+        case .pencil:
+            pk.tool = PKInkingTool(.pencil, color: strokeColor, width: max(strokeWidth, 3))
+        case .highlighter:
+            pk.tool = PKInkingTool(.marker, color: strokeColor.withAlphaComponent(0.35), width: max(strokeWidth * 3.5, 18))
+        case .eraser:
+            pk.tool = PKEraserTool(.vector)
+        case .lasso:
+            pk.tool = PKLassoTool()
+        case .select, .laser:
+            break
+        }
+    }
+
+    static func dismantleUIView(_ uiView: UIScrollView, coordinator: Coordinator) {
+        if let pk = coordinator.pkCanvas {
+            coordinator.toolPicker.setVisible(false, forFirstResponder: pk)
+            coordinator.toolPicker.removeObserver(pk)
+        }
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate, PKCanvasViewDelegate {
+        var parent: ZoomablePageCanvasView
+        var container: UIView?
+        var bgPattern: CanvasBackgroundUIView?
+        var imageView: UIImageView?
+        var pkCanvas: PKCanvasView?
+        let toolPicker = PKToolPicker()
+        var loadedPageId: UUID?
+        var isUpdatingFromModel = false
+        var lastNativePicker = false
+
+        init(parent: ZoomablePageCanvasView) {
+            self.parent = parent
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? { container }
+
+        func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+            guard !isUpdatingFromModel else { return }
+            let d = canvasView.drawing
+            DispatchQueue.main.async {
+                self.parent.drawing = d
+                self.parent.onDrawingChanged(d)
+            }
+        }
+    }
+}
+
+// MARK: - Paged / PDF Annotator Workspace
+
+struct PagedPDFEditorView: View {
+    @EnvironmentObject private var store: DraftStore
+    let draftId: UUID
+    let onBack: () -> Void
+
+    @State private var currentPageIndex: Int = 0
+    @State private var currentDrawing: PKDrawing = PKDrawing()
+    @State private var pdfDocument: PDFDocument? = nil
+    @State private var renderedPageImage: UIImage? = nil
+
+    @State private var activeTool: CanvasToolKind = .pen
+    @State private var selectedColorHex: String = "#FF3B30"
+    @State private var strokeWidth: CGFloat = 3.5
+    @State private var showNativePicker = false
+    @State private var showThumbnails = true
+    @State private var showSearchPopover = false
+    @State private var searchQuery = ""
+    @State private var searchMatches: [PDFSearchMatch] = []
+    @State private var shareFile: ShareableFile?
+    @State private var alertMessage: String?
+
+    private let tools: [CanvasToolKind] = [.pen, .fountainPen, .highlighter, .eraser, .lasso]
+    private let colors = ["#FF3B30", "#007AFF", "#1C1C1E", "#34C759", "#FFCC00", "#AF52DE"]
+
+    private var draft: Draft {
+        store.draft(for: draftId) ?? Draft(id: draftId, kind: .pagedPDF)
+    }
+
+    private var pages: [DraftPage] {
+        draft.pages.isEmpty ? [DraftPage(paperStyle: draft.paperStyle)] : draft.pages
+    }
+
+    private var activePage: DraftPage {
+        let safeIdx = max(0, min(currentPageIndex, pages.count - 1))
+        return pages[safeIdx]
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if showThumbnails {
+                pageSidebar
+                    .frame(width: 210)
+                    .background(Color(uiColor: .systemBackground))
+                Divider()
+            }
+
+            ZStack {
+                ZoomablePageCanvasView(
+                    pageId: activePage.id,
+                    pageSize: currentPageSize(),
+                    pdfImage: renderedPageImage,
+                    paperStyle: activePage.paperStyle,
+                    rotationDegrees: activePage.rotationDegrees,
+                    drawing: $currentDrawing,
+                    activeTool: activeTool,
+                    strokeColor: UIColor(hex: selectedColorHex),
+                    strokeWidth: strokeWidth,
+                    pencilOnly: store.settings.pencilOnly,
+                    showNativeToolPicker: showNativePicker,
+                    onDrawingChanged: { updated in
+                        store.savePageDrawing(updated, draftId: draftId, pageId: activePage.id)
+                    }
+                )
+                .ignoresSafeArea(edges: .bottom)
+
+                // Top floating toolbar
+                VStack {
+                    HStack(spacing: 12) {
+                        leftToolsBar
+                        Spacer()
+                        rightNavBar
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+
+                    Spacer()
+
+                    // Bottom quick page switcher capsule
+                    HStack(spacing: 16) {
+                        Button {
+                            goToPage(currentPageIndex - 1)
+                        } label: {
+                            Image(systemName: "chevron.left")
+                        }
+                        .disabled(currentPageIndex <= 0)
+
+                        Text("第 \(currentPageIndex + 1) / \(pages.count) 页")
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+
+                        Button {
+                            goToPage(currentPageIndex + 1)
+                        } label: {
+                            Image(systemName: "chevron.right")
+                        }
+                        .disabled(currentPageIndex >= pages.count - 1)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 9)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+                    .padding(.bottom, 16)
+                }
+
+                if showSearchPopover {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            pdfSearchCard
+                                .padding(.trailing, 20)
+                                .padding(.top, 64)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+        }
+        .onAppear {
+            if let pdfName = draft.pdfFileName {
+                pdfDocument = store.loadPDFDocument(named: pdfName)
+            }
+            if draft.pages.isEmpty {
+                var copy = draft
+                copy.pages = [DraftPage(paperStyle: draft.paperStyle)]
+                store.updateDraft(copy, bumpDate: false)
+            }
+            loadPage(at: 0)
+        }
+        .sheet(item: $shareFile) { file in
+            ActivityShareSheet(url: file.url)
+        }
+        .alert("提示", isPresented: Binding(
+            get: { alertMessage != nil },
+            set: { if !$0 { alertMessage = nil } }
+        )) {
+            Button("确定", role: .cancel) {}
+        } message: {
+            Text(alertMessage ?? "")
+        }
+    }
+
+    // MARK: - Toolbars
+
+    private var leftToolsBar: some View {
+        HStack(spacing: 6) {
+            Button(action: onBack) {
+                Image(systemName: "chevron.left")
+                    .font(.subheadline.bold())
+                    .frame(width: 34, height: 34)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                withAnimation(.snappy) { showThumbnails.toggle() }
+            } label: {
+                Image(systemName: "sidebar.left")
+                    .foregroundStyle(showThumbnails ? Color.accentColor : .primary)
+                    .frame(width: 34, height: 34)
+            }
+            .buttonStyle(.plain)
+
+            Divider().frame(height: 18)
+
+            ForEach(tools) { tool in
+                Button {
+                    activeTool = tool
+                } label: {
+                    Image(systemName: tool.systemImage)
+                        .font(.subheadline)
+                        .foregroundStyle(activeTool == tool ? Color.accentColor : .primary)
+                        .frame(width: 32, height: 32)
+                        .background(Circle().fill(activeTool == tool ? Color.accentColor.opacity(0.16) : .clear))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider().frame(height: 18)
+
+            ForEach(colors, id: \.self) { hex in
+                Button {
+                    selectedColorHex = hex
+                    if activeTool == .eraser || activeTool == .lasso { activeTool = .pen }
+                } label: {
+                    Circle()
+                        .fill(Color(hex: hex))
+                        .frame(width: 18, height: 18)
+                        .overlay(Circle().stroke(selectedColorHex == hex ? Color.accentColor : .clear, lineWidth: 2))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                showNativePicker.toggle()
+            } label: {
+                Image(systemName: "paintpalette")
+                    .foregroundStyle(showNativePicker ? Color.accentColor : .primary)
+                    .frame(width: 32, height: 32)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+    }
+
+    private var rightNavBar: some View {
+        HStack(spacing: 6) {
+            Button {
+                toggleCurrentPageBookmark()
+            } label: {
+                Image(systemName: activePage.isBookmarked ? "bookmark.fill" : "bookmark")
+                    .foregroundStyle(activePage.isBookmarked ? .orange : .primary)
+                    .frame(width: 34, height: 34)
+            }
+            .buttonStyle(.plain)
+
+            if pdfDocument != nil {
+                Button {
+                    withAnimation(.snappy) { showSearchPopover.toggle() }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(showSearchPopover ? Color.accentColor : .primary)
+                        .frame(width: 34, height: 34)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Menu {
+                ForEach(PaperStyle.allCases) { style in
+                    Button {
+                        insertBlankPage(style: style)
+                    } label: {
+                        Label("添加「\(style.displayName)」笔记页", systemImage: style.systemImage)
+                    }
+                }
+            } label: {
+                Image(systemName: "doc.badge.plus")
+                    .frame(width: 34, height: 34)
+            }
+
+            Button {
+                exportAnnotatedPDF()
+            } label: {
+                Label("导出 PDF", systemImage: "square.and.arrow.up")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+    }
+
+    // MARK: - Page Sidebar
+
+    private var pageSidebar: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(draft.displayTitle)
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 14)
+
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    ForEach(Array(pages.enumerated()), id: \.element.id) { idx, page in
+                        Button {
+                            goToPage(idx)
+                        } label: {
+                            VStack(spacing: 6) {
+                                ZStack(alignment: .topTrailing) {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color.white)
+                                        .frame(height: 120)
+                                        .overlay {
+                                            if let pdfIdx = page.pdfPageIndex,
+                                               let thumb = pdfDocument?.page(at: pdfIdx)?.thumbnail(of: CGSize(width: 160, height: 200), for: .mediaBox) {
+                                                Image(uiImage: thumb)
+                                                    .resizable()
+                                                    .scaledToFit()
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            } else {
+                                                VStack(spacing: 4) {
+                                                    Image(systemName: page.paperStyle.systemImage)
+                                                        .font(.title2)
+                                                        .foregroundStyle(.secondary)
+                                                    Text(page.paperStyle.displayName)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                        }
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10)
+                                                .strokeBorder(idx == currentPageIndex ? Color.accentColor : Color.primary.opacity(0.12), lineWidth: idx == currentPageIndex ? 2.5 : 1)
+                                        )
+
+                                    if page.isBookmarked {
+                                        Image(systemName: "bookmark.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.orange)
+                                            .padding(6)
+                                    }
+                                }
+
+                                HStack {
+                                    Text("第 \(idx + 1) 页")
+                                        .font(.caption.weight(idx == currentPageIndex ? .bold : .regular))
+                                        .foregroundStyle(idx == currentPageIndex ? Color.accentColor : .secondary)
+                                    Spacer()
+                                    if pages.count > 1 {
+                                        Button(role: .destructive) {
+                                            deletePage(at: idx)
+                                        } label: {
+                                            Image(systemName: "trash")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 6)
+            }
+        }
+    }
+
+    private var pdfSearchCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("搜索 PDF 原文")
+                    .font(.headline)
+                Spacer()
+                Button { showSearchPopover = false } label: {
+                    Image(systemName: "xmark").font(.caption.bold())
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack {
+                TextField("输入关键词...", text: $searchQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { runPDFSearch() }
+                Button("搜索") { runPDFSearch() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
+
+            if !searchMatches.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(searchMatches) { m in
+                            Button {
+                                goToPage(m.pageIndex)
+                                showSearchPopover = false
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("第 \(m.pageIndex + 1) 页")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(Color.accentColor)
+                                    Text("...\(m.snippet)...")
+                                        .font(.caption)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(8)
+                                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxHeight: 240)
+            }
+        }
+        .padding(14)
+        .frame(width: 310)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+        .shadow(color: .black.opacity(0.15), radius: 14, y: 6)
+    }
+
+    // MARK: - Actions
+
+    private func currentPageSize() -> CGSize {
+        if let pdfIdx = activePage.pdfPageIndex,
+           let bounds = pdfDocument?.page(at: pdfIdx)?.bounds(for: .mediaBox) {
+            let scale = 920.0 / max(bounds.width, 1)
+            return CGSize(width: 920, height: max(600, bounds.height * scale))
+        }
+        return CGSize(width: 820, height: 1160)
+    }
+
+    private func goToPage(_ index: Int) {
+        let clamped = max(0, min(index, pages.count - 1))
+        loadPage(at: clamped)
+    }
+
+    private func loadPage(at index: Int) {
+        currentPageIndex = index
+        let page = pages[index]
+        currentDrawing = store.loadPageDrawing(draftId: draftId, pageId: page.id)
+        if let pdfIdx = page.pdfPageIndex, let pdfPage = pdfDocument?.page(at: pdfIdx) {
+            renderedPageImage = PDFDocumentService.renderPage(pdfPage, targetWidth: 1200)
+        } else {
+            renderedPageImage = nil
+        }
+    }
+
+    private func insertBlankPage(style: PaperStyle) {
+        var copy = draft
+        let newPage = DraftPage(paperStyle: style)
+        let insertAt = min(currentPageIndex + 1, copy.pages.count)
+        copy.pages.insert(newPage, at: insertAt)
+        store.updateDraft(copy)
+        loadPage(at: insertAt)
+    }
+
+    private func deletePage(at index: Int) {
+        var copy = draft
+        guard copy.pages.count > 1, index < copy.pages.count else { return }
+        copy.pages.remove(at: index)
+        store.updateDraft(copy)
+        loadPage(at: max(0, min(currentPageIndex, copy.pages.count - 1)))
+    }
+
+    private func toggleCurrentPageBookmark() {
+        var copy = draft
+        guard currentPageIndex < copy.pages.count else { return }
+        copy.pages[currentPageIndex].isBookmarked.toggle()
+        store.updateDraft(copy, bumpDate: false)
+    }
+
+    private func runPDFSearch() {
+        guard let doc = pdfDocument else { return }
+        searchMatches = PDFDocumentService.searchText(in: doc, query: searchQuery)
+    }
+
+    private func exportAnnotatedPDF() {
+        do {
+            let url = try PDFDocumentService.exportAnnotatedPDF(
+                draft: draft,
+                sourceDocument: pdfDocument,
+                loadPageDrawing: { store.loadPageDrawing(draftId: draftId, pageId: $0) }
+            )
+            shareFile = ShareableFile(url: url)
+        } catch {
+            alertMessage = "导出 PDF 失败：\(error.localizedDescription)"
+        }
+    }
+}

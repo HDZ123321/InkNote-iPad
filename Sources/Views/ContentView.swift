@@ -21,13 +21,32 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            if let draftId = activeDraftId {
-                CanvasWorkspaceView(draftId: draftId) {
-                    withAnimation(.easeInOut(duration: 0.22)) {
-                        activeDraftId = nil
+            if let draftId = activeDraftId, let activeDraft = store.draft(for: draftId) {
+                switch activeDraft.kind {
+                case .infinite, .vertical:
+                    CanvasWorkspaceView(draftId: draftId) {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            activeDraftId = nil
+                        }
                     }
+                    .transition(.opacity)
+
+                case .pagedPDF:
+                    PagedPDFEditorView(draftId: draftId) {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            activeDraftId = nil
+                        }
+                    }
+                    .transition(.opacity)
+
+                case .document:
+                    TextDocumentEditorView(draftId: draftId) {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            activeDraftId = nil
+                        }
+                    }
+                    .transition(.opacity)
                 }
-                .transition(.opacity)
             } else {
                 HomeGalleryView { draftId in
                     withAnimation(.easeInOut(duration: 0.22)) {

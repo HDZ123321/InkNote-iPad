@@ -1,0 +1,380 @@
+import SwiftUI
+
+struct TextDocumentEditorView: View {
+    @EnvironmentObject private var store: DraftStore
+    let draftId: UUID
+    let onBack: () -> Void
+
+    @State private var title: String = ""
+    @State private var markdown: String = ""
+    @State private var showOutline = true
+    @State private var isPreviewMode = false
+    @State private var showFindReplace = false
+    @State private var findQuery = ""
+    @State private var replaceText = ""
+    @State private var showAI = false
+    @State private var shareFile: ShareableFile?
+    @State private var alertMessage: String?
+
+    private var draft: Draft {
+        store.draft(for: draftId) ?? Draft(id: draftId, kind: .document)
+    }
+
+    private struct HeadingItem: Identifiable {
+        let id = UUID()
+        let level: Int
+        let text: String
+    }
+
+    private var headings: [HeadingItem] {
+        markdown
+            .components(separatedBy: .newlines)
+            .compactMap { line -> HeadingItem? in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                guard trimmed.hasPrefix("#") else { return nil }
+                let level = trimmed.prefix(while: { $0 == "#" }).count
+                let text = trimmed.dropFirst(level).trimmingCharacters(in: .whitespaces)
+                return text.isEmpty ? nil : HeadingItem(level: min(level, 4), text: text)
+            }
+    }
+
+    private var characterCount: Int {
+        markdown.replacingOccurrences(of: "\n", with: "").count
+    }
+
+    private var readingMinutes: Int {
+        max(1, Int(ceil(Double(characterCount) / 350.0)))
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if showOutline {
+                outlineSidebar
+                    .frame(width: 240)
+                    .background(Color(uiColor: .secondarySystemBackground))
+                Divider()
+            }
+
+            ZStack {
+                VStack(spacing: 0) {
+                    topBar
+                    Divider()
+
+                    if showFindReplace {
+                        findReplaceBar
+                        Divider()
+                    }
+
+                    if !isPreviewMode {
+                        formattingBar
+                        Divider()
+                    }
+
+                    if isPreviewMode {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                Text(title.isEmpty ? "未命名文稿" : title)
+                                    .font(.largeTitle.bold())
+                                    .padding(.bottom, 6)
+
+                                ForEach(Array(markdown.components(separatedBy: "\n\n").enumerated()), id: \.offset) { _, block in
+                                    renderMarkdownBlock(block)
+                                }
+                            }
+                            .frame(maxWidth: 780, alignment: .leading)
+                            .padding(36)
+                            .frame(maxWidth: .infinity)
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) {
+                            TextField("输入文稿标题...", text: $title)
+                                .font(.system(size: 30, weight: .bold))
+                                .textFieldStyle(.plain)
+                                .padding(.horizontal, 40)
+                                .padding(.top, 26)
+                                .padding(.bottom, 10)
+                                .onChange(of: title) { _, _ in persistChanges() }
+
+                            TextEditor(text: $markdown)
+                                .font(.system(size: 17))
+                                .lineSpacing(7)
+                                .padding(.horizontal, 36)
+                                .onChange(of: markdown) { _, _ in persistChanges() }
+                        }
+                        .frame(maxWidth: 840)
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+                .background(Color(uiColor: .systemBackground))
+
+                if showAI {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            AIAssistantPopoverView(
+                                settings: store.settings,
+                                canvasContextProvider: { "文稿标题：\(title)\n\n\(markdown)" },
+                                onInsertTextToCanvas: { reply in
+                                    markdown += "\n\n" + reply
+                                    persistChanges()
+                                },
+                                onInsertMindMapToCanvas: { md in
+                                    markdown += "\n\n## AI 思维导图大纲\n" + md
+                                    persistChanges()
+                                },
+                                onOpenAISettings: {
+                                    alertMessage = "请返回首页左上角菜单进入「设置 → AI 设置」配置 API Key。"
+                                },
+                                onClose: { withAnimation(.snappy) { showAI = false } }
+                            )
+                            .padding(.trailing, 20)
+                            .padding(.top, 60)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+        }
+        .onAppear {
+            title = draft.title
+            markdown = draft.documentMarkdown
+        }
+        .sheet(item: $shareFile) { file in
+            ActivityShareSheet(url: file.url)
+        }
+        .alert("提示", isPresented: Binding(
+            get: { alertMessage != nil },
+            set: { if !$0 { alertMessage = nil } }
+        )) {
+            Button("确定", role: .cancel) {}
+        } message: {
+            Text(alertMessage ?? "")
+        }
+    }
+
+    // MARK: - Subviews
+
+    private var outlineSidebar: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("自动大纲", systemImage: "list.bullet.indent")
+                    .font(.headline)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+
+            if headings.isEmpty {
+                Text("使用 # / ## 创建标题后，这里会自动生成文稿目录大纲。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(headings) { h in
+                            Text(h.text)
+                                .font(h.level == 1 ? .subheadline.bold() : .caption)
+                                .foregroundStyle(h.level == 1 ? .primary : .secondary)
+                                .padding(.leading, CGFloat((h.level - 1) * 14))
+                                .lineLimit(2)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+
+            Spacer()
+
+            VStack(alignment: .leading, spacing: 4) {
+                Divider()
+                Text("字数统计：\(characterCount) 字")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("预计阅读：约 \(readingMinutes) 分钟")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(16)
+        }
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 12) {
+            Button(action: onBack) {
+                Label("返回", systemImage: "chevron.left")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                withAnimation(.snappy) { showOutline.toggle() }
+            } label: {
+                Image(systemName: "sidebar.left")
+                    .foregroundStyle(showOutline ? Color.accentColor : .primary)
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            Picker("视图", selection: $isPreviewMode) {
+                Text("编辑").tag(false)
+                Text("阅读预览").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 170)
+
+            Spacer()
+
+            Button {
+                withAnimation(.snappy) { showFindReplace.toggle() }
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(showFindReplace ? Color.accentColor : .primary)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                withAnimation(.snappy) { showAI.toggle() }
+            } label: {
+                Image(systemName: "sparkle")
+                    .foregroundStyle(showAI ? Color.accentColor : .primary)
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                Button { exportPDF() } label: {
+                    Label("导出 PDF", systemImage: "doc.richtext")
+                }
+                Button { exportMD() } label: {
+                    Label("导出 Markdown (.md)", systemImage: "doc.plaintext")
+                }
+            } label: {
+                Label("导出", systemImage: "square.and.arrow.up")
+                    .font(.subheadline.weight(.medium))
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+    }
+
+    private var formattingBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                formatButton("H1 标题") { appendSnippet("\n# ") }
+                formatButton("H2 小节") { appendSnippet("\n## ") }
+                formatButton("待办清单") { appendSnippet("\n- [ ] ") }
+                formatButton("无序列表") { appendSnippet("\n- ") }
+                formatButton("引用块") { appendSnippet("\n> ") }
+                formatButton("代码块") { appendSnippet("\n```\n\n```\n") }
+                formatButton("表格") { appendSnippet("\n| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |\n") }
+                formatButton("分割线") { appendSnippet("\n---\n") }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 8)
+        }
+        .background(Color(uiColor: .secondarySystemBackground).opacity(0.6))
+    }
+
+    private func formatButton(_ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color(uiColor: .systemBackground), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var findReplaceBar: some View {
+        HStack(spacing: 10) {
+            TextField("查找内容...", text: $findQuery)
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: 220)
+
+            TextField("替换为...", text: $replaceText)
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: 220)
+
+            Button("全部替换") {
+                guard !findQuery.isEmpty else { return }
+                let occurrences = markdown.components(separatedBy: findQuery).count - 1
+                markdown = markdown.replacingOccurrences(of: findQuery, with: replaceText)
+                persistChanges()
+                alertMessage = "已完成替换，共替换 \(max(0, occurrences)) 处。"
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+
+            Spacer()
+
+            Button("关闭") { showFindReplace = false }
+                .font(.caption)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 8)
+        .background(Color(uiColor: .secondarySystemBackground))
+    }
+
+    @ViewBuilder
+    private func renderMarkdownBlock(_ block: String) -> some View {
+        let trimmed = block.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("# ") {
+            Text(trimmed.dropFirst(2))
+                .font(.title.bold())
+        } else if trimmed.hasPrefix("## ") {
+            Text(trimmed.dropFirst(3))
+                .font(.title2.bold())
+        } else if trimmed.hasPrefix("### ") {
+            Text(trimmed.dropFirst(4))
+                .font(.title3.bold())
+        } else if trimmed.hasPrefix("> ") {
+            Text(trimmed.dropFirst(2))
+                .font(.body)
+                .italic()
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Color.accentColor).frame(width: 3)
+                }
+        } else if let attributed = try? AttributedString(markdown: trimmed) {
+            Text(attributed)
+                .font(.body)
+                .lineSpacing(6)
+        } else {
+            Text(trimmed)
+                .font(.body)
+                .lineSpacing(6)
+        }
+    }
+
+    private func appendSnippet(_ snippet: String) {
+        markdown += snippet
+        persistChanges()
+    }
+
+    private func persistChanges() {
+        var copy = draft
+        copy.title = title
+        copy.documentMarkdown = markdown
+        store.updateDraft(copy)
+        store.regenerateThumbnail(for: copy, drawing: store.loadDrawing(for: draftId))
+    }
+
+    private func exportPDF() {
+        do {
+            shareFile = ShareableFile(url: try ExportService.exportDocumentPDF(draft: draft))
+        } catch {
+            alertMessage = "导出 PDF 失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func exportMD() {
+        do {
+            shareFile = ShareableFile(url: try ExportService.exportMarkdown(draft: draft))
+        } catch {
+            alertMessage = "导出 Markdown 失败：\(error.localizedDescription)"
+        }
+    }
+}

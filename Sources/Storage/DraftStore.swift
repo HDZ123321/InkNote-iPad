@@ -1,5 +1,6 @@
 import Foundation
 import PencilKit
+import PDFKit
 import SwiftUI
 import UIKit
 
@@ -11,6 +12,7 @@ final class DraftStore: ObservableObject {
 
     @Published var homeTab: HomeTab = .drafts
     @Published var selectedFolderId: UUID? = nil
+    @Published var selectedKindFilter: DraftKind? = nil
     @Published var sortOption: DraftSortOption = .updatedDate
     @Published var searchText: String = ""
     @Published var thumbnailVersion: [UUID: Int] = [:]
@@ -20,6 +22,8 @@ final class DraftStore: ObservableObject {
     private let drawingsDir: URL
     private let thumbnailsDir: URL
     private let mediaDir: URL
+    private let pdfsDir: URL
+    private let audioDir: URL
     private let metadataURL: URL
     private let settingsURL: URL
 
@@ -42,12 +46,16 @@ final class DraftStore: ObservableObject {
         self.drawingsDir = baseDir.appendingPathComponent("drawings", isDirectory: true)
         self.thumbnailsDir = baseDir.appendingPathComponent("thumbnails", isDirectory: true)
         self.mediaDir = baseDir.appendingPathComponent("media", isDirectory: true)
+        self.pdfsDir = baseDir.appendingPathComponent("pdfs", isDirectory: true)
+        self.audioDir = baseDir.appendingPathComponent("audio", isDirectory: true)
         self.metadataURL = baseDir.appendingPathComponent("metadata.json")
         self.settingsURL = baseDir.appendingPathComponent("settings.json")
 
         ensureDirectories()
         loadSettings()
         loadAll()
+
+        UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
 
         if drafts.isEmpty {
             seedWelcomeDrafts()
@@ -57,14 +65,23 @@ final class DraftStore: ObservableObject {
     // MARK: - Queries
 
     var filteredDrafts: [Draft] {
-        var result = drafts
-
-        if homeTab == .favorites {
-            result = result.filter { $0.isFavorite }
+        var result: [Draft]
+        switch homeTab {
+        case .drafts:
+            result = drafts.filter { !$0.isTrashed }
+        case .favorites:
+            result = drafts.filter { !$0.isTrashed && $0.isFavorite }
+        case .trash:
+            result = drafts.filter { $0.isTrashed }
         }
 
-        if let folderId = selectedFolderId {
-            result = result.filter { $0.folderId == folderId }
+        if homeTab != .trash {
+            if let folderId = selectedFolderId {
+                result = result.filter { $0.folderId == folderId }
+            }
+            if let kindFilter = selectedKindFilter {
+                result = result.filter { $0.kind == kindFilter }
+            }
         }
 
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -72,6 +89,7 @@ final class DraftStore: ObservableObject {
             result = result.filter { draft in
                 draft.title.localizedCaseInsensitiveContains(query) ||
                 draft.recognizedText.localizedCaseInsensitiveContains(query) ||
+                draft.documentMarkdown.localizedCaseInsensitiveContains(query) ||
                 draft.textItems.contains(where: { $0.text.localizedCaseInsensitiveContains(query) }) ||
                 draft.mindMaps.contains(where: { Self.mindMapContains($0.root, query: query) })
             }
@@ -89,6 +107,10 @@ final class DraftStore: ObservableObject {
         return result
     }
 
+    var trashCount: Int {
+        drafts.filter(\.isTrashed).count
+    }
+
     private static func mindMapContains(_ node: MindMapNode, query: String) -> Bool {
         if node.title.localizedCaseInsensitiveContains(query) { return true }
         return node.children.contains { mindMapContains($0, query: query) }
@@ -101,6 +123,7 @@ final class DraftStore: ObservableObject {
     // MARK: - Settings
 
     func saveSettings() {
+        UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
         do {
             let data = try encoder.encode(settings)
             try data.write(to: settingsURL, options: .atomic)
@@ -131,22 +154,41 @@ final class DraftStore: ObservableObject {
         persistMetadata()
     }
 
-    // MARK: - Draft CRUD
+    // MARK: - Draft CRUD & Trash
 
     @discardableResult
     func createDraft(
+        kind: DraftKind = .infinite,
         title: String = "未命名",
         theme: CanvasTheme? = nil,
         paperStyle: PaperStyle? = nil,
         folderId: UUID? = nil
     ) -> Draft {
-        let draft = Draft(
+        let chosenTheme = theme ?? (kind == .pagedPDF || kind == .document ? .pureWhite : settings.defaultCanvasTheme)
+        let chosenPaper = paperStyle ?? (kind == .vertical || kind == .pagedPDF ? .lined : settings.defaultPaperStyle)
+
+        var draft = Draft(
             folderId: folderId ?? selectedFolderId,
+            kind: kind,
             title: title,
             isFavorite: homeTab == .favorites,
-            canvasTheme: theme ?? settings.defaultCanvasTheme,
-            paperStyle: paperStyle ?? settings.defaultPaperStyle
+            canvasTheme: chosenTheme,
+            paperStyle: chosenPaper
         )
+
+        switch kind {
+        case .infinite:
+            draft.canvasWidth = 3200
+            draft.canvasHeight = 3200
+        case .vertical:
+            draft.canvasWidth = 1040
+            draft.canvasHeight = 4200
+        case .pagedPDF:
+            draft.pages = [DraftPage(paperStyle: chosenPaper)]
+        case .document:
+            draft.documentMarkdown = "# \(title == "未命名" ? "新文本文稿" : title)\n\n在此开始整理长篇笔记、会议纪要或学习总结...\n\n## 核心要点\n- [ ] 待办事项 1\n- [ ] 待办事项 2\n"
+        }
+
         drafts.insert(draft, at: 0)
         persistMetadata()
         regenerateThumbnail(for: draft, drawing: PKDrawing())
@@ -182,6 +224,7 @@ final class DraftStore: ObservableObject {
         var copy = source
         copy.id = UUID()
         copy.title = "\(source.displayTitle) 副本"
+        copy.deletedAt = nil
         copy.createdAt = Date()
         copy.updatedAt = Date()
         drafts.insert(copy, at: 0)
@@ -190,14 +233,47 @@ final class DraftStore: ObservableObject {
         persistMetadata()
     }
 
-    func deleteDraft(draftId: UUID) {
+    /// Moves a draft to Trash (废纸篓).
+    func moveToTrash(draftId: UUID) {
+        guard let idx = drafts.firstIndex(where: { $0.id == draftId }) else { return }
+        drafts[idx].deletedAt = Date()
+        persistMetadata()
+    }
+
+    /// Restores a draft from Trash.
+    func restoreFromTrash(draftId: UUID) {
+        guard let idx = drafts.firstIndex(where: { $0.id == draftId }) else { return }
+        drafts[idx].deletedAt = nil
+        persistMetadata()
+    }
+
+    /// Permanently deletes a draft and its associated files.
+    func permanentlyDeleteDraft(draftId: UUID) {
+        if let target = draft(for: draftId) {
+            for page in target.pages {
+                try? fm.removeItem(at: pageDrawingURL(draftId: draftId, pageId: page.id))
+            }
+            for rec in target.recordings {
+                try? fm.removeItem(at: audioURL(named: rec.fileName))
+            }
+            if let pdf = target.pdfFileName {
+                try? fm.removeItem(at: pdfURL(named: pdf))
+            }
+        }
         drafts.removeAll { $0.id == draftId }
         try? fm.removeItem(at: drawingURL(for: draftId))
         try? fm.removeItem(at: thumbnailURL(for: draftId))
         persistMetadata()
     }
 
-    // MARK: - Drawings & Thumbnails
+    func emptyTrash() {
+        let trashedIds = drafts.filter(\.isTrashed).map(\.id)
+        for id in trashedIds {
+            permanentlyDeleteDraft(draftId: id)
+        }
+    }
+
+    // MARK: - Drawings (Canvas & Per-Page PDF)
 
     func loadDrawing(for draftId: UUID) -> PKDrawing {
         let url = drawingURL(for: draftId)
@@ -222,6 +298,33 @@ final class DraftStore: ObservableObject {
         }
     }
 
+    func loadPageDrawing(draftId: UUID, pageId: UUID) -> PKDrawing {
+        let url = pageDrawingURL(draftId: draftId, pageId: pageId)
+        guard let data = try? Data(contentsOf: url),
+              let drawing = try? PKDrawing(data: data) else {
+            return PKDrawing()
+        }
+        return drawing
+    }
+
+    func savePageDrawing(_ drawing: PKDrawing, draftId: UUID, pageId: UUID) {
+        let url = pageDrawingURL(draftId: draftId, pageId: pageId)
+        do {
+            try drawing.dataRepresentation().write(to: url, options: .atomic)
+            if let idx = drafts.firstIndex(where: { $0.id == draftId }) {
+                drafts[idx].updatedAt = Date()
+                persistMetadata()
+                if drafts[idx].pages.first?.id == pageId {
+                    regenerateThumbnail(for: drafts[idx], drawing: drawing)
+                }
+            }
+        } catch {
+            print("[DraftStore] Failed to save page drawing: \(error)")
+        }
+    }
+
+    // MARK: - Thumbnails
+
     func thumbnailImage(for draftId: UUID) -> UIImage? {
         let url = thumbnailURL(for: draftId)
         guard let data = try? Data(contentsOf: url) else { return nil }
@@ -236,17 +339,41 @@ final class DraftStore: ObservableObject {
             draft.canvasTheme.uiColor.setFill()
             ctx.fill(rect)
 
-            // Focus on active ink bounds or center area
+            if draft.kind == .pagedPDF, let pdfName = draft.pdfFileName,
+               let doc = loadPDFDocument(named: pdfName),
+               let firstPage = doc.page(at: 0) {
+                let thumb = firstPage.thumbnail(of: size, for: .mediaBox)
+                thumb.draw(in: rect)
+                if !drawing.strokes.isEmpty {
+                    var inkImage: UIImage?
+                    UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                        inkImage = drawing.image(from: drawing.bounds, scale: 1.0)
+                    }
+                    inkImage?.draw(in: rect.insetBy(dx: 16, dy: 16))
+                }
+                return
+            }
+
+            if draft.kind == .document {
+                let titleAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 22, weight: .bold),
+                    .foregroundColor: draft.canvasTheme.isDark ? UIColor.white : UIColor.black
+                ]
+                let bodyAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 15, weight: .regular),
+                    .foregroundColor: draft.canvasTheme.isDark ? UIColor.lightGray : UIColor.darkGray
+                ]
+                draft.displayTitle.draw(in: CGRect(x: 24, y: 24, width: 312, height: 36), withAttributes: titleAttrs)
+                draft.documentMarkdown.draw(in: CGRect(x: 24, y: 68, width: 312, height: 268), withAttributes: bodyAttrs)
+                return
+            }
+
+            // Infinite / Vertical / Blank Paged drawing preview
             let sourceRect: CGRect
             if !drawing.bounds.isNull && drawing.bounds.width > 10 && drawing.bounds.height > 10 {
                 let inset = drawing.bounds.insetBy(dx: -80, dy: -80)
                 let side = max(inset.width, inset.height, 600)
-                sourceRect = CGRect(
-                    x: inset.midX - side / 2,
-                    y: inset.midY - side / 2,
-                    width: side,
-                    height: side
-                )
+                sourceRect = CGRect(x: inset.midX - side / 2, y: inset.midY - side / 2, width: side, height: side)
             } else {
                 sourceRect = CGRect(x: 900, y: 900, width: 1000, height: 1000)
             }
@@ -258,14 +385,12 @@ final class DraftStore: ObservableObject {
             }
             strokeImage?.draw(in: rect)
 
-            // Draw subtle preview hints for text boxes if canvas has no ink
             if drawing.strokes.isEmpty, let firstText = draft.textItems.first {
                 let attrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 22, weight: .medium),
+                    .font: UIFont.systemFont(ofSize: 20, weight: .medium),
                     .foregroundColor: draft.canvasTheme.isDark ? UIColor.white.withAlphaComponent(0.85) : UIColor.darkGray
                 ]
-                let textRect = rect.insetBy(dx: 24, dy: 28)
-                firstText.text.draw(in: textRect, withAttributes: attrs)
+                firstText.text.draw(in: rect.insetBy(dx: 24, dy: 28), withAttributes: attrs)
             }
         }
 
@@ -275,7 +400,7 @@ final class DraftStore: ObservableObject {
         }
     }
 
-    // MARK: - Media Storage
+    // MARK: - Media, PDF & Audio Files
 
     func saveMediaImage(_ image: UIImage) -> String? {
         let name = "\(UUID().uuidString).jpg"
@@ -285,7 +410,6 @@ final class DraftStore: ObservableObject {
             try data.write(to: url, options: .atomic)
             return name
         } catch {
-            print("[DraftStore] Failed to save media: \(error)")
             return nil
         }
     }
@@ -294,6 +418,27 @@ final class DraftStore: ObservableObject {
         let url = mediaDir.appendingPathComponent(fileName)
         guard let data = try? Data(contentsOf: url) else { return nil }
         return UIImage(data: data)
+    }
+
+    func pdfURL(named fileName: String) -> URL {
+        pdfsDir.appendingPathComponent(fileName)
+    }
+
+    func loadPDFDocument(named fileName: String) -> PDFDocument? {
+        PDFDocument(url: pdfURL(named: fileName))
+    }
+
+    func audioURL(named fileName: String) -> URL {
+        audioDir.appendingPathComponent(fileName)
+    }
+
+    func newAudioRecordingURL() -> (fileName: String, url: URL) {
+        let name = "rec-\(UUID().uuidString).m4a"
+        return (name, audioDir.appendingPathComponent(name))
+    }
+
+    func deleteAudioFile(named fileName: String) {
+        try? fm.removeItem(at: audioURL(named: fileName))
     }
 
     // MARK: - Cache Management
@@ -320,13 +465,13 @@ final class DraftStore: ObservableObject {
                 }
             }
         }
-        for draft in drafts {
+        for draft in drafts where !draft.isTrashed {
             let drawing = loadDrawing(for: draft.id)
             regenerateThumbnail(for: draft, drawing: drawing)
         }
     }
 
-    // MARK: - Backup & Import
+    // MARK: - Backup & Multi-Format Import (PDF / Markdown / Image / JSON)
 
     func exportBackupJSON() throws -> URL {
         var drawingMap: [String: String] = [:]
@@ -345,12 +490,49 @@ final class DraftStore: ObservableObject {
         return url
     }
 
-    func importFile(from url: URL) throws -> String {
+    func importFile(from url: URL) throws -> (message: String, createdDraftId: UUID?) {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
 
         let ext = url.pathExtension.lowercased()
-        if ext == "json" {
+        let baseName = url.deletingPathExtension().lastPathComponent
+
+        if ext == "pdf" {
+            let savedName = "\(UUID().uuidString).pdf"
+            let dest = pdfURL(named: savedName)
+            try fm.copyItem(at: url, to: dest)
+
+            guard let doc = PDFDocument(url: dest), doc.pageCount > 0 else {
+                try? fm.removeItem(at: dest)
+                throw NSError(domain: "InkNote", code: 3, userInfo: [NSLocalizedDescriptionKey: "无法打开该 PDF 文件"])
+            }
+
+            var pages: [DraftPage] = []
+            var extractedText: [String] = []
+            for i in 0..<doc.pageCount {
+                pages.append(DraftPage(pdfPageIndex: i, paperStyle: .blank))
+                if let pageText = doc.page(at: i)?.string, !pageText.isEmpty {
+                    extractedText.append(pageText)
+                }
+            }
+
+            var draft = Draft(
+                folderId: selectedFolderId,
+                kind: .pagedPDF,
+                title: baseName,
+                canvasTheme: .pureWhite,
+                paperStyle: .blank,
+                pdfFileName: savedName,
+                pages: pages,
+                recognizedText: extractedText.joined(separator: "\n")
+            )
+            draft.updatedAt = Date()
+            drafts.insert(draft, at: 0)
+            persistMetadata()
+            regenerateThumbnail(for: draft, drawing: PKDrawing())
+            return ("已导入 PDF「\(baseName)」（共 \(doc.pageCount) 页）", draft.id)
+
+        } else if ext == "json" {
             let data = try Data(contentsOf: url)
             let payload = try decoder.decode(BackupPayload.self, from: data)
             var existingFolderIds = Set(folders.map(\.id))
@@ -373,54 +555,50 @@ final class DraftStore: ObservableObject {
                    let raw = Data(base64Encoded: b64) {
                     try? raw.write(to: drawingURL(for: incoming.id), options: .atomic)
                 }
-                let drawing = loadDrawing(for: incoming.id)
-                regenerateThumbnail(for: incoming, drawing: drawing)
+                regenerateThumbnail(for: incoming, drawing: loadDrawing(for: incoming.id))
             }
             persistMetadata()
-            return "已恢复 \(count) 篇草稿"
+            return ("已恢复 \(count) 篇草稿", nil)
+
         } else if ext == "md" || ext == "txt" {
             let content = try String(contentsOf: url, encoding: .utf8)
-            let title = url.deletingPathExtension().lastPathComponent
-            var draft = createDraft(title: title)
-            draft.mindMaps.append(MindMapCanvasItem.fromMarkdown(content, at: 1100, y: 1150))
-            draft.textItems.append(CanvasTextItem(
-                text: content,
-                x: 1100,
-                y: 1520,
-                width: 460,
-                fontSize: 18,
-                colorHex: draft.canvasTheme.defaultTextColorHex
-            ))
+            var draft = createDraft(kind: .document, title: baseName)
+            draft.documentMarkdown = content
             updateDraft(draft)
             regenerateThumbnail(for: draft, drawing: PKDrawing())
-            return "已导入「\(title)」并生成思维导图"
+            return ("已将「\(baseName)」导入为文本文稿", draft.id)
+
         } else if ["png", "jpg", "jpeg", "heic"].contains(ext) {
             let data = try Data(contentsOf: url)
             guard let img = UIImage(data: data), let fileName = saveMediaImage(img) else {
                 throw NSError(domain: "InkNote", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法读取图片文件"])
             }
-            let title = url.deletingPathExtension().lastPathComponent
-            var draft = createDraft(title: title)
+            var draft = createDraft(kind: .infinite, title: baseName)
             let aspect = max(0.3, min(3.0, img.size.height / max(1, img.size.width)))
             draft.imageItems.append(CanvasImageItem(fileName: fileName, x: 1150, y: 1150, width: 460, height: 460 * aspect))
             updateDraft(draft)
             regenerateThumbnail(for: draft, drawing: PKDrawing())
-            return "已将图片导入为新草稿「\(title)」"
+            return ("已将图片导入为新草稿「\(baseName)」", draft.id)
+
         } else {
-            throw NSError(domain: "InkNote", code: 1, userInfo: [NSLocalizedDescriptionKey: "支持导入 .json 备份、.md/.txt 文本或图片文件"])
+            throw NSError(domain: "InkNote", code: 1, userInfo: [NSLocalizedDescriptionKey: "支持导入 PDF、JSON 备份、Markdown/文本或图片文件"])
         }
     }
 
     // MARK: - Private
 
     private func ensureDirectories() {
-        for dir in [baseDir, drawingsDir, thumbnailsDir, mediaDir] {
+        for dir in [baseDir, drawingsDir, thumbnailsDir, mediaDir, pdfsDir, audioDir] {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
     }
 
     private func drawingURL(for id: UUID) -> URL {
         drawingsDir.appendingPathComponent("\(id.uuidString).pkdrawing")
+    }
+
+    private func pageDrawingURL(draftId: UUID, pageId: UUID) -> URL {
+        drawingsDir.appendingPathComponent("\(draftId.uuidString)-\(pageId.uuidString).pkdrawing")
     }
 
     private func thumbnailURL(for id: UUID) -> URL {
@@ -457,47 +635,58 @@ final class DraftStore: ObservableObject {
 
         var welcome = Draft(
             folderId: study.id,
-            title: "欢迎使用 InkNote 无边草稿",
+            kind: .infinite,
+            title: "欢迎使用 InkNote 2.5",
             isFavorite: true,
             canvasTheme: .eyeCareGreen,
             paperStyle: .blank,
             textItems: [
                 CanvasTextItem(
-                    text: "欢迎来到无边草稿画布！\n• 顶部左侧悬浮条：切换圆珠笔、钢笔、铅笔、荧光笔、橡皮、套索与对象选择\n• 顶部右侧悬浮条：AI 助手、悬浮计算器、思维导图、插入图片、手写搜索与设置\n• 左下角显示实时缩放比例，可一键锁定画布防误触",
+                    text: "InkNote 2.5 已对照 Prodrafts 完整升级：\n• 四大文稿：无限画布、竖直画布、分页 PDF 批注、文本文稿\n• 复习神器：彩色遮挡胶带（轻点揭示答案）、大头针定位、AI Learn 闪卡\n• 效率套件：激光笔、形状与画布表格、课堂录音倍速回放、AI 计算器 & 专注计时器",
                     x: 1120,
                     y: 1120,
-                    width: 480,
+                    width: 500,
                     fontSize: 19,
                     colorHex: "#1C1C1E",
                     isSticky: true,
                     stickyColorHex: "#FFFFFF"
                 )
             ],
+            tapeItems: [
+                CanvasTapeItem(x: 1120, y: 1330, width: 260, height: 46, colorHex: "#FFCC00", label: "轻点胶带揭示复习要点")
+            ],
             mindMaps: [
-                MindMapCanvasItem.defaultMap(at: 1120, y: 1380)
+                MindMapCanvasItem.defaultMap(at: 1120, y: 1410)
             ]
         )
         welcome.updatedAt = Date()
 
-        let darkBoard = Draft(
+        let docSample = Draft(
             folderId: idea.id,
-            title: "暗黑灵感白板",
-            isFavorite: true,
-            canvasTheme: .midnightBlack,
-            paperStyle: .dotted,
-            textItems: [
-                CanvasTextItem(
-                    text: "夜览黑画布：适合高对比度荧光笔与数学草稿推导",
-                    x: 1140,
-                    y: 1160,
-                    width: 420,
-                    fontSize: 20,
-                    colorHex: "#F2F2F7"
-                )
-            ]
+            kind: .document,
+            title: "文本文稿示例（Markdown）",
+            isFavorite: false,
+            canvasTheme: .pureWhite,
+            paperStyle: .blank,
+            documentMarkdown: """
+            # 学习与项目总结
+
+            使用 **文本文稿** 模式整理长篇笔记、读书笔记与会议纪要。
+
+            ## 核心特性
+            - 自动提取标题大纲，点击即可定位
+            - 支持一键插入标题、待办清单、引用、代码块与表格
+            - 实时统计字数与预计阅读时间
+            - 支持查找替换与高清 PDF / Markdown 导出
+
+            ## 待办事项
+            - [x] 安装 InkNote 2.5 到 iPad
+            - [ ] 导入一份 PDF 讲义体验分页批注
+            - [ ] 在 AI 设置中填入自己的 API Key 体验 Learn 闪卡
+            """
         )
 
-        drafts = [welcome, darkBoard]
+        drafts = [welcome, docSample]
         persistMetadata()
         for d in drafts {
             regenerateThumbnail(for: d, drawing: PKDrawing())

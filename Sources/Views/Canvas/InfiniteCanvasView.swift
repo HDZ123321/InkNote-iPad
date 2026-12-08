@@ -112,11 +112,15 @@ final class InfiniteCanvasController: ObservableObject {
         sv.setContentOffset(CGPoint(x: bookmark.offsetX, y: bookmark.offsetY), animated: true)
     }
 
-    func currentBookmark(name: String) -> DraftBookmark {
+    func currentBookmark(name: String, colorHex: String = "#FF3B30") -> DraftBookmark {
         let offset = scrollView?.contentOffset ?? CGPoint(x: 1000, y: 1000)
         let scale = scrollView?.zoomScale ?? 1.0
+        let center = currentViewportCenter()
         return DraftBookmark(
             name: name,
+            pinX: Double(center.x),
+            pinY: Double(center.y),
+            colorHex: colorHex,
             offsetX: Double(offset.x),
             offsetY: Double(offset.y),
             zoomScale: Double(scale)
@@ -135,7 +139,7 @@ final class InfiniteCanvasController: ObservableObject {
     func applyTool(kind: CanvasToolKind, color: UIColor, width: CGFloat) {
         guard let canvasView else { return }
         switch kind {
-        case .select:
+        case .select, .laser:
             break
         case .pen:
             canvasView.tool = PKInkingTool(.pen, color: color, width: width)
@@ -265,11 +269,13 @@ struct InfiniteCanvasView: UIViewRepresentable {
         scrollView.addGestureRecognizer(twoFingerTap)
         context.coordinator.twoFingerTapGesture = twoFingerTap
 
-        // Start centered near the welcome/content region
+        // Start centered near the welcome/content region for infinite canvas, or top for vertical canvas
         DispatchQueue.main.async {
-            let startX: CGFloat = max(0, 1000)
-            let startY: CGFloat = max(0, 1000)
-            scrollView.setContentOffset(CGPoint(x: startX, y: startY), animated: false)
+            if draft.kind == .vertical {
+                scrollView.setContentOffset(.zero, animated: false)
+            } else {
+                scrollView.setContentOffset(CGPoint(x: 1000, y: 1000), animated: false)
+            }
             controller.zoomScale = scrollView.zoomScale
         }
 
@@ -311,7 +317,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 pkCanvas.drawingPolicy = desiredPolicy
             }
 
-            let isDrawingMode = (activeTool != .select)
+            let isDrawingMode = (activeTool != .select && activeTool != .laser)
             if pkCanvas.isUserInteractionEnabled != isDrawingMode {
                 pkCanvas.isUserInteractionEnabled = isDrawingMode
                 if !isDrawingMode {
@@ -326,8 +332,9 @@ struct InfiniteCanvasView: UIViewRepresentable {
         }
 
         // Pan & Zoom lock state
-        scrollView.isScrollEnabled = !isCanvasLocked
-        scrollView.pinchGestureRecognizer?.isEnabled = !isCanvasLocked
+        let scrollAllowed = !isCanvasLocked && activeTool != .laser
+        scrollView.isScrollEnabled = scrollAllowed
+        scrollView.pinchGestureRecognizer?.isEnabled = scrollAllowed
         if activeTool == .select {
             scrollView.panGestureRecognizer.minimumNumberOfTouches = 1
         } else {

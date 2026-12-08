@@ -15,6 +15,8 @@ struct CanvasWorkspaceView: View {
 
     // Floating overlays
     @State private var showCalculator = false
+    @State private var showTimer = false
+    @State private var showAudioPopover = false
     @State private var showAIAssistant = false
     @State private var showMindMapPopover = false
     @State private var showBookmarksPopover = false
@@ -22,6 +24,8 @@ struct CanvasWorkspaceView: View {
     @State private var showSearchPopover = false
     @State private var showSettingsModal = false
     @State private var settingsInitialSection: SettingsModalView.SettingsDestination? = nil
+
+    @StateObject private var audioService = AudioRecorderService()
 
     // Search & OCR
     @State private var canvasSearchQuery = ""
@@ -70,6 +74,12 @@ struct CanvasWorkspaceView: View {
             )
             .ignoresSafeArea()
 
+            // Disappearing Laser Pointer presentation overlay
+            if activeTool == .laser {
+                LaserPointerOverlayView(laserColor: Color(hex: selectedColorHex == "#1C1C1E" ? "#FF3B30" : selectedColorHex))
+                    .ignoresSafeArea()
+            }
+
             // Top Floating Dual Liquid-Glass Capsules (matching Prodrafts screenshots)
             VStack {
                 HStack(alignment: .center, spacing: 14) {
@@ -114,6 +124,61 @@ struct CanvasWorkspaceView: View {
                     Spacer()
                 }
                 .transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
+
+            // Floating Timer Overlay (Stopwatch & Pomodoro Countdown)
+            if showTimer {
+                VStack {
+                    HStack {
+                        FloatingTimerView {
+                            withAnimation(.snappy) { showTimer = false }
+                        }
+                        .padding(.leading, 22)
+                        .padding(.top, 64)
+                        Spacer()
+                    }
+                    Spacer()
+                }
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
+
+            // Floating Audio Recorder Popover
+            if showAudioPopover {
+                VStack {
+                    HStack {
+                        Spacer()
+                        AudioRecorderPopoverView(
+                            audioService: audioService,
+                            recordings: currentDraft.recordings,
+                            onStartRecording: {
+                                let pair = store.newAudioRecordingURL()
+                                audioService.startRecording(targetURL: pair.url, fileName: pair.fileName)
+                            },
+                            onStopRecording: {
+                                if let item = audioService.stopRecording() {
+                                    var copy = currentDraft
+                                    copy.recordings.insert(item, at: 0)
+                                    store.updateDraft(copy)
+                                }
+                            },
+                            onTogglePlay: { rec in
+                                audioService.togglePlayback(recording: rec, fileURL: store.audioURL(named: rec.fileName))
+                            },
+                            onDelete: { rec in
+                                audioService.stopPlayback()
+                                store.deleteAudioFile(named: rec.fileName)
+                                var copy = currentDraft
+                                copy.recordings.removeAll { $0.id == rec.id }
+                                store.updateDraft(copy)
+                            },
+                            onClose: { withAnimation(.snappy) { showAudioPopover = false } }
+                        )
+                        .padding(.trailing, 24)
+                        .padding(.top, 64)
+                    }
+                    Spacer()
+                }
+                .transition(.scale(scale: 0.95, anchor: .topTrailing).combined(with: .opacity))
             }
 
             // Floating AI Assistant Popover (top-right)
@@ -389,6 +454,41 @@ struct CanvasWorkspaceView: View {
                 withAnimation(.snappy) { showCalculator.toggle() }
             }
 
+            // Floating Focus Timer
+            capsuleIconButton(icon: "timer", isActive: showTimer, help: "秒表与专注倒计时") {
+                withAnimation(.snappy) { showTimer.toggle() }
+            }
+
+            // Classroom Audio Recorder
+            Button {
+                withAnimation(.snappy) {
+                    showAudioPopover.toggle()
+                    if showAudioPopover {
+                        showAIAssistant = false
+                        showMindMapPopover = false
+                        showSearchPopover = false
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: audioService.isRecording ? "waveform.circle.fill" : "mic")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(audioService.isRecording ? Color.red : (showAudioPopover ? Color.accentColor : Color.primary))
+                    if audioService.isRecording {
+                        Text(AudioRecorderService.formatDuration(audioService.recordingElapsed))
+                            .font(.caption2.bold().monospacedDigit())
+                            .foregroundStyle(.red)
+                    }
+                }
+                .padding(.horizontal, audioService.isRecording ? 8 : 0)
+                .frame(minWidth: 34, minHeight: 34)
+                .background(
+                    Capsule().fill(audioService.isRecording ? Color.red.opacity(0.14) : (showAudioPopover ? Color.accentColor.opacity(0.16) : Color.clear))
+                )
+            }
+            .buttonStyle(.plain)
+            .help("课堂录音与倍速回放")
+
             // Mind Map
             capsuleIconButton(icon: "point.3.connected.trianglepath.dotted", isActive: showMindMapPopover, help: "思维导图") {
                 withAnimation(.snappy) {
@@ -448,9 +548,40 @@ struct CanvasWorkspaceView: View {
                 }
 
                 Button {
+                    insertTapeItem()
+                } label: {
+                    Label("插入遮挡胶带（背题复习）", systemImage: "rectangle.fill.on.rectangle.fill")
+                }
+
+                Button {
+                    insertTableItem()
+                } label: {
+                    Label("插入画布表格", systemImage: "tablecells")
+                }
+
+                Menu("插入几何形状") {
+                    ForEach(CanvasShapeKind.allCases) { kind in
+                        Button {
+                            insertShapeItem(kind: kind)
+                        } label: {
+                            Label(kind.displayName, systemImage: kind.systemImage)
+                        }
+                    }
+                }
+
+                Button {
                     insertDefaultMindMap()
                 } label: {
                     Label("插入思维导图", systemImage: "point.3.connected.trianglepath.dotted")
+                }
+
+                Button {
+                    let bm = canvasController.currentBookmark(name: "大头针 \(currentDraft.bookmarks.count + 1)")
+                    var copy = currentDraft
+                    copy.bookmarks.append(bm)
+                    store.updateDraft(copy, bumpDate: false)
+                } label: {
+                    Label("在当前位置插大头针", systemImage: "mappin.and.ellipse")
                 }
 
                 Divider()
@@ -497,6 +628,28 @@ struct CanvasWorkspaceView: View {
                                 style.displayName,
                                 systemImage: currentDraft.paperStyle == style ? "checkmark" : style.systemImage
                             )
+                        }
+                    }
+                }
+
+                if !currentDraft.tapeItems.isEmpty {
+                    Menu("遮挡胶带控制 (\(currentDraft.tapeItems.count))") {
+                        Button {
+                            setAllTapes(revealed: true)
+                        } label: {
+                            Label("全部揭示答案", systemImage: "eye")
+                        }
+                        Button {
+                            setAllTapes(revealed: false)
+                        } label: {
+                            Label("全部重新遮挡", systemImage: "eye.slash")
+                        }
+                        Button(role: .destructive) {
+                            var copy = currentDraft
+                            copy.tapeItems.removeAll()
+                            store.updateDraft(copy)
+                        } label: {
+                            Label("移除所有胶带", systemImage: "trash")
                         }
                     }
                 }
@@ -765,6 +918,14 @@ struct CanvasWorkspaceView: View {
     // MARK: - Helper Actions
 
     private func exitWorkspace() {
+        if audioService.isRecording {
+            if let item = audioService.stopRecording() {
+                var copy = currentDraft
+                copy.recordings.insert(item, at: 0)
+                store.updateDraft(copy)
+            }
+        }
+        audioService.stopPlayback()
         canvasController.hideNativeToolPicker()
         store.saveDrawing(drawing, for: draftId)
         if store.settings.autoOCR && !drawing.strokes.isEmpty {
@@ -813,6 +974,63 @@ struct CanvasWorkspaceView: View {
         let center = canvasController.currentViewportCenter()
         var copy = currentDraft
         copy.mindMaps.append(MindMapCanvasItem.fromMarkdown(markdown, at: Double(center.x - 220), y: Double(center.y - 120)))
+        store.updateDraft(copy)
+        activeTool = .select
+    }
+
+    private func insertTapeItem() {
+        let center = canvasController.currentViewportCenter()
+        let palette = ["#FFCC00", "#FF9500", "#5AC8FA", "#A7F3D0", "#FBCFE8"]
+        let color = palette[currentDraft.tapeItems.count % palette.count]
+        var copy = currentDraft
+        copy.tapeItems.append(
+            CanvasTapeItem(
+                x: Double(center.x - 110),
+                y: Double(center.y - 23),
+                width: 220,
+                height: 46,
+                colorHex: color,
+                label: "轻点揭示"
+            )
+        )
+        store.updateDraft(copy)
+        activeTool = .select
+    }
+
+    private func setAllTapes(revealed: Bool) {
+        var copy = currentDraft
+        for idx in copy.tapeItems.indices {
+            copy.tapeItems[idx].isRevealed = revealed
+        }
+        store.updateDraft(copy, bumpDate: false)
+    }
+
+    private func insertShapeItem(kind: CanvasShapeKind) {
+        let center = canvasController.currentViewportCenter()
+        var copy = currentDraft
+        copy.shapeItems.append(
+            CanvasShapeItem(
+                kind: kind,
+                x: Double(center.x - 90),
+                y: Double(center.y - 55),
+                width: kind == .arrowRight ? 180 : 180,
+                height: kind == .arrowRight ? 48 : 110,
+                strokeColorHex: selectedColorHex
+            )
+        )
+        store.updateDraft(copy)
+        activeTool = .select
+    }
+
+    private func insertTableItem() {
+        let center = canvasController.currentViewportCenter()
+        var copy = currentDraft
+        copy.tableItems.append(
+            CanvasTableItem(
+                x: Double(center.x - 210),
+                y: Double(center.y - 80)
+            )
+        )
         store.updateDraft(copy)
         activeTool = .select
     }
