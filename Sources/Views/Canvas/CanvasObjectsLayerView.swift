@@ -5,6 +5,8 @@ struct CanvasObjectsLayerView: View {
     let settings: AppSettings
     let isInteractive: Bool
     let loadImage: (String) -> UIImage?
+    let resolveFileURL: (String) -> URL
+    let onRasterizeFileCard: (CanvasFileCardItem) -> Void
     let onUpdateDraft: (Draft) -> Void
 
     private func snap(_ value: Double) -> Double {
@@ -39,6 +41,39 @@ struct CanvasObjectsLayerView: View {
                     onDelete: {
                         var copy = draft
                         copy.imageItems.removeAll { $0.id == item.id }
+                        onUpdateDraft(copy)
+                    }
+                )
+            }
+
+            // 1.5 Embedded Local Document Cards (PDF / Word / Office)
+            ForEach(draft.fileCardItems) { card in
+                CanvasFileCard(
+                    item: card,
+                    fileURL: resolveFileURL(card.fileName),
+                    isInteractive: isInteractive,
+                    onMove: { dx, dy in
+                        var copy = draft
+                        if let idx = copy.fileCardItems.firstIndex(where: { $0.id == card.id }) {
+                            copy.fileCardItems[idx].x = snap(copy.fileCardItems[idx].x + dx)
+                            copy.fileCardItems[idx].y = snap(copy.fileCardItems[idx].y + dy)
+                            onUpdateDraft(copy)
+                        }
+                    },
+                    onScale: { factor in
+                        var copy = draft
+                        if let idx = copy.fileCardItems.firstIndex(where: { $0.id == card.id }) {
+                            copy.fileCardItems[idx].width = max(280, min(1200, copy.fileCardItems[idx].width * factor))
+                            copy.fileCardItems[idx].height = max(320, min(1600, copy.fileCardItems[idx].height * factor))
+                            onUpdateDraft(copy)
+                        }
+                    },
+                    onRasterizeToImages: {
+                        onRasterizeFileCard(card)
+                    },
+                    onDelete: {
+                        var copy = draft
+                        copy.fileCardItems.removeAll { $0.id == card.id }
                         onUpdateDraft(copy)
                     }
                 )

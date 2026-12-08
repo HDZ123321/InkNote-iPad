@@ -16,6 +16,7 @@ final class DraftStore: ObservableObject {
     @Published var sortOption: DraftSortOption = .updatedDate
     @Published var searchText: String = ""
     @Published var thumbnailVersion: [UUID: Int] = [:]
+    @Published var pendingIncomingFile: IncomingSharedFile? = nil
 
     private let fm = FileManager.default
     private let baseDir: URL
@@ -24,6 +25,7 @@ final class DraftStore: ObservableObject {
     private let mediaDir: URL
     private let pdfsDir: URL
     private let audioDir: URL
+    private let filesDir: URL
     private let metadataURL: URL
     private let settingsURL: URL
 
@@ -48,6 +50,7 @@ final class DraftStore: ObservableObject {
         self.mediaDir = baseDir.appendingPathComponent("media", isDirectory: true)
         self.pdfsDir = baseDir.appendingPathComponent("pdfs", isDirectory: true)
         self.audioDir = baseDir.appendingPathComponent("audio", isDirectory: true)
+        self.filesDir = baseDir.appendingPathComponent("files", isDirectory: true)
         self.metadataURL = baseDir.appendingPathComponent("metadata.json")
         self.settingsURL = baseDir.appendingPathComponent("settings.json")
 
@@ -162,27 +165,29 @@ final class DraftStore: ObservableObject {
         title: String = "未命名",
         theme: CanvasTheme? = nil,
         paperStyle: PaperStyle? = nil,
+        sizePreset: CanvasSizePreset? = nil,
         folderId: UUID? = nil
     ) -> Draft {
-        let chosenTheme = theme ?? (kind == .pagedPDF || kind == .document ? .pureWhite : settings.defaultCanvasTheme)
-        let chosenPaper = paperStyle ?? (kind == .vertical || kind == .pagedPDF ? .lined : settings.defaultPaperStyle)
+        let resolvedPreset: CanvasSizePreset = sizePreset ?? (kind == .vertical ? .verticalInfinite : .infinite)
+        let resolvedKind: DraftKind = (kind == .pagedPDF || kind == .document) ? kind : resolvedPreset.draftKind
+        let chosenTheme = theme ?? (resolvedKind == .pagedPDF || resolvedKind == .document ? .pureWhite : settings.defaultCanvasTheme)
+        let chosenPaper = paperStyle ?? (resolvedKind == .vertical || resolvedKind == .pagedPDF ? .lined : settings.defaultPaperStyle)
 
         var draft = Draft(
             folderId: folderId ?? selectedFolderId,
-            kind: kind,
+            kind: resolvedKind,
             title: title,
             isFavorite: homeTab == .favorites,
             canvasTheme: chosenTheme,
-            paperStyle: chosenPaper
+            paperStyle: chosenPaper,
+            sizePreset: resolvedPreset
         )
 
-        switch kind {
-        case .infinite:
-            draft.canvasWidth = 3200
-            draft.canvasHeight = 3200
-        case .vertical:
-            draft.canvasWidth = 1040
-            draft.canvasHeight = 4200
+        switch resolvedKind {
+        case .infinite, .vertical:
+            let dims = resolvedPreset.dimensions
+            draft.canvasWidth = Double(dims.width)
+            draft.canvasHeight = Double(dims.height)
         case .pagedPDF:
             draft.pages = [DraftPage(paperStyle: chosenPaper)]
         case .document:
@@ -462,6 +467,161 @@ final class DraftStore: ObservableObject {
         try? fm.removeItem(at: audioURL(named: fileName))
     }
 
+    func fileURL(named fileName: String) -> URL {
+        filesDir.appendingPathComponent(fileName)
+    }
+
+    /// Stages an incoming file received via iPadOS Share / "Open In InkNote" into our local sandbox immediately.
+    @discardableResult
+    func stageIncomingSharedFile(_ url: URL) -> IncomingSharedFile? {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+
+        let ext = url.pathExtension.lowercased()
+        let displayName = url.deletingPathExtension().lastPathComponent
+        let safeExt = ext.isEmpty ? "dat" : ext
+        let storedName = "\(UUID().uuidString).\(safeExt)"
+        let dest = fileURL(named: storedName)
+
+        do {
+            if fm.fileExists(atPath: dest.path) {
+                try fm.removeItem(at: dest)
+            }
+            try fm.copyItem(at: url, to: dest)
+            let incoming = IncomingSharedFile(
+                stagedURL: dest,
+                fileName: storedName,
+                displayName: displayName.isEmpty ? "导入文件" : displayName,
+                fileExtension: safeExt
+            )
+            pendingIncomingFile = incoming
+            return incoming
+        } catch {
+            print("[DraftStore] Failed to stage shared file: \(error)")
+            return nil
+        }
+    }
+
+    /// Pastes a PDF, Word (.docx/.doc), Office doc, image, or text file directly onto the target canvas as annotatable pages/items.
+    func pasteFileOntoCanvas(
+        _ file: IncomingSharedFile,
+        draftId: UUID,
+        at center: CGPoint? = nil,
+        asInteractiveCard: Bool = false
+    ) async -> String {
+        guard var target = draft(for: draftId) else { return "未找到目标画布" }
+        let originX = Double(center?.x ?? CGFloat(target.canvasWidth / 2))
+        let originY = Double(center?.y ?? CGFloat(target.canvasHeight / 2))
+
+        if asInteractiveCard && (file.isPDF || file.isOfficeOrRichDoc) {
+            let cardW = min(640.0, max(420.0, target.canvasWidth * 0.52))
+            let cardH = cardW * 1.28
+            target.fileCardItems.append(
+                CanvasFileCardItem(
+                    fileName: file.fileName,
+                    displayName: file.displayName,
+                    fileExtension: file.fileExtension,
+                    x: max(40, originX - cardW / 2),
+                    y: max(40, originY - cardH / 2),
+                    width: cardW,
+                    height: cardH
+                )
+            )
+            updateDraft(target)
+            regenerateThumbnail(for: target, drawing: loadDrawing(for: target.id))
+            return "已将「\(file.displayName).\(file.fileExtension)」以文档卡片形式贴到画布"
+        }
+
+        if file.isImage {
+            if let data = try? Data(contentsOf: file.stagedURL),
+               let img = UIImage(data: data),
+               let savedName = saveMediaImage(img, compressed: target.kind == .infinite ? settings.compressImagesInfinite : settings.compressImagesNotes) {
+                let aspect = max(0.3, min(3.0, img.size.height / max(1, img.size.width)))
+                let w = min(520.0, target.canvasWidth * 0.6)
+                let h = w * aspect
+                target.imageItems.append(
+                    CanvasImageItem(fileName: savedName, x: max(40, originX - w / 2), y: max(40, originY - h / 2), width: w, height: h)
+                )
+                updateDraft(target)
+                regenerateThumbnail(for: target, drawing: loadDrawing(for: target.id))
+                return "已将图片「\(file.displayName)」贴到当前画布"
+            }
+            return "无法解析该图片文件"
+        }
+
+        if file.isPlainTextOrMarkdown {
+            if let text = try? String(contentsOf: file.stagedURL, encoding: .utf8) {
+                let preview = String(text.prefix(1800))
+                target.textItems.append(
+                    CanvasTextItem(
+                        text: preview,
+                        x: max(40, originX - 240),
+                        y: max(40, originY - 120),
+                        width: 480,
+                        fontSize: 17,
+                        colorHex: target.canvasTheme.defaultTextColorHex,
+                        isSticky: true,
+                        stickyColorHex: "#FFFFFF"
+                    )
+                )
+                updateDraft(target)
+                regenerateThumbnail(for: target, drawing: loadDrawing(for: target.id))
+                return "已将文本「\(file.displayName)」贴到当前画布"
+            }
+        }
+
+        if file.isPDF {
+            let pages = DocumentCanvasImportService.renderPDFPages(url: file.stagedURL, maxPages: 12)
+            if !pages.isEmpty {
+                let count = appendRenderedPages(pages, to: &target, around: CGPoint(x: originX, y: originY))
+                updateDraft(target)
+                regenerateThumbnail(for: target, drawing: loadDrawing(for: target.id))
+                return "已将 PDF「\(file.displayName)」共 \(count) 页贴到当前画布，可直接用笔批注"
+            }
+        }
+
+        if file.isOfficeOrRichDoc {
+            let pages = await DocumentCanvasImportService.renderOfficeDocumentImages(url: file.stagedURL, maxPages: 8)
+            if !pages.isEmpty {
+                let count = appendRenderedPages(pages, to: &target, around: CGPoint(x: originX, y: originY))
+                updateDraft(target)
+                regenerateThumbnail(for: target, drawing: loadDrawing(for: target.id))
+                return "已将文档「\(file.displayName).\(file.fileExtension)」转为 \(count) 页高清图片贴到画布"
+            } else {
+                // Graceful fallback: embed live WKWebView file card so Word/Office docs always work
+                return await pasteFileOntoCanvas(file, draftId: draftId, at: center, asInteractiveCard: true)
+            }
+        }
+
+        // Generic fallback: interactive document card
+        return await pasteFileOntoCanvas(file, draftId: draftId, at: center, asInteractiveCard: true)
+    }
+
+    private func appendRenderedPages(_ images: [UIImage], to draft: inout Draft, around center: CGPoint) -> Int {
+        let isHorizontal = (settings.scanLayoutDirection == .horizontal) && !draft.sizePreset.isFixedPaper
+        let pageW: Double = draft.sizePreset.isFixedPaper ? min(560.0, draft.canvasWidth * 0.72) : 520.0
+        let gap: Double = 28.0
+        var cursorX = max(40.0, Double(center.x) - pageW / 2)
+        var cursorY = max(40.0, Double(center.y) - 240.0)
+        var added = 0
+
+        for img in images {
+            guard let saved = saveMediaImage(img, compressed: false) else { continue }
+            let aspect = max(0.35, min(2.4, Double(img.size.height / max(1, img.size.width))))
+            let pageH = pageW * aspect
+            draft.imageItems.append(
+                CanvasImageItem(fileName: saved, x: cursorX, y: cursorY, width: pageW, height: pageH)
+            )
+            if isHorizontal {
+                cursorX += pageW + gap
+            } else {
+                cursorY += pageH + gap
+            }
+            added += 1
+        }
+        return added
+    }
+
     // MARK: - Cache Management
 
     func cacheSizeDescription() -> String {
@@ -601,15 +761,35 @@ final class DraftStore: ObservableObject {
             regenerateThumbnail(for: draft, drawing: PKDrawing())
             return ("已将图片导入为新草稿「\(baseName)」", draft.id)
 
+        } else if ["docx", "doc", "rtf", "pptx", "ppt", "xlsx", "xls"].contains(ext) {
+            let storedName = "\(UUID().uuidString).\(ext)"
+            let dest = fileURL(named: storedName)
+            try fm.copyItem(at: url, to: dest)
+            var draft = createDraft(kind: .infinite, title: baseName)
+            draft.fileCardItems.append(
+                CanvasFileCardItem(
+                    fileName: storedName,
+                    displayName: baseName,
+                    fileExtension: ext,
+                    x: 1120,
+                    y: 1050,
+                    width: 620,
+                    height: 820
+                )
+            )
+            updateDraft(draft)
+            regenerateThumbnail(for: draft, drawing: PKDrawing())
+            return ("已将文档「\(baseName).\(ext)」导入为新画布", draft.id)
+
         } else {
-            throw NSError(domain: "InkNote", code: 1, userInfo: [NSLocalizedDescriptionKey: "支持导入 PDF、JSON 备份、Markdown/文本或图片文件"])
+            throw NSError(domain: "InkNote", code: 1, userInfo: [NSLocalizedDescriptionKey: "支持导入 PDF、Word/Office、JSON 备份、Markdown/文本或图片文件"])
         }
     }
 
     // MARK: - Private
 
     private func ensureDirectories() {
-        for dir in [baseDir, drawingsDir, thumbnailsDir, mediaDir, pdfsDir, audioDir] {
+        for dir in [baseDir, drawingsDir, thumbnailsDir, mediaDir, pdfsDir, audioDir, filesDir] {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
     }

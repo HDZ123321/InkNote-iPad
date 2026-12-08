@@ -164,6 +164,98 @@ enum CanvasToolKind: String, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - Canvas Size Presets (Infinite + Standard Paper Sizes)
+
+enum CanvasSizePreset: String, Codable, CaseIterable, Identifiable {
+    case infinite
+    case verticalInfinite
+    case a4Portrait
+    case a4Landscape
+    case a5Portrait
+    case b5Portrait
+    case letterPortrait
+    case slide16x9
+    case ipad4x3
+    case square1x1
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .infinite: return "无限画布"
+        case .verticalInfinite: return "竖向长画布"
+        case .a4Portrait: return "A4 竖版"
+        case .a4Landscape: return "A4 横版"
+        case .a5Portrait: return "A5 便携本"
+        case .b5Portrait: return "B5 笔记本"
+        case .letterPortrait: return "Letter 信纸"
+        case .slide16x9: return "16:9 演示板"
+        case .ipad4x3: return "4:3 屏幕比例"
+        case .square1x1: return "1:1 正方形"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .infinite: return "无边界自由延展"
+        case .verticalInfinite: return "固定宽度 · 竖向延伸"
+        case .a4Portrait: return "210 × 297 mm"
+        case .a4Landscape: return "297 × 210 mm"
+        case .a5Portrait: return "148 × 210 mm"
+        case .b5Portrait: return "176 × 250 mm"
+        case .letterPortrait: return "8.5 × 11 in"
+        case .slide16x9: return "1920 × 1080"
+        case .ipad4x3: return "1600 × 1200"
+        case .square1x1: return "1200 × 1200"
+        }
+    }
+
+    var dimensions: CGSize {
+        switch self {
+        case .infinite: return CGSize(width: 4000, height: 4000)
+        case .verticalInfinite: return CGSize(width: 1080, height: 4400)
+        case .a4Portrait: return CGSize(width: 1190, height: 1684)
+        case .a4Landscape: return CGSize(width: 1684, height: 1190)
+        case .a5Portrait: return CGSize(width: 840, height: 1190)
+        case .b5Portrait: return CGSize(width: 998, height: 1416)
+        case .letterPortrait: return CGSize(width: 1224, height: 1584)
+        case .slide16x9: return CGSize(width: 1920, height: 1080)
+        case .ipad4x3: return CGSize(width: 1600, height: 1200)
+        case .square1x1: return CGSize(width: 1200, height: 1200)
+        }
+    }
+
+    var isFixedPaper: Bool {
+        self != .infinite && self != .verticalInfinite
+    }
+
+    var draftKind: DraftKind {
+        self == .verticalInfinite ? .vertical : .infinite
+    }
+
+    var previewAspectRatio: CGFloat {
+        switch self {
+        case .infinite: return 1.18
+        case .verticalInfinite: return 0.62
+        default:
+            let s = dimensions
+            return s.width / max(1, s.height)
+        }
+    }
+}
+
+enum EraserBehaviorMode: String, Codable, CaseIterable, Identifiable {
+    case pixel = "像素渐擦"
+    case stroke = "整笔擦除"
+    var id: String { rawValue }
+}
+
+struct ToolBrushConfig: Codable, Equatable {
+    var colorHex: String
+    var width: Double
+    var opacity: Double = 1.0
+}
+
 // MARK: - Canvas Embedded Objects
 
 struct CanvasTextItem: Identifiable, Codable, Hashable {
@@ -185,6 +277,39 @@ struct CanvasImageItem: Identifiable, Codable, Hashable {
     var y: Double
     var width: Double = 320
     var height: Double = 240
+}
+
+/// Interactive embedded local file card (PDF / Word / Office / RTF) pasted onto the canvas
+struct CanvasFileCardItem: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var fileName: String
+    var displayName: String
+    var fileExtension: String
+    var x: Double
+    var y: Double
+    var width: Double = 560
+    var height: Double = 720
+}
+
+/// Incoming file shared into InkNote from iPadOS Files / WPS / WeChat / Safari
+struct IncomingSharedFile: Identifiable, Equatable {
+    let id = UUID()
+    let stagedURL: URL
+    let fileName: String
+    let displayName: String
+    let fileExtension: String
+
+    var isImage: Bool {
+        ["png", "jpg", "jpeg", "heic", "webp", "gif", "bmp", "tiff"].contains(fileExtension)
+    }
+    var isPDF: Bool { fileExtension == "pdf" }
+    var isOfficeOrRichDoc: Bool {
+        ["docx", "doc", "rtf", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm"].contains(fileExtension)
+    }
+    var isPlainTextOrMarkdown: Bool {
+        ["txt", "md", "markdown"].contains(fileExtension)
+    }
+    var isBackupJSON: Bool { fileExtension == "json" }
 }
 
 /// Review occlusion tape (胶带遮挡与揭示)
@@ -494,12 +619,14 @@ struct Draft: Identifiable, Codable, Hashable {
 
     var canvasTheme: CanvasTheme = .eyeCareGreen
     var paperStyle: PaperStyle = .blank
+    var sizePreset: CanvasSizePreset = .infinite
     var canvasWidth: Double = 3200
     var canvasHeight: Double = 3200
 
     // Infinite / Vertical canvas objects
     var textItems: [CanvasTextItem] = []
     var imageItems: [CanvasImageItem] = []
+    var fileCardItems: [CanvasFileCardItem] = []
     var tapeItems: [CanvasTapeItem] = []
     var shapeItems: [CanvasShapeItem] = []
     var tableItems: [CanvasTableItem] = []
@@ -537,10 +664,12 @@ struct Draft: Identifiable, Codable, Hashable {
         deletedAt: Date? = nil,
         canvasTheme: CanvasTheme = .eyeCareGreen,
         paperStyle: PaperStyle = .blank,
+        sizePreset: CanvasSizePreset = .infinite,
         canvasWidth: Double = 3200,
         canvasHeight: Double = 3200,
         textItems: [CanvasTextItem] = [],
         imageItems: [CanvasImageItem] = [],
+        fileCardItems: [CanvasFileCardItem] = [],
         tapeItems: [CanvasTapeItem] = [],
         shapeItems: [CanvasShapeItem] = [],
         tableItems: [CanvasTableItem] = [],
@@ -565,10 +694,12 @@ struct Draft: Identifiable, Codable, Hashable {
         self.deletedAt = deletedAt
         self.canvasTheme = canvasTheme
         self.paperStyle = paperStyle
+        self.sizePreset = sizePreset
         self.canvasWidth = canvasWidth
         self.canvasHeight = canvasHeight
         self.textItems = textItems
         self.imageItems = imageItems
+        self.fileCardItems = fileCardItems
         self.tapeItems = tapeItems
         self.shapeItems = shapeItems
         self.tableItems = tableItems
@@ -596,10 +727,12 @@ struct Draft: Identifiable, Codable, Hashable {
         deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
         canvasTheme = try c.decodeIfPresent(CanvasTheme.self, forKey: .canvasTheme) ?? .eyeCareGreen
         paperStyle = try c.decodeIfPresent(PaperStyle.self, forKey: .paperStyle) ?? .blank
+        sizePreset = try c.decodeIfPresent(CanvasSizePreset.self, forKey: .sizePreset) ?? (kind == .vertical ? .verticalInfinite : .infinite)
         canvasWidth = try c.decodeIfPresent(Double.self, forKey: .canvasWidth) ?? 3200
         canvasHeight = try c.decodeIfPresent(Double.self, forKey: .canvasHeight) ?? 3200
         textItems = try c.decodeIfPresent([CanvasTextItem].self, forKey: .textItems) ?? []
         imageItems = try c.decodeIfPresent([CanvasImageItem].self, forKey: .imageItems) ?? []
+        fileCardItems = try c.decodeIfPresent([CanvasFileCardItem].self, forKey: .fileCardItems) ?? []
         tapeItems = try c.decodeIfPresent([CanvasTapeItem].self, forKey: .tapeItems) ?? []
         shapeItems = try c.decodeIfPresent([CanvasShapeItem].self, forKey: .shapeItems) ?? []
         tableItems = try c.decodeIfPresent([CanvasTableItem].self, forKey: .tableItems) ?? []
@@ -772,6 +905,15 @@ struct AppSettings: Codable, Equatable {
     var markerBlendMode: Bool = true
     var scribbleEraseMode: ScribbleEraseMode = .hold
     var eraserAutoDeselect: Bool = false
+    var eraserMode: EraserBehaviorMode = .pixel
+    var eraserWidth: Double = 26.0
+    var eraserAnimationEnabled: Bool = true
+    var toolConfigs: [String: ToolBrushConfig] = [
+        "pen": ToolBrushConfig(colorHex: "#007AFF", width: 3.5, opacity: 1.0),
+        "fountainPen": ToolBrushConfig(colorHex: "#1C1C1E", width: 4.5, opacity: 1.0),
+        "pencil": ToolBrushConfig(colorHex: "#48484A", width: 5.0, opacity: 1.0),
+        "highlighter": ToolBrushConfig(colorHex: "#FFCC00", width: 16.0, opacity: 0.38)
+    ]
     var squeezeTempErase: Bool = false
     var handwritingFont: HandwritingFontChoice = .classic
     var smartFontSizeAlign: Bool = true
@@ -848,6 +990,10 @@ struct AppSettings: Codable, Equatable {
         markerBlendMode = try c.decodeIfPresent(Bool.self, forKey: .markerBlendMode) ?? d.markerBlendMode
         scribbleEraseMode = try c.decodeIfPresent(ScribbleEraseMode.self, forKey: .scribbleEraseMode) ?? d.scribbleEraseMode
         eraserAutoDeselect = try c.decodeIfPresent(Bool.self, forKey: .eraserAutoDeselect) ?? d.eraserAutoDeselect
+        eraserMode = try c.decodeIfPresent(EraserBehaviorMode.self, forKey: .eraserMode) ?? d.eraserMode
+        eraserWidth = try c.decodeIfPresent(Double.self, forKey: .eraserWidth) ?? d.eraserWidth
+        eraserAnimationEnabled = try c.decodeIfPresent(Bool.self, forKey: .eraserAnimationEnabled) ?? d.eraserAnimationEnabled
+        toolConfigs = try c.decodeIfPresent([String: ToolBrushConfig].self, forKey: .toolConfigs) ?? d.toolConfigs
         squeezeTempErase = try c.decodeIfPresent(Bool.self, forKey: .squeezeTempErase) ?? d.squeezeTempErase
         handwritingFont = try c.decodeIfPresent(HandwritingFontChoice.self, forKey: .handwritingFont) ?? d.handwritingFont
         smartFontSizeAlign = try c.decodeIfPresent(Bool.self, forKey: .smartFontSizeAlign) ?? d.smartFontSizeAlign
@@ -962,5 +1108,17 @@ extension UIColor {
         } else {
             self.init(red: 0.1, green: 0.1, blue: 0.12, alpha: 1.0)
         }
+    }
+
+    func toHexString() -> String {
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        getRed(&r, green: &g, blue: &b, alpha: &a)
+        let ri = Int(max(0, min(255, (r * 255).rounded())))
+        let gi = Int(max(0, min(255, (g * 255).rounded())))
+        let bi = Int(max(0, min(255, (b * 255).rounded())))
+        return String(format: "#%02X%02X%02X", ri, gi, bi)
     }
 }

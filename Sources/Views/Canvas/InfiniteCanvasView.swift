@@ -1,6 +1,51 @@
 import SwiftUI
 import PencilKit
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
+
+// MARK: - Passive Eraser Touch Observer (Zero Interference with PencilKit)
+
+final class PassiveEraserTrackerGesture: UIGestureRecognizer {
+    var onMove: ((CGPoint) -> Void)?
+    var onEnd: (() -> Void)?
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if let touch = touches.first, let view {
+            onMove?(touch.location(in: view))
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        if let touch = touches.first, let view {
+            onMove?(touch.location(in: view))
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        onEnd?()
+        state = .failed
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        onEnd?()
+        state = .failed
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
+        false
+    }
+
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
+        false
+    }
+}
 
 // MARK: - Canvas Background UIView (Fast CoreGraphics Pattern)
 
@@ -211,7 +256,15 @@ final class InfiniteCanvasController: ObservableObject {
         return CGPoint(x: max(120, centerX), y: max(120, centerY))
     }
 
-    func applyTool(kind: CanvasToolKind, color: UIColor, width: CGFloat, markerBlend: Bool = true) {
+    func applyTool(
+        kind: CanvasToolKind,
+        color: UIColor,
+        width: CGFloat,
+        highlighterOpacity: Double = 0.38,
+        eraserMode: EraserBehaviorMode = .pixel,
+        eraserWidth: CGFloat = 26,
+        markerBlend: Bool = true
+    ) {
         guard let canvasView else { return }
         switch kind {
         case .select, .laser:
@@ -221,12 +274,17 @@ final class InfiniteCanvasController: ObservableObject {
         case .fountainPen:
             canvasView.tool = PKInkingTool(.fountainPen, color: color, width: width)
         case .pencil:
-            canvasView.tool = PKInkingTool(.pencil, color: color, width: max(width, 3))
+            canvasView.tool = PKInkingTool(.pencil, color: color, width: max(width, 2.5))
         case .highlighter:
-            let alpha: CGFloat = markerBlend ? 0.36 : 0.62
-            canvasView.tool = PKInkingTool(.marker, color: color.withAlphaComponent(alpha), width: max(width * 3.5, 18))
+            let alpha: CGFloat = markerBlend ? CGFloat(highlighterOpacity) : min(0.82, CGFloat(highlighterOpacity) + 0.22)
+            canvasView.tool = PKInkingTool(.marker, color: color.withAlphaComponent(alpha), width: max(width * 2.2, 14))
         case .eraser:
-            canvasView.tool = PKEraserTool(.vector)
+            switch eraserMode {
+            case .pixel:
+                canvasView.tool = PKEraserTool(.bitmap, width: max(10, eraserWidth))
+            case .stroke:
+                canvasView.tool = PKEraserTool(.vector)
+            }
         case .lasso:
             canvasView.tool = PKLassoTool()
         }
@@ -263,14 +321,30 @@ struct InfiniteCanvasView: UIViewRepresentable {
     let activeTool: CanvasToolKind
     let strokeColor: UIColor
     let strokeWidth: CGFloat
+    let highlighterOpacity: Double
+    let eraserMode: EraserBehaviorMode
+    let eraserWidth: CGFloat
+    let eraserAnimationEnabled: Bool
     let pencilOnly: Bool
     let isCanvasLocked: Bool
     let twoFingerUndo: Bool
     let controller: InfiniteCanvasController
+    let eraserAnimController: EraserAnimationController
     let loadImage: (String) -> UIImage?
+    let resolveFileURL: (String) -> URL
+    let onRasterizeFileCard: (CanvasFileCardItem) -> Void
     let onUpdateDraft: (Draft) -> Void
     let onDrawingChanged: (PKDrawing) -> Void
     let onDidEndStroke: () -> Void
+
+    private var deskBackgroundColor: UIColor {
+        if draft.sizePreset.isFixedPaper {
+            return draft.canvasTheme.isDark
+                ? UIColor(red: 0.025, green: 0.028, blue: 0.036, alpha: 1.0)
+                : UIColor(red: 0.89, green: 0.905, blue: 0.925, alpha: 1.0)
+        }
+        return draft.canvasTheme.uiColor
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -284,25 +358,40 @@ struct InfiniteCanvasView: UIViewRepresentable {
         scrollView.bouncesZoom = true
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
-        scrollView.backgroundColor = draft.canvasTheme.uiColor
+        scrollView.backgroundColor = deskBackgroundColor
         scrollView.decelerationRate = .fast
 
         let canvasSize = CGSize(width: draft.canvasWidth, height: draft.canvasHeight)
         let container = UIView(frame: CGRect(origin: .zero, size: canvasSize))
         container.backgroundColor = .clear
+        if draft.sizePreset.isFixedPaper {
+            container.layer.shadowColor = UIColor.black.cgColor
+            container.layer.shadowOpacity = draft.canvasTheme.isDark ? 0.45 : 0.16
+            container.layer.shadowRadius = 22
+            container.layer.shadowOffset = CGSize(width: 0, height: 8)
+            container.layer.cornerRadius = 6
+        }
 
         // 1. Background & pattern
         let bgView = CanvasBackgroundUIView(frame: container.bounds)
         bgView.theme = draft.canvasTheme
         bgView.paperStyle = draft.paperStyle
+        if draft.sizePreset.isFixedPaper {
+            bgView.layer.cornerRadius = 6
+            bgView.clipsToBounds = true
+            bgView.layer.borderWidth = 1.0
+            bgView.layer.borderColor = (draft.canvasTheme.isDark ? UIColor.white.withAlphaComponent(0.14) : UIColor.black.withAlphaComponent(0.08)).cgColor
+        }
         container.addSubview(bgView)
 
-        // 2. Interactive SwiftUI objects (text boxes, images, mind maps)
+        // 2. Interactive SwiftUI objects (text boxes, images, file cards, mind maps)
         let objectsRoot = CanvasObjectsLayerView(
             draft: draft,
             settings: settings,
             isInteractive: activeTool == .select,
             loadImage: loadImage,
+            resolveFileURL: resolveFileURL,
+            onRasterizeFileCard: onRasterizeFileCard,
             onUpdateDraft: onUpdateDraft
         )
         let hosting = UIHostingController(rootView: objectsRoot)
@@ -321,8 +410,41 @@ struct InfiniteCanvasView: UIViewRepresentable {
 
         context.coordinator.isUpdatingFromModel = true
         pkCanvas.drawing = drawing
+        context.coordinator.previousDrawing = drawing
         context.coordinator.isUpdatingFromModel = false
         container.addSubview(pkCanvas)
+
+        // 4. Animated Eraser Overlay (live ring + crumbs + dissolving erased strokes, 100% pass-through)
+        let eraserOverlay = EraserAnimationOverlayView(
+            controller: eraserAnimController,
+            isDarkCanvas: draft.canvasTheme.isDark
+        )
+        let eraserHost = UIHostingController(rootView: eraserOverlay)
+        eraserHost.view.backgroundColor = .clear
+        eraserHost.view.isUserInteractionEnabled = false
+        eraserHost.view.frame = container.bounds
+        container.addSubview(eraserHost.view)
+
+        // Passive touch tracker on PKCanvasView for eraser cursor & crumb trail
+        let eraserTracker = PassiveEraserTrackerGesture()
+        eraserTracker.isEnabled = (activeTool == .eraser && eraserAnimationEnabled)
+        eraserTracker.onMove = { [weak coord = context.coordinator] pt in
+            guard let coord, coord.parent.activeTool == .eraser, coord.parent.eraserAnimationEnabled else { return }
+            let width = coord.parent.eraserWidth
+            let isDark = coord.parent.draft.canvasTheme.isDark
+            DispatchQueue.main.async {
+                coord.parent.eraserAnimController.updateCursor(point: pt, diameter: width, isDarkCanvas: isDark)
+            }
+        }
+        eraserTracker.onEnd = { [weak coord = context.coordinator] in
+            guard let coord else { return }
+            DispatchQueue.main.async {
+                coord.parent.eraserAnimController.endScrub()
+            }
+        }
+        pkCanvas.addGestureRecognizer(eraserTracker)
+        context.coordinator.eraserTracker = eraserTracker
+        context.coordinator.eraserOverlayHost = eraserHost
 
         scrollView.addSubview(container)
         scrollView.contentSize = canvasSize
@@ -341,7 +463,15 @@ struct InfiniteCanvasView: UIViewRepresentable {
         controller.scrollView = scrollView
         controller.canvasView = pkCanvas
         controller.toolPicker = context.coordinator.toolPicker
-        controller.applyTool(kind: activeTool, color: strokeColor, width: strokeWidth, markerBlend: settings.markerBlendMode)
+        controller.applyTool(
+            kind: activeTool,
+            color: strokeColor,
+            width: strokeWidth,
+            highlighterOpacity: highlighterOpacity,
+            eraserMode: eraserMode,
+            eraserWidth: eraserWidth,
+            markerBlend: settings.markerBlendMode
+        )
         if settings.showNativePencilBar && activeTool != .select {
             controller.isNativeToolPickerVisible = true
             context.coordinator.toolPicker.setVisible(true, forFirstResponder: pkCanvas)
@@ -356,12 +486,25 @@ struct InfiniteCanvasView: UIViewRepresentable {
         scrollView.addGestureRecognizer(twoFingerTap)
         context.coordinator.twoFingerTapGesture = twoFingerTap
 
-        // Start centered near the welcome/content region for infinite canvas, or top for vertical canvas
+        // Start centered near content region or fitted neatly for fixed paper specs
         DispatchQueue.main.async {
-            if draft.kind == .vertical {
+            if draft.sizePreset.isFixedPaper {
+                let bounds = scrollView.bounds.size
+                if bounds.width > 100 && bounds.height > 100 {
+                    let fitScale = min(
+                        (bounds.width - 90) / max(1, canvasSize.width),
+                        (bounds.height - 140) / max(1, canvasSize.height)
+                    )
+                    let clamped = max(scrollView.minimumZoomScale, min(1.0, fitScale))
+                    scrollView.setZoomScale(clamped, animated: false)
+                    context.coordinator.centerFixedPaperIfNeeded(in: scrollView)
+                }
+            } else if draft.kind == .vertical {
                 scrollView.setContentOffset(.zero, animated: false)
             } else {
-                scrollView.setContentOffset(CGPoint(x: 1000, y: 1000), animated: false)
+                let cx = max(0, (canvasSize.width - scrollView.bounds.width) / 2)
+                let cy = max(0, (canvasSize.height - scrollView.bounds.height) / 2)
+                scrollView.setContentOffset(CGPoint(x: cx, y: cy), animated: false)
             }
             controller.zoomScale = scrollView.zoomScale
         }
@@ -373,19 +516,26 @@ struct InfiniteCanvasView: UIViewRepresentable {
         let coord = context.coordinator
         coord.parent = self
 
-        scrollView.backgroundColor = draft.canvasTheme.uiColor
+        scrollView.backgroundColor = deskBackgroundColor
         scrollView.decelerationRate = (settings.scrollSensitivity == .slow) ? .normal : .fast
         coord.bgView?.theme = draft.canvasTheme
         coord.bgView?.paperStyle = draft.paperStyle
 
-        // Update SwiftUI objects layer
+        // Update SwiftUI objects layer & eraser overlay
         coord.objectsHost?.rootView = CanvasObjectsLayerView(
             draft: draft,
             settings: settings,
             isInteractive: activeTool == .select,
             loadImage: loadImage,
+            resolveFileURL: resolveFileURL,
+            onRasterizeFileCard: onRasterizeFileCard,
             onUpdateDraft: onUpdateDraft
         )
+        coord.eraserOverlayHost?.rootView = EraserAnimationOverlayView(
+            controller: eraserAnimController,
+            isDarkCanvas: draft.canvasTheme.isDark
+        )
+        coord.eraserTracker?.isEnabled = (activeTool == .eraser && eraserAnimationEnabled)
 
         // Switch draft or reload when drawingRevision increments (fixes onAppear load race)
         if (coord.loadedDraftId != draft.id || coord.loadedRevision != drawingRevision), let pkCanvas = coord.pkCanvas {
@@ -393,6 +543,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             coord.loadedRevision = drawingRevision
             coord.isUpdatingFromModel = true
             pkCanvas.drawing = drawing
+            coord.previousDrawing = drawing
             pkCanvas.undoManager?.removeAllActions()
             coord.isUpdatingFromModel = false
             DispatchQueue.main.async {
@@ -432,7 +583,15 @@ struct InfiniteCanvasView: UIViewRepresentable {
 
             // Apply custom capsule tool when native picker is hidden
             if isDrawingMode && !controller.isNativeToolPickerVisible {
-                controller.applyTool(kind: activeTool, color: strokeColor, width: strokeWidth, markerBlend: settings.markerBlendMode)
+                controller.applyTool(
+                    kind: activeTool,
+                    color: strokeColor,
+                    width: strokeWidth,
+                    highlighterOpacity: highlighterOpacity,
+                    eraserMode: eraserMode,
+                    eraserWidth: eraserWidth,
+                    markerBlend: settings.markerBlendMode
+                )
             }
         }
 
@@ -462,14 +621,17 @@ struct InfiniteCanvasView: UIViewRepresentable {
         var containerView: UIView?
         var bgView: CanvasBackgroundUIView?
         var objectsHost: UIHostingController<CanvasObjectsLayerView>?
+        var eraserOverlayHost: UIHostingController<EraserAnimationOverlayView>?
         var pkCanvas: PKCanvasView?
         var twoFingerTapGesture: UITapGestureRecognizer?
+        var eraserTracker: PassiveEraserTrackerGesture?
 
         let toolPicker = PKToolPicker()
         var loadedDraftId: UUID?
         var loadedRevision: Int = -1
         var lastSettingsNativeBar: Bool = false
         var isUpdatingFromModel = false
+        var previousDrawing: PKDrawing = PKDrawing()
 
         init(parent: InfiniteCanvasView) {
             self.parent = parent
@@ -479,7 +641,17 @@ struct InfiniteCanvasView: UIViewRepresentable {
             containerView
         }
 
+        func centerFixedPaperIfNeeded(in scrollView: UIScrollView) {
+            guard parent.draft.sizePreset.isFixedPaper else { return }
+            let boundsSize = scrollView.bounds.size
+            let contentSize = scrollView.contentSize
+            let insetX = max(48, (boundsSize.width - contentSize.width) * 0.5)
+            let insetY = max(84, (boundsSize.height - contentSize.height) * 0.5)
+            scrollView.contentInset = UIEdgeInsets(top: insetY, left: insetX, bottom: insetY, right: insetX)
+        }
+
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            centerFixedPaperIfNeeded(in: scrollView)
             let scale = scrollView.zoomScale
             DispatchQueue.main.async {
                 self.parent.controller.zoomScale = scale
@@ -489,11 +661,30 @@ struct InfiniteCanvasView: UIViewRepresentable {
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
             guard !isUpdatingFromModel else { return }
             let updated = canvasView.drawing
+            let prev = previousDrawing
+            previousDrawing = updated
+
+            // Diff removed strokes when erasing to play smooth dissolve + dust animation
+            if parent.activeTool == .eraser && parent.eraserAnimationEnabled && prev.strokes.count > 0 {
+                let newBoundsSet = Set(updated.strokes.map { strokeFingerprint($0) })
+                let removed = prev.strokes.filter { !newBoundsSet.contains(strokeFingerprint($0)) }
+                if !removed.isEmpty {
+                    DispatchQueue.main.async {
+                        self.parent.eraserAnimController.animateErasedStrokes(removed)
+                    }
+                }
+            }
+
             DispatchQueue.main.async {
                 self.parent.drawing = updated
                 self.parent.onDrawingChanged(updated)
                 self.parent.controller.refreshUndoState()
             }
+        }
+
+        private func strokeFingerprint(_ stroke: PKStroke) -> String {
+            let b = stroke.renderBounds
+            return "\(Int(b.origin.x.rounded()))_\(Int(b.origin.y.rounded()))_\(Int(b.width.rounded()))_\(Int(b.height.rounded()))_\(stroke.path.count)"
         }
 
         func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {

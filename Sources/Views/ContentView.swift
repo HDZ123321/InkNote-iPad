@@ -18,6 +18,17 @@ struct ActivityShareSheet: UIViewControllerRepresentable {
 struct ContentView: View {
     @EnvironmentObject private var store: DraftStore
     @State private var activeDraftId: UUID? = nil
+    @State private var isProcessingIncoming = false
+    @State private var incomingStatusToast: String? = nil
+
+    private var activeCanvasDraft: Draft? {
+        guard let id = activeDraftId, let d = store.draft(for: id) else { return nil }
+        return (d.kind == .infinite || d.kind == .vertical) ? d : nil
+    }
+
+    private var latestCanvasDraft: Draft? {
+        store.drafts.first(where: { !$0.isTrashed && ($0.kind == .infinite || $0.kind == .vertical) })
+    }
 
     var body: some View {
         ZStack {
@@ -55,6 +66,242 @@ struct ContentView: View {
                 }
                 .transition(.opacity)
             }
+
+            // Liquid Glass Incoming Shared File Overlay (when user shares PDF / Word / Image from Files / WPS / WeChat)
+            if let incoming = store.pendingIncomingFile {
+                Color.black.opacity(0.25)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        if !isProcessingIncoming { store.pendingIncomingFile = nil }
+                    }
+
+                incomingFileGlassCard(incoming)
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+                    .zIndex(99)
+            }
+
+            // Transient Liquid Glass Status Toast
+            if let toast = incomingStatusToast {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Text(toast)
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .liquidGlassPill(interactive: false)
+                    .padding(.bottom, 34)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(100)
+            }
+        }
+        .animation(.spring(response: 0.3, dampingFraction: 0.82), value: store.pendingIncomingFile?.id)
+        .animation(.spring(response: 0.3, dampingFraction: 0.82), value: incomingStatusToast)
+    }
+
+    @ViewBuilder
+    private func incomingFileGlassCard(_ file: IncomingSharedFile) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Image(systemName: iconForExtension(file.fileExtension))
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 48, height: 48)
+                    .background(colorForExtension(file.fileExtension).gradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("收到分享文件")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text("\(file.displayName).\(file.fileExtension)")
+                        .font(.headline)
+                        .lineLimit(2)
+                }
+                Spacer()
+                Button {
+                    store.pendingIncomingFile = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.primary)
+                        .frame(width: 32, height: 32)
+                        .liquidGlassCircle(interactive: true)
+                }
+                .buttonStyle(.plain)
+                .disabled(isProcessingIncoming)
+            }
+
+            if isProcessingIncoming {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在解析并贴入画布，请稍候...")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 18)
+            } else {
+                VStack(spacing: 10) {
+                    if let currentCanvas = activeCanvasDraft {
+                        incomingActionButton(
+                            title: "贴到当前画布「\(currentCanvas.displayTitle)」",
+                            subtitle: "转为高清页面贴入画布，直接用 Apple Pencil 涂写批注",
+                            icon: "doc.on.clipboard.fill",
+                            tint: .accentColor,
+                            primary: true
+                        ) {
+                            performPaste(file: file, into: currentCanvas.id, asCard: false)
+                        }
+
+                        if file.isPDF || file.isOfficeOrRichDoc {
+                            incomingActionButton(
+                                title: "作为可滚动文档卡片贴到当前画布",
+                                subtitle: "保留原文件可上下翻阅，随时一键转为可涂写图片",
+                                icon: "rectangle.inset.filled.and.person.filled",
+                                tint: .indigo,
+                                primary: false
+                            ) {
+                                performPaste(file: file, into: currentCanvas.id, asCard: true)
+                            }
+                        }
+                    } else {
+                        if let latest = latestCanvasDraft {
+                            incomingActionButton(
+                                title: "贴到最近画布「\(latest.displayTitle)」",
+                                subtitle: "自动打开并贴入画布中心，可直接手写批注",
+                                icon: "doc.on.clipboard.fill",
+                                tint: .accentColor,
+                                primary: true
+                            ) {
+                                activeDraftId = latest.id
+                                performPaste(file: file, into: latest.id, asCard: false)
+                            }
+                        }
+
+                        incomingActionButton(
+                            title: "新建画布并贴入该文件",
+                            subtitle: "创建新的无限画布，立即把文档页面贴入画布",
+                            icon: "plus.rectangle.on.rectangle",
+                            tint: .teal,
+                            primary: latestCanvasDraft == nil
+                        ) {
+                            let created = store.createDraft(kind: .infinite, title: file.displayName)
+                            activeDraftId = created.id
+                            performPaste(file: file, into: created.id, asCard: false)
+                        }
+                    }
+
+                    if file.isPDF || file.isPlainTextOrMarkdown || file.isBackupJSON {
+                        incomingActionButton(
+                            title: file.isPDF ? "导入为独立分页 PDF 笔记本" : (file.isBackupJSON ? "恢复 JSON 备份" : "导入为独立 Markdown 文档"),
+                            subtitle: "以原生分页/文档视图单独打开",
+                            icon: "folder.badge.plus",
+                            tint: .orange,
+                            primary: false
+                        ) {
+                            do {
+                                let res = try store.importFile(from: file.stagedURL)
+                                store.pendingIncomingFile = nil
+                                if let newId = res.createdDraftId {
+                                    activeDraftId = newId
+                                }
+                                showToast(res.message)
+                            } catch {
+                                store.pendingIncomingFile = nil
+                                showToast("导入失败：\(error.localizedDescription)")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 440)
+        .liquidGlassCard(cornerRadius: 30, interactive: false)
+    }
+
+    private func incomingActionButton(title: String, subtitle: String, icon: String, tint: Color, primary: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(primary ? .white : tint)
+                    .frame(width: 36, height: 36)
+                    .background(primary ? tint : tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(primary ? tint.opacity(0.12) : Color.primary.opacity(0.05))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(primary ? tint.opacity(0.35) : Color.primary.opacity(0.08), lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func performPaste(file: IncomingSharedFile, into draftId: UUID, asCard: Bool) {
+        isProcessingIncoming = true
+        Task {
+            let msg = await store.pasteFileOntoCanvas(file, draftId: draftId, asInteractiveCard: asCard)
+            await MainActor.run {
+                isProcessingIncoming = false
+                store.pendingIncomingFile = nil
+                showToast(msg)
+            }
+        }
+    }
+
+    private func showToast(_ text: String) {
+        incomingStatusToast = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
+            if incomingStatusToast == text {
+                incomingStatusToast = nil
+            }
+        }
+    }
+
+    private func iconForExtension(_ ext: String) -> String {
+        switch ext.lowercased() {
+        case "pdf": return "doc.richtext.fill"
+        case "doc", "docx", "rtf": return "doc.text.fill"
+        case "ppt", "pptx": return "rectangle.on.rectangle.angled"
+        case "xls", "xlsx": return "tablecells.fill"
+        case "png", "jpg", "jpeg", "heic", "webp": return "photo.fill"
+        default: return "doc.fill"
+        }
+    }
+
+    private func colorForExtension(_ ext: String) -> Color {
+        switch ext.lowercased() {
+        case "pdf": return .red
+        case "doc", "docx", "rtf": return .blue
+        case "ppt", "pptx": return .orange
+        case "xls", "xlsx": return .green
+        case "png", "jpg", "jpeg", "heic", "webp": return .purple
+        default: return .indigo
         }
     }
 }

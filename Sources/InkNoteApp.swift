@@ -9,6 +9,9 @@ struct InkNoteApp: App {
             ContentView()
                 .environmentObject(store)
                 .preferredColorScheme(store.settings.appearanceMode.colorScheme)
+                .onOpenURL { url in
+                    store.stageIncomingSharedFile(url)
+                }
         }
     }
 }

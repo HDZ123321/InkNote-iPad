@@ -151,8 +151,8 @@ struct TextDocumentEditorView: View {
         .sheet(isPresented: $showAISettings) {
             SettingsModalView(initialSection: .ai)
                 .environmentObject(store)
-                .presentationBackground(.ultraThinMaterial)
-                .presentationCornerRadius(32)
+                .presentationBackground(.clear)
+                .presentationCornerRadius(34)
         }
         .sheet(item: $shareFile) { file in
             ActivityShareSheet(url: file.url)

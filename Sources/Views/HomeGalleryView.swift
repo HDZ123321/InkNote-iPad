@@ -12,6 +12,7 @@ struct HomeGalleryView: View {
 
     @State private var isShowingImporter = false
     @State private var isShowingSettings = false
+    @State private var isShowingNewDraftSheet = false
     @State private var isShowingFolderSheet = false
     @State private var newFolderName = ""
 
@@ -196,8 +197,7 @@ struct HomeGalleryView: View {
                             } actions: {
                                 if store.searchText.isEmpty && store.homeTab != .trash {
                                     Button {
-                                        let created = store.createDraft()
-                                        onOpenDraft(created.id)
+                                        isShowingNewDraftSheet = true
                                     } label: {
                                         Label("新建草稿", systemImage: "plus")
                                             .font(.subheadline.weight(.semibold))
@@ -333,7 +333,7 @@ struct HomeGalleryView: View {
         }
         .fileImporter(
             isPresented: $isShowingImporter,
-            allowedContentTypes: [.pdf, .json, .plainText, .image],
+            allowedContentTypes: allowedImportTypes,
             allowsMultipleSelection: false
         ) { result in
             switch result {
@@ -353,11 +353,19 @@ struct HomeGalleryView: View {
                 toastMessage = "选择文件失败：\(error.localizedDescription)"
             }
         }
+        .sheet(isPresented: $isShowingNewDraftSheet) {
+            NewDraftSheetView { createdId in
+                onOpenDraft(createdId)
+            }
+            .environmentObject(store)
+            .presentationBackground(.clear)
+            .presentationCornerRadius(34)
+        }
         .sheet(isPresented: $isShowingSettings) {
             SettingsModalView()
                 .environmentObject(store)
-                .presentationBackground(.ultraThinMaterial)
-                .presentationCornerRadius(32)
+                .presentationBackground(.clear)
+                .presentationCornerRadius(34)
         }
         .sheet(item: $backupShareFile) { file in
             ActivityShareSheet(url: file.url)
@@ -440,9 +448,9 @@ struct HomeGalleryView: View {
                     }
                 } label: {
                     Image(systemName: "line.3.horizontal")
-                        .font(.body.weight(.semibold))
+                        .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(.primary)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 48, height: 48)
                         .liquidGlassCircle(interactive: true)
                 }
 
@@ -467,9 +475,10 @@ struct HomeGalleryView: View {
                         }
                     } label: {
                         Image(systemName: isSelectMode ? "checkmark.circle.fill" : "checkmark.circle")
-                            .font(.body.weight(.medium))
+                            .font(.system(size: 18, weight: .semibold))
+                            .symbolRenderingMode(.hierarchical)
                             .foregroundStyle(isSelectMode ? Color.accentColor : .primary)
-                            .frame(width: 44, height: 44)
+                            .frame(width: 48, height: 48)
                             .liquidGlassCircle(interactive: true, tint: isSelectMode ? .accentColor : nil)
                     }
                     .buttonStyle(.plain)
@@ -480,52 +489,75 @@ struct HomeGalleryView: View {
                         Text("导入")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
-                            .padding(.horizontal, 18)
-                            .frame(height: 44)
+                            .padding(.horizontal, 20)
+                            .frame(height: 48)
                             .liquidGlassPill(interactive: true)
                     }
                     .buttonStyle(.plain)
 
                     Menu {
-                        Section("新建四种文稿") {
-                            ForEach(DraftKind.allCases) { kind in
-                                Button {
-                                    let d = store.createDraft(kind: kind)
-                                    onOpenDraft(d.id)
-                                } label: {
-                                    Label("新建\(kind.displayName)", systemImage: kind.systemImage)
-                                }
+                        Button {
+                            isShowingNewDraftSheet = true
+                        } label: {
+                            Label("选择画布规格与模板新建...", systemImage: "rectangle.grid.2x2")
+                        }
+                        Divider()
+                        Section("快捷新建画布") {
+                            Button {
+                                let d = store.createDraft(kind: .infinite, sizePreset: .infinite)
+                                onOpenDraft(d.id)
+                            } label: {
+                                Label("无限画布", systemImage: "infinity")
+                            }
+                            Button {
+                                let d = store.createDraft(kind: .infinite, sizePreset: .a4Portrait)
+                                onOpenDraft(d.id)
+                            } label: {
+                                Label("A4 竖版纸张", systemImage: "doc.plaintext")
+                            }
+                            Button {
+                                let d = store.createDraft(kind: .infinite, sizePreset: .b5Portrait)
+                                onOpenDraft(d.id)
+                            } label: {
+                                Label("B5 笔记本纸张", systemImage: "book.closed")
+                            }
+                            Button {
+                                let d = store.createDraft(kind: .infinite, sizePreset: .slide16x9)
+                                onOpenDraft(d.id)
+                            } label: {
+                                Label("16:9 演示白板", systemImage: "rectangle.ratio.16.to.9")
                             }
                         }
-                        Section("快速导入") {
+                        Section("其他文稿") {
+                            Button {
+                                let d = store.createDraft(kind: .pagedPDF)
+                                onOpenDraft(d.id)
+                            } label: {
+                                Label("分页 / PDF 笔记本", systemImage: "doc.on.doc")
+                            }
+                            Button {
+                                let d = store.createDraft(kind: .document)
+                                onOpenDraft(d.id)
+                            } label: {
+                                Label("Markdown 文本文稿", systemImage: "doc.text")
+                            }
                             Button { isShowingImporter = true } label: {
-                                Label("导入 PDF 进行批注...", systemImage: "doc.richtext")
-                            }
-                        }
-                        Section("无限画布配色") {
-                            ForEach(CanvasTheme.allCases) { theme in
-                                Button {
-                                    let d = store.createDraft(kind: .infinite, theme: theme)
-                                    onOpenDraft(d.id)
-                                } label: {
-                                    Label("无限画布 · \(theme.displayName)", systemImage: "square.fill")
-                                }
+                                Label("导入 PDF / Word / 图片...", systemImage: "square.and.arrow.down")
                             }
                         }
                     } label: {
                         Image(systemName: "plus")
-                            .font(.title3.weight(.semibold))
+                            .font(.system(size: 20, weight: .bold))
                             .foregroundStyle(.primary)
-                            .frame(width: 44, height: 44)
+                            .frame(width: 48, height: 48)
                             .liquidGlassCircle(interactive: true)
                     } primaryAction: {
-                        let d = store.createDraft(kind: .infinite)
-                        onOpenDraft(d.id)
+                        isShowingNewDraftSheet = true
                     }
 
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
-                            .font(.subheadline.weight(.medium))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.secondary)
                         TextField("搜索", text: $store.searchText)
                             .font(.subheadline)
@@ -537,12 +569,22 @@ struct HomeGalleryView: View {
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal, 15)
-                    .frame(width: 215, height: 44)
+                    .padding(.horizontal, 16)
+                    .frame(width: 220, height: 48)
                     .liquidGlassPill(interactive: false)
                 }
             }
         }
+    }
+
+    private var allowedImportTypes: [UTType] {
+        var types: [UTType] = [.pdf, .json, .plainText, .image, .rtf]
+        for ext in ["docx", "doc", "pptx", "ppt", "xlsx", "xls", "md"] {
+            if let ut = UTType(filenameExtension: ext) {
+                types.append(ut)
+            }
+        }
+        return types
     }
 
     private func glassFilterLabel(_ text: String) -> some View {

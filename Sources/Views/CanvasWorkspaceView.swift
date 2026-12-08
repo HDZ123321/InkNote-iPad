@@ -1,6 +1,7 @@
 import SwiftUI
 import PencilKit
 import PhotosUI
+import UniformTypeIdentifiers
 
 struct CanvasWorkspaceView: View {
     @EnvironmentObject private var store: DraftStore
@@ -13,7 +14,20 @@ struct CanvasWorkspaceView: View {
     @State private var previousPenTool: CanvasToolKind = .pen
     @State private var selectedColorHex: String = "#007AFF"
     @State private var strokeWidth: CGFloat = 3.5
+    @State private var highlighterOpacity: Double = 0.38
     @State private var isCanvasLocked: Bool = false
+
+    // Collapsible & Freely Draggable Liquid Glass Navigation Bars
+    @State private var isLeftBarCollapsed: Bool = false
+    @State private var leftBarOffset: CGSize = .zero
+    @GestureState private var leftBarDragDelta: CGSize = .zero
+
+    @State private var isRightBarCollapsed: Bool = false
+    @State private var rightBarOffset: CGSize = .zero
+    @GestureState private var rightBarDragDelta: CGSize = .zero
+
+    // Long-press Pen & Eraser Inspector
+    @State private var inspectingTool: CanvasToolKind? = nil
 
     // Floating overlays
     @State private var showCalculator = false
@@ -27,15 +41,19 @@ struct CanvasWorkspaceView: View {
     @State private var showStickerPopover = false
     @State private var showTemplatePopover = false
     @State private var showBookmarksPopover = false
-    @State private var showPenOptionsPopover = false
     @State private var showSearchPopover = false
     @State private var showSettingsModal = false
     @State private var settingsInitialSection: SettingsModalView.SettingsDestination? = nil
+
+    // Direct PDF / Word / Office file importer onto current canvas
+    @State private var isShowingCanvasFileImporter = false
+    @State private var isPastingFile = false
 
     @State private var isPromptingWebURL = false
     @State private var webURLInput = "https://zh.wikipedia.org"
 
     @StateObject private var audioService = AudioRecorderService()
+    @StateObject private var eraserAnimController = EraserAnimationController()
 
     // Search & OCR
     @State private var canvasSearchQuery = ""
@@ -52,135 +70,232 @@ struct CanvasWorkspaceView: View {
 
     @StateObject private var canvasController = InfiniteCanvasController()
 
-    private let quickColors = [
-        "#007AFF", "#1C1C1E", "#FF3B30", "#34C759",
-        "#FF9500", "#AF52DE", "#5AC8FA", "#FFFFFF"
-    ]
-
     private var currentDraft: Draft {
         store.draft(for: draftId) ?? Draft(id: draftId)
     }
 
+    private var allowedDocumentTypes: [UTType] {
+        var types: [UTType] = [.pdf, .image, .plainText, .rtf]
+        for ext in ["docx", "doc", "pptx", "ppt", "xlsx", "xls", "md"] {
+            if let ut = UTType(filenameExtension: ext) {
+                types.append(ut)
+            }
+        }
+        return types
+    }
+
     var body: some View {
-        ZStack {
-            // Fullscreen Zoomable Infinite Canvas
-            InfiniteCanvasView(
-                draft: currentDraft,
-                settings: store.settings,
-                drawing: $drawing,
-                drawingRevision: drawingRevision,
-                activeTool: activeTool,
-                strokeColor: UIColor(hex: selectedColorHex),
-                strokeWidth: strokeWidth,
-                pencilOnly: store.settings.pencilOnly,
-                isCanvasLocked: isCanvasLocked,
-                twoFingerUndo: store.settings.twoFingerUndo,
-                controller: canvasController,
-                loadImage: { store.loadMediaImage(named: $0) },
-                onUpdateDraft: { updated in
-                    store.updateDraft(updated)
-                },
-                onDrawingChanged: { updatedDrawing in
-                    store.saveDrawing(updatedDrawing, for: draftId)
-                },
-                onDidEndStroke: {
-                    if activeTool == .eraser && store.settings.eraserAutoDeselect {
-                        activeTool = previousPenTool
-                    }
-                }
-            )
-            .ignoresSafeArea()
-
-            // Presentation Touch Dot indicator (only captures touches when enabled)
-            if store.settings.presentationTouchDots {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .allowsHitTesting(false)
-                    .overlay {
-                        if let pt = touchDotLocation {
-                            Circle()
-                                .fill(Color.accentColor.opacity(0.32))
-                                .overlay(Circle().stroke(Color.accentColor, lineWidth: 2))
-                                .frame(width: 34, height: 34)
-                                .position(pt)
+        GeometryReader { geo in
+            ZStack {
+                // Fullscreen Zoomable Infinite / Standard Paper Canvas
+                InfiniteCanvasView(
+                    draft: currentDraft,
+                    settings: store.settings,
+                    drawing: $drawing,
+                    drawingRevision: drawingRevision,
+                    activeTool: activeTool,
+                    strokeColor: UIColor(hex: selectedColorHex),
+                    strokeWidth: strokeWidth,
+                    highlighterOpacity: highlighterOpacity,
+                    eraserMode: store.settings.eraserMode,
+                    eraserWidth: CGFloat(store.settings.eraserWidth),
+                    eraserAnimationEnabled: store.settings.eraserAnimationEnabled,
+                    pencilOnly: store.settings.pencilOnly,
+                    isCanvasLocked: isCanvasLocked,
+                    twoFingerUndo: store.settings.twoFingerUndo,
+                    controller: canvasController,
+                    eraserAnimController: eraserAnimController,
+                    loadImage: { store.loadMediaImage(named: $0) },
+                    resolveFileURL: { store.fileURL(named: $0) },
+                    onRasterizeFileCard: { card in
+                        rasterizeFileCardOntoCanvas(card)
+                    },
+                    onUpdateDraft: { updated in
+                        store.updateDraft(updated)
+                    },
+                    onDrawingChanged: { updatedDrawing in
+                        store.saveDrawing(updatedDrawing, for: draftId)
+                    },
+                    onDidEndStroke: {
+                        if activeTool == .eraser && store.settings.eraserAutoDeselect {
+                            selectTool(previousPenTool)
                         }
                     }
-                    .ignoresSafeArea()
-            }
+                )
+                .ignoresSafeArea()
 
-            // On-Canvas Draggable / Rotatable Ruler (标尺)
-            if store.settings.showRulerTool {
-                RulerOverlayView {
-                    store.settings.showRulerTool = false
-                    store.saveSettings()
-                }
-            }
-
-            // Disappearing Laser Pointer presentation overlay
-            if activeTool == .laser {
-                LaserPointerOverlayView(laserColor: Color(hex: selectedColorHex == "#1C1C1E" ? "#FF3B30" : selectedColorHex))
-                    .ignoresSafeArea()
-            }
-
-            // Top Floating Dual Liquid-Glass Capsules (responsive on both landscape & portrait iPad)
-            VStack {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LiquidGlassContainer(spacing: 14) {
-                        HStack(alignment: .center, spacing: 14) {
-                            if store.settings.showPenBox {
-                                leftToolCapsule
+                // Presentation Touch Dot indicator
+                if store.settings.presentationTouchDots {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .allowsHitTesting(false)
+                        .overlay {
+                            if let pt = touchDotLocation {
+                                Circle()
+                                    .fill(Color.accentColor.opacity(0.32))
+                                    .overlay(Circle().stroke(Color.accentColor, lineWidth: 2))
+                                    .frame(width: 34, height: 34)
+                                    .position(pt)
                             }
-                            Spacer(minLength: 12)
-                            rightActionCapsule
                         }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 4)
+                        .ignoresSafeArea()
+                }
+
+                // On-Canvas Draggable / Rotatable Ruler (标尺)
+                if store.settings.showRulerTool {
+                    RulerOverlayView {
+                        store.settings.showRulerTool = false
+                        store.saveSettings()
                     }
                 }
-                .padding(.top, 6)
 
-                Spacer()
+                // Disappearing Laser Pointer presentation overlay
+                if activeTool == .laser {
+                    LaserPointerOverlayView(laserColor: Color(hex: selectedColorHex == "#1C1C1E" ? "#FF3B30" : selectedColorHex))
+                        .ignoresSafeArea()
+                }
 
                 // Bottom Floating Corner Pills + Optional PPT Presenter Bar
-                LiquidGlassContainer(spacing: 16) {
-                    HStack(alignment: .bottom) {
-                        if store.settings.showZoomBadge {
-                            zoomAndLockPill
-                        }
-                        Spacer()
-                        if isPPTMode {
-                            PPTPresentationOverlayView(
-                                slides: currentDraft.bookmarks,
-                                currentSlideIndex: $currentPPTSlideIndex,
-                                isLaserActive: activeTool == .laser,
-                                onGoToSlide: { idx in
-                                    if idx < currentDraft.bookmarks.count {
-                                        canvasController.zoomTo(bookmark: currentDraft.bookmarks[idx])
+                VStack {
+                    Spacer()
+                    LiquidGlassContainer(spacing: 16) {
+                        HStack(alignment: .bottom) {
+                            if store.settings.showZoomBadge {
+                                zoomAndLockPill
+                            }
+                            Spacer()
+                            if isPPTMode {
+                                PPTPresentationOverlayView(
+                                    slides: currentDraft.bookmarks,
+                                    currentSlideIndex: $currentPPTSlideIndex,
+                                    isLaserActive: activeTool == .laser,
+                                    onGoToSlide: { idx in
+                                        if idx < currentDraft.bookmarks.count {
+                                            canvasController.zoomTo(bookmark: currentDraft.bookmarks[idx])
+                                        }
+                                    },
+                                    onCaptureSlide: {
+                                        let bm = canvasController.currentBookmark(name: "视图 \(currentDraft.bookmarks.count + 1)")
+                                        var copy = currentDraft
+                                        copy.bookmarks.append(bm)
+                                        store.updateDraft(copy, bumpDate: false)
+                                        currentPPTSlideIndex = max(0, copy.bookmarks.count - 1)
+                                    },
+                                    onToggleLaser: {
+                                        activeTool = (activeTool == .laser) ? .pen : .laser
+                                    },
+                                    onExit: {
+                                        withAnimation(.snappy) { isPPTMode = false }
+                                        if activeTool == .laser { activeTool = .pen }
                                     }
-                                },
-                                onCaptureSlide: {
-                                    let bm = canvasController.currentBookmark(name: "视图 \(currentDraft.bookmarks.count + 1)")
-                                    var copy = currentDraft
-                                    copy.bookmarks.append(bm)
-                                    store.updateDraft(copy, bumpDate: false)
-                                    currentPPTSlideIndex = max(0, copy.bookmarks.count - 1)
-                                },
-                                onToggleLaser: {
-                                    activeTool = (activeTool == .laser) ? .pen : .laser
-                                },
-                                onExit: {
-                                    withAnimation(.snappy) { isPPTMode = false }
-                                    if activeTool == .laser { activeTool = .pen }
-                                }
-                            )
+                                )
+                            }
+                            Spacer()
+                            bookmarksCornerButton
                         }
-                        Spacer()
-                        bookmarksCornerButton
                     }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 18)
                 }
-                .padding(.horizontal, 18)
-                .padding(.bottom, 16)
-            }
+
+                // Floating Left Pen Navigation Bar (Large + Long-press to collapse into single draggable icon)
+                if store.settings.showPenBox {
+                    ZStack(alignment: .topLeading) {
+                        Color.clear
+                        leftFloatingNavigationView(in: geo.size)
+                            .padding(.leading, 18)
+                            .padding(.top, 10)
+                            .offset(clampedLeftOffset(in: geo.size))
+                    }
+                    .zIndex(20)
+                }
+
+                // Floating Right Action Navigation Bar (Large + Long-press to collapse into single draggable icon)
+                ZStack(alignment: .topTrailing) {
+                    Color.clear
+                    rightFloatingNavigationView(in: geo.size)
+                        .padding(.trailing, 18)
+                        .padding(.top, 10)
+                        .offset(clampedRightOffset(in: geo.size))
+                }
+                .zIndex(21)
+
+                // Long-Press Pen & Eraser Color/Thickness/Animation Inspector Floating Card
+                if let inspected = inspectingTool {
+                    ZStack(alignment: .topLeading) {
+                        Color.black.opacity(0.001)
+                            .ignoresSafeArea()
+                            .onTapGesture {
+                                withAnimation(.snappy) { inspectingTool = nil }
+                            }
+
+                        PenInspectorPopoverView(
+                            tool: inspected,
+                            colorHex: Binding(
+                                get: { colorHexForTool(inspected) },
+                                set: { newHex in
+                                    updateToolConfig(for: inspected) { $0.colorHex = newHex }
+                                    if activeTool == inspected { selectedColorHex = newHex }
+                                }
+                            ),
+                            strokeWidth: Binding(
+                                get: { CGFloat(widthForTool(inspected)) },
+                                set: { newW in
+                                    updateToolConfig(for: inspected) { $0.width = Double(newW) }
+                                    if activeTool == inspected { strokeWidth = newW }
+                                }
+                            ),
+                            highlighterOpacity: Binding(
+                                get: { opacityForTool(.highlighter) },
+                                set: { newOp in
+                                    updateToolConfig(for: .highlighter) { $0.opacity = newOp }
+                                    highlighterOpacity = newOp
+                                }
+                            ),
+                            eraserMode: Binding(
+                                get: { store.settings.eraserMode },
+                                set: {
+                                    store.settings.eraserMode = $0
+                                    store.saveSettings()
+                                }
+                            ),
+                            eraserWidth: Binding(
+                                get: { CGFloat(store.settings.eraserWidth) },
+                                set: {
+                                    store.settings.eraserWidth = Double($0)
+                                    store.saveSettings()
+                                }
+                            ),
+                            eraserAnimationEnabled: Binding(
+                                get: { store.settings.eraserAnimationEnabled },
+                                set: {
+                                    store.settings.eraserAnimationEnabled = $0
+                                    store.saveSettings()
+                                }
+                            ),
+                            onClose: {
+                                withAnimation(.snappy) { inspectingTool = nil }
+                            }
+                        )
+                        .padding(.leading, min(max(20, 20 + clampedLeftOffset(in: geo.size).width), max(20, geo.size.width - 340)))
+                        .padding(.top, min(max(82, 82 + clampedLeftOffset(in: geo.size).height), max(82, geo.size.height - 420)))
+                    }
+                    .transition(.scale(scale: 0.94, anchor: .topLeading).combined(with: .opacity))
+                    .zIndex(30)
+                }
+
+                // Pasting File Progress Pill
+                if isPastingFile {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在解析并贴入当前画布...")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+                    .liquidGlassPill(interactive: false)
+                    .zIndex(40)
+                }
 
             // Floating Calculator Overlay (left side, draggable)
             if showCalculator {
@@ -197,7 +312,7 @@ struct CanvasWorkspaceView: View {
                         }
                     )
                     .padding(.leading, 22)
-                    .padding(.top, 64)
+                    .padding(.top, 84)
                     Spacer()
                 }
                 .transition(.scale(scale: 0.92).combined(with: .opacity))
@@ -211,7 +326,7 @@ struct CanvasWorkspaceView: View {
                             withAnimation(.snappy) { showTimer = false }
                         }
                         .padding(.leading, 22)
-                        .padding(.top, 64)
+                        .padding(.top, 84)
                         Spacer()
                     }
                     Spacer()
@@ -251,7 +366,7 @@ struct CanvasWorkspaceView: View {
                             onClose: { withAnimation(.snappy) { showAudioPopover = false } }
                         )
                         .padding(.trailing, 24)
-                        .padding(.top, 64)
+                        .padding(.top, 84)
                     }
                     Spacer()
                 }
@@ -283,7 +398,7 @@ struct CanvasWorkspaceView: View {
                             }
                         )
                         .padding(.trailing, 24)
-                        .padding(.top, 64)
+                        .padding(.top, 84)
                     }
                     Spacer()
                 }
@@ -307,7 +422,7 @@ struct CanvasWorkspaceView: View {
                             }
                         )
                         .padding(.trailing, 24)
-                        .padding(.top, 64)
+                        .padding(.top, 84)
                     }
                     Spacer()
                 }
@@ -329,7 +444,7 @@ struct CanvasWorkspaceView: View {
                         )
                         .environmentObject(store)
                         .padding(.trailing, 24)
-                        .padding(.top, 64)
+                        .padding(.top, 84)
                     }
                     Spacer()
                 }
@@ -361,7 +476,7 @@ struct CanvasWorkspaceView: View {
                         )
                         .environmentObject(store)
                         .padding(.trailing, 24)
-                        .padding(.top, 64)
+                        .padding(.top, 84)
                     }
                     Spacer()
                 }
@@ -375,18 +490,43 @@ struct CanvasWorkspaceView: View {
                         Spacer()
                         searchOCRCard
                             .padding(.trailing, 24)
-                            .padding(.top, 64)
+                            .padding(.top, 84)
                     }
                     Spacer()
                 }
                 .transition(.opacity)
             }
-        }
+            } // end ZStack
+        } // end GeometryReader
         .onAppear {
             drawing = store.loadDrawing(for: draftId)
             drawingRevision += 1
+            syncActiveToolFromConfig(.pen)
             if currentDraft.canvasTheme.isDark && selectedColorHex == "#1C1C1E" {
                 selectedColorHex = "#5AC8FA"
+            }
+        }
+        .fileImporter(
+            isPresented: $isShowingCanvasFileImporter,
+            allowedContentTypes: allowedDocumentTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first, let staged = store.stageIncomingSharedFile(url) else { return }
+                // Clear global modal because we directly paste onto this active canvas
+                store.pendingIncomingFile = nil
+                isPastingFile = true
+                let center = canvasController.currentViewportCenter()
+                Task {
+                    let msg = await store.pasteFileOntoCanvas(staged, draftId: draftId, at: center, asInteractiveCard: false)
+                    await MainActor.run {
+                        isPastingFile = false
+                        alertMessage = msg
+                    }
+                }
+            case .failure(let error):
+                alertMessage = "选择文件失败：\(error.localizedDescription)"
             }
         }
         .onChange(of: selectedPhotoItem) { _, newItem in
@@ -423,8 +563,8 @@ struct CanvasWorkspaceView: View {
         }) {
             SettingsModalView(initialSection: settingsInitialSection)
                 .environmentObject(store)
-                .presentationBackground(.ultraThinMaterial)
-                .presentationCornerRadius(32)
+                .presentationBackground(.clear)
+                .presentationCornerRadius(34)
         }
         .sheet(item: $shareFile) { file in
             ActivityShareSheet(url: file.url)
@@ -465,434 +605,660 @@ struct CanvasWorkspaceView: View {
         .statusBarHidden(!store.settings.showStatusBar)
     }
 
-    // MARK: - Top-Left Drawing Tools Capsule (Supports Realistic Pens & Corner Style)
+    // MARK: - Top-Left Drawing Tools Navigation Bar (Larger + Long-Press Collapse + Draggable + Long-Press Pen Settings)
 
     private var toolbarCornerRadius: CGFloat {
-        store.settings.toolbarCornerStyle == .capsule ? 24 : 12
+        store.settings.toolbarCornerStyle == .capsule ? 30 : 16
     }
 
-    private var leftToolCapsule: some View {
-        let isRealistic = (store.settings.penBoxStyle == .realistic)
-        return HStack(spacing: 4) {
-            ForEach(CanvasToolKind.allCases) { tool in
-                Button {
-                    if tool != .eraser && tool != .select && tool != .laser && tool != .lasso {
-                        previousPenTool = tool
+    private func clampedLeftOffset(in size: CGSize) -> CGSize {
+        let rawX = leftBarOffset.width + leftBarDragDelta.width
+        let rawY = leftBarOffset.height + leftBarDragDelta.height
+        let estimatedW: CGFloat = isLeftBarCollapsed ? 62 : min(size.width - 36, 540)
+        let maxX = max(0, size.width - estimatedW - 36)
+        let maxY = max(0, size.height - 120)
+        return CGSize(
+            width: min(max(0, rawX), maxX),
+            height: min(max(0, rawY), maxY)
+        )
+    }
+
+    private func clampedRightOffset(in size: CGSize) -> CGSize {
+        let rawX = rightBarOffset.width + rightBarDragDelta.width
+        let rawY = rightBarOffset.height + rightBarDragDelta.height
+        let estimatedW: CGFloat = isRightBarCollapsed ? 62 : min(size.width - 36, 620)
+        let minX = min(0, -(size.width - estimatedW - 36))
+        let maxY = max(0, size.height - 120)
+        return CGSize(
+            width: min(0, max(minX, rawX)),
+            height: min(max(0, rawY), maxY)
+        )
+    }
+
+    @ViewBuilder
+    private func leftFloatingNavigationView(in containerSize: CGSize) -> some View {
+        if isLeftBarCollapsed {
+            // Single Compact Draggable Floating Liquid Glass Icon
+            ZStack {
+                if [.pen, .fountainPen, .pencil, .highlighter, .eraser].contains(activeTool) {
+                    RealisticPenGraphicView(
+                        tool: activeTool,
+                        accentColor: Color(hex: colorHexForTool(activeTool)),
+                        isSelected: false,
+                        sizeScale: 1.08
+                    )
+                    .frame(width: 34, height: 38)
+                } else {
+                    Image(systemName: activeTool.systemImage)
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .frame(width: 58, height: 58)
+            .overlay(alignment: .bottomTrailing) {
+                Circle()
+                    .fill(activeTool == .eraser ? Color.pink : Color(hex: selectedColorHex))
+                    .frame(width: 14, height: 14)
+                    .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                    .offset(x: -5, y: -5)
+            }
+            .liquidGlassCircle(interactive: true)
+            .onTapGesture {
+                triggerLightHaptic()
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                    isLeftBarCollapsed = false
+                }
+            }
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 5)
+                    .updating($leftBarDragDelta) { value, state, _ in
+                        state = value.translation
                     }
-                    activeTool = tool
-                } label: {
+                    .onEnded { value in
+                        let next = CGSize(
+                            width: leftBarOffset.width + value.translation.width,
+                            height: leftBarOffset.height + value.translation.height
+                        )
+                        leftBarOffset = next
+                        leftBarOffset = clampedLeftOffset(in: containerSize)
+                    }
+            )
+            .help("拖拽移动到任意位置，轻点展开笔盒栏")
+        } else {
+            leftToolCapsule(in: containerSize)
+        }
+    }
+
+    @ViewBuilder
+    private func rightFloatingNavigationView(in containerSize: CGSize) -> some View {
+        if isRightBarCollapsed {
+            // Single Compact Draggable Floating Liquid Glass Icon
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(.primary)
+                .frame(width: 58, height: 58)
+                .liquidGlassCircle(interactive: true)
+                .onTapGesture {
+                    triggerLightHaptic()
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                        isRightBarCollapsed = false
+                    }
+                }
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 5)
+                        .updating($rightBarDragDelta) { value, state, _ in
+                            state = value.translation
+                        }
+                        .onEnded { value in
+                            let next = CGSize(
+                                width: rightBarOffset.width + value.translation.width,
+                                height: rightBarOffset.height + value.translation.height
+                            )
+                            rightBarOffset = next
+                            rightBarOffset = clampedRightOffset(in: containerSize)
+                        }
+                )
+                .help("拖拽移动到任意位置，轻点展开功能导航栏")
+        } else {
+            rightActionCapsule(in: containerSize)
+        }
+    }
+
+    private func leftToolCapsule(in containerSize: CGSize) -> some View {
+        let isRealistic = (store.settings.penBoxStyle == .realistic)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                // Draggable & Long-pressable Collapse Grip
+                toolbarGripHandle(
+                    onCollapse: {
+                        triggerMediumHaptic()
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                            inspectingTool = nil
+                            isLeftBarCollapsed = true
+                        }
+                    },
+                    onResetPosition: {
+                        triggerLightHaptic()
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                            leftBarOffset = .zero
+                        }
+                    },
+                    dragGesture: DragGesture(minimumDistance: 6)
+                        .updating($leftBarDragDelta) { value, state, _ in
+                            state = value.translation
+                        }
+                        .onEnded { value in
+                            leftBarOffset = CGSize(
+                                width: leftBarOffset.width + value.translation.width,
+                                height: leftBarOffset.height + value.translation.height
+                            )
+                            leftBarOffset = clampedLeftOffset(in: containerSize)
+                        }
+                )
+
+                ForEach(CanvasToolKind.allCases) { tool in
+                    let isAdjustable = [.pen, .fountainPen, .pencil, .highlighter, .eraser].contains(tool)
+                    let toolColor = Color(hex: colorHexForTool(tool))
+
                     Group {
-                        if isRealistic && [.pen, .pencil, .highlighter, .fountainPen, .eraser].contains(tool) {
+                        if isRealistic && isAdjustable {
                             RealisticPenGraphicView(
                                 tool: tool,
-                                accentColor: Color(hex: selectedColorHex),
-                                isSelected: activeTool == tool
+                                accentColor: toolColor,
+                                isSelected: activeTool == tool,
+                                sizeScale: 1.18
                             )
-                            .frame(width: 28, height: 34)
+                            .frame(width: 36, height: 46)
                         } else {
                             Image(systemName: tool.systemImage)
-                                .font(.subheadline.weight(.medium))
+                                .font(.system(size: 19, weight: .semibold))
+                                .symbolRenderingMode(.hierarchical)
                                 .foregroundStyle(activeTool == tool ? Color.accentColor : Color.primary)
-                                .frame(width: 34, height: 34)
+                                .frame(width: 44, height: 44)
                                 .background(
                                     Circle().fill(activeTool == tool ? Color.accentColor.opacity(0.16) : Color.clear)
                                 )
                         }
                     }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if activeTool == tool && isAdjustable {
+                            // Tapping an already-selected pen/eraser toggles its parameter inspector
+                            withAnimation(.snappy) {
+                                inspectingTool = (inspectingTool == tool) ? nil : tool
+                            }
+                        } else {
+                            selectTool(tool)
+                            if inspectingTool != nil && isAdjustable {
+                                withAnimation(.snappy) { inspectingTool = tool }
+                            } else {
+                                withAnimation(.snappy) { inspectingTool = nil }
+                            }
+                        }
+                    }
+                    .onLongPressGesture(minimumDuration: 0.32) {
+                        if isAdjustable {
+                            triggerLightHaptic()
+                            selectTool(tool)
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                closeAllTopPopovers()
+                                inspectingTool = tool
+                            }
+                        } else {
+                            // Long-pressing non-pen tool area collapses the bar into a draggable icon
+                            triggerMediumHaptic()
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                                inspectingTool = nil
+                                isLeftBarCollapsed = true
+                            }
+                        }
+                    }
+                    .help(isAdjustable ? "\(tool.displayName)（长按调节颜色与粗细）" : tool.displayName)
+                }
+
+                Divider()
+                    .frame(height: 24)
+                    .padding(.horizontal, 2)
+
+                // Active Color Swatch Button (opens current pen's inspector)
+                Button {
+                    let target: CanvasToolKind = [.pen, .fountainPen, .pencil, .highlighter].contains(activeTool) ? activeTool : previousPenTool
+                    selectTool(target)
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                        closeAllTopPopovers()
+                        inspectingTool = (inspectingTool == target) ? nil : target
+                    }
+                } label: {
+                    Circle()
+                        .fill(Color(hex: selectedColorHex))
+                        .frame(width: 24, height: 24)
+                        .overlay(Circle().stroke(Color.primary.opacity(0.25), lineWidth: 1.8))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .help(tool.displayName)
-            }
+                .help("调节笔墨颜色与粗细")
 
-            Divider()
-                .frame(height: 18)
-                .padding(.horizontal, 2)
-
-            // Color & Stroke Width Popover Button
-            Button {
-                showPenOptionsPopover.toggle()
-            } label: {
-                Circle()
-                    .fill(Color(hex: selectedColorHex))
-                    .frame(width: 20, height: 20)
-                    .overlay(Circle().stroke(Color.primary.opacity(0.25), lineWidth: 1.5))
-                    .frame(width: 34, height: 34)
-            }
-            .buttonStyle(.plain)
-            .popover(isPresented: $showPenOptionsPopover) {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("墨水颜色与笔触粗细")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-
-                    HStack(spacing: 10) {
-                        ForEach(quickColors, id: \.self) { hex in
-                            Button {
-                                selectedColorHex = hex
-                                if activeTool == .select || activeTool == .eraser || activeTool == .lasso {
-                                    activeTool = .pen
-                                }
-                            } label: {
-                                Circle()
-                                    .fill(Color(hex: hex))
-                                    .frame(width: 26, height: 26)
-                                    .overlay(
-                                        Circle().stroke(
-                                            selectedColorHex == hex ? Color.accentColor : Color.primary.opacity(0.2),
-                                            lineWidth: selectedColorHex == hex ? 3 : 1
-                                        )
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("粗细")
-                                .font(.caption)
-                            Spacer()
-                            Text("\(String(format: "%.1f", strokeWidth)) pt")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $strokeWidth, in: 1.0...16.0, step: 0.5)
-                    }
+                // Native Apple PencilKit full floating palette toggle
+                Button {
+                    if activeTool == .select { selectTool(.pen) }
+                    canvasController.toggleNativeToolPicker()
+                } label: {
+                    Image(systemName: "paintpalette.fill")
+                        .font(.system(size: 19, weight: .semibold))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(canvasController.isNativeToolPickerVisible ? Color.accentColor : Color.primary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                        .background(
+                            Circle().fill(canvasController.isNativeToolPickerVisible ? Color.accentColor.opacity(0.16) : Color.clear)
+                        )
                 }
-                .padding(16)
-                .frame(width: 300)
+                .buttonStyle(.plain)
+                .help("展开/收起 Apple 原生笔刷盘")
             }
-
-            // Native Apple PencilKit full floating palette toggle
-            Button {
-                if activeTool == .select { activeTool = .pen }
-                canvasController.toggleNativeToolPicker()
-            } label: {
-                Image(systemName: "paintpalette")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(canvasController.isNativeToolPickerVisible ? Color.accentColor : Color.primary)
-                    .frame(width: 34, height: 34)
-                    .background(
-                        Circle().fill(canvasController.isNativeToolPickerVisible ? Color.accentColor.opacity(0.16) : Color.clear)
-                    )
-            }
-            .buttonStyle(.plain)
-            .help("展开/收起 Apple 原生笔刷盘")
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .fixedSize(horizontal: containerSize.width > 1080, vertical: true)
+        .frame(maxWidth: max(300, containerSize.width - 40))
         .liquidGlass(
             in: RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous),
             interactive: false
         )
     }
 
-    // MARK: - Top-Right Smart Tools & Actions Capsule
+    // MARK: - Top-Right Smart Tools & Actions Navigation Bar (Larger + Long-Press Collapse + Draggable)
 
-    private var rightActionCapsule: some View {
-        HStack(spacing: 4) {
-            // Back to Home Gallery
-            capsuleIconButton(icon: "chevron.left", isActive: false, help: "返回草稿库") {
-                exitWorkspace()
-            }
-
-            // Quick toggle between Drawing & Select/Text Edit
-            capsuleIconButton(
-                icon: activeTool == .select ? "cursorarrow" : "pencil.tip",
-                isActive: activeTool != .select,
-                help: activeTool == .select ? "当前：对象编辑模式" : "当前：手写模式"
-            ) {
-                activeTool = (activeTool == .select) ? .pen : .select
-            }
-
-            // AI Assistant
-            capsuleIconButton(icon: "sparkle", isActive: showAIAssistant, help: "AI 助手") {
-                withAnimation(.snappy) {
-                    let target = !showAIAssistant
-                    closeAllTopPopovers()
-                    showAIAssistant = target
-                }
-            }
-
-            // Floating Calculator
-            capsuleIconButton(icon: "plus.forwardslash.minus", isActive: showCalculator, help: "悬浮 AI 计算器") {
-                withAnimation(.snappy) { showCalculator.toggle() }
-            }
-
-            // Floating Focus Timer
-            capsuleIconButton(icon: "timer", isActive: showTimer, help: "秒表与专注倒计时") {
-                withAnimation(.snappy) { showTimer.toggle() }
-            }
-
-            // Classroom Audio Recorder
-            Button {
-                withAnimation(.snappy) {
-                    let target = !showAudioPopover
-                    closeAllTopPopovers()
-                    showAudioPopover = target
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: audioService.isRecording ? "waveform.circle.fill" : "mic")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(audioService.isRecording ? Color.red : (showAudioPopover ? Color.accentColor : Color.primary))
-                    if audioService.isRecording {
-                        Text(AudioRecorderService.formatDuration(audioService.recordingElapsed))
-                            .font(.caption2.bold().monospacedDigit())
-                            .foregroundStyle(.red)
-                    }
-                }
-                .padding(.horizontal, audioService.isRecording ? 8 : 0)
-                .frame(minWidth: 34, minHeight: 34)
-                .background(
-                    Capsule().fill(audioService.isRecording ? Color.red.opacity(0.14) : (showAudioPopover ? Color.accentColor.opacity(0.16) : Color.clear))
-                )
-            }
-            .buttonStyle(.plain)
-            .help("课堂录音与倍速回放")
-
-            // Mind Map
-            capsuleIconButton(icon: "point.3.connected.trianglepath.dotted", isActive: showMindMapPopover, help: "思维导图") {
-                withAnimation(.snappy) {
-                    let target = !showMindMapPopover
-                    closeAllTopPopovers()
-                    showMindMapPopover = target
-                }
-            }
-
-            // Stickers & Stamps Library
-            capsuleIconButton(icon: "face.smiling", isActive: showStickerPopover, help: "贴纸与学科素材库") {
-                withAnimation(.snappy) {
-                    let target = !showStickerPopover
-                    closeAllTopPopovers()
-                    showStickerPopover = target
-                }
-            }
-
-            // PhotosPicker Insert Image
-            PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                Image(systemName: "photo.on.rectangle.angled")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .frame(width: 34, height: 34)
-            }
-            .help("插入图片到画布")
-
-            // Undo / Redo
-            capsuleIconButton(icon: "arrow.uturn.backward", isActive: false, help: "撤销") {
-                canvasController.undo()
-            }
-            .disabled(!canvasController.canUndo)
-            .opacity(canvasController.canUndo ? 1 : 0.35)
-
-            capsuleIconButton(icon: "arrow.uturn.forward", isActive: false, help: "重做") {
-                canvasController.redo()
-            }
-            .disabled(!canvasController.canRedo)
-            .opacity(canvasController.canRedo ? 1 : 0.35)
-
-            // Search / OCR
-            capsuleIconButton(icon: "magnifyingglass", isActive: showSearchPopover, help: "搜索与手写识别") {
-                withAnimation(.snappy) {
-                    let target = !showSearchPopover
-                    closeAllTopPopovers()
-                    showSearchPopover = target
-                }
-            }
-
-            // Quick Insert (+)
-            Menu {
-                Button {
-                    insertTextItem(text: "", isSticky: false, stickyColorHex: "#FFFFFF")
-                } label: {
-                    Label("插入文本框", systemImage: "textformat")
-                }
-
-                Button {
-                    insertTextItem(text: "便利贴内容...", isSticky: true, stickyColorHex: "#FFF3B0")
-                } label: {
-                    Label("插入便利贴", systemImage: "note.text")
-                }
-
-                Button {
-                    insertTapeItem()
-                } label: {
-                    Label("插入遮挡胶带（背题复习）", systemImage: "rectangle.fill.on.rectangle.fill")
-                }
-
-                Button {
-                    withAnimation(.snappy) { showStickerPopover = true }
-                } label: {
-                    Label("插入贴纸与学科素材...", systemImage: "face.smiling")
-                }
-
-                Button {
-                    insertFormulaItem()
-                } label: {
-                    Label("插入数学公式卡片", systemImage: "function")
-                }
-
-                Button {
-                    webURLInput = "https://zh.wikipedia.org"
-                    isPromptingWebURL = true
-                } label: {
-                    Label("插入网页卡片 (Web)...", systemImage: "globe")
-                }
-
-                Button {
-                    insertTableItem()
-                } label: {
-                    Label("插入画布表格", systemImage: "tablecells")
-                }
-
-                Menu("插入几何形状") {
-                    ForEach(CanvasShapeKind.allCases) { kind in
-                        Button {
-                            insertShapeItem(kind: kind)
-                        } label: {
-                            Label(kind.displayName, systemImage: kind.systemImage)
+    private func rightActionCapsule(in containerSize: CGSize) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+                // Draggable & Long-pressable Collapse Grip
+                toolbarGripHandle(
+                    onCollapse: {
+                        triggerMediumHaptic()
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                            closeAllTopPopovers()
+                            isRightBarCollapsed = true
                         }
+                    },
+                    onResetPosition: {
+                        triggerLightHaptic()
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                            rightBarOffset = .zero
+                        }
+                    },
+                    dragGesture: DragGesture(minimumDistance: 6)
+                        .updating($rightBarDragDelta) { value, state, _ in
+                            state = value.translation
+                        }
+                        .onEnded { value in
+                            rightBarOffset = CGSize(
+                                width: rightBarOffset.width + value.translation.width,
+                                height: rightBarOffset.height + value.translation.height
+                            )
+                            rightBarOffset = clampedRightOffset(in: containerSize)
+                        }
+                )
+
+                // Back to Home Gallery
+                capsuleIconButton(icon: "chevron.left", isActive: false, help: "返回草稿库") {
+                    exitWorkspace()
+                }
+
+                // Quick toggle between Drawing & Select/Text Edit
+                capsuleIconButton(
+                    icon: activeTool == .select ? "cursorarrow" : "pencil.tip",
+                    isActive: activeTool != .select,
+                    help: activeTool == .select ? "当前：对象编辑模式" : "当前：手写模式"
+                ) {
+                    selectTool(activeTool == .select ? previousPenTool : .select)
+                }
+
+                // AI Assistant
+                capsuleIconButton(icon: "sparkles", isActive: showAIAssistant, help: "AI 助手") {
+                    withAnimation(.snappy) {
+                        let target = !showAIAssistant
+                        closeAllTopPopovers()
+                        showAIAssistant = target
                     }
                 }
 
-                Button {
-                    insertDefaultMindMap()
-                } label: {
-                    Label("插入思维导图", systemImage: "point.3.connected.trianglepath.dotted")
+                // Floating Calculator
+                capsuleIconButton(icon: "plus.forwardslash.minus", isActive: showCalculator, help: "悬浮 AI 计算器") {
+                    withAnimation(.snappy) { showCalculator.toggle() }
                 }
 
-                Button {
-                    let bm = canvasController.currentBookmark(name: "大头针 \(currentDraft.bookmarks.count + 1)")
-                    var copy = currentDraft
-                    copy.bookmarks.append(bm)
-                    store.updateDraft(copy, bumpDate: false)
-                } label: {
-                    Label("在当前位置插大头针", systemImage: "mappin.and.ellipse")
+                // Floating Focus Timer
+                capsuleIconButton(icon: "timer", isActive: showTimer, help: "秒表与专注倒计时") {
+                    withAnimation(.snappy) { showTimer.toggle() }
                 }
 
-                Divider()
-
-                Button {
-                    renameInput = currentDraft.title
-                    isRenamingDraft = true
-                } label: {
-                    Label("重命名草稿", systemImage: "pencil")
-                }
-            } label: {
-                Image(systemName: "plus")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 34, height: 34)
-            }
-
-            // More & Settings (...)
-            Menu {
+                // Classroom Audio Recorder
                 Button {
                     withAnimation(.snappy) {
-                        showTemplatePopover = true
-                        showAIAssistant = false
-                        showStickerPopover = false
-                        showMindMapPopover = false
+                        let target = !showAudioPopover
+                        closeAllTopPopovers()
+                        showAudioPopover = target
                     }
                 } label: {
-                    Label("画布配色与学科模板（预览）...", systemImage: "square.grid.2x2")
-                }
-
-                Menu("快速切换纸张纹理") {
-                    ForEach(PaperStyle.allCases) { style in
-                        Button {
-                            var copy = currentDraft
-                            copy.paperStyle = style
-                            store.updateDraft(copy)
-                        } label: {
-                            Label(
-                                style.displayName,
-                                systemImage: currentDraft.paperStyle == style ? "checkmark" : style.systemImage
-                            )
+                    HStack(spacing: 5) {
+                        Image(systemName: audioService.isRecording ? "waveform.circle.fill" : "mic.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(audioService.isRecording ? Color.red : (showAudioPopover ? Color.accentColor : Color.primary))
+                        if audioService.isRecording {
+                            Text(AudioRecorderService.formatDuration(audioService.recordingElapsed))
+                                .font(.caption.bold().monospacedDigit())
+                                .foregroundStyle(.red)
                         }
                     }
+                    .padding(.horizontal, audioService.isRecording ? 10 : 0)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Capsule())
+                    .background(
+                        Capsule().fill(audioService.isRecording ? Color.red.opacity(0.14) : (showAudioPopover ? Color.accentColor.opacity(0.16) : Color.clear))
+                    )
                 }
+                .buttonStyle(.plain)
+                .help("课堂录音与倍速回放")
 
-                if !currentDraft.tapeItems.isEmpty {
-                    Menu("遮挡胶带控制 (\(currentDraft.tapeItems.count))") {
-                        Button {
-                            setAllTapes(revealed: true)
-                        } label: {
-                            Label("全部揭示答案", systemImage: "eye")
-                        }
-                        Button {
-                            setAllTapes(revealed: false)
-                        } label: {
-                            Label("全部重新遮挡", systemImage: "eye.slash")
-                        }
-                        Button(role: .destructive) {
-                            var copy = currentDraft
-                            copy.tapeItems.removeAll()
-                            store.updateDraft(copy)
-                        } label: {
-                            Label("移除所有胶带", systemImage: "trash")
-                        }
+                // Mind Map
+                capsuleIconButton(icon: "point.3.connected.trianglepath.dotted", isActive: showMindMapPopover, help: "思维导图") {
+                    withAnimation(.snappy) {
+                        let target = !showMindMapPopover
+                        closeAllTopPopovers()
+                        showMindMapPopover = target
                     }
                 }
 
-                Divider()
-
-                Button {
-                    exportPDF()
-                } label: {
-                    Label("导出高清 PDF", systemImage: "doc.richtext")
+                // Stickers & Stamps Library
+                capsuleIconButton(icon: "face.smiling", isActive: showStickerPopover, help: "贴纸与学科素材库") {
+                    withAnimation(.snappy) {
+                        let target = !showStickerPopover
+                        closeAllTopPopovers()
+                        showStickerPopover = target
+                    }
                 }
 
-                Button {
-                    exportMarkdown()
-                } label: {
-                    Label("导出 Markdown (.md)", systemImage: "doc.plaintext")
+                // PhotosPicker Insert Image
+                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 18, weight: .semibold))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
+                .help("插入图片到画布")
+
+                // Undo / Redo
+                capsuleIconButton(icon: "arrow.uturn.backward", isActive: false, help: "撤销") {
+                    canvasController.undo()
+                }
+                .disabled(!canvasController.canUndo)
+                .opacity(canvasController.canUndo ? 1 : 0.35)
+
+                capsuleIconButton(icon: "arrow.uturn.forward", isActive: false, help: "重做") {
+                    canvasController.redo()
+                }
+                .disabled(!canvasController.canRedo)
+                .opacity(canvasController.canRedo ? 1 : 0.35)
+
+                // Search / OCR
+                capsuleIconButton(icon: "magnifyingglass", isActive: showSearchPopover, help: "搜索与手写识别") {
+                    withAnimation(.snappy) {
+                        let target = !showSearchPopover
+                        closeAllTopPopovers()
+                        showSearchPopover = target
+                    }
                 }
 
-                Divider()
-
-                Button {
-                    store.settings.showRulerTool.toggle()
-                    store.saveSettings()
-                } label: {
-                    Label(store.settings.showRulerTool ? "隐藏标尺" : "显示画布标尺", systemImage: "ruler")
-                }
-
-                if store.settings.enablePPTView {
+                // Quick Insert (+)
+                Menu {
                     Button {
-                        withAnimation(.snappy) { isPPTMode.toggle() }
+                        isShowingCanvasFileImporter = true
                     } label: {
-                        Label(isPPTMode ? "退出 PPT 视图" : "进入 PPT 演示视图", systemImage: "play.rectangle")
+                        Label("贴入 PDF / Word / Office 文档...", systemImage: "doc.badge.plus")
                     }
-                }
 
-                Divider()
+                    Divider()
 
-                Button {
-                    settingsInitialSection = nil
-                    showSettingsModal = true
+                    Button {
+                        insertTextItem(text: "", isSticky: false, stickyColorHex: "#FFFFFF")
+                    } label: {
+                        Label("插入文本框", systemImage: "textformat")
+                    }
+
+                    Button {
+                        insertTextItem(text: "便利贴内容...", isSticky: true, stickyColorHex: "#FFF3B0")
+                    } label: {
+                        Label("插入便利贴", systemImage: "note.text")
+                    }
+
+                    Button {
+                        insertTapeItem()
+                    } label: {
+                        Label("插入遮挡胶带（背题复习）", systemImage: "rectangle.fill.on.rectangle.fill")
+                    }
+
+                    Button {
+                        withAnimation(.snappy) { showStickerPopover = true }
+                    } label: {
+                        Label("插入贴纸与学科素材...", systemImage: "face.smiling")
+                    }
+
+                    Button {
+                        insertFormulaItem()
+                    } label: {
+                        Label("插入数学公式卡片", systemImage: "function")
+                    }
+
+                    Button {
+                        webURLInput = "https://zh.wikipedia.org"
+                        isPromptingWebURL = true
+                    } label: {
+                        Label("插入网页卡片 (Web)...", systemImage: "globe")
+                    }
+
+                    Button {
+                        insertTableItem()
+                    } label: {
+                        Label("插入画布表格", systemImage: "tablecells")
+                    }
+
+                    Menu("插入几何形状") {
+                        ForEach(CanvasShapeKind.allCases) { kind in
+                            Button {
+                                insertShapeItem(kind: kind)
+                            } label: {
+                                Label(kind.displayName, systemImage: kind.systemImage)
+                            }
+                        }
+                    }
+
+                    Button {
+                        insertDefaultMindMap()
+                    } label: {
+                        Label("插入思维导图", systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+
+                    Button {
+                        let bm = canvasController.currentBookmark(name: "大头针 \(currentDraft.bookmarks.count + 1)")
+                        var copy = currentDraft
+                        copy.bookmarks.append(bm)
+                        store.updateDraft(copy, bumpDate: false)
+                    } label: {
+                        Label("在当前位置插大头针", systemImage: "mappin.and.ellipse")
+                    }
+
+                    Divider()
+
+                    Button {
+                        renameInput = currentDraft.title
+                        isRenamingDraft = true
+                    } label: {
+                        Label("重命名草稿", systemImage: "pencil")
+                    }
                 } label: {
-                    Label("设置", systemImage: "gearshape")
+                    Image(systemName: "plus")
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
 
-                Button(role: .destructive) {
-                    isConfirmingClear = true
+                // More & Settings (...)
+                Menu {
+                    Button {
+                        withAnimation(.snappy) {
+                            closeAllTopPopovers()
+                            showTemplatePopover = true
+                        }
+                    } label: {
+                        Label("画布配色与学科模板（预览）...", systemImage: "square.grid.2x2")
+                    }
+
+                    Menu("快速切换纸张纹理") {
+                        ForEach(PaperStyle.allCases) { style in
+                            Button {
+                                var copy = currentDraft
+                                copy.paperStyle = style
+                                store.updateDraft(copy)
+                            } label: {
+                                Label(
+                                    style.displayName,
+                                    systemImage: currentDraft.paperStyle == style ? "checkmark" : style.systemImage
+                                )
+                            }
+                        }
+                    }
+
+                    if !currentDraft.tapeItems.isEmpty {
+                        Menu("遮挡胶带控制 (\(currentDraft.tapeItems.count))") {
+                            Button {
+                                setAllTapes(revealed: true)
+                            } label: {
+                                Label("全部揭示答案", systemImage: "eye")
+                            }
+                            Button {
+                                setAllTapes(revealed: false)
+                            } label: {
+                                Label("全部重新遮挡", systemImage: "eye.slash")
+                            }
+                            Button(role: .destructive) {
+                                var copy = currentDraft
+                                copy.tapeItems.removeAll()
+                                store.updateDraft(copy)
+                            } label: {
+                                Label("移除所有胶带", systemImage: "trash")
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    Button {
+                        exportPDF()
+                    } label: {
+                        Label("导出高清 PDF", systemImage: "doc.richtext")
+                    }
+
+                    Button {
+                        exportMarkdown()
+                    } label: {
+                        Label("导出 Markdown (.md)", systemImage: "doc.plaintext")
+                    }
+
+                    Divider()
+
+                    Button {
+                        store.settings.showRulerTool.toggle()
+                        store.saveSettings()
+                    } label: {
+                        Label(store.settings.showRulerTool ? "隐藏标尺" : "显示画布标尺", systemImage: "ruler")
+                    }
+
+                    if store.settings.enablePPTView {
+                        Button {
+                            withAnimation(.snappy) { isPPTMode.toggle() }
+                        } label: {
+                            Label(isPPTMode ? "退出 PPT 视图" : "进入 PPT 演示视图", systemImage: "play.rectangle")
+                        }
+                    }
+
+                    Button {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                            leftBarOffset = .zero
+                            rightBarOffset = .zero
+                            isLeftBarCollapsed = false
+                            isRightBarCollapsed = false
+                        }
+                    } label: {
+                        Label("重置导航栏位置", systemImage: "arrow.counterclockwise")
+                    }
+
+                    Divider()
+
+                    Button {
+                        settingsInitialSection = nil
+                        showSettingsModal = true
+                    } label: {
+                        Label("设置", systemImage: "gearshape")
+                    }
+
+                    Button(role: .destructive) {
+                        isConfirmingClear = true
+                    } label: {
+                        Label("清空手写笔迹", systemImage: "trash")
+                    }
                 } label: {
-                    Label("清空手写笔迹", systemImage: "trash")
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 34, height: 34)
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .fixedSize(horizontal: containerSize.width > 1080, vertical: true)
+        .frame(maxWidth: max(300, containerSize.width - 40))
         .liquidGlass(
             in: RoundedRectangle(cornerRadius: toolbarCornerRadius, style: .continuous),
             interactive: false
         )
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.55)
+                .onEnded { _ in
+                    triggerMediumHaptic()
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                        closeAllTopPopovers()
+                        isRightBarCollapsed = true
+                    }
+                }
+        )
+    }
+
+    private func toolbarGripHandle<G: Gesture>(
+        onCollapse: @escaping () -> Void,
+        onResetPosition: @escaping () -> Void,
+        dragGesture: G
+    ) -> some View {
+        Image(systemName: "circle.grid.2x3.fill")
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(.secondary.opacity(0.75))
+            .frame(width: 26, height: 44)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                onResetPosition()
+            }
+            .onLongPressGesture(minimumDuration: 0.32) {
+                onCollapse()
+            }
+            .gesture(dragGesture)
+            .help("长按收起为可拖拽悬浮图标 · 拖动移动位置 · 双击复位")
     }
 
     private func closeAllTopPopovers() {
@@ -902,14 +1268,16 @@ struct CanvasWorkspaceView: View {
         showTemplatePopover = false
         showSearchPopover = false
         showAudioPopover = false
+        inspectingTool = nil
     }
 
     private func capsuleIconButton(icon: String, isActive: Bool, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.subheadline.weight(.medium))
+                .font(.system(size: 18, weight: .semibold))
+                .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(isActive ? Color.accentColor : Color.primary)
-                .frame(width: 34, height: 34)
+                .frame(width: 44, height: 44)
                 .contentShape(Circle())
                 .background(
                     Circle().fill(isActive ? Color.accentColor.opacity(0.16) : Color.clear)
@@ -919,10 +1287,100 @@ struct CanvasWorkspaceView: View {
         .help(help)
     }
 
+    // MARK: - Per-Tool Brush Config Helpers
+
+    private func selectTool(_ tool: CanvasToolKind) {
+        if [.pen, .fountainPen, .pencil, .highlighter].contains(tool) {
+            previousPenTool = tool
+            syncActiveToolFromConfig(tool)
+        }
+        activeTool = tool
+    }
+
+    private func syncActiveToolFromConfig(_ tool: CanvasToolKind) {
+        selectedColorHex = colorHexForTool(tool)
+        strokeWidth = CGFloat(widthForTool(tool))
+        highlighterOpacity = opacityForTool(.highlighter)
+    }
+
+    private func defaultConfig(for tool: CanvasToolKind) -> ToolBrushConfig {
+        switch tool {
+        case .pen: return ToolBrushConfig(colorHex: "#007AFF", width: 3.5, opacity: 1.0)
+        case .fountainPen: return ToolBrushConfig(colorHex: currentDraft.canvasTheme.isDark ? "#5AC8FA" : "#1C1C1E", width: 4.5, opacity: 1.0)
+        case .pencil: return ToolBrushConfig(colorHex: currentDraft.canvasTheme.isDark ? "#E5E5EA" : "#48484A", width: 5.0, opacity: 1.0)
+        case .highlighter: return ToolBrushConfig(colorHex: "#FFCC00", width: 16.0, opacity: 0.38)
+        default: return ToolBrushConfig(colorHex: "#007AFF", width: 3.5, opacity: 1.0)
+        }
+    }
+
+    private func colorHexForTool(_ tool: CanvasToolKind) -> String {
+        store.settings.toolConfigs[tool.rawValue]?.colorHex ?? defaultConfig(for: tool).colorHex
+    }
+
+    private func widthForTool(_ tool: CanvasToolKind) -> Double {
+        store.settings.toolConfigs[tool.rawValue]?.width ?? defaultConfig(for: tool).width
+    }
+
+    private func opacityForTool(_ tool: CanvasToolKind) -> Double {
+        store.settings.toolConfigs[tool.rawValue]?.opacity ?? defaultConfig(for: tool).opacity
+    }
+
+    private func updateToolConfig(for tool: CanvasToolKind, mutate: (inout ToolBrushConfig) -> Void) {
+        var cfg = store.settings.toolConfigs[tool.rawValue] ?? defaultConfig(for: tool)
+        mutate(&cfg)
+        store.settings.toolConfigs[tool.rawValue] = cfg
+        store.saveSettings()
+    }
+
+    private func rasterizeFileCardOntoCanvas(_ card: CanvasFileCardItem) {
+        let url = store.fileURL(named: card.fileName)
+        let incoming = IncomingSharedFile(
+            stagedURL: url,
+            fileName: card.fileName,
+            displayName: card.displayName,
+            fileExtension: card.fileExtension
+        )
+        isPastingFile = true
+        Task {
+            let msg = await store.pasteFileOntoCanvas(
+                incoming,
+                draftId: draftId,
+                at: CGPoint(x: card.x + card.width / 2, y: card.y + card.height / 2),
+                asInteractiveCard: false
+            )
+            await MainActor.run {
+                var copy = currentDraft
+                copy.fileCardItems.removeAll { $0.id == card.id }
+                store.updateDraft(copy)
+                isPastingFile = false
+                alertMessage = msg
+            }
+        }
+    }
+
+    private func triggerLightHaptic() {
+        let gen = UIImpactFeedbackGenerator(style: .light)
+        gen.impactOccurred()
+    }
+
+    private func triggerMediumHaptic() {
+        let gen = UIImpactFeedbackGenerator(style: .medium)
+        gen.impactOccurred()
+    }
+
     // MARK: - Bottom Corner Controls (matching Prodrafts screenshots)
 
     private var zoomAndLockPill: some View {
         HStack(spacing: 12) {
+            if currentDraft.sizePreset.isFixedPaper {
+                Text(currentDraft.sizePreset.displayName)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.primary.opacity(0.07), in: Capsule())
+            }
+
             Button {
                 canvasController.resetZoom()
             } label: {
@@ -937,7 +1395,7 @@ struct CanvasWorkspaceView: View {
                 withAnimation(.snappy) { isCanvasLocked.toggle() }
             } label: {
                 Image(systemName: isCanvasLocked ? "lock.fill" : "lock.open")
-                    .font(.subheadline.weight(.medium))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(isCanvasLocked ? Color.orange : Color.primary)
             }
             .buttonStyle(.plain)

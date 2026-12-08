@@ -3,6 +3,7 @@ import SwiftUI
 struct SettingsModalView: View {
     @EnvironmentObject private var store: DraftStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     var initialSection: SettingsDestination? = nil
 
@@ -32,56 +33,67 @@ struct SettingsModalView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     if let banner = statusBanner {
-                        Text(banner)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                            Text(banner)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .settingsGlassSurface(colorScheme: colorScheme, cornerRadius: 16)
                     }
 
                     // Top Apple Pencil Toggle Card
-                    HStack {
-                        Text("只使用 Apple Pencil")
-                            .font(.body.weight(.medium))
+                    HStack(spacing: 14) {
+                        settingsIconBadge(icon: "applepencil.gen2", tint: .blue)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("只使用 Apple Pencil")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Text("开启后手指仅用于缩放和拖拽，避免手掌误触")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                         Spacer()
                         Toggle("", isOn: settingBinding(\.pencilOnly))
                             .labelsHidden()
                     }
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, 16)
                     .padding(.vertical, 12)
-                    .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .settingsGlassSurface(colorScheme: colorScheme)
 
                     // 使用体验
                     sectionHeader("使用体验")
                     VStack(spacing: 0) {
-                        settingsRow(icon: "sun.max", title: "外观与显示", destination: .appearance)
-                        Divider().padding(.leading, 50)
-                        settingsRow(icon: "pencil.tip", title: "书写与工具", destination: .writingTools)
-                        Divider().padding(.leading, 50)
-                        settingsRow(icon: "hand.point.up.left", title: "手势与操作", destination: .gestures)
-                        Divider().padding(.leading, 50)
-                        settingsRow(icon: "square.and.pencil", title: "编辑与媒体", destination: .media)
+                        settingsRow(icon: "sun.max.fill", tint: .orange, title: "外观与显示", destination: .appearance)
+                        glassDivider
+                        settingsRow(icon: "pencil.tip.crop.circle.fill", tint: .blue, title: "书写与工具", destination: .writingTools)
+                        glassDivider
+                        settingsRow(icon: "hand.tap.fill", tint: .teal, title: "手势与操作", destination: .gestures)
+                        glassDivider
+                        settingsRow(icon: "photo.stack.fill", tint: .purple, title: "编辑与媒体", destination: .media)
                     }
-                    .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .settingsGlassSurface(colorScheme: colorScheme)
 
                     // AI 设置
                     VStack(spacing: 0) {
-                        settingsRow(icon: "sparkle", title: "AI 设置", destination: .ai)
+                        settingsRow(icon: "sparkles", tint: .indigo, title: "AI 设置", destination: .ai)
                     }
-                    .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .settingsGlassSurface(colorScheme: colorScheme)
 
                     // 功能
                     sectionHeader("功能")
                     VStack(spacing: 0) {
-                        settingsRow(icon: "point.3.connected.trianglepath.dotted", title: "思维导图和流程图", destination: .mindMap)
-                        Divider().padding(.leading, 50)
-                        settingsRow(icon: "text.viewfinder", title: "手写识别与搜索", destination: .handwritingOCR)
-                        Divider().padding(.leading, 50)
-                        settingsRow(icon: "ruler", title: "其他辅助工具", destination: .utilities)
+                        settingsRow(icon: "point.3.connected.trianglepath.dotted", tint: .green, title: "思维导图和流程图", destination: .mindMap)
+                        glassDivider
+                        settingsRow(icon: "text.viewfinder", tint: .cyan, title: "手写识别与搜索", destination: .handwritingOCR)
+                        glassDivider
+                        settingsRow(icon: "ruler.fill", tint: .orange, title: "其他辅助工具", destination: .utilities)
                     }
-                    .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .settingsGlassSurface(colorScheme: colorScheme)
 
                     // 清理缓存
                     Button {
@@ -90,38 +102,43 @@ struct SettingsModalView: View {
                         statusBanner = "已清理临时导出缓存并重建缩略图。"
                     } label: {
                         HStack(spacing: 14) {
-                            Image(systemName: "trash")
-                                .frame(width: 22)
+                            settingsIconBadge(icon: "trash.fill", tint: .pink)
                             Text("清理缓存")
-                                .font(.body)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
                             Spacer()
                             Text(cacheSize)
-                                .font(.caption)
+                                .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.tertiary)
                         }
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 14)
-                        .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .settingsGlassSurface(colorScheme: colorScheme)
                     }
                     .buttonStyle(.plain)
 
                     // 新功能 & 关于
                     VStack(spacing: 0) {
-                        settingsRow(icon: "sparkles", title: "新功能", destination: .whatsNew)
-                        Divider().padding(.leading, 50)
-                        settingsRow(icon: "info.circle", title: "关于", destination: .about)
+                        settingsRow(icon: "wand.and.stars", tint: .yellow, title: "新功能", destination: .whatsNew)
+                        glassDivider
+                        settingsRow(icon: "info.circle.fill", tint: .gray, title: "关于", destination: .about)
                     }
-                    .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .settingsGlassSurface(colorScheme: colorScheme)
                 }
                 .padding(20)
             }
-            .background(Color(uiColor: .secondarySystemBackground).opacity(0.45))
+            .scrollContentBackground(.hidden)
+            .background(settingsLiquidGlassBackdrop)
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     closeButton
@@ -129,6 +146,9 @@ struct SettingsModalView: View {
             }
             .navigationDestination(for: SettingsDestination.self) { dest in
                 destinationView(for: dest)
+                    .scrollContentBackground(.hidden)
+                    .background(settingsLiquidGlassBackdrop)
+                    .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
                             closeButton
@@ -142,6 +162,33 @@ struct SettingsModalView: View {
                 }
             }
         }
+        .background(settingsLiquidGlassBackdrop)
+    }
+
+    // MARK: - Liquid Glass Styling Helpers
+
+    private var settingsLiquidGlassBackdrop: some View {
+        ZStack {
+            Rectangle().fill(.ultraThinMaterial)
+            LinearGradient(
+                colors: colorScheme == .dark
+                    ? [Color.indigo.opacity(0.10), Color.white.opacity(0.03), Color.black.opacity(0.25)]
+                    : [Color.white.opacity(0.50), Color(red: 0.90, green: 0.96, blue: 0.94).opacity(0.28), Color.white.opacity(0.32)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+        .ignoresSafeArea()
+    }
+
+    private var glassRowFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.08) : Color.white.opacity(0.62)
+    }
+
+    private var glassDivider: some View {
+        Divider()
+            .opacity(colorScheme == .dark ? 0.25 : 0.45)
+            .padding(.leading, 60)
     }
 
     private var closeButton: some View {
@@ -157,6 +204,22 @@ struct SettingsModalView: View {
         .buttonStyle(.plain)
     }
 
+    private func settingsIconBadge(icon: String, tint: Color) -> some View {
+        Image(systemName: icon)
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 30, height: 30)
+            .background(
+                LinearGradient(
+                    colors: [tint.opacity(0.95), tint.opacity(0.75)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+            )
+            .shadow(color: tint.opacity(0.28), radius: 4, y: 1.5)
+    }
+
     private func settingBinding<T>(_ keyPath: WritableKeyPath<AppSettings, T>) -> Binding<T> {
         Binding(
             get: { store.settings[keyPath: keyPath] },
@@ -169,38 +232,38 @@ struct SettingsModalView: View {
 
     private func sectionHeader(_ text: String) -> some View {
         Text(text)
-            .font(.caption.weight(.medium))
+            .font(.caption.weight(.semibold))
             .foregroundStyle(.secondary)
             .padding(.leading, 12)
             .padding(.bottom, -10)
     }
 
-    private func settingsRow(icon: String, title: String, destination: SettingsDestination) -> some View {
+    private func settingsRow(icon: String, tint: Color, title: String, destination: SettingsDestination) -> some View {
         NavigationLink(value: destination) {
             HStack(spacing: 14) {
-                Image(systemName: icon)
-                    .font(.body)
-                    .frame(width: 22)
+                settingsIconBadge(icon: icon, tint: tint)
                 Text(title)
-                    .font(.body)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
                 Spacer()
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 
-    // MARK: - Sub-pages (Matching All 10 Prodrafts Screenshots 1:1)
+    // MARK: - Sub-pages (Full Liquid Glass Forms)
 
     @ViewBuilder
     private func destinationView(for destination: SettingsDestination) -> some View {
         switch destination {
 
-        // 1. 外观与显示 (Screenshot #6)
+        // 1. 外观与显示
         case .appearance:
             Form {
                 Section {
@@ -230,7 +293,7 @@ struct SettingsModalView: View {
                                     RealisticPenGraphicView(tool: .fountainPen, accentColor: .red, isSelected: false)
                                     RealisticPenGraphicView(tool: .highlighter, accentColor: .orange, isSelected: false)
                                 }
-                                .frame(height: 44)
+                                .frame(height: 46)
                                 Text("写实")
                                     .font(.caption.weight(store.settings.penBoxStyle == .realistic ? .bold : .regular))
                                     .foregroundStyle(store.settings.penBoxStyle == .realistic ? Color.accentColor : .secondary)
@@ -238,8 +301,8 @@ struct SettingsModalView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 10)
                             .background(
-                                RoundedRectangle(cornerRadius: 12)
-                                    .strokeBorder(store.settings.penBoxStyle == .realistic ? Color.accentColor : Color.clear, lineWidth: 2)
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(store.settings.penBoxStyle == .realistic ? Color.accentColor : Color.primary.opacity(0.1), lineWidth: store.settings.penBoxStyle == .realistic ? 2 : 1)
                             )
                         }
                         .buttonStyle(.plain)
@@ -252,15 +315,15 @@ struct SettingsModalView: View {
                                 HStack(spacing: 12) {
                                     Image(systemName: "pencil.tip")
                                         .foregroundStyle(.blue)
-                                        .padding(6)
-                                        .background(Color.blue.opacity(0.12), in: Circle())
+                                        .padding(7)
+                                        .background(Color.blue.opacity(0.14), in: Circle())
                                     Image(systemName: "scribble.variable")
                                         .foregroundStyle(.red)
                                     Image(systemName: "highlighter")
                                         .foregroundStyle(.orange)
                                 }
-                                .font(.body)
-                                .frame(height: 44)
+                                .font(.body.weight(.semibold))
+                                .frame(height: 46)
                                 Text("图标")
                                     .font(.caption.weight(store.settings.penBoxStyle == .icon ? .bold : .regular))
                                     .foregroundStyle(store.settings.penBoxStyle == .icon ? Color.accentColor : .secondary)
@@ -268,8 +331,8 @@ struct SettingsModalView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 10)
                             .background(
-                                RoundedRectangle(cornerRadius: 12)
-                                    .strokeBorder(store.settings.penBoxStyle == .icon ? Color.accentColor : Color.clear, lineWidth: 2)
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(store.settings.penBoxStyle == .icon ? Color.accentColor : Color.primary.opacity(0.1), lineWidth: store.settings.penBoxStyle == .icon ? 2 : 1)
                             )
                         }
                         .buttonStyle(.plain)
@@ -281,7 +344,6 @@ struct SettingsModalView: View {
                         }
                     }
 
-                    // Live Corner Style Preview (半圆 vs 圆角)
                     HStack(spacing: 14) {
                         Button {
                             store.settings.toolbarCornerStyle = .capsule
@@ -300,11 +362,11 @@ struct SettingsModalView: View {
                             store.settings.toolbarCornerStyle = .rounded
                             store.saveSettings()
                         } label: {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(Color.accentColor.opacity(0.18))
                                 .frame(height: 36)
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                                         .stroke(store.settings.toolbarCornerStyle == .rounded ? Color.accentColor : .clear, lineWidth: 2)
                                 )
                         }
@@ -312,6 +374,7 @@ struct SettingsModalView: View {
                     }
                     .padding(.vertical, 4)
                 }
+                .listRowBackground(glassRowFill)
 
                 Section("新建草稿默认画布与纹理") {
                     Picker("默认画布配色", selection: settingBinding(\.defaultCanvasTheme)) {
@@ -325,10 +388,11 @@ struct SettingsModalView: View {
                         }
                     }
                 }
+                .listRowBackground(glassRowFill)
             }
             .navigationTitle("外观与显示")
 
-        // 2. 书写与工具 (Screenshots #5 & #7)
+        // 2. 书写与工具
         case .writingTools:
             Form {
                 Section("笔与书写") {
@@ -356,8 +420,24 @@ struct SettingsModalView: View {
 
                     Toggle("马克笔的混合模式", isOn: settingBinding(\.markerBlendMode))
                 }
+                .listRowBackground(glassRowFill)
 
                 Section("橡皮擦") {
+                    Picker("默认擦除模式", selection: settingBinding(\.eraserMode)) {
+                        ForEach(EraserBehaviorMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+
+                    Toggle(isOn: settingBinding(\.eraserAnimationEnabled)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("擦除粒子与渐隐动画")
+                            Text("擦除时展示橡皮光环、橡皮屑及笔迹渐隐效果")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
                     Picker("涂抹擦除", selection: settingBinding(\.scribbleEraseMode)) {
                         ForEach(ScribbleEraseMode.allCases) { mode in
                             Text(mode.rawValue).tag(mode)
@@ -375,6 +455,7 @@ struct SettingsModalView: View {
 
                     Toggle("轻捏时临时擦除", isOn: settingBinding(\.squeezeTempErase))
                 }
+                .listRowBackground(glassRowFill)
 
                 Section("手写字体") {
                     Picker("手写字体", selection: settingBinding(\.handwritingFont)) {
@@ -394,10 +475,11 @@ struct SettingsModalView: View {
 
                     Stepper("默认字号：\(Int(store.settings.defaultFontSize)) pt", value: settingBinding(\.defaultFontSize), in: 14...36, step: 2)
                 }
+                .listRowBackground(glassRowFill)
             }
             .navigationTitle("书写与工具")
 
-        // 3. 手势与操作 (Screenshot #4)
+        // 3. 手势与操作
         case .gestures:
             Form {
                 Section {
@@ -415,6 +497,7 @@ struct SettingsModalView: View {
                         }
                     }
                 }
+                .listRowBackground(glassRowFill)
 
                 Section {
                     Toggle(isOn: settingBinding(\.presentationTouchDots)) {
@@ -426,6 +509,7 @@ struct SettingsModalView: View {
                         }
                     }
                 }
+                .listRowBackground(glassRowFill)
 
                 Section("通用") {
                     Toggle(isOn: settingBinding(\.lockScaleRatio)) {
@@ -445,6 +529,7 @@ struct SettingsModalView: View {
 
                     Toggle("显示左下角缩放指示器", isOn: settingBinding(\.showZoomBadge))
                 }
+                .listRowBackground(glassRowFill)
 
                 Section {
                     Toggle(isOn: settingBinding(\.keepScreenAwake)) {
@@ -456,10 +541,11 @@ struct SettingsModalView: View {
                         }
                     }
                 }
+                .listRowBackground(glassRowFill)
             }
             .navigationTitle("手势与操作")
 
-        // 4. 编辑与媒体 (Screenshots #1 & #3)
+        // 4. 编辑与媒体
         case .media:
             Form {
                 Section {
@@ -473,6 +559,7 @@ struct SettingsModalView: View {
                         }
                     }
                 }
+                .listRowBackground(glassRowFill)
 
                 Section("默认媒体选项") {
                     Toggle("圆角", isOn: settingBinding(\.mediaRoundedCorners))
@@ -504,18 +591,20 @@ struct SettingsModalView: View {
                         }
                     }
                 }
+                .listRowBackground(glassRowFill)
 
-                Section("扫描文稿") {
-                    Picker("图片排布方向", selection: settingBinding(\.scanLayoutDirection)) {
+                Section("扫描文稿与导入贴图") {
+                    Picker("多页排布方向", selection: settingBinding(\.scanLayoutDirection)) {
                         ForEach(ScanLayoutDirection.allCases) { dir in
                             Text(dir.rawValue).tag(dir)
                         }
                     }
                 }
+                .listRowBackground(glassRowFill)
             }
             .navigationTitle("编辑与媒体")
 
-        // 5. AI 设置 (Screenshot #2)
+        // 5. AI 设置
         case .ai:
             Form {
                 Section {
@@ -528,6 +617,7 @@ struct SettingsModalView: View {
                         }
                     }
                 }
+                .listRowBackground(glassRowFill)
 
                 Section {
                     Picker("回复风格", selection: settingBinding(\.aiReplyStyle)) {
@@ -540,6 +630,7 @@ struct SettingsModalView: View {
                 } footer: {
                     Text("仅影响普通聊天。简洁突出重点，深入展开分析；不会开启深度思考。")
                 }
+                .listRowBackground(glassRowFill)
 
                 Section {
                     Picker("套索引用方式", selection: settingBinding(\.aiLassoReferenceMode)) {
@@ -548,16 +639,17 @@ struct SettingsModalView: View {
                         }
                     }
                 }
+                .listRowBackground(glassRowFill)
 
                 Section {
                     NavigationLink(value: SettingsDestination.aiCapabilities) {
                         Text("管理 AI 能力")
-                            .foregroundStyle(Color.accentColor)
                     }
                     NavigationLink(value: SettingsDestination.aiOutline) {
                         Text("AI 大纲偏好设置")
                     }
                 }
+                .listRowBackground(glassRowFill)
 
                 Section {
                     Text("AI 助手支持任何 OpenAI 兼容接口（OpenAI / DeepSeek / Gemini / 本地 Ollama），你的 API Key 与笔记数据均保存在 iPad 本地，不会经过中转服务器。")
@@ -566,6 +658,7 @@ struct SettingsModalView: View {
                 } header: {
                     Text("AI 服务与隐私")
                 }
+                .listRowBackground(glassRowFill)
             }
             .navigationTitle("AI 设置")
 
@@ -580,6 +673,8 @@ struct SettingsModalView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
+                .listRowBackground(glassRowFill)
+
                 Section("快捷预设") {
                     Button("OpenAI (gpt-4o-mini)") {
                         store.settings.aiBaseURL = "https://api.openai.com/v1"
@@ -597,6 +692,7 @@ struct SettingsModalView: View {
                         store.saveSettings()
                     }
                 }
+                .listRowBackground(glassRowFill)
             }
             .navigationTitle("AI 服务")
 
@@ -619,16 +715,20 @@ struct SettingsModalView: View {
                         }
                     }
                 }
+                .listRowBackground(glassRowFill)
             }
             .navigationTitle("管理 AI 能力")
 
         case .aiOutline:
             Form {
-                Stepper("生成大纲最大层级：\(store.settings.aiOutlineMaxDepth) 级", value: settingBinding(\.aiOutlineMaxDepth), in: 2...5)
+                Section {
+                    Stepper("生成大纲最大层级：\(store.settings.aiOutlineMaxDepth) 级", value: settingBinding(\.aiOutlineMaxDepth), in: 2...5)
+                }
+                .listRowBackground(glassRowFill)
             }
             .navigationTitle("AI 大纲偏好设置")
 
-        // 6. 思维导图和流程图 (Screenshot #10)
+        // 6. 思维导图和流程图
         case .mindMap:
             Form {
                 Section {
@@ -652,16 +752,18 @@ struct SettingsModalView: View {
                 } footer: {
                     Text("思维导图默认选项")
                 }
+                .listRowBackground(glassRowFill)
 
                 Section {
                     Toggle("显示连接符", isOn: settingBinding(\.mindMapShowConnectors))
                 } footer: {
                     Text("脑图选项")
                 }
+                .listRowBackground(glassRowFill)
             }
             .navigationTitle("思维导图和流程图")
 
-        // 7. 手写识别与搜索 (Screenshot #9)
+        // 7. 手写识别与搜索
         case .handwritingOCR:
             Form {
                 Section {
@@ -672,6 +774,7 @@ struct SettingsModalView: View {
                 } footer: {
                     Text("⚠️ 重要提示：\n开启后支持搜索手写和拉直笔迹。需要注意的是，启用该功能后，体积较大的手写内容会涉及很多实时计算，可能出现发热或耗电加快甚至闪退的情况，请按需开启。")
                 }
+                .listRowBackground(glassRowFill)
 
                 Section {
                     Button {
@@ -685,10 +788,11 @@ struct SettingsModalView: View {
                     }
                     .disabled(isRunningBatchOCR)
                 }
+                .listRowBackground(glassRowFill)
             }
             .navigationTitle("手写识别与搜索")
 
-        // 8. 其他辅助工具 (Screenshot #8)
+        // 8. 其他辅助工具
         case .utilities:
             Form {
                 Section {
@@ -697,18 +801,20 @@ struct SettingsModalView: View {
                 } footer: {
                     Text("开启「标尺」会在画布上显示可自由拖动和双指旋转的半透明标尺；开启「PPT 视图」可在画布右上角菜单一键进入基于大头针的逐帧演示模式。")
                 }
+                .listRowBackground(glassRowFill)
             }
             .navigationTitle("其他辅助工具")
 
         case .whatsNew:
             Form {
-                Section("InkNote 3.0 液态玻璃版") {
-                    Label("原生 iPadOS 26 Liquid Glass 实时折射工具栏与悬浮卡片", systemImage: "sparkles.rectangle.stack")
-                    Label("写实笔盒 vs 图标笔盒实时切换 & 工具栏圆角样式自定义", systemImage: "paintbrush")
-                    Label("完整 8 大 Prodrafts 设置子页面，开关全部真实生效", systemImage: "slider.horizontal.3")
-                    Label("可拖动/旋转玻璃标尺 & 基于大头针的 PPT 演示视图", systemImage: "ruler")
-                    Label("四大文稿形态（无限/竖直/分页 PDF/文本文稿）全支持", systemImage: "square.stack.3d.up")
+                Section("InkNote 3.3 液态玻璃旗舰版") {
+                    Label("大号液态玻璃双导航栏：长按收起为单个悬浮图标，自由拖拽至屏幕任意位置", systemImage: "menubar.dock.rectangle")
+                    Label("长按笔具调色与粗细：每支笔独立记忆配色和笔宽，支持自定义取色器", systemImage: "paintbrush.pointed.fill")
+                    Label("动态橡皮擦：支持像素渐擦与整笔擦除，带橡皮光环、橡皮屑与笔迹渐隐动画", systemImage: "eraser.line.dashed")
+                    Label("多规格画布创建：支持无限画布、A4/A5/B5/Letter/16:9/4:3/1:1 等常见纸张规格", systemImage: "rectangle.grid.2x2.fill")
+                    Label("全界面液态玻璃设置与文件分享：支持 PDF / Word 等直接分享到 InkNote 并贴入画布", systemImage: "doc.badge.arrow.up.fill")
                 }
+                .listRowBackground(glassRowFill)
             }
             .navigationTitle("新功能")
 
@@ -723,14 +829,15 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("3.2.0 (Liquid Glass · 全面修复)").foregroundStyle(.secondary)
+                        Text("3.3.0 (Liquid Glass)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")
                         Spacer()
-                        Text("SwiftUI + PencilKit + PDFKit + Vision").foregroundStyle(.secondary)
+                        Text("SwiftUI + PencilKit + PDFKit + WebKit + Vision").foregroundStyle(.secondary)
                     }
                 }
+                .listRowBackground(glassRowFill)
             }
             .navigationTitle("关于")
         }
@@ -754,5 +861,30 @@ struct SettingsModalView: View {
                 statusBanner = "已完成 \(allDrafts.count) 篇草稿的离线手写索引！"
             }
         }
+    }
+}
+
+private extension View {
+    func settingsGlassSurface(colorScheme: ColorScheme, cornerRadius: CGFloat = 20) -> some View {
+        self
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.white.opacity(0.60))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(colorScheme == .dark ? 0.24 : 0.90),
+                                Color.white.opacity(colorScheme == .dark ? 0.05 : 0.25)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.9
+                    )
+            )
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.18 : 0.05), radius: 10, y: 4)
     }
 }

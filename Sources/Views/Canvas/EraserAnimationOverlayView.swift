@@ -1,0 +1,237 @@
+import SwiftUI
+import PencilKit
+
+// MARK: - Eraser Animation Controller (Live Scrub Ring + Trail + Crumbs + Erased Stroke Dissolve)
+
+struct EraserTrailPoint: Identifiable {
+    let id = UUID()
+    let point: CGPoint
+    let radius: CGFloat
+    let createdAt: TimeInterval
+}
+
+struct EraserCrumbParticle: Identifiable {
+    let id = UUID()
+    let origin: CGPoint
+    let velocity: CGVector
+    let size: CGFloat
+    let color: Color
+    let createdAt: TimeInterval
+    let lifetime: TimeInterval
+}
+
+struct ErasedStrokeGhost: Identifiable {
+    let id = UUID()
+    let points: [CGPoint]
+    let color: Color
+    let lineWidth: CGFloat
+    let createdAt: TimeInterval
+    let duration: TimeInterval
+}
+
+@MainActor
+final class EraserAnimationController: ObservableObject {
+    @Published var isActive: Bool = false
+    @Published var currentPoint: CGPoint = .zero
+    @Published var eraserDiameter: CGFloat = 26.0
+    @Published var trailPoints: [EraserTrailPoint] = []
+    @Published var particles: [EraserCrumbParticle] = []
+    @Published var ghosts: [ErasedStrokeGhost] = []
+
+    private var lastCrumbTime: TimeInterval = 0
+
+    func updateCursor(point: CGPoint, diameter: CGFloat, isDarkCanvas: Bool) {
+        let now = Date.timeIntervalSinceReferenceDate
+        isActive = true
+        currentPoint = point
+        eraserDiameter = max(14, diameter)
+        trailPoints.append(EraserTrailPoint(point: point, radius: eraserDiameter * 0.52, createdAt: now))
+        if trailPoints.count > 48 {
+            trailPoints.removeFirst(trailPoints.count - 48)
+        }
+
+        // Emit soft rubber eraser crumbs while scrubbing
+        if now - lastCrumbTime > 0.022 {
+            lastCrumbTime = now
+            let crumbColor = isDarkCanvas ? Color.white.opacity(0.65) : Color(red: 0.94, green: 0.56, blue: 0.54).opacity(0.75)
+            for _ in 0..<2 {
+                let angle = Double.random(in: 0...(2 * .pi))
+                let speed = Double.random(in: 18...68)
+                particles.append(
+                    EraserCrumbParticle(
+                        origin: CGPoint(
+                            x: point.x + CGFloat.random(in: -eraserDiameter * 0.25...eraserDiameter * 0.25),
+                            y: point.y + CGFloat.random(in: -eraserDiameter * 0.25...eraserDiameter * 0.25)
+                        ),
+                        velocity: CGVector(dx: cos(angle) * speed, dy: sin(angle) * speed + 24),
+                        size: CGFloat.random(in: 2.2...5.2),
+                        color: Bool.random() ? crumbColor : Color.gray.opacity(0.45),
+                        createdAt: now,
+                        lifetime: Double.random(in: 0.30...0.52)
+                    )
+                )
+            }
+            prune(now: now)
+        }
+    }
+
+    func endScrub() {
+        isActive = false
+        prune(now: Date.timeIntervalSinceReferenceDate)
+    }
+
+    /// Captures erased PencilKit strokes so they smoothly dissolve & scatter into ink dust instead of vanishing abruptly.
+    func animateErasedStrokes(_ removedStrokes: [PKStroke]) {
+        guard !removedStrokes.isEmpty else { return }
+        let now = Date.timeIntervalSinceReferenceDate
+
+        for stroke in removedStrokes.prefix(8) {
+            var sampled: [CGPoint] = []
+            let path = stroke.path
+            let count = path.count
+            guard count > 0 else { continue }
+            let strideStep = max(1, count / 48)
+            var idx = 0
+            while idx < count {
+                let pt = path[idx].location.applying(stroke.transform)
+                sampled.append(pt)
+                idx += strideStep
+            }
+            if let last = path.last {
+                sampled.append(last.location.applying(stroke.transform))
+            }
+
+            let inkColor = Color(uiColor: stroke.ink.color)
+            let approxWidth = max(2.2, min(14.0, (path.first?.size.width ?? 3.5)))
+            ghosts.append(
+                ErasedStrokeGhost(
+                    points: sampled,
+                    color: inkColor,
+                    lineWidth: approxWidth,
+                    createdAt: now,
+                    duration: 0.36
+                )
+            )
+
+            // Scatter ink-tinted dust particles along the erased stroke
+            let particleStep = max(1, sampled.count / 10)
+            for pIdx in stride(from: 0, to: sampled.count, by: particleStep) {
+                let pt = sampled[pIdx]
+                let angle = Double.random(in: 0...(2 * .pi))
+                let speed = Double.random(in: 20...75)
+                particles.append(
+                    EraserCrumbParticle(
+                        origin: pt,
+                        velocity: CGVector(dx: cos(angle) * speed, dy: sin(angle) * speed - 10),
+                        size: CGFloat.random(in: 2.5...5.5),
+                        color: inkColor.opacity(0.75),
+                        createdAt: now,
+                        lifetime: Double.random(in: 0.32...0.55)
+                    )
+                )
+            }
+        }
+        prune(now: now)
+    }
+
+    func hasActiveEffects(at now: TimeInterval) -> Bool {
+        if isActive { return true }
+        if trailPoints.contains(where: { now - $0.createdAt < 0.28 }) { return true }
+        if particles.contains(where: { now - $0.createdAt < $0.lifetime }) { return true }
+        if ghosts.contains(where: { now - $0.createdAt < $0.duration }) { return true }
+        return false
+    }
+
+    private func prune(now: TimeInterval) {
+        trailPoints.removeAll { now - $0.createdAt > 0.32 }
+        particles.removeAll { now - $0.createdAt > $0.lifetime }
+        ghosts.removeAll { now - $0.createdAt > $0.duration }
+    }
+}
+
+/// Transparent Canvas-space overlay rendered right over PKCanvasView to animate erasing with zero latency.
+struct EraserAnimationOverlayView: View {
+    @ObservedObject var controller: EraserAnimationController
+    let isDarkCanvas: Bool
+
+    var body: some View {
+        TimelineView(.animation(paused: !controller.isActive && controller.ghosts.isEmpty && controller.particles.isEmpty && controller.trailPoints.isEmpty)) { timeline in
+            let now = timeline.date.timeIntervalSinceReferenceDate
+            Canvas { ctx, _ in
+                // 1. Dissolving ghost strokes (fade out + gentle expansion instead of instant blink-out)
+                for ghost in controller.ghosts {
+                    let age = now - ghost.createdAt
+                    guard age >= 0 && age < ghost.duration, ghost.points.count >= 1 else { continue }
+                    let t = age / ghost.duration
+                    let alpha = pow(1.0 - t, 1.6)
+                    let driftY = CGFloat(t * 7.0)
+
+                    var path = Path()
+                    if ghost.points.count == 1 {
+                        let p = ghost.points[0]
+                        let r = ghost.lineWidth * (0.5 + CGFloat(t) * 0.4)
+                        path.addEllipse(in: CGRect(x: p.x - r, y: p.y - r + driftY, width: r * 2, height: r * 2))
+                        ctx.fill(path, with: .color(ghost.color.opacity(alpha * 0.85)))
+                    } else {
+                        path.move(to: CGPoint(x: ghost.points[0].x, y: ghost.points[0].y + driftY))
+                        for pt in ghost.points.dropFirst() {
+                            path.addLine(to: CGPoint(x: pt.x, y: pt.y + driftY))
+                        }
+                        ctx.stroke(
+                            path,
+                            with: .color(ghost.color.opacity(alpha * 0.88)),
+                            style: StrokeStyle(lineWidth: ghost.lineWidth * (1.0 - CGFloat(t) * 0.35), lineCap: .round, lineJoin: .round)
+                        )
+                    }
+                }
+
+                // 2. Soft frosted wipe trail behind eraser
+                let trailColor = isDarkCanvas ? Color.white : Color(red: 0.96, green: 0.54, blue: 0.52)
+                for tp in controller.trailPoints {
+                    let age = now - tp.createdAt
+                    guard age >= 0 && age < 0.24 else { continue }
+                    let t = age / 0.24
+                    let alpha = (1.0 - t) * 0.20
+                    let r = tp.radius * (1.0 - CGFloat(t) * 0.35)
+                    let rect = CGRect(x: tp.point.x - r, y: tp.point.y - r, width: r * 2, height: r * 2)
+                    ctx.fill(Path(ellipseIn: rect), with: .color(trailColor.opacity(alpha)))
+                }
+
+                // 3. Flying rubber crumbs & dissolved ink dust
+                for p in controller.particles {
+                    let age = now - p.createdAt
+                    guard age >= 0 && age < p.lifetime else { continue }
+                    let t = age / p.lifetime
+                    let alpha = (1.0 - t)
+                    let x = p.origin.x + p.velocity.dx * CGFloat(age)
+                    let y = p.origin.y + p.velocity.dy * CGFloat(age) + CGFloat(0.5 * 95.0 * age * age)
+                    let s = p.size * (1.0 - CGFloat(t) * 0.45)
+                    let rect = CGRect(x: x - s / 2, y: y - s / 2, width: s, height: s)
+                    ctx.fill(Path(ellipseIn: rect), with: .color(p.color.opacity(alpha)))
+                }
+
+                // 4. Live translucent circular eraser ring right under the tip
+                if controller.isActive {
+                    let r = controller.eraserDiameter / 2
+                    let rect = CGRect(
+                        x: controller.currentPoint.x - r,
+                        y: controller.currentPoint.y - r,
+                        width: controller.eraserDiameter,
+                        height: controller.eraserDiameter
+                    )
+                    ctx.fill(
+                        Path(ellipseIn: rect),
+                        with: .color((isDarkCanvas ? Color.white : Color(red: 0.98, green: 0.85, blue: 0.85)).opacity(0.24))
+                    )
+                    ctx.stroke(
+                        Path(ellipseIn: rect),
+                        with: .color((isDarkCanvas ? Color.white : Color(red: 0.90, green: 0.40, blue: 0.40)).opacity(0.85)),
+                        style: StrokeStyle(lineWidth: 1.8, dash: [4, 3])
+                    )
+                }
+            }
+            .allowsHitTesting(false)
+        }
+        .allowsHitTesting(false)
+    }
+}
