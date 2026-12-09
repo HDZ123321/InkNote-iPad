@@ -1,0 +1,347 @@
+import SwiftUI
+import UIKit
+
+/// Dedicated TOP-LAYER Occlusion Tape (背题复习遮挡胶带) rendered ABOVE PKCanvasView!
+/// Guarantees 100% solid opaque coverage of BOTH Apple Pencil handwriting strokes AND text/images/PDFs underneath.
+struct CanvasTapeOverlayLayerView: View {
+    let draft: Draft
+    let autoAlignSnap: Bool
+    let isSelectMode: Bool
+    let renderZoomScale: CGFloat
+    let canvasZoomScale: CGFloat
+    let onUpdateDraft: (Draft) -> Void
+    let onShowToast: (String) -> Void
+
+    @State private var selectedTapeId: UUID? = nil
+
+    private var computedDisplayScale: CGFloat {
+        let clampedZoom: CGFloat = max(1.0, renderZoomScale)
+        let scaled: CGFloat = UIScreen.main.scale * clampedZoom
+        return min(8.0, scaled)
+    }
+
+    private func snap(_ value: Double) -> Double {
+        guard autoAlignSnap else { return value }
+        return (value / 12.0).rounded() * 12.0
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(draft.tapeItems) { tape in
+                OpaqueReviewTapeCard(
+                    item: tape,
+                    isSelectMode: isSelectMode,
+                    isSelected: isSelectMode && selectedTapeId == tape.id,
+                    canvasZoomScale: canvasZoomScale,
+                    onSelect: { selectedTapeId = tape.id },
+                    onToggleReveal: {
+                        var copy = draft
+                        if let idx = copy.tapeItems.firstIndex(where: { $0.id == tape.id }) {
+                            copy.tapeItems[idx].isRevealed.toggle()
+                            onUpdateDraft(copy)
+                        }
+                    },
+                    onUpdate: { updated in
+                        var copy = draft
+                        if let idx = copy.tapeItems.firstIndex(where: { $0.id == tape.id }) {
+                            var snapped = updated
+                            snapped.x = snap(snapped.x)
+                            snapped.y = snap(snapped.y)
+                            copy.tapeItems[idx] = snapped
+                            onUpdateDraft(copy)
+                        }
+                    },
+                    onDuplicate: {
+                        var copy = draft
+                        var dup = tape
+                        dup.id = UUID()
+                        dup.x += 28
+                        dup.y += 28
+                        copy.tapeItems.append(dup)
+                        onUpdateDraft(copy)
+                        selectedTapeId = dup.id
+                        onShowToast("已复制遮挡胶带")
+                    },
+                    onDelete: {
+                        var copy = draft
+                        copy.tapeItems.removeAll { $0.id == tape.id }
+                        if selectedTapeId == tape.id { selectedTapeId = nil }
+                        onUpdateDraft(copy)
+                    }
+                )
+            }
+        }
+        .frame(width: CGFloat(draft.canvasWidth), height: CGFloat(draft.canvasHeight), alignment: .topLeading)
+        .coordinateSpace(name: "CanvasTapeSpace")
+        .environment(\.displayScale, computedDisplayScale)
+        .onChange(of: isSelectMode) { _, active in
+            if !active { selectedTapeId = nil }
+        }
+        .onChange(of: draft.tapeItems.count) { oldCount, newCount in
+            if newCount > oldCount, let last = draft.tapeItems.last {
+                selectedTapeId = last.id
+            }
+        }
+    }
+}
+
+// MARK: - 100% Opaque Masking Tape Card (Covers Handwriting + Text Completely!)
+
+private struct OpaqueReviewTapeCard: View {
+    let item: CanvasTapeItem
+    let isSelectMode: Bool
+    let isSelected: Bool
+    let canvasZoomScale: CGFloat
+    let onSelect: () -> Void
+    let onToggleReveal: () -> Void
+    let onUpdate: (CanvasTapeItem) -> Void
+    let onDuplicate: () -> Void
+    let onDelete: () -> Void
+
+    @State private var dragOffset: CGSize = .zero
+    @State private var isDragging = false
+    @State private var liveRectDelta: CGRect = .zero
+    @State private var isResizing = false
+
+    private let handlePad: CGFloat = 34
+    private let tapePalette = ["#FFCC00", "#34C759", "#5AC8FA", "#FF9500", "#AF52DE", "#FF6B81"]
+
+    private var effectiveW: CGFloat { max(64, min(1600, CGFloat(item.width) + liveRectDelta.width)) }
+    private var effectiveH: CGFloat { max(28, min(600, CGFloat(item.height) + liveRectDelta.height)) }
+    private var isTransforming: Bool { isDragging || isResizing }
+
+    private var handleScale: CGFloat {
+        max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale)))
+    }
+
+    var body: some View {
+        let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + dragOffset.width + liveRectDelta.origin.x
+        let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + dragOffset.height + liveRectDelta.origin.y
+
+        ZStack {
+            tapeBodyStage
+            floatingToolbarOverlay
+        }
+        .position(x: centerX, y: centerY)
+        .transaction { txn in
+            if isTransforming { txn.animation = nil }
+        }
+        .zIndex(isSelected ? 60 : 5)
+    }
+
+    private var tapeBodyStage: some View {
+        let stageW = effectiveW + handlePad * 2
+        let stageH = effectiveH + handlePad * 2
+
+        return ZStack {
+            // Core opaque masking tape surface
+            ZStack {
+                if item.isRevealed {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(hex: item.colorHex).opacity(0.13))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color(hex: item.colorHex), style: StrokeStyle(lineWidth: 1.6, dash: [6, 4]))
+                        )
+                } else {
+                    // 100% SOLID OPAQUE BASE (Zero bleed-through of handwriting strokes or text!)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(hex: item.colorHex))
+                        .overlay(
+                            Canvas { ctx, sz in
+                                var path = Path()
+                                var x: CGFloat = -sz.height
+                                while x < sz.width + sz.height {
+                                    path.move(to: CGPoint(x: x, y: sz.height))
+                                    path.addLine(to: CGPoint(x: x + sz.height, y: 0))
+                                    x += 16
+                                }
+                                ctx.stroke(path, with: .color(Color.white.opacity(0.18)), lineWidth: 3)
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .allowsHitTesting(false)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.black.opacity(0.12), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "eye.slash.fill")
+                            .font(.caption2.bold())
+                        Text(item.label)
+                            .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Color.black.opacity(0.72))
+                    .padding(.horizontal, 10)
+                    .allowsHitTesting(false)
+                }
+            }
+            .frame(width: effectiveW, height: effectiveH)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    onToggleReveal()
+                }
+            }
+            .onTapGesture(count: 1) {
+                if isSelectMode {
+                    if isSelected {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.easeInOut(duration: 0.16)) { onToggleReveal() }
+                    } else {
+                        withAnimation(InkMotion.popover) { onSelect() }
+                    }
+                } else {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.easeInOut(duration: 0.16)) { onToggleReveal() }
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 4, coordinateSpace: .named("CanvasTapeSpace"))
+                    .onChanged { val in
+                        guard isSelectMode else { return }
+                        if !isSelected { onSelect() }
+                        isDragging = true
+                        dragOffset = val.translation
+                    }
+                    .onEnded { val in
+                        guard isSelectMode else { return }
+                        isDragging = false
+                        var copy = item
+                        copy.x += Double(val.translation.width)
+                        copy.y += Double(val.translation.height)
+                        onUpdate(copy)
+                        dragOffset = .zero
+                    }
+            )
+
+            // Selected blue border + 6 generous handles (4 corners + left/right width dots)
+            if isSelectMode && isSelected {
+                Rectangle()
+                    .stroke(Color(hex: "#007AFF"), lineWidth: 1.6)
+                    .frame(width: effectiveW, height: effectiveH)
+                    .allowsHitTesting(false)
+
+                tapeHandle(signX: -1, signY: 0, color: Color(hex: "#007AFF"))
+                    .position(x: handlePad, y: handlePad + effectiveH * 0.5)
+                tapeHandle(signX: 1, signY: 0, color: Color(hex: "#007AFF"))
+                    .position(x: handlePad + effectiveW, y: handlePad + effectiveH * 0.5)
+
+                tapeHandle(signX: -1, signY: -1, color: Color(hex: "#007AFF"))
+                    .position(x: handlePad, y: handlePad)
+                tapeHandle(signX: 1, signY: -1, color: Color(hex: "#007AFF"))
+                    .position(x: handlePad + effectiveW, y: handlePad)
+                tapeHandle(signX: -1, signY: 1, color: Color(hex: "#007AFF"))
+                    .position(x: handlePad, y: handlePad + effectiveH)
+                tapeHandle(signX: 1, signY: 1, color: Color(hex: "#34C759"))
+                    .position(x: handlePad + effectiveW, y: handlePad + effectiveH)
+            }
+        }
+        .frame(width: stageW, height: stageH)
+    }
+
+    @ViewBuilder
+    private var floatingToolbarOverlay: some View {
+        if isSelectMode && isSelected && !isTransforming {
+            let barScale = max(0.45, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
+            let offsetY = -(effectiveH * 0.5 + 24 + 16 * barScale)
+
+            HStack(spacing: 4) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.easeInOut(duration: 0.16)) { onToggleReveal() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: item.isRevealed ? "eye.slash.fill" : "eye.fill")
+                            .font(.caption.bold())
+                        Text(item.isRevealed ? "重新遮挡" : "揭示答案")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.tactile(0.92))
+
+                Divider().frame(height: 18).padding(.horizontal, 2)
+
+                ForEach(tapePalette, id: \.self) { hex in
+                    Button {
+                        var copy = item
+                        copy.colorHex = hex
+                        onUpdate(copy)
+                    } label: {
+                        Circle()
+                            .fill(Color(hex: hex))
+                            .frame(width: 20, height: 20)
+                            .overlay(
+                                Circle().stroke(item.colorHex == hex ? Color.accentColor : Color.black.opacity(0.18), lineWidth: item.colorHex == hex ? 2.5 : 1)
+                            )
+                            .frame(width: 26, height: 32)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.tactile(0.90))
+                }
+
+                Divider().frame(height: 18).padding(.horizontal, 2)
+
+                ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
+                    onDuplicate()
+                }
+                .help("复制胶带")
+
+                ProdraftsToolbarIconButton(icon: "trash", tint: .red) {
+                    onDelete()
+                }
+                .help("删除胶带")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .liquidGlassPill(interactive: false)
+            .scaleEffect(barScale, anchor: .bottom)
+            .offset(y: offsetY)
+            .transition(.inkMaterialize(anchor: .bottom))
+        }
+    }
+
+    private func tapeHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
+        ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
+            .frame(width: 46 * handleScale, height: 46 * handleScale)
+            .contentShape(Circle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasTapeSpace"))
+                    .onChanged { val in
+                        isResizing = true
+                        liveRectDelta = computeDelta(signX: signX, signY: signY, translation: val.translation)
+                    }
+                    .onEnded { val in
+                        let delta = computeDelta(signX: signX, signY: signY, translation: val.translation)
+                        var copy = item
+                        let newW = max(64, min(1600, item.width + Double(delta.width)))
+                        let newH = max(28, min(600, item.height + Double(delta.height)))
+                        let newCX = item.x + item.width * 0.5 + Double(delta.origin.x)
+                        let newCY = item.y + item.height * 0.5 + Double(delta.origin.y)
+                        copy.width = newW
+                        copy.height = newH
+                        copy.x = newCX - newW * 0.5
+                        copy.y = newCY - newH * 0.5
+                        onUpdate(copy)
+                        liveRectDelta = .zero
+                        isResizing = false
+                    }
+            )
+    }
+
+    private func computeDelta(signX: CGFloat, signY: CGFloat, translation: CGSize) -> CGRect {
+        let clampedW = max(64, min(1600, CGFloat(item.width) + translation.width * signX))
+        let clampedH = max(28, min(600, CGFloat(item.height) + translation.height * signY))
+        let dw = signX == 0 ? 0 : (clampedW - CGFloat(item.width))
+        let dh = signY == 0 ? 0 : (clampedH - CGFloat(item.height))
+        return CGRect(x: dw * 0.5 * signX, y: dh * 0.5 * signY, width: dw, height: dh)
+    }
+}

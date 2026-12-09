@@ -108,11 +108,43 @@ final class InfiniteScrollView: UIScrollView {
     }
 }
 
-// MARK: - Host Container View (Synchronizes ScrollView + Crisp Native-Zoom PKCanvasView)
+// MARK: - Top-Layer Pass-Through Occlusion Tape Overlay (Renders ABOVE PKCanvasView so Tape Covers Handwriting 100%!)
+
+final class PassThroughTapeOverlayView: UIView {
+    let stageView = UIView()
+    var shouldCaptureCanvasPoint: ((_ canvasPoint: CGPoint, _ isPencilTouch: Bool) -> Bool)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        clipsToBounds = true
+        stageView.backgroundColor = .clear
+        stageView.layer.anchorPoint = .zero
+        addSubview(stageView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard let shouldCapture = shouldCaptureCanvasPoint else { return nil }
+        if let touches = event?.allTouches, touches.count >= 2 {
+            return nil
+        }
+        let isPencil = event?.allTouches?.first?.type == .pencil
+        let canvasPt = convert(point, to: stageView)
+        guard shouldCapture(canvasPt, isPencil) else { return nil }
+        return super.hitTest(point, with: event)
+    }
+}
+
+// MARK: - Host Container View (Synchronizes ScrollView + Crisp Native-Zoom PKCanvasView + Top Occlusion Tape Layer)
 
 final class InfiniteCanvasHostView: UIView {
     let scrollView = InfiniteScrollView()
     let pkCanvas = PKCanvasView()
+    let tapeOverlay = PassThroughTapeOverlayView()
     var onLayoutChanged: (() -> Void)?
     private var lastSize: CGSize = .zero
 
@@ -133,6 +165,10 @@ final class InfiniteCanvasHostView: UIView {
         pkCanvas.showsVerticalScrollIndicator = false
         pkCanvas.bouncesZoom = true
         addSubview(pkCanvas)
+
+        tapeOverlay.frame = bounds
+        tapeOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(tapeOverlay)
     }
 
     required init?(coder: NSCoder) {
@@ -145,6 +181,7 @@ final class InfiniteCanvasHostView: UIView {
             lastSize = bounds.size
             scrollView.frame = bounds
             pkCanvas.frame = bounds
+            tapeOverlay.frame = bounds
             onLayoutChanged?()
         }
     }
@@ -385,6 +422,7 @@ final class InfiniteCanvasController: ObservableObject {
     var onSyncPreviousDrawing: ((PKDrawing) -> Void)?
     var onViewportCenterChanged: ((CGPoint) -> Void)?
     var onProgrammaticViewportChanged: ((_ scale: CGFloat) -> Void)?
+    var onSyncTapeTransform: (() -> Void)?
 
     @Published var zoomScale: CGFloat = 1.0
     @Published var canUndo: Bool = false
@@ -421,8 +459,10 @@ final class InfiniteCanvasController: ObservableObject {
             self.canvasView?.zoomScale = 1.0
             self.canvasView?.contentOffset = sv.contentOffset
             sv.layoutIfNeeded()
+            self.onSyncTapeTransform?()
         } completion: { _ in
             self.zoomScale = sv.zoomScale
+            self.onSyncTapeTransform?()
             self.onProgrammaticViewportChanged?(sv.zoomScale)
             self.onViewportCenterChanged?(self.currentViewportCenter())
         }
@@ -456,8 +496,10 @@ final class InfiniteCanvasController: ObservableObject {
                 pk.contentOffset = clampedOffset
             }
             sv.layoutIfNeeded()
+            self.onSyncTapeTransform?()
         } completion: { _ in
             self.zoomScale = sv.zoomScale
+            self.onSyncTapeTransform?()
             self.onProgrammaticViewportChanged?(sv.zoomScale)
             self.onViewportCenterChanged?(self.currentViewportCenter())
         }
@@ -684,7 +726,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
         }
         container.addSubview(bgView)
 
-        // 2. Interactive SwiftUI objects (text boxes, images, file cards, mind maps)
+        // 2. Interactive SwiftUI objects (text boxes, images, file cards, mind maps, shapes, tables, formulas)
         let objectsRoot = coord.makeObjectsLayerView(renderZoomScale: 1.0)
         let hosting = UIHostingController(rootView: objectsRoot)
         hosting.view.backgroundColor = .clear
@@ -693,6 +735,17 @@ struct InfiniteCanvasView: UIViewRepresentable {
 
         scrollView.addSubview(container)
         scrollView.contentSize = canvasSize
+
+        // 2.5 Dedicated Top-Layer Occlusion Tape Host ABOVE PKCanvasView (100% opaque coverage over handwriting!)
+        let tapeRoot = coord.makeTapeOverlayLayerView(renderZoomScale: 1.0)
+        let tapeHosting = UIHostingController(rootView: tapeRoot)
+        tapeHosting.view.backgroundColor = .clear
+        tapeHosting.view.frame = CGRect(origin: .zero, size: canvasSize)
+        hostView.tapeOverlay.stageView.bounds = CGRect(origin: .zero, size: canvasSize)
+        hostView.tapeOverlay.stageView.addSubview(tapeHosting.view)
+        hostView.tapeOverlay.shouldCaptureCanvasPoint = { [weak coord] canvasPt, isPencil in
+            coord?.shouldCaptureTopTapeHit(atCanvasPoint: canvasPt, isPencil: isPencil) ?? false
+        }
 
         // 3. Native Screen-Sized Apple PencilKit Overlay (zooms its own PKTiledView natively for 500% vector sharpness!)
         pkCanvas.minimumZoomScale = minZoom
@@ -760,6 +813,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
         coord.containerView = container
         coord.bgView = bgView
         coord.objectsHost = hosting
+        coord.tapeHost = tapeHosting
         coord.pkCanvas = pkCanvas
         coord.loadedDraftId = draft.id
         coord.loadedRevision = drawingRevision
@@ -775,6 +829,9 @@ struct InfiniteCanvasView: UIViewRepresentable {
         }
         controller.onProgrammaticViewportChanged = { [weak coord] newScale in
             coord?.refreshObjectsLayerSharpness(zoomScale: newScale)
+        }
+        controller.onSyncTapeTransform = { [weak coord] in
+            coord?.syncTapeOverlayFromScrollView()
         }
 
         controller.applyTool(
@@ -857,6 +914,8 @@ struct InfiniteCanvasView: UIViewRepresentable {
             container.center = CGPoint(x: targetSize.width * scale * 0.5, y: targetSize.height * scale * 0.5)
             coord.bgView?.frame = container.bounds
             coord.objectsHost?.view.frame = container.bounds
+            coord.hostView?.tapeOverlay.stageView.bounds = container.bounds
+            coord.tapeHost?.view.frame = container.bounds
             scrollView.contentSize = CGSize(width: targetSize.width * scale, height: targetSize.height * scale)
 
             // Update PKCanvasView's unscaled contentSize cleanly by resetting zoom -> resizing -> restoring zoom
@@ -865,6 +924,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             pkCanvas.zoomScale = scale
             pkCanvas.contentInset = scrollView.contentInset
             pkCanvas.contentOffset = savedOffset
+            coord.syncTapeOverlayFromScrollView()
             CATransaction.commit()
             coord.isSyncingScroll = false
             coord.centerFixedPaperIfNeeded(in: scrollView)
@@ -891,6 +951,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             coord.lastObjectsMindMapConnector = settings.mindMapConnectorStyle
             coord.lastObjectsMindMapDensity = settings.mindMapDensity
             coord.objectsHost?.rootView = coord.makeObjectsLayerView(renderZoomScale: coord.settledRenderZoomScale)
+            coord.tapeHost?.rootView = coord.makeTapeOverlayLayerView(renderZoomScale: coord.settledRenderZoomScale)
         }
         coord.eraserTracker?.pencilOnly = pencilOnly
         coord.eraserTracker?.isEnabled = (activeTool != .select && activeTool != .laser && activeTool != .lasso)
@@ -994,6 +1055,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
         var containerView: UIView?
         var bgView: CanvasBackgroundUIView?
         var objectsHost: UIHostingController<CanvasObjectsLayerView>?
+        var tapeHost: UIHostingController<CanvasTapeOverlayLayerView>?
         weak var pkCanvas: PKCanvasView?
         var twoFingerTapGesture: UITapGestureRecognizer?
         var canvasLongPressGesture: UILongPressGestureRecognizer?
@@ -1057,6 +1119,40 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 onConvertImageToMindMap: parent.onConvertImageToMindMap,
                 onShowToast: parent.onHandwritingFeedback
             )
+        }
+
+        func makeTapeOverlayLayerView(renderZoomScale: CGFloat) -> CanvasTapeOverlayLayerView {
+            CanvasTapeOverlayLayerView(
+                draft: parent.draft,
+                autoAlignSnap: parent.settings.autoAlignSnap,
+                isSelectMode: parent.activeTool == .select,
+                renderZoomScale: renderZoomScale,
+                canvasZoomScale: liveCanvasZoomScale,
+                onUpdateDraft: parent.onUpdateDraft,
+                onShowToast: parent.onHandwritingFeedback
+            )
+        }
+
+        func shouldCaptureTopTapeHit(atCanvasPoint pt: CGPoint, isPencil: Bool) -> Bool {
+            let tapes = parent.draft.tapeItems
+            guard !tapes.isEmpty else { return false }
+            let isSelect = (parent.activeTool == .select)
+            if !isSelect && isPencil { return false }
+            let scale = max(0.2, scrollView?.zoomScale ?? 1.0)
+            let pad: CGFloat = isSelect ? max(38, 48 / scale) : 6
+            let topPad: CGFloat = isSelect ? max(92, 118 / scale) : 6
+            for tape in tapes {
+                let expanded = CGRect(
+                    x: CGFloat(tape.x) - pad,
+                    y: CGFloat(tape.y) - topPad,
+                    width: CGFloat(tape.width) + pad * 2,
+                    height: CGFloat(tape.height) + topPad + pad
+                )
+                if expanded.contains(pt) {
+                    return true
+                }
+            }
+            return false
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -1135,42 +1231,65 @@ struct InfiniteCanvasView: UIViewRepresentable {
             }
 
             for shape in d.shapeItems {
-                if CGRect(x: shape.x, y: shape.y, width: shape.width, height: shape.height).insetBy(dx: -handlePad, dy: -handlePad).contains(pt) {
+                let isSel = (hitTestRegistry.activeSelectedId == shape.id)
+                let expanded = CGRect(
+                    x: CGFloat(shape.x) - handlePad,
+                    y: CGFloat(shape.y) - (isSel ? toolbarTopPad : handlePad),
+                    width: CGFloat(shape.width) + handlePad * 2,
+                    height: CGFloat(shape.height) + handlePad + (isSel ? toolbarTopPad : handlePad)
+                )
+                if expanded.contains(pt) {
                     return true
                 }
             }
 
             for table in d.tableItems {
+                let isSel = (hitTestRegistry.activeSelectedId == table.id)
                 let cols = max(1, table.rows.first?.count ?? 3)
                 let rows = max(1, table.rows.count)
-                let w = Double(cols) * table.columnWidth + 24
-                let h = Double(rows) * 44 + 60
-                if CGRect(x: table.x, y: table.y, width: w, height: h).insetBy(dx: -handlePad, dy: -handlePad).contains(pt) {
+                let rowH = table.rowHeight ?? 44.0
+                let w = CGFloat(Double(cols) * table.columnWidth)
+                let h = CGFloat(Double(rows) * rowH + 34.0)
+                let expanded = CGRect(
+                    x: CGFloat(table.x) - handlePad,
+                    y: CGFloat(table.y) - (isSel ? toolbarTopPad : handlePad),
+                    width: w + handlePad * 2,
+                    height: h + handlePad + (isSel ? toolbarTopPad : handlePad)
+                )
+                if expanded.contains(pt) {
                     return true
                 }
             }
 
             for tape in d.tapeItems {
-                if CGRect(x: tape.x, y: tape.y, width: tape.width, height: tape.height).insetBy(dx: -handlePad, dy: -handlePad).contains(pt) {
+                if CGRect(x: CGFloat(tape.x) - handlePad, y: CGFloat(tape.y) - toolbarTopPad, width: CGFloat(tape.width) + handlePad * 2, height: CGFloat(tape.height) + toolbarTopPad + handlePad).contains(pt) {
                     return true
                 }
             }
 
             for sticker in d.stickerItems {
                 let s = max(90.0, 96.0 * sticker.scale)
-                if CGRect(x: sticker.x - s * 0.65, y: sticker.y - s * 0.65, width: s * 1.3, height: s * 1.3).insetBy(dx: -handlePad, dy: -handlePad).contains(pt) {
+                if CGRect(x: CGFloat(sticker.x - s * 0.65) - handlePad, y: CGFloat(sticker.y - s * 0.65) - toolbarTopPad, width: CGFloat(s * 1.3) + handlePad * 2, height: CGFloat(s * 1.3) + toolbarTopPad + handlePad).contains(pt) {
                     return true
                 }
             }
 
             for web in d.webCardItems {
-                if CGRect(x: web.x, y: web.y, width: web.width, height: web.height).insetBy(dx: -handlePad, dy: -handlePad).contains(pt) {
+                if CGRect(x: CGFloat(web.x) - handlePad, y: CGFloat(web.y) - toolbarTopPad, width: CGFloat(web.width) + handlePad * 2, height: CGFloat(web.height) + toolbarTopPad + handlePad).contains(pt) {
                     return true
                 }
             }
 
             for formula in d.formulaItems {
-                if CGRect(x: formula.x - 240, y: formula.y - 90, width: 480, height: 180).insetBy(dx: -handlePad, dy: -handlePad).contains(pt) {
+                let fw = CGFloat(formula.width ?? 320.0)
+                let fh = CGFloat(formula.height ?? 116.0)
+                let expanded = CGRect(
+                    x: CGFloat(formula.x) - fw * 0.5 - handlePad,
+                    y: CGFloat(formula.y) - fh * 0.5 - toolbarTopPad,
+                    width: fw + handlePad * 2,
+                    height: fh + toolbarTopPad + handlePad
+                )
+                if expanded.contains(pt) {
                     return true
                 }
             }
@@ -1186,10 +1305,17 @@ struct InfiniteCanvasView: UIViewRepresentable {
             settledRenderZoomScale = quantized
             DispatchQueue.main.async {
                 self.objectsHost?.rootView = self.makeObjectsLayerView(renderZoomScale: quantized)
+                self.tapeHost?.rootView = self.makeTapeOverlayLayerView(renderZoomScale: quantized)
             }
         }
 
-        // MARK: - Dual Scroll Synchronization (ScrollView <-> PKCanvasView, Zero Frame Lag!)
+        // MARK: - Dual Scroll Synchronization (ScrollView <-> PKCanvasView <-> Top Tape Overlay, Zero Frame Lag!)
+
+        func syncTapeOverlayFromScrollView() {
+            guard let sv = scrollView, let stage = hostView?.tapeOverlay.stageView else { return }
+            stage.layer.position = CGPoint(x: -sv.contentOffset.x, y: -sv.contentOffset.y)
+            stage.layer.transform = CATransform3DMakeScale(sv.zoomScale, sv.zoomScale, 1.0)
+        }
 
         func syncPKCanvasFromScrollView() {
             guard let sv = scrollView, let pk = pkCanvas else { return }
@@ -1204,6 +1330,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             if pk.contentOffset != sv.contentOffset {
                 pk.contentOffset = sv.contentOffset
             }
+            syncTapeOverlayFromScrollView()
             CATransaction.commit()
         }
 
@@ -1221,6 +1348,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             if sv.contentOffset != pk.contentOffset {
                 sv.contentOffset = pk.contentOffset
             }
+            syncTapeOverlayFromScrollView()
             CATransaction.commit()
         }
 
@@ -1501,6 +1629,8 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 bgView?.setNeedsDisplay()
             }
             objectsHost?.view.frame = container.bounds
+            hostView?.tapeOverlay.stageView.bounds = container.bounds
+            tapeHost?.view.frame = container.bounds
             scrollView.contentSize = CGSize(width: newSize.width * scale, height: newSize.height * scale)
             if addLeft > 0 || addTop > 0 {
                 scrollView.contentOffset = targetOffset
@@ -1511,6 +1641,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             pkCanvas.contentSize = newSize
             pkCanvas.zoomScale = scale
             pkCanvas.contentOffset = (addLeft > 0 || addTop > 0) ? targetOffset : oldOffset
+            syncTapeOverlayFromScrollView()
             CATransaction.commit()
 
             var updatedDraft = parent.draft

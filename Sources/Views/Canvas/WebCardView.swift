@@ -39,107 +39,111 @@ private struct EmbeddedWKWebView: UIViewRepresentable {
     }
 }
 
-/// Interactive draggable & drag-resizable Web Card directly embedded on the infinite canvas.
+/// Interactive draggable & 4-corner drag-resizable Web Card directly embedded on the infinite canvas.
 struct CanvasWebCardView: View {
     let item: CanvasWebCardItem
     let isInteractive: Bool
+    let isSelected: Bool
+    let canvasZoomScale: CGFloat
+    let onSelect: () -> Void
     let onUpdate: (CanvasWebCardItem) -> Void
+    let onDuplicate: () -> Void
     let onDelete: () -> Void
 
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
-    @State private var liveSizeDelta: CGSize = .zero
+    @State private var liveRectDelta: CGRect = .zero
     @State private var isResizing = false
+    @State private var isEditingURL = false
+    @FocusState private var isURLFocused: Bool
     @State private var urlDraft: String = ""
     @State private var reloadToken: Int = 0
 
-    private let handlePad: CGFloat = 20
-    private var effectiveW: CGFloat { max(300, min(1400, CGFloat(item.width) + liveSizeDelta.width)) }
-    private var effectiveH: CGFloat { max(220, min(1400, CGFloat(item.height) + liveSizeDelta.height)) }
+    private let handlePad: CGFloat = 34
+    private var effectiveW: CGFloat { max(300, min(1400, CGFloat(item.width) + liveRectDelta.width)) }
+    private var effectiveH: CGFloat { max(220, min(1400, CGFloat(item.height) + liveRectDelta.height)) }
+    private var handleScale: CGFloat { max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale))) }
+    private var isTransforming: Bool { isDragging || isResizing }
 
     var body: some View {
-        let centerX = CGFloat(item.x) + effectiveW * 0.5 + dragOffset.width
-        let centerY = CGFloat(item.y) + effectiveH * 0.5 + dragOffset.height
+        let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + dragOffset.width + liveRectDelta.origin.x
+        let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + dragOffset.height + liveRectDelta.origin.y
 
-        ZStack(alignment: .bottomTrailing) {
+        ZStack {
+            webStage
+            webFloatingTopBar
+        }
+        .position(x: centerX, y: centerY)
+        .transaction { txn in
+            if isTransforming { txn.animation = nil }
+        }
+        .zIndex(isSelected ? 52 : 2)
+        .onAppear { urlDraft = item.urlString }
+        .onChange(of: isSelected) { _, sel in
+            if !sel {
+                isEditingURL = false
+                isURLFocused = false
+            }
+        }
+    }
+
+    private var webStage: some View {
+        let stageW = effectiveW + handlePad * 2
+        let stageH = effectiveH + handlePad * 2
+        let showBlue = isInteractive && isSelected
+
+        return ZStack {
             VStack(spacing: 0) {
-                // Glass header bar (draggable in CanvasObjectsSpace -> zero lag/ghosting!)
                 HStack(spacing: 8) {
                     Image(systemName: "globe")
                         .font(.caption.bold())
                         .foregroundStyle(Color.accentColor)
 
-                    if isInteractive {
+                    if showBlue && isEditingURL {
                         TextField("输入网址...", text: $urlDraft)
                             .font(.caption)
                             .textFieldStyle(.plain)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .focused($isURLFocused)
                             .onSubmit {
                                 var copy = item
                                 copy.urlString = urlDraft
                                 onUpdate(copy)
                                 reloadToken += 1
+                                isEditingURL = false
                             }
                     } else {
                         Text(item.title.isEmpty ? item.urlString : item.title)
                             .font(.caption.weight(.semibold))
                             .lineLimit(1)
-                        Spacer()
-                    }
-
-                    Button {
-                        reloadToken += 1
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.tactile(0.90))
-
-                    if isInteractive {
-                        Button {
-                            var copy = item
-                            copy.width = max(300, min(1400, copy.width * 1.15))
-                            copy.height = max(220, min(1400, copy.height * 1.15))
-                            onUpdate(copy)
-                        } label: {
-                            Image(systemName: "plus.magnifyingglass")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.tactile(0.90))
-
-                        Button {
-                            var copy = item
-                            copy.width = max(300, min(1400, copy.width * 0.88))
-                            copy.height = max(220, min(1400, copy.height * 0.88))
-                            onUpdate(copy)
-                        } label: {
-                            Image(systemName: "minus.magnifyingglass")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.tactile(0.90))
-
-                        Button(role: .destructive, action: onDelete) {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.tactile(0.90))
+                        Spacer(minLength: 4)
                     }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
                 .background(.ultraThinMaterial)
                 .contentShape(Rectangle())
+                .onTapGesture(count: 2) {
+                    guard isInteractive else { return }
+                    onSelect()
+                    isEditingURL = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isURLFocused = true }
+                }
+                .onTapGesture(count: 1) {
+                    guard isInteractive else { return }
+                    withAnimation(InkMotion.popover) { onSelect() }
+                }
                 .gesture(
-                    DragGesture(minimumDistance: 3, coordinateSpace: .named("CanvasObjectsSpace"))
+                    DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
                         .onChanged { val in
-                            guard isInteractive else { return }
+                            guard isInteractive && !isEditingURL else { return }
+                            if !isSelected { onSelect() }
                             isDragging = true
                             dragOffset = val.translation
                         }
                         .onEnded { val in
-                            guard isInteractive else { return }
+                            guard isInteractive && !isEditingURL else { return }
                             isDragging = false
                             var copy = item
                             copy.x += Double(val.translation.width)
@@ -152,44 +156,102 @@ struct CanvasWebCardView: View {
                 Divider()
 
                 EmbeddedWKWebView(urlString: item.urlString, reloadToken: reloadToken)
-                    .allowsHitTesting(isInteractive && !isDragging && !isResizing)
+                    .allowsHitTesting(isInteractive && !isTransforming)
             }
             .frame(width: effectiveW, height: effectiveH)
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(isInteractive ? Color(hex: "#007AFF").opacity(0.6) : Color.primary.opacity(0.14), lineWidth: isInteractive ? 1.8 : 1)
+                    .strokeBorder(showBlue ? Color(hex: "#007AFF") : Color.primary.opacity(0.14), lineWidth: showBlue ? 1.8 : 1)
                     .allowsHitTesting(false)
             )
             .shadow(color: .black.opacity(0.12), radius: 12, y: 5)
-            .padding(handlePad)
 
-            // Bottom-right green drag resize dot
-            if isInteractive {
-                ProdraftsSelectionDot(color: Color(hex: "#34C759"), size: 12)
-                    .frame(width: 40, height: 40)
-                    .contentShape(Circle())
-                    .highPriorityGesture(
-                        DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
-                            .onChanged { val in
-                                isResizing = true
-                                liveSizeDelta = val.translation
-                            }
-                            .onEnded { val in
-                                var copy = item
-                                copy.width = max(300, min(1400, item.width + Double(val.translation.width)))
-                                copy.height = max(220, min(1400, item.height + Double(val.translation.height)))
-                                onUpdate(copy)
-                                liveSizeDelta = .zero
-                                isResizing = false
-                            }
-                    )
+            if showBlue {
+                webCornerHandle(signX: -1, signY: -1, color: Color(hex: "#007AFF"))
+                    .position(x: handlePad, y: handlePad)
+                webCornerHandle(signX: 1, signY: -1, color: Color(hex: "#007AFF"))
+                    .position(x: handlePad + effectiveW, y: handlePad)
+                webCornerHandle(signX: -1, signY: 1, color: Color(hex: "#007AFF"))
+                    .position(x: handlePad, y: handlePad + effectiveH)
+                webCornerHandle(signX: 1, signY: 1, color: Color(hex: "#34C759"))
+                    .position(x: handlePad + effectiveW, y: handlePad + effectiveH)
             }
         }
-        .position(x: centerX, y: centerY)
-        .transaction { txn in
-            if isDragging || isResizing { txn.animation = nil }
+        .frame(width: stageW, height: stageH)
+    }
+
+    @ViewBuilder
+    private var webFloatingTopBar: some View {
+        if isInteractive && isSelected && !isTransforming {
+            let barScale = max(0.45, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
+            let offsetY = -(effectiveH * 0.5 + 24 + 16 * barScale)
+
+            HStack(spacing: 2) {
+                ProdraftsToolbarIconButton(icon: isEditingURL ? "checkmark.circle.fill" : "pencil", isActive: isEditingURL) {
+                    if isEditingURL {
+                        var copy = item
+                        copy.urlString = urlDraft
+                        onUpdate(copy)
+                        reloadToken += 1
+                    }
+                    isEditingURL.toggle()
+                    isURLFocused = isEditingURL
+                }
+                .help("编辑网址")
+
+                ProdraftsToolbarIconButton(icon: "arrow.clockwise") {
+                    reloadToken += 1
+                }
+                .help("刷新网页")
+
+                Divider().frame(height: 18).padding(.horizontal, 3)
+
+                ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
+                    onDuplicate()
+                }
+
+                ProdraftsToolbarIconButton(icon: "trash", tint: .red) {
+                    onDelete()
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .liquidGlassPill(interactive: false)
+            .scaleEffect(barScale, anchor: .bottom)
+            .offset(y: offsetY)
+            .transition(.inkMaterialize(anchor: .bottom))
         }
-        .onAppear { urlDraft = item.urlString }
+    }
+
+    private func webCornerHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
+        ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
+            .frame(width: 48 * handleScale, height: 48 * handleScale)
+            .contentShape(Circle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .onChanged { val in
+                        isResizing = true
+                        let newW = max(300, min(1400, CGFloat(item.width) + val.translation.width * signX))
+                        let newH = max(220, min(1400, CGFloat(item.height) + val.translation.height * signY))
+                        let dw = newW - CGFloat(item.width)
+                        let dh = newH - CGFloat(item.height)
+                        liveRectDelta = CGRect(x: dw * 0.5 * signX, y: dh * 0.5 * signY, width: dw, height: dh)
+                    }
+                    .onEnded { _ in
+                        var copy = item
+                        let newW = max(300, min(1400, item.width + Double(liveRectDelta.width)))
+                        let newH = max(220, min(1400, item.height + Double(liveRectDelta.height)))
+                        let newCX = item.x + item.width * 0.5 + Double(liveRectDelta.origin.x)
+                        let newCY = item.y + item.height * 0.5 + Double(liveRectDelta.origin.y)
+                        copy.width = newW
+                        copy.height = newH
+                        copy.x = newCX - newW * 0.5
+                        copy.y = newCY - newH * 0.5
+                        onUpdate(copy)
+                        liveRectDelta = .zero
+                        isResizing = false
+                    }
+            )
     }
 }

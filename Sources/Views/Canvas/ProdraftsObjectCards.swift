@@ -67,7 +67,11 @@ struct ProdraftsImageCard: View {
     @State private var isResizing = false
     @State private var showStyleBar = false
 
-    private let handlePad: CGFloat = 44
+    private let handlePad: CGFloat = 46
+
+    private var handleScale: CGFloat {
+        max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale)))
+    }
 
     private var effectiveW: CGFloat { max(72, min(2200, CGFloat(item.width) + liveRectDelta.width)) }
     private var effectiveH: CGFloat { max(72, min(2200, CGFloat(item.height) + liveRectDelta.height)) }
@@ -111,7 +115,7 @@ struct ProdraftsImageCard: View {
                     }
                 }
                 .gesture(
-                    DragGesture(minimumDistance: 4, coordinateSpace: .named("CanvasObjectsSpace"))
+                    DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
                         .onChanged { value in
                             guard isCanvasSelectMode else { return }
                             if !isSelected { onSelect() }
@@ -393,11 +397,11 @@ struct ProdraftsImageCard: View {
     private enum ResizeCorner { case topLeading, topTrailing, bottomLeading, bottomTrailing }
 
     private func cornerHandle(corner: ResizeCorner) -> some View {
-        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11)
-            .frame(width: 38, height: 38)
+        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11 * min(1.3, handleScale))
+            .frame(width: 48 * handleScale, height: 48 * handleScale)
             .contentShape(Circle())
             .highPriorityGesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
+                DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
                     .onChanged { val in
                         isResizing = true
                         liveRectDelta = computeResizeDelta(corner: corner, canvasTranslation: val.translation)
@@ -465,12 +469,12 @@ struct ProdraftsImageCard: View {
             Rectangle()
                 .fill(Color(hex: "#007AFF").opacity(0.45))
                 .frame(width: 14, height: 1.5)
-            ProdraftsSelectionDot(color: Color(hex: "#FF9500"), size: 11)
+            ProdraftsSelectionDot(color: Color(hex: "#FF9500"), size: 11 * min(1.3, handleScale))
         }
-        .frame(width: 40, height: 40)
+        .frame(width: 48 * handleScale, height: 48 * handleScale)
         .contentShape(Circle())
         .highPriorityGesture(
-            DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
+            DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
                 .onChanged { val in
                     isRotating = true
                     let currentAngle = Double(atan2(val.location.y - centerY, val.location.x - centerX) * 180 / .pi)
@@ -527,6 +531,8 @@ struct ProdraftsTextStickyCard: View {
     let onToast: (String) -> Void
 
     @State private var localText: String = ""
+    @State private var isEditingText = false
+    @FocusState private var isTextFieldFocused: Bool
     @State private var moveOffset: CGSize = .zero
     @State private var isDraggingMove = false
     @State private var liveWidthDelta: CGFloat = 0
@@ -538,9 +544,13 @@ struct ProdraftsTextStickyCard: View {
 
     private enum TextSubPanel { case color, fontSize, style }
 
-    private let handlePad: CGFloat = 32
+    private let handlePad: CGFloat = 36
     private let textColors = ["#1C1C1E", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE", "#FFFFFF"]
     private let stickyColors = ["#FFF3B0", "#D8F5E3", "#FFE0EC", "#DCEEFF", "#FFFFFF", "#EDE4FF"]
+
+    private var handleScale: CGFloat {
+        max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale)))
+    }
 
     private var baseHeight: CGFloat {
         CGFloat(item.height ?? (item.isSticky ? 120 : 56))
@@ -574,30 +584,44 @@ struct ProdraftsTextStickyCard: View {
         .zIndex(isSelected ? 52 : 2)
         .onAppear { localText = item.text }
         .onChange(of: item.text) { _, newVal in if localText != newVal { localText = newVal } }
-        .onChange(of: isSelected) { _, sel in if !sel { activeSubPanel = nil } }
+        .onChange(of: isSelected) { _, sel in
+            if !sel {
+                activeSubPanel = nil
+                isEditingText = false
+                isTextFieldFocused = false
+            }
+        }
     }
 
-    // CRITICAL: selectionHandlesOverlay is attached via .overlay on the padded textContentBox
-    // so .frame(maxWidth: .infinity, maxHeight: .infinity) constrains strictly to the text box, NEVER 6000x6000!
+    // CRITICAL: Single-tap selects (renders pure Text -> ZERO TextField/Scribble stealing corner or move drags!).
+    // Double-tap OR tap "编辑" (pencil) in top bar activates TextField!
     private var cardWithHandlesView: some View {
         textContentBox
             .contentShape(Rectangle())
-            .onTapGesture {
+            .onTapGesture(count: 2) {
+                guard isCanvasSelectMode else { return }
+                onSelect()
+                isEditingText = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    isTextFieldFocused = true
+                }
+            }
+            .onTapGesture(count: 1) {
                 guard isCanvasSelectMode else { return }
                 withAnimation(InkMotion.popover) {
                     onSelect()
                 }
             }
             .gesture(
-                DragGesture(minimumDistance: 5, coordinateSpace: .named("CanvasObjectsSpace"))
+                DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
                     .onChanged { val in
-                        guard isCanvasSelectMode else { return }
+                        guard isCanvasSelectMode && !isEditingText else { return }
                         if !isSelected { onSelect() }
                         isDraggingMove = true
                         moveOffset = val.translation
                     }
                     .onEnded { val in
-                        guard isCanvasSelectMode else { return }
+                        guard isCanvasSelectMode && !isEditingText else { return }
                         isDraggingMove = false
                         var copy = item
                         copy.x += Double(val.translation.width)
@@ -618,22 +642,23 @@ struct ProdraftsTextStickyCard: View {
     private var textContentBox: some View {
         let cornerRadius: CGFloat = item.isSticky ? 16 : 10
         let showBlueBorder = isCanvasSelectMode && isSelected
-        let fillColor: Color = item.isSticky ? Color(hex: item.stickyColorHex).opacity(0.94) : .clear
+        let fillColor: Color = item.isSticky ? Color(hex: item.stickyColorHex).opacity(0.96) : (showBlueBorder ? Color.white.opacity(0.06) : .clear)
         let shadowColor: Color = item.isSticky ? Color.black.opacity(0.09) : .clear
         let borderColor: Color = showBlueBorder
-            ? Color(hex: "#007AFF")
+            ? (isEditingText ? Color(hex: "#34C759") : Color(hex: "#007AFF"))
             : (item.isSticky ? Color.black.opacity(0.06) : .clear)
-        let borderWidth: CGFloat = showBlueBorder ? 1.5 : 1.0
+        let borderWidth: CGFloat = showBlueBorder ? 1.6 : 1.0
         let textFont = Font.system(size: CGFloat(item.fontSize), weight: item.isBold ? .bold : .regular, design: fontDesign)
         let placeholder = item.isSticky ? "输入便签内容..." : "输入文字..."
 
         return Group {
-            if showBlueBorder {
+            if showBlueBorder && isEditingText {
                 TextField(placeholder, text: $localText, axis: .vertical)
                     .font(textFont)
                     .underline(item.isUnderlined)
                     .foregroundStyle(Color(hex: item.colorHex))
                     .textFieldStyle(.plain)
+                    .focused($isTextFieldFocused)
                     .onChange(of: localText) { _, newValue in
                         if newValue != item.text {
                             var copy = item
@@ -642,7 +667,7 @@ struct ProdraftsTextStickyCard: View {
                         }
                     }
             } else {
-                let displayStr = item.text.isEmpty ? (item.isSticky ? "点击编辑便签..." : "点击输入文字...") : item.text
+                let displayStr = item.text.isEmpty ? (item.isSticky ? "双击编辑便签..." : "双击输入文字...") : item.text
                 let displayColor: Color = item.text.isEmpty ? Color.secondary.opacity(0.6) : Color(hex: item.colorHex)
                 Text(displayStr)
                     .font(textFont)
@@ -665,32 +690,33 @@ struct ProdraftsTextStickyCard: View {
         )
     }
 
-    // All handles sit cleanly inside the padded ZStack -> 100% hittable with zero clipping!
+    // All handles sit cleanly inside the padded overlay -> 100% hittable with zero clipping!
     private var selectionHandlesOverlay: some View {
-        ZStack {
+        let inset = handlePad - 24 * handleScale
+        return ZStack {
             edgeWidthHandle(isRight: false)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .offset(x: handlePad - 19)
+                .offset(x: inset)
 
             edgeWidthHandle(isRight: true)
                 .frame(maxWidth: .infinity, alignment: .trailing)
-                .offset(x: -(handlePad - 19))
+                .offset(x: -inset)
 
             boxCornerResizeHandle(signX: -1, signY: -1, dotColor: Color(hex: "#007AFF"))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .offset(x: handlePad - 19, y: handlePad - 19)
+                .offset(x: inset, y: inset)
 
             boxCornerResizeHandle(signX: 1, signY: -1, dotColor: Color(hex: "#007AFF"))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                .offset(x: -(handlePad - 19), y: handlePad - 19)
+                .offset(x: -inset, y: inset)
 
             boxCornerResizeHandle(signX: -1, signY: 1, dotColor: Color(hex: "#007AFF"))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                .offset(x: handlePad - 19, y: -(handlePad - 19))
+                .offset(x: inset, y: -inset)
 
             boxCornerResizeHandle(signX: 1, signY: 1, dotColor: Color(hex: "#34C759"))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                .offset(x: -(handlePad - 19), y: -(handlePad - 19))
+                .offset(x: -inset, y: -inset)
         }
     }
 
@@ -731,6 +757,12 @@ struct ProdraftsTextStickyCard: View {
 
     private var textActionCapsule: some View {
         HStack(spacing: 2) {
+            ProdraftsToolbarIconButton(icon: isEditingText ? "checkmark.circle.fill" : "pencil", isActive: isEditingText) {
+                isEditingText.toggle()
+                isTextFieldFocused = isEditingText
+            }
+            .help(isEditingText ? "完成编辑" : "编辑文字")
+
             ProdraftsToolbarIconButton(icon: "sparkle") {
                 onAskAI(item.text)
             }
@@ -948,12 +980,14 @@ struct ProdraftsTextStickyCard: View {
     // MARK: - Zero-Ghosting High-Priority Resize Handles ("CanvasObjectsSpace")
 
     private func edgeWidthHandle(isRight: Bool) -> some View {
-        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 10)
-            .frame(width: 38, height: 38)
+        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11 * min(1.3, handleScale))
+            .frame(width: 48 * handleScale, height: 48 * handleScale)
             .contentShape(Circle())
             .highPriorityGesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
+                DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
                     .onChanged { val in
+                        isEditingText = false
+                        isTextFieldFocused = false
                         isResizing = true
                         let sign: CGFloat = isRight ? 1 : -1
                         let targetW = max(120, min(1100, CGFloat(item.width) + val.translation.width * sign))
@@ -977,12 +1011,14 @@ struct ProdraftsTextStickyCard: View {
     }
 
     private func boxCornerResizeHandle(signX: CGFloat, signY: CGFloat, dotColor: Color) -> some View {
-        ProdraftsSelectionDot(color: dotColor, size: 10)
-            .frame(width: 38, height: 38)
+        ProdraftsSelectionDot(color: dotColor, size: 11 * min(1.3, handleScale))
+            .frame(width: 48 * handleScale, height: 48 * handleScale)
             .contentShape(Circle())
             .highPriorityGesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
+                DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
                     .onChanged { val in
+                        isEditingText = false
+                        isTextFieldFocused = false
                         isResizing = true
                         let targetW = max(120, min(1100, CGFloat(item.width) + val.translation.width * signX))
                         let targetH = max(48, min(1100, baseHeight + val.translation.height * signY))

@@ -477,6 +477,40 @@ struct CanvasTableItem: Identifiable, Codable, Hashable {
         ["概念 B", "", ""]
     ]
     var columnWidth: Double = 140
+    var rowHeight: Double? = nil
+
+    init(
+        id: UUID = UUID(),
+        x: Double,
+        y: Double,
+        title: String = "对比表格",
+        rows: [[String]] = [
+            ["项目", "要点", "备注"],
+            ["概念 A", "", ""],
+            ["概念 B", "", ""]
+        ],
+        columnWidth: Double = 140,
+        rowHeight: Double? = nil
+    ) {
+        self.id = id
+        self.x = x
+        self.y = y
+        self.title = title
+        self.rows = rows
+        self.columnWidth = columnWidth
+        self.rowHeight = rowHeight
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 1200
+        y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 1200
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "对比表格"
+        rows = try c.decodeIfPresent([[String]].self, forKey: .rows) ?? [["项目", "要点", "备注"], ["概念 A", "", ""]]
+        columnWidth = try c.decodeIfPresent(Double.self, forKey: .columnWidth) ?? 140
+        rowHeight = try c.decodeIfPresent(Double.self, forKey: .rowHeight)
+    }
 }
 
 /// Sticker / Stamp placed on canvas (贴纸与学习素材)
@@ -519,8 +553,45 @@ struct CanvasFormulaItem: Identifiable, Codable, Hashable {
     var caption: String = "公式标注"
     var x: Double
     var y: Double
+    var width: Double? = nil
+    var height: Double? = nil
     var fontSize: Double = 26
     var accentHex: String = "#5856D6"
+
+    init(
+        id: UUID = UUID(),
+        formula: String = "E = mc²",
+        caption: String = "公式标注",
+        x: Double,
+        y: Double,
+        width: Double? = nil,
+        height: Double? = nil,
+        fontSize: Double = 26,
+        accentHex: String = "#5856D6"
+    ) {
+        self.id = id
+        self.formula = formula
+        self.caption = caption
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.fontSize = fontSize
+        self.accentHex = accentHex
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        formula = try c.decodeIfPresent(String.self, forKey: .formula) ?? "E = mc²"
+        caption = try c.decodeIfPresent(String.self, forKey: .caption) ?? "公式标注"
+        x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 1200
+        y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 1200
+        width = try c.decodeIfPresent(Double.self, forKey: .width)
+        height = try c.decodeIfPresent(Double.self, forKey: .height)
+        fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 26
+        accentHex = try c.decodeIfPresent(String.self, forKey: .accentHex) ?? "#5856D6"
+    }
 }
 
 struct MindMapNode: Identifiable, Codable, Hashable {

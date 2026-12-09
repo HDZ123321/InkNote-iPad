@@ -31,6 +31,7 @@ struct ProdraftsMindMapCard: View {
     let onToast: (String) -> Void
 
     @State private var selectedNodeId: UUID? = nil
+    @State private var editingNodeId: UUID? = nil
     @State private var moveOffset: CGSize = .zero
     @State private var isDraggingMap = false
     @State private var liveScaleDelta: CGFloat = 0
@@ -43,7 +44,11 @@ struct ProdraftsMindMapCard: View {
 
     private let nodeColors = ["#1C1C1E", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE", "#5AC8FA", "#FFFFFF"]
     private let branchPalette = ["#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#007AFF", "#30B0C7"]
-    private let wholeBoxHandlePad: CGFloat = 24
+    private let wholeBoxHandlePad: CGFloat = 28
+
+    private var handleScale: CGFloat {
+        max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale)))
+    }
 
     private var effectiveScale: CGFloat {
         max(0.55, min(2.6, CGFloat(map.scale) + liveScaleDelta))
@@ -86,6 +91,7 @@ struct ProdraftsMindMapCard: View {
         .onChange(of: isMapSelected) { _, selected in
             if !selected {
                 selectedNodeId = nil
+                editingNodeId = nil
                 activeNodePanel = nil
             }
         }
@@ -135,15 +141,15 @@ struct ProdraftsMindMapCard: View {
     }
 
     private var mapMoveDragGesture: some Gesture {
-        DragGesture(minimumDistance: 6, coordinateSpace: .named("CanvasObjectsSpace"))
+        DragGesture(minimumDistance: 3, coordinateSpace: .named("CanvasObjectsSpace"))
             .onChanged { val in
-                guard isCanvasSelectMode else { return }
+                guard isCanvasSelectMode && editingNodeId == nil else { return }
                 if !isMapSelected { onSelectMap() }
                 isDraggingMap = true
                 moveOffset = val.translation
             }
             .onEnded { val in
-                guard isCanvasSelectMode else { return }
+                guard isCanvasSelectMode && editingNodeId == nil else { return }
                 isDraggingMap = false
                 var copy = map
                 copy.x += Double(val.translation.width)
@@ -154,7 +160,8 @@ struct ProdraftsMindMapCard: View {
     }
 
     private var wholeMapSelectionOverlay: some View {
-        ZStack {
+        let inset = wholeBoxHandlePad - 24 * handleScale
+        return ZStack {
             Rectangle()
                 .stroke(Color(hex: "#007AFF"), lineWidth: 1.5)
                 .padding(wholeBoxHandlePad)
@@ -162,19 +169,19 @@ struct ProdraftsMindMapCard: View {
 
             wholeMapCornerHandle(signX: -1, signY: -1)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .offset(x: wholeBoxHandlePad - 19, y: wholeBoxHandlePad - 19)
+                .offset(x: inset, y: inset)
 
             wholeMapCornerHandle(signX: 1, signY: -1)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                .offset(x: -(wholeBoxHandlePad - 19), y: wholeBoxHandlePad - 19)
+                .offset(x: -inset, y: inset)
 
             wholeMapCornerHandle(signX: -1, signY: 1)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                .offset(x: wholeBoxHandlePad - 19, y: -(wholeBoxHandlePad - 19))
+                .offset(x: inset, y: -inset)
 
             wholeMapCornerHandle(signX: 1, signY: 1)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                .offset(x: -(wholeBoxHandlePad - 19), y: -(wholeBoxHandlePad - 19))
+                .offset(x: -inset, y: -inset)
         }
     }
 
@@ -282,13 +289,14 @@ struct ProdraftsMindMapCard: View {
                 .allowsHitTesting(false)
 
             // Bottom-Right Green Dot: drag diagonally in CanvasObjectsSpace to scale this node's font size!
-            ProdraftsSelectionDot(color: Color(hex: "#34C759"), size: 10)
-                .frame(width: 34, height: 34)
+            ProdraftsSelectionDot(color: Color(hex: "#34C759"), size: 11 * min(1.3, handleScale))
+                .frame(width: 44 * handleScale, height: 44 * handleScale)
                 .contentShape(Circle())
                 .position(x: rect.maxX, y: rect.maxY)
                 .highPriorityGesture(
-                    DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
+                    DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
                         .onChanged { val in
+                            editingNodeId = nil
                             isScalingNodeFont = true
                             liveNodeFontDelta = (val.translation.width + val.translation.height) * 0.14 / max(0.55, effectiveScale)
                         }
@@ -464,6 +472,7 @@ struct ProdraftsMindMapCard: View {
         return ProdraftsMindMapNodeCell(
             node: node,
             isNodeSelected: isNodeSelected,
+            isEditingTitle: isNodeSelected && editingNodeId == node.id,
             scaledFontSize: scaledFontSize,
             mapScale: effectiveScale,
             isBold: isBold,
@@ -474,8 +483,15 @@ struct ProdraftsMindMapCard: View {
                 guard isCanvasSelectMode else { return }
                 withAnimation(InkMotion.popover) {
                     onSelectMap()
+                    if selectedNodeId != node.id { editingNodeId = nil }
                     selectedNodeId = node.id
                 }
+            },
+            onDoubleTapEdit: {
+                guard isCanvasSelectMode else { return }
+                onSelectMap()
+                selectedNodeId = node.id
+                editingNodeId = node.id
             },
             onCommitTitle: { newTitle in
                 updateNode(id: node.id) { $0.title = newTitle }
@@ -582,6 +598,14 @@ struct ProdraftsMindMapCard: View {
         let isBold = node.isBold ?? isRoot
 
         return HStack(spacing: 2) {
+            ProdraftsToolbarIconButton(
+                icon: editingNodeId == node.id ? "checkmark.circle.fill" : "pencil",
+                isActive: editingNodeId == node.id
+            ) {
+                editingNodeId = (editingNodeId == node.id) ? nil : node.id
+            }
+            .help(editingNodeId == node.id ? "完成编辑" : "编辑节点文字")
+
             ProdraftsToolbarIconButton(icon: "sparkle") {
                 onAskAI("请帮我深入拆解思维导图节点「\(node.title)」，给出 3-5 个子要点。")
             }
@@ -826,11 +850,11 @@ struct ProdraftsMindMapCard: View {
     // MARK: - Whole-Map Corner Scale Handle (High-Priority CanvasObjectsSpace Drag!)
 
     private func wholeMapCornerHandle(signX: CGFloat, signY: CGFloat) -> some View {
-        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11)
-            .frame(width: 38, height: 38)
+        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11 * min(1.3, handleScale))
+            .frame(width: 48 * handleScale, height: 48 * handleScale)
             .contentShape(Circle())
             .highPriorityGesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
+                DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
                     .onChanged { val in
                         isScalingMap = true
                         let proj = (val.translation.width * signX + val.translation.height * signY) * 0.0034
@@ -980,6 +1004,7 @@ struct ProdraftsMindMapCard: View {
 private struct ProdraftsMindMapNodeCell: View {
     let node: MindMapNode
     let isNodeSelected: Bool
+    let isEditingTitle: Bool
     let scaledFontSize: CGFloat
     let mapScale: CGFloat
     let isBold: Bool
@@ -987,18 +1012,21 @@ private struct ProdraftsMindMapNodeCell: View {
     let fillStyle: String
     let isDarkCanvas: Bool
     let onTapSelect: () -> Void
+    let onDoubleTapEdit: () -> Void
     let onCommitTitle: (String) -> Void
 
     @State private var editingText: String = ""
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         Group {
-            if isNodeSelected {
+            if isEditingTitle {
                 TextField("输入想法...", text: $editingText)
                     .font(.system(size: scaledFontSize, weight: isBold ? .bold : .regular))
                     .underline(node.isUnderlined)
                     .foregroundStyle(textColor)
                     .fixedSize(horizontal: true, vertical: false)
+                    .focused($isFocused)
                     .onChange(of: editingText) { _, val in
                         if val != node.title { onCommitTitle(val) }
                     }
@@ -1029,10 +1057,20 @@ private struct ProdraftsMindMapNodeCell: View {
             }
         }
         .contentShape(Rectangle())
-        .onTapGesture {
+        .onTapGesture(count: 2) {
+            onDoubleTapEdit()
+        }
+        .onTapGesture(count: 1) {
             onTapSelect()
         }
         .onAppear { editingText = node.title }
         .onChange(of: node.title) { _, val in if editingText != val { editingText = val } }
+        .onChange(of: isEditingTitle) { _, editing in
+            if editing {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isFocused = true }
+            } else {
+                isFocused = false
+            }
+        }
     }
 }

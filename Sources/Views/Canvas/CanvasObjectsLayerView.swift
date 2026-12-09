@@ -37,7 +37,11 @@ struct CanvasObjectsLayerView: View {
             draft.textItems.count,
             draft.mindMaps.count,
             draft.shapeItems.count,
-            draft.tapeItems.count
+            draft.tableItems.count,
+            draft.formulaItems.count,
+            draft.stickerItems.count,
+            draft.fileCardItems.count,
+            draft.webCardItems.count
         ]
     }
 
@@ -46,7 +50,7 @@ struct CanvasObjectsLayerView: View {
             backgroundDismissLayer
             primaryMediaAndDocsGroup
             shapesTablesTextMindMapsGroup
-            overlaysStickersWebFormulasGroup
+            pinsStickersWebFormulasGroup
         }
         .frame(width: CGFloat(draft.canvasWidth), height: CGFloat(draft.canvasHeight), alignment: .topLeading)
         .coordinateSpace(name: "CanvasObjectsSpace")
@@ -62,12 +66,16 @@ struct CanvasObjectsLayerView: View {
             }
         }
         .onChange(of: itemCountSignature) { oldCounts, newCounts in
-            guard oldCounts.count == 5, newCounts.count == 5 else { return }
+            guard oldCounts.count == 9, newCounts.count == 9 else { return }
             if newCounts[0] > oldCounts[0], let id = draft.imageItems.last?.id { selectedObjectId = id }
             else if newCounts[1] > oldCounts[1], let id = draft.textItems.last?.id { selectedObjectId = id }
             else if newCounts[2] > oldCounts[2], let id = draft.mindMaps.last?.id { selectedObjectId = id }
             else if newCounts[3] > oldCounts[3], let id = draft.shapeItems.last?.id { selectedObjectId = id }
-            else if newCounts[4] > oldCounts[4], let id = draft.tapeItems.last?.id { selectedObjectId = id }
+            else if newCounts[4] > oldCounts[4], let id = draft.tableItems.last?.id { selectedObjectId = id }
+            else if newCounts[5] > oldCounts[5], let id = draft.formulaItems.last?.id { selectedObjectId = id }
+            else if newCounts[6] > oldCounts[6], let id = draft.stickerItems.last?.id { selectedObjectId = id }
+            else if newCounts[7] > oldCounts[7], let id = draft.fileCardItems.last?.id { selectedObjectId = id }
+            else if newCounts[8] > oldCounts[8], let id = draft.webCardItems.last?.id { selectedObjectId = id }
         }
     }
 
@@ -130,35 +138,35 @@ struct CanvasObjectsLayerView: View {
             )
         }
 
-        // 1.5 Embedded Local Document Cards (PDF / Word / Office)
+        // 2. Embedded Local Document Cards (PDF / Word / Office)
         ForEach(draft.fileCardItems) { card in
             CanvasFileCard(
                 item: card,
                 fileURL: resolveFileURL(card.fileName),
                 isInteractive: isInteractive,
-                onMove: { dx, dy in
+                isSelected: selectedObjectId == card.id,
+                canvasZoomScale: canvasZoomScale,
+                onSelect: { selectedObjectId = card.id },
+                onUpdate: { updated in
                     var copy = draft
                     if let idx = copy.fileCardItems.firstIndex(where: { $0.id == card.id }) {
-                        copy.fileCardItems[idx].x = snap(copy.fileCardItems[idx].x + dx)
-                        copy.fileCardItems[idx].y = snap(copy.fileCardItems[idx].y + dy)
+                        var snapped = updated
+                        snapped.x = snap(snapped.x)
+                        snapped.y = snap(snapped.y)
+                        copy.fileCardItems[idx] = snapped
                         onUpdateDraft(copy)
                     }
                 },
-                onResize: { newW, newH in
+                onDuplicate: {
                     var copy = draft
-                    if let idx = copy.fileCardItems.firstIndex(where: { $0.id == card.id }) {
-                        copy.fileCardItems[idx].width = max(260, min(1400, newW))
-                        copy.fileCardItems[idx].height = max(300, min(1800, newH))
-                        onUpdateDraft(copy)
-                    }
-                },
-                onScale: { factor in
-                    var copy = draft
-                    if let idx = copy.fileCardItems.firstIndex(where: { $0.id == card.id }) {
-                        copy.fileCardItems[idx].width = max(260, min(1400, copy.fileCardItems[idx].width * factor))
-                        copy.fileCardItems[idx].height = max(300, min(1800, copy.fileCardItems[idx].height * factor))
-                        onUpdateDraft(copy)
-                    }
+                    var dup = card
+                    dup.id = UUID()
+                    dup.x += 36
+                    dup.y += 36
+                    copy.fileCardItems.append(dup)
+                    onUpdateDraft(copy)
+                    selectedObjectId = dup.id
+                    onShowToast("已复制文档卡片")
                 },
                 onRasterizeToImages: {
                     onRasterizeFileCard(card)
@@ -166,6 +174,7 @@ struct CanvasObjectsLayerView: View {
                 onDelete: {
                     var copy = draft
                     copy.fileCardItems.removeAll { $0.id == card.id }
+                    if selectedObjectId == card.id { selectedObjectId = nil }
                     onUpdateDraft(copy)
                 }
             )
@@ -174,13 +183,14 @@ struct CanvasObjectsLayerView: View {
 
     @ViewBuilder
     private var shapesTablesTextMindMapsGroup: some View {
-        // 2. Resizable Geometric Shapes (4-corner drag resize!)
+        // 3. Resizable Geometric Shapes (4-corner drag + top Liquid Glass bar + Delete!)
         ForEach(draft.shapeItems) { shape in
             CanvasShapeCard(
                 item: shape,
                 isDarkCanvas: draft.canvasTheme.isDark,
                 isInteractive: isInteractive,
                 isSelected: selectedObjectId == shape.id,
+                canvasZoomScale: canvasZoomScale,
                 onSelect: { selectedObjectId = shape.id },
                 onUpdate: { updated in
                     var copy = draft
@@ -192,6 +202,17 @@ struct CanvasObjectsLayerView: View {
                         onUpdateDraft(copy)
                     }
                 },
+                onDuplicate: {
+                    var copy = draft
+                    var dup = shape
+                    dup.id = UUID()
+                    dup.x += 32
+                    dup.y += 32
+                    copy.shapeItems.append(dup)
+                    onUpdateDraft(copy)
+                    selectedObjectId = dup.id
+                    onShowToast("已复制形状")
+                },
                 onDelete: {
                     var copy = draft
                     copy.shapeItems.removeAll { $0.id == shape.id }
@@ -201,28 +222,48 @@ struct CanvasObjectsLayerView: View {
             )
         }
 
-        // 3. Editable & Resizable Tables (drag right edge to resize column width!)
+        // 4. Editable & Resizable Tables (strict table width, +行/-行/+列/-列 top bar, zero 6000pt stretch!)
         ForEach(draft.tableItems) { table in
             CanvasTableCard(
                 item: table,
                 isDarkCanvas: draft.canvasTheme.isDark,
                 isInteractive: isInteractive,
+                isSelected: selectedObjectId == table.id,
+                canvasZoomScale: canvasZoomScale,
+                onSelect: { selectedObjectId = table.id },
                 onUpdate: { updated in
                     var copy = draft
                     if let idx = copy.tableItems.firstIndex(where: { $0.id == table.id }) {
-                        copy.tableItems[idx] = updated
+                        var snapped = updated
+                        snapped.x = snap(snapped.x)
+                        snapped.y = snap(snapped.y)
+                        copy.tableItems[idx] = snapped
                         onUpdateDraft(copy)
                     }
                 },
+                onDuplicate: {
+                    var copy = draft
+                    var dup = table
+                    dup.id = UUID()
+                    dup.x += 36
+                    dup.y += 36
+                    copy.tableItems.append(dup)
+                    onUpdateDraft(copy)
+                    selectedObjectId = dup.id
+                    onShowToast("已复制对比表格")
+                },
+                onAskAI: onAskAIWithText,
+                onToast: onShowToast,
                 onDelete: {
                     var copy = draft
                     copy.tableItems.removeAll { $0.id == table.id }
+                    if selectedObjectId == table.id { selectedObjectId = nil }
                     onUpdateDraft(copy)
                 }
             )
         }
 
-        // 4. Prodrafts-Style Resizable Text Boxes & Sticky Notes
+        // 5. Prodrafts-Style Resizable Text Boxes & Sticky Notes
         ForEach(draft.textItems) { item in
             ProdraftsTextStickyCard(
                 item: item,
@@ -260,7 +301,7 @@ struct CanvasObjectsLayerView: View {
             )
         }
 
-        // 5. Prodrafts-Style Minimalist Vector Bezier Mind Maps
+        // 6. Prodrafts-Style Minimalist Vector Bezier Mind Maps
         ForEach(draft.mindMaps) { map in
             ProdraftsMindMapCard(
                 map: map,
@@ -301,8 +342,8 @@ struct CanvasObjectsLayerView: View {
     }
 
     @ViewBuilder
-    private var overlaysStickersWebFormulasGroup: some View {
-        // 6. Visual Canvas Pins (PPT View Bookmarks)
+    private var pinsStickersWebFormulasGroup: some View {
+        // 7. Visual Canvas Pins (PPT View Bookmarks)
         ForEach(draft.bookmarks) { pin in
             HStack(spacing: 4) {
                 Image(systemName: "mappin.circle.fill")
@@ -320,120 +361,133 @@ struct CanvasObjectsLayerView: View {
             .allowsHitTesting(false)
         }
 
-        // 7. Review Occlusion Tape (freely drag-resizable W & H!)
-        ForEach(draft.tapeItems) { tape in
-            CanvasTapeCard(
-                item: tape,
-                isInteractive: isInteractive,
-                isSelected: selectedObjectId == tape.id,
-                onSelect: { selectedObjectId = tape.id },
-                onToggleReveal: {
-                    updateTape(tape.id) { $0.isRevealed.toggle() }
-                },
-                onUpdate: { updated in
-                    var copy = draft
-                    if let idx = copy.tapeItems.firstIndex(where: { $0.id == tape.id }) {
-                        var snapped = updated
-                        snapped.x = snap(snapped.x)
-                        snapped.y = snap(snapped.y)
-                        copy.tapeItems[idx] = snapped
-                        onUpdateDraft(copy)
-                    }
-                },
-                onDelete: {
-                    var copy = draft
-                    copy.tapeItems.removeAll { $0.id == tape.id }
-                    if selectedObjectId == tape.id { selectedObjectId = nil }
-                    onUpdateDraft(copy)
-                }
-            )
-        }
-
-        // 8. Stickers & Stamps (drag-scalable!)
+        // 8. Stickers & Stamps (unified selection, 4-corner scale + top Liquid Glass bar!)
         ForEach(draft.stickerItems) { sticker in
             CanvasStickerCard(
                 item: sticker,
                 isInteractive: isInteractive,
-                onMove: { dx, dy in
+                isSelected: selectedObjectId == sticker.id,
+                canvasZoomScale: canvasZoomScale,
+                onSelect: { selectedObjectId = sticker.id },
+                onUpdate: { updated in
                     var copy = draft
                     if let idx = copy.stickerItems.firstIndex(where: { $0.id == sticker.id }) {
-                        copy.stickerItems[idx].x = snap(copy.stickerItems[idx].x + dx)
-                        copy.stickerItems[idx].y = snap(copy.stickerItems[idx].y + dy)
+                        var snapped = updated
+                        snapped.x = snap(snapped.x)
+                        snapped.y = snap(snapped.y)
+                        copy.stickerItems[idx] = snapped
                         onUpdateDraft(copy)
                     }
                 },
-                onSetScale: { newScale in
+                onDuplicate: {
                     var copy = draft
-                    if let idx = copy.stickerItems.firstIndex(where: { $0.id == sticker.id }) {
-                        copy.stickerItems[idx].scale = max(0.5, min(3.5, newScale))
-                        onUpdateDraft(copy)
-                    }
+                    var dup = sticker
+                    dup.id = UUID()
+                    dup.x += 28
+                    dup.y += 28
+                    copy.stickerItems.append(dup)
+                    onUpdateDraft(copy)
+                    selectedObjectId = dup.id
                 },
                 onDelete: {
                     var copy = draft
                     copy.stickerItems.removeAll { $0.id == sticker.id }
+                    if selectedObjectId == sticker.id { selectedObjectId = nil }
                     onUpdateDraft(copy)
                 }
             )
         }
 
-        // 9. Embedded Live Web Cards (drag-resizable!)
+        // 9. Embedded Live Web Cards (4-corner resize + top Liquid Glass bar!)
         ForEach(draft.webCardItems) { webCard in
             CanvasWebCardView(
                 item: webCard,
                 isInteractive: isInteractive,
+                isSelected: selectedObjectId == webCard.id,
+                canvasZoomScale: canvasZoomScale,
+                onSelect: { selectedObjectId = webCard.id },
                 onUpdate: { updated in
                     var copy = draft
                     if let idx = copy.webCardItems.firstIndex(where: { $0.id == webCard.id }) {
-                        copy.webCardItems[idx] = updated
+                        var snapped = updated
+                        snapped.x = snap(snapped.x)
+                        snapped.y = snap(snapped.y)
+                        copy.webCardItems[idx] = snapped
                         onUpdateDraft(copy)
                     }
+                },
+                onDuplicate: {
+                    var copy = draft
+                    var dup = webCard
+                    dup.id = UUID()
+                    dup.x += 36
+                    dup.y += 36
+                    copy.webCardItems.append(dup)
+                    onUpdateDraft(copy)
+                    selectedObjectId = dup.id
                 },
                 onDelete: {
                     var copy = draft
                     copy.webCardItems.removeAll { $0.id == webCard.id }
+                    if selectedObjectId == webCard.id { selectedObjectId = nil }
                     onUpdateDraft(copy)
                 }
             )
         }
 
-        // 10. Math Formula Cards (drag-scalable font size!)
+        // 10. Math Formula Cards (resizes BOTH card & formula together + full top Liquid Glass bar!)
         ForEach(draft.formulaItems) { formula in
             CanvasFormulaCard(
                 item: formula,
                 isDarkCanvas: draft.canvasTheme.isDark,
                 isInteractive: isInteractive,
+                isSelected: selectedObjectId == formula.id,
+                canvasZoomScale: canvasZoomScale,
+                onSelect: { selectedObjectId = formula.id },
                 onUpdate: { updated in
                     var copy = draft
                     if let idx = copy.formulaItems.firstIndex(where: { $0.id == formula.id }) {
-                        copy.formulaItems[idx] = updated
+                        var snapped = updated
+                        snapped.x = snap(snapped.x)
+                        snapped.y = snap(snapped.y)
+                        copy.formulaItems[idx] = snapped
                         onUpdateDraft(copy)
                     }
                 },
+                onDuplicate: {
+                    var copy = draft
+                    var dup = formula
+                    dup.id = UUID()
+                    dup.x += 34
+                    dup.y += 34
+                    copy.formulaItems.append(dup)
+                    onUpdateDraft(copy)
+                    selectedObjectId = dup.id
+                    onShowToast("已复制公式卡片")
+                },
+                onAskAI: onAskAIWithText,
+                onToast: onShowToast,
                 onDelete: {
                     var copy = draft
                     copy.formulaItems.removeAll { $0.id == formula.id }
+                    if selectedObjectId == formula.id { selectedObjectId = nil }
                     onUpdateDraft(copy)
                 }
             )
         }
     }
-
-    private func updateTape(_ id: UUID, mutate: (inout CanvasTapeItem) -> Void) {
-        var copy = draft
-        guard let idx = copy.tapeItems.firstIndex(where: { $0.id == id }) else { return }
-        mutate(&copy.tapeItems[idx])
-        onUpdateDraft(copy)
-    }
 }
 
-// MARK: - Sticker Card (Zero-Ghosting CanvasObjectsSpace Drag + Drag Scale Handle!)
+// MARK: - Sticker Card (Unified Prodrafts Selection + 4-Corner Scale + Top Liquid Glass Bar)
 
 private struct CanvasStickerCard: View {
     let item: CanvasStickerItem
     let isInteractive: Bool
-    let onMove: (Double, Double) -> Void
-    let onSetScale: (Double) -> Void
+    let isSelected: Bool
+    let canvasZoomScale: CGFloat
+    let onSelect: () -> Void
+    let onUpdate: (CanvasStickerItem) -> Void
+    let onDuplicate: () -> Void
     let onDelete: () -> Void
 
     @State private var dragOffset: CGSize = .zero
@@ -441,187 +495,255 @@ private struct CanvasStickerCard: View {
     @State private var liveScaleDelta: Double = 0
     @State private var isScaling = false
 
+    private let handlePad: CGFloat = 28
     private var effectiveScale: CGFloat {
-        CGFloat(max(0.5, min(3.5, item.scale + liveScaleDelta)))
+        CGFloat(max(0.5, min(3.8, item.scale + liveScaleDelta)))
+    }
+    private var handleScale: CGFloat {
+        max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale)))
     }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            // Vector-sized sticker content (scales real font size -> razor-sharp!)
-            Group {
-                if item.isBadge {
-                    HStack(spacing: 6 * effectiveScale) {
-                        if let sym = item.symbolName, !sym.isEmpty {
-                            Image(systemName: sym)
-                                .font(.system(size: 16 * effectiveScale, weight: .bold))
+        ZStack {
+            stickerVisual
+                .rotationEffect(.degrees(item.rotationDegrees))
+                .padding(10)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard isInteractive else { return }
+                    withAnimation(InkMotion.popover) { onSelect() }
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
+                        .onChanged { val in
+                            guard isInteractive else { return }
+                            if !isSelected { onSelect() }
+                            isDragging = true
+                            dragOffset = val.translation
                         }
-                        Text(item.text)
-                            .font(.system(size: 15 * effectiveScale, weight: .bold))
+                        .onEnded { val in
+                            guard isInteractive else { return }
+                            isDragging = false
+                            var copy = item
+                            copy.x += Double(val.translation.width)
+                            copy.y += Double(val.translation.height)
+                            onUpdate(copy)
+                            dragOffset = .zero
+                        }
+                )
+                .padding(handlePad)
+                .overlay {
+                    if isInteractive && isSelected {
+                        stickerSelectionOverlay
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14 * effectiveScale)
-                    .padding(.vertical, 8 * effectiveScale)
-                    .background(
-                        LinearGradient(
-                            colors: [Color(hex: item.colorHex), Color(hex: item.colorHex).opacity(0.82)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        in: Capsule()
-                    )
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 1))
-                    .shadow(color: Color(hex: item.colorHex).opacity(0.32), radius: 8, y: 4)
-                } else {
-                    Text(item.text)
-                        .font(.system(size: 40 * effectiveScale))
-                        .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
                 }
-            }
-            .rotationEffect(.degrees(item.rotationDegrees))
-            .padding(isInteractive ? 14 : 0)
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(isInteractive ? Color(hex: "#007AFF").opacity(0.65) : .clear, style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
-                    .allowsHitTesting(false)
-            )
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 3, coordinateSpace: .named("CanvasObjectsSpace"))
-                    .onChanged { val in
-                        guard isInteractive else { return }
-                        isDragging = true
-                        dragOffset = val.translation
+                .overlay(alignment: .top) {
+                    if isInteractive && isSelected && !isDragging && !isScaling {
+                        stickerTopBar
                     }
-                    .onEnded { val in
-                        guard isInteractive else { return }
-                        isDragging = false
-                        onMove(Double(val.translation.width), Double(val.translation.height))
-                        dragOffset = .zero
-                    }
-            )
-            .padding(18)
-
-            if isInteractive {
-                HStack(spacing: 4) {
-                    Button { onSetScale(item.scale * 0.85) } label: {
-                        Image(systemName: "minus")
-                            .font(.caption2.bold())
-                            .frame(width: 26, height: 26)
-                            .liquidGlassCircle(interactive: false)
-                    }
-                    .buttonStyle(.tactile(0.90))
-
-                    Button { onSetScale(item.scale * 1.18) } label: {
-                        Image(systemName: "plus")
-                            .font(.caption2.bold())
-                            .frame(width: 26, height: 26)
-                            .liquidGlassCircle(interactive: false)
-                    }
-                    .buttonStyle(.tactile(0.90))
-
-                    Button(role: .destructive, action: onDelete) {
-                        Image(systemName: "xmark")
-                            .font(.caption2.bold())
-                            .foregroundStyle(.red)
-                            .frame(width: 26, height: 26)
-                            .liquidGlassCircle(interactive: false)
-                    }
-                    .buttonStyle(.tactile(0.90))
                 }
-                .padding(.top, 2)
-                .padding(.trailing, 4)
-            }
-        }
-        .overlay(alignment: .bottomTrailing) {
-            if isInteractive {
-                // Bottom-Right Green Drag-to-Scale Handle (strictly constrained to sticker bounds!)
-                ProdraftsSelectionDot(color: Color(hex: "#34C759"), size: 10)
-                    .frame(width: 36, height: 36)
-                    .contentShape(Circle())
-                    .highPriorityGesture(
-                        DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
-                            .onChanged { val in
-                                isScaling = true
-                                liveScaleDelta = Double((val.translation.width + val.translation.height) * 0.008)
-                            }
-                            .onEnded { _ in
-                                onSetScale(Double(effectiveScale))
-                                liveScaleDelta = 0
-                                isScaling = false
-                            }
-                    )
-            }
         }
         .position(x: CGFloat(item.x) + dragOffset.width, y: CGFloat(item.y) + dragOffset.height)
         .transaction { txn in
             if isDragging || isScaling { txn.animation = nil }
         }
+        .zIndex(isSelected ? 51 : 4)
+    }
+
+    @ViewBuilder
+    private var stickerVisual: some View {
+        if item.isBadge {
+            HStack(spacing: 6 * effectiveScale) {
+                if let sym = item.symbolName, !sym.isEmpty {
+                    Image(systemName: sym)
+                        .font(.system(size: 16 * effectiveScale, weight: .bold))
+                }
+                Text(item.text)
+                    .font(.system(size: 15 * effectiveScale, weight: .bold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14 * effectiveScale)
+            .padding(.vertical, 8 * effectiveScale)
+            .background(
+                LinearGradient(
+                    colors: [Color(hex: item.colorHex), Color(hex: item.colorHex).opacity(0.82)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: Capsule()
+            )
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 1))
+            .shadow(color: Color(hex: item.colorHex).opacity(0.32), radius: 8, y: 4)
+        } else {
+            Text(item.text)
+                .font(.system(size: 40 * effectiveScale))
+                .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+        }
+    }
+
+    private var stickerSelectionOverlay: some View {
+        let inset = handlePad - 22 * handleScale
+        return ZStack {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color(hex: "#007AFF"), lineWidth: 1.5)
+                .padding(handlePad)
+                .allowsHitTesting(false)
+
+            stickerCornerHandle(signX: -1, signY: -1, color: Color(hex: "#007AFF"))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .offset(x: inset, y: inset)
+            stickerCornerHandle(signX: 1, signY: -1, color: Color(hex: "#007AFF"))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .offset(x: -inset, y: inset)
+            stickerCornerHandle(signX: -1, signY: 1, color: Color(hex: "#007AFF"))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                .offset(x: inset, y: -inset)
+            stickerCornerHandle(signX: 1, signY: 1, color: Color(hex: "#34C759"))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .offset(x: -inset, y: -inset)
+        }
+    }
+
+    private func stickerCornerHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
+        ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
+            .frame(width: 44 * handleScale, height: 44 * handleScale)
+            .contentShape(Circle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .onChanged { val in
+                        isScaling = true
+                        liveScaleDelta = Double((val.translation.width * signX + val.translation.height * signY) * 0.008)
+                    }
+                    .onEnded { _ in
+                        var copy = item
+                        copy.scale = Double(effectiveScale)
+                        onUpdate(copy)
+                        liveScaleDelta = 0
+                        isScaling = false
+                    }
+            )
+    }
+
+    private var stickerTopBar: some View {
+        let barScale = max(0.45, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
+        return HStack(spacing: 2) {
+            ProdraftsToolbarIconButton(icon: "minus.magnifyingglass") {
+                var copy = item
+                copy.scale = max(0.5, copy.scale * 0.85)
+                onUpdate(copy)
+            }
+            ProdraftsToolbarIconButton(icon: "plus.magnifyingglass") {
+                var copy = item
+                copy.scale = min(3.8, copy.scale * 1.18)
+                onUpdate(copy)
+            }
+            ProdraftsToolbarIconButton(icon: "rotate.right") {
+                var copy = item
+                copy.rotationDegrees = (copy.rotationDegrees + 15).truncatingRemainder(dividingBy: 360)
+                onUpdate(copy)
+            }
+            Divider().frame(height: 18).padding(.horizontal, 3)
+            ProdraftsToolbarIconButton(icon: "plus.square.on.square") { onDuplicate() }
+            ProdraftsToolbarIconButton(icon: "trash", tint: .red) { onDelete() }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .liquidGlassPill(interactive: false)
+        .scaleEffect(barScale, anchor: .bottom)
+        .offset(y: -(26 + 14 * barScale))
+        .transition(.inkMaterialize(anchor: .bottom))
     }
 }
 
-// MARK: - Math Formula Card (Zero-Ghosting Drag + Green Drag-to-Scale Font Size!)
+// MARK: - Math Formula Card (Resizes BOTH Card Box + Formula Font + Full Top Liquid Glass Bar!)
 
 private struct CanvasFormulaCard: View {
     let item: CanvasFormulaItem
     let isDarkCanvas: Bool
     let isInteractive: Bool
+    let isSelected: Bool
+    let canvasZoomScale: CGFloat
+    let onSelect: () -> Void
     let onUpdate: (CanvasFormulaItem) -> Void
+    let onDuplicate: () -> Void
+    let onAskAI: (String) -> Void
+    let onToast: (String) -> Void
     let onDelete: () -> Void
 
     @State private var formulaText: String = ""
+    @State private var isEditingFormula = false
+    @FocusState private var isFieldFocused: Bool
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
-    @State private var liveFontDelta: Double = 0
-    @State private var isScaling = false
+    @State private var liveRectDelta: CGRect = .zero
+    @State private var liveFontRatio: CGFloat = 1.0
+    @State private var isResizing = false
+    @State private var showColorRow = false
 
+    private let handlePad: CGFloat = 34
+    private let accentPalette = ["#5856D6", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#1C1C1E"]
     private let quickMathSymbols = ["∑", "∫", "√", "π", "α", "β", "θ", "Δ", "∞", "±", "×", "÷", "≤", "≥", "≠", "≈", "²", "³", "→"]
 
+    private var baseW: CGFloat { CGFloat(item.width ?? 340) }
+    private var baseH: CGFloat { CGFloat(item.height ?? 116) }
+    private var effectiveW: CGFloat { max(180, min(1100, baseW + liveRectDelta.width)) }
+    private var effectiveH: CGFloat { max(74, min(720, baseH + liveRectDelta.height)) }
     private var effectiveFontSize: CGFloat {
-        CGFloat(max(14, min(56, item.fontSize + liveFontDelta)))
+        max(14, min(76, CGFloat(item.fontSize) * liveFontRatio))
     }
+    private var handleScale: CGFloat {
+        max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale)))
+    }
+    private var isTransforming: Bool { isDragging || isResizing }
 
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
+        let centerX = CGFloat(item.x) + dragOffset.width + liveRectDelta.origin.x
+        let centerY = CGFloat(item.y) + dragOffset.height + liveRectDelta.origin.y
+
+        ZStack {
+            formulaStage
+            formulaFloatingTopBar
+        }
+        .position(x: centerX, y: centerY)
+        .transaction { txn in
+            if isTransforming { txn.animation = nil }
+        }
+        .zIndex(isSelected ? 53 : 3)
+        .onAppear { formulaText = item.formula }
+        .onChange(of: item.formula) { _, val in if formulaText != val { formulaText = val } }
+        .onChange(of: isSelected) { _, sel in
+            if !sel {
+                isEditingFormula = false
+                isFieldFocused = false
+                showColorRow = false
+            }
+        }
+    }
+
+    private var formulaStage: some View {
+        let stageW = effectiveW + handlePad * 2
+        let stageH = effectiveH + handlePad * 2
+        let showBlue = isInteractive && isSelected
+
+        return ZStack {
             VStack(alignment: .leading, spacing: 8) {
-                if isInteractive {
-                    HStack(spacing: 8) {
-                        Image(systemName: "function")
-                            .font(.caption.bold())
-                            .foregroundStyle(Color(hex: item.accentHex))
-                        Text("公式卡片（拖动移动 · 绿点放大）")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button(role: .destructive, action: onDelete) {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 3, coordinateSpace: .named("CanvasObjectsSpace"))
-                            .onChanged { val in
-                                isDragging = true
-                                dragOffset = val.translation
-                            }
-                            .onEnded { val in
-                                isDragging = false
-                                var copy = item
-                                copy.x += Double(val.translation.width)
-                                copy.y += Double(val.translation.height)
-                                onUpdate(copy)
-                                dragOffset = .zero
-                            }
-                    )
+                HStack(spacing: 6) {
+                    Image(systemName: "function")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color(hex: item.accentHex))
+                    Text(isEditingFormula ? "正在编辑公式" : "数学公式")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
                 }
 
-                if isInteractive {
+                if showBlue && isEditingFormula {
                     TextField("输入公式，如 ∫₀^∞ e^(-x²) dx = √π/2", text: $formulaText, axis: .vertical)
                         .font(.system(size: effectiveFontSize, weight: .medium, design: .serif))
                         .italic()
                         .foregroundStyle(isDarkCanvas ? .white : Color(hex: item.accentHex))
+                        .textFieldStyle(.plain)
+                        .focused($isFieldFocused)
                         .onChange(of: formulaText) { _, val in
                             if val != item.formula {
                                 var copy = item
@@ -645,119 +767,47 @@ private struct CanvasFormulaCard: View {
                         }
                     }
                 } else {
-                    Text(item.formula)
+                    Text(item.formula.isEmpty ? "双击编辑公式..." : item.formula)
                         .font(.system(size: effectiveFontSize, weight: .medium, design: .serif))
                         .italic()
                         .foregroundStyle(isDarkCanvas ? .white : Color(hex: item.accentHex))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        .minimumScaleFactor(0.55)
                 }
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 14)
-            .frame(minWidth: 260, maxWidth: 640, alignment: .leading)
+            .frame(width: effectiveW, height: isEditingFormula ? max(effectiveH, 148) : effectiveH, alignment: .topLeading)
             .liquidGlassCard(cornerRadius: 18, clear: true)
             .overlay(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(Color(hex: item.accentHex).opacity(isInteractive ? 0.65 : 0.25), lineWidth: 1.4)
+                    .strokeBorder(
+                        showBlue ? (isEditingFormula ? Color(hex: "#34C759") : Color(hex: "#007AFF")) : Color(hex: item.accentHex).opacity(0.32),
+                        lineWidth: showBlue ? 1.8 : 1.2
+                    )
                     .allowsHitTesting(false)
             )
-            .padding(18)
-
-            if isInteractive {
-                ProdraftsSelectionDot(color: Color(hex: "#34C759"), size: 10)
-                    .frame(width: 38, height: 38)
-                    .contentShape(Circle())
-                    .highPriorityGesture(
-                        DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
-                            .onChanged { val in
-                                isScaling = true
-                                liveFontDelta = Double((val.translation.width + val.translation.height) * 0.14)
-                            }
-                            .onEnded { _ in
-                                var copy = item
-                                copy.fontSize = Double(effectiveFontSize.rounded())
-                                onUpdate(copy)
-                                liveFontDelta = 0
-                                isScaling = false
-                            }
-                    )
-            }
-        }
-        .position(x: CGFloat(item.x) + dragOffset.width, y: CGFloat(item.y) + dragOffset.height)
-        .transaction { txn in
-            if isDragging || isScaling { txn.animation = nil }
-        }
-        .onAppear { formulaText = item.formula }
-        .onChange(of: item.formula) { _, val in if formulaText != val { formulaText = val } }
-    }
-}
-
-// MARK: - Review Occlusion Tape Card (Zero-Ghosting Drag + Full Edge & Corner Drag Resize!)
-
-private struct CanvasTapeCard: View {
-    let item: CanvasTapeItem
-    let isInteractive: Bool
-    let isSelected: Bool
-    let onSelect: () -> Void
-    let onToggleReveal: () -> Void
-    let onUpdate: (CanvasTapeItem) -> Void
-    let onDelete: () -> Void
-
-    @State private var dragOffset: CGSize = .zero
-    @State private var isDragging = false
-    @State private var liveRectDelta: CGRect = .zero
-    @State private var isResizing = false
-
-    private let handlePad: CGFloat = 24
-    private var effectiveW: CGFloat { max(72, min(1400, CGFloat(item.width) + liveRectDelta.width)) }
-    private var effectiveH: CGFloat { max(28, min(500, CGFloat(item.height) + liveRectDelta.height)) }
-
-    var body: some View {
-        let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + dragOffset.width + liveRectDelta.origin.x
-        let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + dragOffset.height + liveRectDelta.origin.y
-
-        ZStack {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color(hex: item.colorHex).opacity(item.isRevealed ? 0.14 : 0.94))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(
-                                (isInteractive && isSelected) ? Color(hex: "#007AFF") : Color(hex: item.colorHex),
-                                style: StrokeStyle(lineWidth: (isInteractive && isSelected) ? 1.8 : (item.isRevealed ? 1.5 : 1), dash: item.isRevealed ? [6, 4] : [])
-                            )
-                    )
-                    .shadow(color: item.isRevealed ? .clear : .black.opacity(0.1), radius: 4, y: 2)
-
-                if !item.isRevealed {
-                    HStack(spacing: 6) {
-                        Image(systemName: "eye.slash")
-                            .font(.caption2)
-                        Text(item.label)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(.black.opacity(0.68))
-                    .padding(.horizontal, 8)
-                }
-            }
-            .frame(width: effectiveW, height: effectiveH)
             .contentShape(Rectangle())
-            .onTapGesture {
-                if isInteractive { onSelect() }
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    onToggleReveal()
-                }
+            .onTapGesture(count: 2) {
+                guard isInteractive else { return }
+                onSelect()
+                isEditingFormula = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isFieldFocused = true }
+            }
+            .onTapGesture(count: 1) {
+                guard isInteractive else { return }
+                withAnimation(InkMotion.popover) { onSelect() }
             }
             .gesture(
-                DragGesture(minimumDistance: 4, coordinateSpace: .named("CanvasObjectsSpace"))
+                DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
                     .onChanged { val in
-                        guard isInteractive else { return }
+                        guard isInteractive && !isEditingFormula else { return }
                         if !isSelected { onSelect() }
                         isDragging = true
                         dragOffset = val.translation
                     }
                     .onEnded { val in
-                        guard isInteractive else { return }
+                        guard isInteractive && !isEditingFormula else { return }
                         isDragging = false
                         var copy = item
                         copy.x += Double(val.translation.width)
@@ -766,119 +816,224 @@ private struct CanvasTapeCard: View {
                         dragOffset = .zero
                     }
             )
-            .padding(handlePad)
 
-            if isInteractive {
-                // Top-right delete pill
-                Button(role: .destructive, action: onDelete) {
-                    Image(systemName: "xmark")
-                        .font(.caption2.bold())
-                        .foregroundStyle(.red)
-                        .frame(width: 24, height: 24)
-                        .liquidGlassCircle(interactive: false)
-                }
-                .buttonStyle(.tactile(0.90))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                .offset(x: -(handlePad - 12), y: handlePad - 16)
-
-                // Left & Right blue width handles + Bottom-right green W+H handle (100% inside handlePad!)
-                tapeHandle(signX: -1, signY: 0, color: Color(hex: "#007AFF"))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .offset(x: handlePad - 19)
-
-                tapeHandle(signX: 1, signY: 0, color: Color(hex: "#007AFF"))
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .offset(x: -(handlePad - 19))
-
-                tapeHandle(signX: 1, signY: 1, color: Color(hex: "#34C759"))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                    .offset(x: -(handlePad - 19), y: -(handlePad - 19))
+            // 4-Corner Resize Handles (Scales BOTH Card Size + Formula Font Together!)
+            if showBlue && !isEditingFormula {
+                formulaCornerHandle(signX: -1, signY: -1, color: Color(hex: "#007AFF"))
+                    .position(x: handlePad, y: handlePad)
+                formulaCornerHandle(signX: 1, signY: -1, color: Color(hex: "#007AFF"))
+                    .position(x: handlePad + effectiveW, y: handlePad)
+                formulaCornerHandle(signX: -1, signY: 1, color: Color(hex: "#007AFF"))
+                    .position(x: handlePad, y: handlePad + effectiveH)
+                formulaCornerHandle(signX: 1, signY: 1, color: Color(hex: "#34C759"))
+                    .position(x: handlePad + effectiveW, y: handlePad + effectiveH)
             }
         }
-        .frame(width: effectiveW + handlePad * 2, height: effectiveH + handlePad * 2)
-        .position(x: centerX, y: centerY)
-        .transaction { txn in
-            if isDragging || isResizing { txn.animation = nil }
-        }
-        .zIndex(isSelected ? 48 : 2)
+        .frame(width: stageW, height: isEditingFormula ? max(stageH, 148 + handlePad * 2) : stageH)
     }
 
-    private func tapeHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
-        ProdraftsSelectionDot(color: color, size: 10)
-            .frame(width: 38, height: 38)
+    private func formulaCornerHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
+        ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
+            .frame(width: 48 * handleScale, height: 48 * handleScale)
             .contentShape(Circle())
             .highPriorityGesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
+                DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
                     .onChanged { val in
+                        isEditingFormula = false
+                        isFieldFocused = false
                         isResizing = true
-                        liveRectDelta = computeDelta(signX: signX, signY: signY, translation: val.translation)
+                        let newW = max(180, min(1100, baseW + val.translation.width * signX))
+                        let newH = max(74, min(720, baseH + val.translation.height * signY))
+                        let dw = newW - baseW
+                        let dh = newH - baseH
+                        liveRectDelta = CGRect(x: dw * 0.5 * signX, y: dh * 0.5 * signY, width: dw, height: dh)
+                        let widthRatio = newW / max(120, baseW)
+                        let heightRatio = newH / max(60, baseH)
+                        liveFontRatio = max(0.55, min(2.6, (widthRatio + heightRatio) * 0.5))
                     }
-                    .onEnded { val in
-                        let delta = computeDelta(signX: signX, signY: signY, translation: val.translation)
+                    .onEnded { _ in
                         var copy = item
-                        let newW = max(72, min(1400, item.width + Double(delta.width)))
-                        let newH = max(28, min(500, item.height + Double(delta.height)))
-                        let newCX = item.x + item.width * 0.5 + Double(delta.origin.x)
-                        let newCY = item.y + item.height * 0.5 + Double(delta.origin.y)
+                        let newW = max(180, min(1100, Double(baseW + liveRectDelta.width)))
+                        let newH = max(74, min(720, Double(baseH + liveRectDelta.height)))
                         copy.width = newW
                         copy.height = newH
-                        copy.x = newCX - newW * 0.5
-                        copy.y = newCY - newH * 0.5
+                        copy.x += Double(liveRectDelta.origin.x)
+                        copy.y += Double(liveRectDelta.origin.y)
+                        copy.fontSize = Double(effectiveFontSize.rounded())
                         onUpdate(copy)
                         liveRectDelta = .zero
+                        liveFontRatio = 1.0
                         isResizing = false
                     }
             )
     }
 
-    private func computeDelta(signX: CGFloat, signY: CGFloat, translation: CGSize) -> CGRect {
-        let rawW = CGFloat(item.width) + translation.width * signX
-        let rawH = CGFloat(item.height) + translation.height * signY
-        let clampedW = max(72, min(1400, rawW))
-        let clampedH = max(28, min(500, rawH))
-        let dw = signX == 0 ? 0 : (clampedW - CGFloat(item.width))
-        let dh = signY == 0 ? 0 : (clampedH - CGFloat(item.height))
-        return CGRect(x: dw * 0.5 * signX, y: dh * 0.5 * signY, width: dw, height: dh)
+    @ViewBuilder
+    private var formulaFloatingTopBar: some View {
+        if isInteractive && isSelected && !isTransforming {
+            let barScale = max(0.45, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
+            let displayH = isEditingFormula ? max(effectiveH, 148) : effectiveH
+            let unscaledHalfH: CGFloat = showColorRow ? 48 : 24
+            let offsetY = -(displayH * 0.5 + unscaledHalfH + 16 * barScale)
+
+            VStack(spacing: 8) {
+                if showColorRow {
+                    HStack(spacing: 10) {
+                        ForEach(accentPalette, id: \.self) { hex in
+                            Button {
+                                var copy = item
+                                copy.accentHex = hex
+                                onUpdate(copy)
+                            } label: {
+                                Circle()
+                                    .fill(Color(hex: hex))
+                                    .frame(width: 22, height: 22)
+                                    .overlay(Circle().stroke(item.accentHex == hex ? Color.accentColor : Color.primary.opacity(0.22), lineWidth: item.accentHex == hex ? 2.5 : 1))
+                            }
+                            .buttonStyle(.tactile(0.90))
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .liquidGlassPill(interactive: false)
+                    .transition(.inkMaterialize(anchor: .bottom))
+                }
+
+                HStack(spacing: 2) {
+                    ProdraftsToolbarIconButton(icon: isEditingFormula ? "checkmark.circle.fill" : "pencil", isActive: isEditingFormula) {
+                        isEditingFormula.toggle()
+                        isFieldFocused = isEditingFormula
+                    }
+                    .help(isEditingFormula ? "完成编辑" : "编辑公式")
+
+                    ProdraftsToolbarIconButton(icon: "sparkle") {
+                        onAskAI("请帮我详细讲解并推导这个数学公式：\(item.formula)")
+                    }
+                    .help("AI 讲解公式")
+
+                    Button {
+                        withAnimation(InkMotion.popover) { showColorRow.toggle() }
+                    } label: {
+                        Circle()
+                            .fill(Color(hex: item.accentHex))
+                            .frame(width: 19, height: 19)
+                            .overlay(Circle().stroke(Color.primary.opacity(0.25), lineWidth: 1.5))
+                            .frame(width: 34, height: 34)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.tactile(0.90))
+
+                    ProdraftsToolbarIconButton(icon: "textformat.size.smaller") {
+                        var copy = item
+                        copy.fontSize = max(14, copy.fontSize - 3)
+                        onUpdate(copy)
+                    }
+
+                    ProdraftsToolbarIconButton(icon: "textformat.size.larger") {
+                        var copy = item
+                        copy.fontSize = min(76, copy.fontSize + 3)
+                        onUpdate(copy)
+                    }
+
+                    Divider().frame(height: 18).padding(.horizontal, 3)
+
+                    ProdraftsToolbarIconButton(icon: "doc.on.doc") {
+                        UIPasteboard.general.string = item.formula
+                        onToast("已复制公式")
+                    }
+
+                    ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
+                        onDuplicate()
+                    }
+
+                    ProdraftsToolbarIconButton(icon: "trash", tint: .red) {
+                        onDelete()
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .liquidGlassPill(interactive: false)
+            }
+            .scaleEffect(barScale, anchor: .bottom)
+            .offset(y: offsetY)
+            .transition(.inkMaterialize(anchor: .bottom))
+        }
     }
 }
 
-// MARK: - Geometric Shape Card (Zero-Ghosting Drag + Full 4-Corner Drag Resize!)
+// MARK: - Geometric Shape Card (4-Corner Resize + Proper Top Liquid Glass Bar + 100% Working Delete!)
 
 private struct CanvasShapeCard: View {
     let item: CanvasShapeItem
     let isDarkCanvas: Bool
     let isInteractive: Bool
     let isSelected: Bool
+    let canvasZoomScale: CGFloat
     let onSelect: () -> Void
     let onUpdate: (CanvasShapeItem) -> Void
+    let onDuplicate: () -> Void
     let onDelete: () -> Void
 
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
     @State private var liveRectDelta: CGRect = .zero
     @State private var isResizing = false
+    @State private var isEditingLabel = false
+    @FocusState private var isLabelFocused: Bool
     @State private var localLabel: String = ""
+    @State private var showColorRow = false
 
-    private let handlePad: CGFloat = 30
+    private let handlePad: CGFloat = 34
+    private let strokePalette = ["#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE", "#1C1C1E"]
+
     private var effectiveW: CGFloat { max(56, min(1600, CGFloat(item.width) + liveRectDelta.width)) }
     private var effectiveH: CGFloat { max(40, min(1400, CGFloat(item.height) + liveRectDelta.height)) }
+    private var handleScale: CGFloat {
+        max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale)))
+    }
+    private var isTransforming: Bool { isDragging || isResizing }
 
     var body: some View {
         let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + dragOffset.width + liveRectDelta.origin.x
         let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + dragOffset.height + liveRectDelta.origin.y
 
         ZStack {
+            shapeStage
+            shapeFloatingTopBar
+        }
+        .position(x: centerX, y: centerY)
+        .transaction { txn in
+            if isTransforming { txn.animation = nil }
+        }
+        .zIndex(isSelected ? 49 : 2)
+        .onAppear { localLabel = item.label }
+        .onChange(of: item.label) { _, v in if localLabel != v { localLabel = v } }
+        .onChange(of: isSelected) { _, sel in
+            if !sel {
+                isEditingLabel = false
+                isLabelFocused = false
+                showColorRow = false
+            }
+        }
+    }
+
+    private var shapeStage: some View {
+        let stageW = effectiveW + handlePad * 2
+        let stageH = effectiveH + handlePad * 2
+
+        return ZStack {
             ZStack {
                 shapeVisual
                     .frame(width: effectiveW, height: effectiveH)
 
                 if item.kind != .arrowRight {
-                    if isInteractive && isSelected {
-                        TextField("标注...", text: $localLabel)
+                    if isInteractive && isSelected && isEditingLabel {
+                        TextField("输入标注...", text: $localLabel)
                             .multilineTextAlignment(.center)
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(isDarkCanvas ? .white : .primary)
                             .padding(.horizontal, 12)
+                            .focused($isLabelFocused)
                             .onChange(of: localLabel) { _, val in
                                 if val != item.label {
                                     var copy = item
@@ -897,20 +1052,26 @@ private struct CanvasShapeCard: View {
             }
             .frame(width: effectiveW, height: effectiveH)
             .contentShape(Rectangle())
-            .onTapGesture {
+            .onTapGesture(count: 2) {
+                guard isInteractive && item.kind != .arrowRight else { return }
+                onSelect()
+                isEditingLabel = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isLabelFocused = true }
+            }
+            .onTapGesture(count: 1) {
                 guard isInteractive else { return }
                 withAnimation(InkMotion.popover) { onSelect() }
             }
             .gesture(
-                DragGesture(minimumDistance: 4, coordinateSpace: .named("CanvasObjectsSpace"))
+                DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
                     .onChanged { val in
-                        guard isInteractive else { return }
+                        guard isInteractive && !isEditingLabel else { return }
                         if !isSelected { onSelect() }
                         isDragging = true
                         dragOffset = val.translation
                     }
                     .onEnded { val in
-                        guard isInteractive else { return }
+                        guard isInteractive && !isEditingLabel else { return }
                         isDragging = false
                         var copy = item
                         copy.x += Double(val.translation.width)
@@ -919,11 +1080,10 @@ private struct CanvasShapeCard: View {
                         dragOffset = .zero
                     }
             )
-            .padding(handlePad)
 
             if isInteractive && isSelected {
                 Rectangle()
-                    .stroke(Color(hex: "#007AFF").opacity(0.85), style: StrokeStyle(lineWidth: 1.4, dash: [5, 3]))
+                    .stroke(Color(hex: "#007AFF").opacity(0.9), style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
                     .frame(width: effectiveW, height: effectiveH)
                     .allowsHitTesting(false)
 
@@ -935,38 +1095,101 @@ private struct CanvasShapeCard: View {
                     .position(x: handlePad, y: handlePad + effectiveH)
                 shapeCornerHandle(signX: 1, signY: 1, color: Color(hex: "#34C759"))
                     .position(x: handlePad + effectiveW, y: handlePad + effectiveH)
-
-                // Floating mini action pill above shape
-                if !isDragging && !isResizing {
-                    HStack(spacing: 4) {
-                        ProdraftsToolbarIconButton(icon: "trash", tint: .red) {
-                            onDelete()
-                        }
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .liquidGlassPill(interactive: false)
-                    .position(x: handlePad + effectiveW * 0.5, y: max(12, handlePad - 26))
-                }
             }
         }
-        .frame(width: effectiveW + handlePad * 2, height: effectiveH + handlePad * 2)
-        .position(x: centerX, y: centerY)
-        .transaction { txn in
-            if isDragging || isResizing { txn.animation = nil }
+        .frame(width: stageW, height: stageH)
+    }
+
+    @ViewBuilder
+    private var shapeFloatingTopBar: some View {
+        if isInteractive && isSelected && !isTransforming {
+            let barScale = max(0.45, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
+            let unscaledHalfH: CGFloat = showColorRow ? 48 : 24
+            let offsetY = -(effectiveH * 0.5 + unscaledHalfH + 16 * barScale)
+
+            VStack(spacing: 8) {
+                if showColorRow {
+                    HStack(spacing: 10) {
+                        ForEach(strokePalette, id: \.self) { hex in
+                            Button {
+                                var copy = item
+                                copy.strokeColorHex = hex
+                                onUpdate(copy)
+                            } label: {
+                                Circle()
+                                    .fill(Color(hex: hex))
+                                    .frame(width: 22, height: 22)
+                                    .overlay(Circle().stroke(item.strokeColorHex == hex ? Color.accentColor : Color.primary.opacity(0.22), lineWidth: item.strokeColorHex == hex ? 2.5 : 1))
+                            }
+                            .buttonStyle(.tactile(0.90))
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .liquidGlassPill(interactive: false)
+                    .transition(.inkMaterialize(anchor: .bottom))
+                }
+
+                HStack(spacing: 2) {
+                    if item.kind != .arrowRight {
+                        ProdraftsToolbarIconButton(icon: isEditingLabel ? "checkmark.circle.fill" : "pencil", isActive: isEditingLabel) {
+                            isEditingLabel.toggle()
+                            isLabelFocused = isEditingLabel
+                        }
+                        .help("编辑标注文字")
+                    }
+
+                    Button {
+                        withAnimation(InkMotion.popover) { showColorRow.toggle() }
+                    } label: {
+                        Circle()
+                            .fill(Color(hex: item.strokeColorHex))
+                            .frame(width: 19, height: 19)
+                            .overlay(Circle().stroke(Color.primary.opacity(0.25), lineWidth: 1.5))
+                            .frame(width: 34, height: 34)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.tactile(0.90))
+                    .help("形状颜色")
+
+                    ProdraftsToolbarIconButton(icon: item.fillOpacity > 0.05 ? "circle.inset.filled" : "circle", isActive: item.fillOpacity > 0.05) {
+                        var copy = item
+                        copy.fillOpacity = (copy.fillOpacity < 0.05) ? 0.16 : (copy.fillOpacity < 0.28 ? 0.35 : 0.0)
+                        onUpdate(copy)
+                    }
+                    .help("切换填充透明度")
+
+                    Divider().frame(height: 18).padding(.horizontal, 3)
+
+                    ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
+                        onDuplicate()
+                    }
+                    .help("复制形状")
+
+                    ProdraftsToolbarIconButton(icon: "trash", tint: .red) {
+                        onDelete()
+                    }
+                    .help("删除形状")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .liquidGlassPill(interactive: false)
+            }
+            .scaleEffect(barScale, anchor: .bottom)
+            .offset(y: offsetY)
+            .transition(.inkMaterialize(anchor: .bottom))
         }
-        .zIndex(isSelected ? 49 : 2)
-        .onAppear { localLabel = item.label }
-        .onChange(of: item.label) { _, v in if localLabel != v { localLabel = v } }
     }
 
     private func shapeCornerHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
-        ProdraftsSelectionDot(color: color, size: 10)
-            .frame(width: 38, height: 38)
+        ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
+            .frame(width: 48 * handleScale, height: 48 * handleScale)
             .contentShape(Circle())
             .highPriorityGesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
+                DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
                     .onChanged { val in
+                        isEditingLabel = false
+                        isLabelFocused = false
                         isResizing = true
                         liveRectDelta = computeDelta(signX: signX, signY: signY, translation: val.translation)
                     }
@@ -1055,83 +1278,91 @@ private struct ArrowRightShape: Shape {
     }
 }
 
-// MARK: - Editable & Resizable Canvas Table Card (Zero-Ghosting Drag + Drag Right Edge to Widen Columns!)
+// MARK: - Editable & Resizable Canvas Table Card (Strict Exact Width — Zero 6000pt Stretch + Full Top Liquid Glass Bar!)
 
 private struct CanvasTableCard: View {
     let item: CanvasTableItem
     let isDarkCanvas: Bool
     let isInteractive: Bool
+    let isSelected: Bool
+    let canvasZoomScale: CGFloat
+    let onSelect: () -> Void
     let onUpdate: (CanvasTableItem) -> Void
+    let onDuplicate: () -> Void
+    let onAskAI: (String) -> Void
+    let onToast: (String) -> Void
     let onDelete: () -> Void
 
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
     @State private var liveColWidthDelta: Double = 0
+    @State private var liveRowHeightDelta: Double = 0
     @State private var isResizing = false
+    @State private var isEditingCells = false
 
+    private let handlePad: CGFloat = 30
+    private var colCount: Int { max(1, item.rows.first?.count ?? 3) }
+    private var rowCount: Int { max(1, item.rows.count) }
     private var effectiveColWidth: CGFloat {
-        CGFloat(max(80, min(320, item.columnWidth + liveColWidthDelta)))
+        CGFloat(max(84, min(360, item.columnWidth + liveColWidthDelta)))
     }
+    private var effectiveRowHeight: CGFloat {
+        CGFloat(max(36, min(140, (item.rowHeight ?? 44.0) + liveRowHeightDelta)))
+    }
+    private var totalTableWidth: CGFloat {
+        CGFloat(colCount) * effectiveColWidth
+    }
+    private var totalTableHeight: CGFloat {
+        32 + CGFloat(rowCount) * effectiveRowHeight
+    }
+    private var handleScale: CGFloat {
+        max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale)))
+    }
+    private var isTransforming: Bool { isDragging || isResizing }
 
     var body: some View {
-        ZStack(alignment: .trailing) {
+        let centerX = CGFloat(item.x) + totalTableWidth * 0.5 + dragOffset.width
+        let centerY = CGFloat(item.y) + totalTableHeight * 0.5 + dragOffset.height
+
+        ZStack {
+            tableStage
+            tableFloatingTopBar
+        }
+        .position(x: centerX, y: centerY)
+        .transaction { txn in
+            if isTransforming { txn.animation = nil }
+        }
+        .zIndex(isSelected ? 54 : 3)
+        .onChange(of: isSelected) { _, sel in
+            if !sel { isEditingCells = false }
+        }
+    }
+
+    private var tableStage: some View {
+        let stageW = totalTableWidth + handlePad * 2
+        let stageH = totalTableHeight + handlePad * 2
+        let showBlue = isInteractive && isSelected
+
+        return ZStack {
             VStack(alignment: .leading, spacing: 0) {
-                if isInteractive {
-                    HStack(spacing: 8) {
-                        Image(systemName: "tablecells")
-                            .foregroundStyle(Color.accentColor)
-                        Text(item.title)
-                            .font(.caption.weight(.semibold))
-                        Spacer()
-                        Button("+行") {
-                            var copy = item
-                            let cols = max(1, copy.rows.first?.count ?? 3)
-                            copy.rows.append(Array(repeating: "", count: cols))
-                            onUpdate(copy)
-                        }
-                        .font(.caption2.bold())
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-
-                        Button("+列") {
-                            var copy = item
-                            for idx in copy.rows.indices {
-                                copy.rows[idx].append(idx == 0 ? "新列" : "")
-                            }
-                            onUpdate(copy)
-                        }
-                        .font(.caption2.bold())
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-
-                        Button(role: .destructive, action: onDelete) {
-                            Image(systemName: "trash")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.red)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.accentColor.opacity(0.08))
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 3, coordinateSpace: .named("CanvasObjectsSpace"))
-                            .onChanged { val in
-                                isDragging = true
-                                dragOffset = val.translation
-                            }
-                            .onEnded { val in
-                                isDragging = false
-                                var copy = item
-                                copy.x += Double(val.translation.width)
-                                copy.y += Double(val.translation.height)
-                                onUpdate(copy)
-                                dragOffset = .zero
-                            }
-                    )
+                // Compact header strip strictly bounded to totalTableWidth (NEVER stretches to 6000pt!)
+                HStack(spacing: 6) {
+                    Image(systemName: "tablecells")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color.accentColor)
+                    Text(item.title)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text("\(rowCount)行 × \(colCount)列")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
+                .padding(.horizontal, 10)
+                .frame(width: totalTableWidth, height: 32)
+                .background(Color.accentColor.opacity(0.10))
 
+                // Grid rows strictly bounded to totalTableWidth!
                 VStack(spacing: 0) {
                     ForEach(Array(item.rows.enumerated()), id: \.offset) { rIdx, row in
                         HStack(spacing: 0) {
@@ -1140,8 +1371,9 @@ private struct CanvasTableCard: View {
                                     value: cell,
                                     isHeader: rIdx == 0,
                                     isDarkCanvas: isDarkCanvas,
-                                    isInteractive: isInteractive,
+                                    isEditing: showBlue && isEditingCells,
                                     width: effectiveColWidth,
+                                    height: effectiveRowHeight,
                                     onCommit: { newVal in
                                         var copy = item
                                         if rIdx < copy.rows.count && cIdx < copy.rows[rIdx].count {
@@ -1154,28 +1386,60 @@ private struct CanvasTableCard: View {
                         }
                     }
                 }
+                .frame(width: totalTableWidth)
             }
-            .background(isDarkCanvas ? Color(white: 0.14) : Color.white.opacity(0.95))
+            .frame(width: totalTableWidth, height: totalTableHeight)
+            .background(isDarkCanvas ? Color(white: 0.14) : Color.white.opacity(0.96))
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
+                    .strokeBorder(
+                        showBlue ? (isEditingCells ? Color(hex: "#34C759") : Color(hex: "#007AFF")) : Color.primary.opacity(0.16),
+                        lineWidth: showBlue ? 1.8 : 1.0
+                    )
                     .allowsHitTesting(false)
             )
             .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
-            .padding(.trailing, 20)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                guard isInteractive else { return }
+                onSelect()
+                isEditingCells = true
+            }
+            .onTapGesture(count: 1) {
+                guard isInteractive else { return }
+                withAnimation(InkMotion.popover) { onSelect() }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .onChanged { val in
+                        guard isInteractive && !isEditingCells else { return }
+                        if !isSelected { onSelect() }
+                        isDragging = true
+                        dragOffset = val.translation
+                    }
+                    .onEnded { val in
+                        guard isInteractive && !isEditingCells else { return }
+                        isDragging = false
+                        var copy = item
+                        copy.x += Double(val.translation.width)
+                        copy.y += Double(val.translation.height)
+                        onUpdate(copy)
+                        dragOffset = .zero
+                    }
+            )
 
-            // Right-edge blue drag handle to widen/narrow all columns smoothly!
-            if isInteractive {
-                let colCount = Double(max(1, item.rows.first?.count ?? 3))
-                ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 10)
-                    .frame(width: 38, height: 38)
+            // Right-edge blue column-width handle + bottom-right green W+H handle!
+            if showBlue && !isEditingCells {
+                ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11 * min(1.3, handleScale))
+                    .frame(width: 48 * handleScale, height: 48 * handleScale)
                     .contentShape(Circle())
+                    .position(x: handlePad + totalTableWidth, y: handlePad + totalTableHeight * 0.5)
                     .highPriorityGesture(
-                        DragGesture(minimumDistance: 1, coordinateSpace: .named("CanvasObjectsSpace"))
+                        DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
                             .onChanged { val in
                                 isResizing = true
-                                liveColWidthDelta = Double(val.translation.width) / colCount
+                                liveColWidthDelta = Double(val.translation.width) / Double(colCount)
                             }
                             .onEnded { _ in
                                 var copy = item
@@ -1185,12 +1449,133 @@ private struct CanvasTableCard: View {
                                 isResizing = false
                             }
                     )
+
+                ProdraftsSelectionDot(color: Color(hex: "#34C759"), size: 11 * min(1.3, handleScale))
+                    .frame(width: 48 * handleScale, height: 48 * handleScale)
+                    .contentShape(Circle())
+                    .position(x: handlePad + totalTableWidth, y: handlePad + totalTableHeight)
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
+                            .onChanged { val in
+                                isResizing = true
+                                liveColWidthDelta = Double(val.translation.width) / Double(colCount)
+                                liveRowHeightDelta = Double(val.translation.height) / Double(rowCount)
+                            }
+                            .onEnded { _ in
+                                var copy = item
+                                copy.columnWidth = Double(effectiveColWidth)
+                                copy.rowHeight = Double(effectiveRowHeight)
+                                onUpdate(copy)
+                                liveColWidthDelta = 0
+                                liveRowHeightDelta = 0
+                                isResizing = false
+                            }
+                    )
             }
         }
-        .offset(x: CGFloat(item.x) + dragOffset.width, y: CGFloat(item.y) + dragOffset.height)
-        .transaction { txn in
-            if isDragging || isResizing { txn.animation = nil }
+        .frame(width: stageW, height: stageH)
+    }
+
+    @ViewBuilder
+    private var tableFloatingTopBar: some View {
+        if isInteractive && isSelected && !isTransforming {
+            let barScale = max(0.45, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
+            let offsetY = -(totalTableHeight * 0.5 + 24 + 16 * barScale)
+
+            HStack(spacing: 3) {
+                ProdraftsToolbarIconButton(icon: isEditingCells ? "checkmark.circle.fill" : "pencil", isActive: isEditingCells) {
+                    isEditingCells.toggle()
+                }
+                .help(isEditingCells ? "完成单元格编辑" : "编辑表格内容")
+
+                ProdraftsToolbarIconButton(icon: "sparkle") {
+                    onAskAI("请帮我分析或补充以下表格内容：\n\(markdownRepresentation)")
+                }
+                .help("AI 分析表格")
+
+                Divider().frame(height: 18).padding(.horizontal, 2)
+
+                tableActionPill("+行", tint: .accentColor) {
+                    var copy = item
+                    let cols = max(1, copy.rows.first?.count ?? 3)
+                    copy.rows.append(Array(repeating: "", count: cols))
+                    onUpdate(copy)
+                    onToast("已添加第 \(copy.rows.count) 行")
+                }
+
+                tableActionPill("-行", tint: .secondary) {
+                    guard item.rows.count > 1 else { return }
+                    var copy = item
+                    copy.rows.removeLast()
+                    onUpdate(copy)
+                }
+
+                tableActionPill("+列", tint: .accentColor) {
+                    var copy = item
+                    for idx in copy.rows.indices {
+                        copy.rows[idx].append(idx == 0 ? "新列" : "")
+                    }
+                    onUpdate(copy)
+                    onToast("已添加第 \(copy.rows.first?.count ?? 1) 列")
+                }
+
+                tableActionPill("-列", tint: .secondary) {
+                    guard (item.rows.first?.count ?? 0) > 1 else { return }
+                    var copy = item
+                    for idx in copy.rows.indices where copy.rows[idx].count > 1 {
+                        copy.rows[idx].removeLast()
+                    }
+                    onUpdate(copy)
+                }
+
+                Divider().frame(height: 18).padding(.horizontal, 2)
+
+                ProdraftsToolbarIconButton(icon: "doc.on.doc") {
+                    UIPasteboard.general.string = markdownRepresentation
+                    onToast("已复制为 Markdown 表格")
+                }
+
+                ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
+                    onDuplicate()
+                }
+
+                ProdraftsToolbarIconButton(icon: "trash", tint: .red) {
+                    onDelete()
+                }
+                .help("删除表格")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .liquidGlassPill(interactive: false)
+            .scaleEffect(barScale, anchor: .bottom)
+            .offset(y: offsetY)
+            .transition(.inkMaterialize(anchor: .bottom))
         }
+    }
+
+    private func tableActionPill(_ title: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(tint.opacity(0.12), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.tactile(0.92))
+    }
+
+    private var markdownRepresentation: String {
+        guard !item.rows.isEmpty else { return "" }
+        var lines: [String] = []
+        for (i, row) in item.rows.enumerated() {
+            lines.append("| " + row.joined(separator: " | ") + " |")
+            if i == 0 {
+                lines.append("| " + row.map { _ in "---" }.joined(separator: " | ") + " |")
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 }
 
@@ -1198,30 +1583,32 @@ private struct TableCellField: View {
     let value: String
     let isHeader: Bool
     let isDarkCanvas: Bool
-    let isInteractive: Bool
+    let isEditing: Bool
     let width: CGFloat
+    let height: CGFloat
     let onCommit: (String) -> Void
 
     @State private var draftText: String = ""
 
     var body: some View {
         Group {
-            if isInteractive {
+            if isEditing {
                 TextField(isHeader ? "列标题" : "内容", text: $draftText)
                     .font(isHeader ? .subheadline.bold() : .subheadline)
+                    .textFieldStyle(.plain)
                     .onChange(of: draftText) { _, val in
                         if val != value { onCommit(val) }
                     }
             } else {
                 Text(value.isEmpty ? " " : value)
                     .font(isHeader ? .subheadline.bold() : .subheadline)
+                    .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .foregroundStyle(isDarkCanvas ? .white : .primary)
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(width: width, alignment: .leading)
+        .frame(width: width, height: height, alignment: .leading)
         .background(isHeader ? Color.accentColor.opacity(0.12) : Color.clear)
         .overlay(Rectangle().stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
         .onAppear { draftText = value }
