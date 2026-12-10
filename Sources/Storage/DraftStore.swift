@@ -515,8 +515,8 @@ final class DraftStore: ObservableObject {
             if let drawing = pendingDrawingsToFlush.removeValue(forKey: id) {
                 let url = drawingURL(for: id)
                 let rawData = drawing.dataRepresentation()
-                let writeBlock = {
-                    try? rawData.write(to: url, options: .atomic)
+                let writeBlock: @Sendable () -> Void = {
+                    _ = try? rawData.write(to: url, options: .atomic)
                 }
                 if synchronous {
                     ioQueue.sync(execute: writeBlock)
@@ -1262,10 +1262,11 @@ final class DraftStore: ObservableObject {
         hasPendingMetadataWrite = false
         let snapshot = StoreSnapshot(folders: folders, drafts: drafts)
         let url = metadataURL
-        let enc = encoder
         let log = logger
-        let task = {
+        let task: @Sendable () -> Void = {
             do {
+                let enc = JSONEncoder()
+                enc.dateEncodingStrategy = .iso8601
                 let data = try enc.encode(snapshot)
                 try data.write(to: url, options: .atomic)
             } catch {
