@@ -1016,6 +1016,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
         tapeHosting.view.frame = CGRect(origin: .zero, size: canvasSize)
         hostView.tapeOverlay.stageView.bounds = CGRect(origin: .zero, size: canvasSize)
         hostView.tapeOverlay.stageView.addSubview(tapeHosting.view)
+        hostView.tapeOverlay.isHidden = draft.tapeItems.isEmpty
         hostView.tapeOverlay.shouldCaptureCanvasPoint = { [weak coord] canvasPt, isPencil in
             coord?.shouldCaptureTopTapeHit(atCanvasPoint: canvasPt, isPencil: isPencil) ?? false
         }
@@ -1097,6 +1098,20 @@ struct InfiniteCanvasView: UIViewRepresentable {
         coord.bgView = bgView
         coord.objectsHost = hosting
         coord.tapeHost = tapeHosting
+        coord.lastObjectsSignature = CanvasObjectsRenderSignature(draft: draft)
+        coord.lastObjectsInteractive = (activeTool == .select)
+        coord.lastObjectsRenderScale = 1.0
+        coord.lastObjectsFontRaw = settings.handwritingFont.rawValue
+        coord.lastObjectsRounded = settings.mediaRoundedCorners
+        coord.lastObjectsMindMapConnector = settings.mindMapConnectorStyle
+        coord.lastObjectsMindMapDensity = settings.mindMapDensity
+        coord.lastObjectsPerformanceProfile = settings.performanceProfile
+        coord.lastObjectsPowerSaving = DiagnosticsService.shared.isPowerSavingActive
+        coord.lastTapeSignature = CanvasTapeRenderSignature(draft: draft)
+        coord.lastTapeInteractive = (activeTool == .select)
+        coord.lastTapeRenderScale = 1.0
+        coord.lastTapeAutoAlignSnap = settings.autoAlignSnap
+        coord.lastTapePowerSaving = DiagnosticsService.shared.isPowerSavingActive
         coord.pkCanvas = pkCanvas
         coord.loadedDraftId = draft.id
         coord.loadedRevision = drawingRevision
@@ -1215,15 +1230,20 @@ struct InfiniteCanvasView: UIViewRepresentable {
             coord.applyInitialViewportIfNeeded(in: scrollView)
         }
 
-        // Skip redundant SwiftUI objects-layer tree rebuilds when actively writing mid-stroke or only unrelated chrome changed!
+        // Skip redundant SwiftUI objects-layer tree rebuilds when actively writing mid-stroke or only unrelated metadata/viewport changed!
         let desiredInteractive = (activeTool == .select)
         let currentPowerSaving = DiagnosticsService.shared.isPowerSavingActive
+        let shouldHideTapeOverlay = draft.tapeItems.isEmpty
+        if hostView.tapeOverlay.isHidden != shouldHideTapeOverlay {
+            hostView.tapeOverlay.isHidden = shouldHideTapeOverlay
+        }
+
+        let objectsSig = CanvasObjectsRenderSignature(draft: draft)
         let shouldRebuildObjects =
             !coord.isActivelyDrawing && (
-                coord.lastObjectsDraft != draft ||
+                coord.lastObjectsSignature != objectsSig ||
                 coord.lastObjectsInteractive != desiredInteractive ||
                 coord.lastObjectsRenderScale != coord.settledRenderZoomScale ||
-                abs(coord.lastObjectsLiveZoom - coord.liveCanvasZoomScale) > 0.02 ||
                 coord.lastObjectsFontRaw != settings.handwritingFont.rawValue ||
                 coord.lastObjectsRounded != settings.mediaRoundedCorners ||
                 coord.lastObjectsMindMapConnector != settings.mindMapConnectorStyle ||
@@ -1232,10 +1252,9 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 coord.lastObjectsPowerSaving != currentPowerSaving
             )
         if shouldRebuildObjects {
-            coord.lastObjectsDraft = draft
+            coord.lastObjectsSignature = objectsSig
             coord.lastObjectsInteractive = desiredInteractive
             coord.lastObjectsRenderScale = coord.settledRenderZoomScale
-            coord.lastObjectsLiveZoom = coord.liveCanvasZoomScale
             coord.lastObjectsFontRaw = settings.handwritingFont.rawValue
             coord.lastObjectsRounded = settings.mediaRoundedCorners
             coord.lastObjectsMindMapConnector = settings.mindMapConnectorStyle
@@ -1243,7 +1262,27 @@ struct InfiniteCanvasView: UIViewRepresentable {
             coord.lastObjectsPerformanceProfile = settings.performanceProfile
             coord.lastObjectsPowerSaving = currentPowerSaving
             coord.objectsHost?.rootView = coord.makeObjectsLayerView(renderZoomScale: coord.settledRenderZoomScale)
-            coord.tapeHost?.rootView = coord.makeTapeOverlayLayerView(renderZoomScale: coord.settledRenderZoomScale)
+        }
+
+        let tapeSig = CanvasTapeRenderSignature(draft: draft)
+        let shouldRebuildTape =
+            !coord.isActivelyDrawing && (
+                coord.lastTapeSignature != tapeSig ||
+                coord.lastTapeInteractive != desiredInteractive ||
+                coord.lastTapeRenderScale != coord.settledRenderZoomScale ||
+                coord.lastTapeAutoAlignSnap != settings.autoAlignSnap ||
+                coord.lastTapePowerSaving != currentPowerSaving
+            )
+        if shouldRebuildTape {
+            let hadTapeItems = !(coord.lastTapeSignature?.tapeItems.isEmpty ?? true)
+            coord.lastTapeSignature = tapeSig
+            coord.lastTapeInteractive = desiredInteractive
+            coord.lastTapeRenderScale = coord.settledRenderZoomScale
+            coord.lastTapeAutoAlignSnap = settings.autoAlignSnap
+            coord.lastTapePowerSaving = currentPowerSaving
+            if !draft.tapeItems.isEmpty || hadTapeItems {
+                coord.tapeHost?.rootView = coord.makeTapeOverlayLayerView(renderZoomScale: coord.settledRenderZoomScale)
+            }
         }
         coord.eraserTracker?.stylusMode = stylusMode
         coord.eraserTracker?.isEnabled = (activeTool != .select && activeTool != .laser && activeTool != .lasso)
@@ -1346,6 +1385,54 @@ struct InfiniteCanvasView: UIViewRepresentable {
         }
     }
 
+    // MARK: - Lightweight Render Signatures (Avoid Full-Draft Diffs on Viewport/Metadata Updates)
+
+    struct CanvasObjectsRenderSignature: Equatable {
+        let id: UUID
+        let canvasWidth: Double
+        let canvasHeight: Double
+        let canvasTheme: CanvasTheme
+        let imageItems: [CanvasImageItem]
+        let textItems: [CanvasTextItem]
+        let mindMaps: [MindMapCanvasItem]
+        let shapeItems: [CanvasShapeItem]
+        let tableItems: [CanvasTableItem]
+        let formulaItems: [CanvasFormulaItem]
+        let stickerItems: [CanvasStickerItem]
+        let fileCardItems: [CanvasFileCardItem]
+        let webCardItems: [CanvasWebCardItem]
+
+        init(draft: Draft) {
+            self.id = draft.id
+            self.canvasWidth = draft.canvasWidth
+            self.canvasHeight = draft.canvasHeight
+            self.canvasTheme = draft.canvasTheme
+            self.imageItems = draft.imageItems
+            self.textItems = draft.textItems
+            self.mindMaps = draft.mindMaps
+            self.shapeItems = draft.shapeItems
+            self.tableItems = draft.tableItems
+            self.formulaItems = draft.formulaItems
+            self.stickerItems = draft.stickerItems
+            self.fileCardItems = draft.fileCardItems
+            self.webCardItems = draft.webCardItems
+        }
+    }
+
+    struct CanvasTapeRenderSignature: Equatable {
+        let id: UUID
+        let canvasWidth: Double
+        let canvasHeight: Double
+        let tapeItems: [CanvasTapeItem]
+
+        init(draft: Draft) {
+            self.id = draft.id
+            self.canvasWidth = draft.canvasWidth
+            self.canvasHeight = draft.canvasHeight
+            self.tapeItems = draft.tapeItems
+        }
+    }
+
     // MARK: - Coordinator (PKCanvasViewDelegate + Dual Scroll Sync + High-DPI Sharpness)
     // NOTE: Coordinator intentionally does NOT implement `viewForZooming(in:)` so PKCanvasView uses
     // its own native PKTiledView zoom engine for razor-sharp 500% vector ink!
@@ -1375,16 +1462,20 @@ struct InfiniteCanvasView: UIViewRepresentable {
         var liveCanvasZoomScale: CGFloat = 1.0
         var suppressAccidentalLongPressDotUntil: Date = .distantPast
         var lastAppliedToolSignature: String = ""
-        var lastObjectsDraft: Draft? = nil
+        var lastObjectsSignature: CanvasObjectsRenderSignature? = nil
         var lastObjectsInteractive: Bool? = nil
         var lastObjectsRenderScale: CGFloat = -1
-        var lastObjectsLiveZoom: CGFloat = -1
         var lastObjectsFontRaw: String = ""
         var lastObjectsRounded: Bool? = nil
         var lastObjectsMindMapConnector: MindMapConnectorStyle? = nil
         var lastObjectsMindMapDensity: MindMapDensity? = nil
         var lastObjectsPerformanceProfile: PerformanceProfileMode? = nil
         var lastObjectsPowerSaving: Bool? = nil
+        var lastTapeSignature: CanvasTapeRenderSignature? = nil
+        var lastTapeInteractive: Bool? = nil
+        var lastTapeRenderScale: CGFloat = -1
+        var lastTapeAutoAlignSnap: Bool? = nil
+        var lastTapePowerSaving: Bool? = nil
 
         // Cached Apple Pencil Pro hover cursor geometry/style (avoids per-frame UIBezierPath alloc at 60Hz)
         var lastHoverTool: CanvasToolKind? = nil
@@ -1690,14 +1781,18 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 maxQuantized = 3.0
             }
             let quantized = max(1.0, min(maxQuantized, (zoomScale * 2.0).rounded() / 2.0))
-            if abs(quantized - settledRenderZoomScale) < 0.01 && abs(liveCanvasZoomScale - clampedLive) < 0.05 {
+            liveCanvasZoomScale = clampedLive
+            if abs(quantized - settledRenderZoomScale) < 0.01 {
                 return
             }
-            liveCanvasZoomScale = clampedLive
             settledRenderZoomScale = quantized
             DispatchQueue.main.async {
+                self.lastObjectsRenderScale = quantized
                 self.objectsHost?.rootView = self.makeObjectsLayerView(renderZoomScale: quantized)
-                self.tapeHost?.rootView = self.makeTapeOverlayLayerView(renderZoomScale: quantized)
+                if !self.parent.draft.tapeItems.isEmpty {
+                    self.lastTapeRenderScale = quantized
+                    self.tapeHost?.rootView = self.makeTapeOverlayLayerView(renderZoomScale: quantized)
+                }
             }
         }
 

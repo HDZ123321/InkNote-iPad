@@ -786,7 +786,11 @@ private struct CanvasFormulaCard: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 14)
             .frame(width: effectiveW, height: isEditingFormula ? max(effectiveH, 148) : effectiveH, alignment: .topLeading)
-            .liquidGlassCard(cornerRadius: 18, clear: true)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(isDarkCanvas ? Color(white: 0.14).opacity(0.92) : Color.white.opacity(0.94))
+                    .shadow(color: Color.black.opacity(isDarkCanvas ? 0.28 : 0.08), radius: 10, y: 4)
+            )
             .overlay(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .strokeBorder(

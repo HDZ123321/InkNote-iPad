@@ -1,9 +1,52 @@
 import SwiftUI
+import UIKit
 
 // MARK: - Unified iPadOS 26 Liquid Glass 2.0 Optical Design System
 // Combines Apple's native iPadOS 26 `.glassEffect` / `GlassEffectContainer` GPU refraction
 // with optical rim craft, prismatic dispersion, studio top-reflection, and press-origin internal
 // illumination distilled from bilalgursen/liquid-glass.
+
+// MARK: - Bilal Material Polarity & Control Size Scale (`bilalgursen/liquid-glass`)
+
+/// Material polarity matching `bilalgursen/liquid-glass`:
+/// - `.clear`: bright, high-transparency glass for controls over photography, canvases, or vibrant backdrops.
+/// - `.tinted`: slightly denser, legible glass for navigation tracks, pills, and text-bearing surfaces.
+enum LiquidGlassMaterialMode: String, Sendable {
+    case clear
+    case tinted
+}
+
+/// Strict control height rhythm matching `bilalgursen/liquid-glass` (`sm: 32pt`, `md: 40pt`, `lg: 48pt`).
+/// Everything sharing a row should share a single control size.
+enum LiquidGlassControlSize: Sendable {
+    case sm
+    case md
+    case lg
+
+    var height: CGFloat {
+        switch self {
+        case .sm: return 32
+        case .md: return 40
+        case .lg: return 48
+        }
+    }
+
+    var horizontalPadding: CGFloat {
+        switch self {
+        case .sm: return 12
+        case .md: return 16
+        case .lg: return 20
+        }
+    }
+
+    var iconFontSize: CGFloat {
+        switch self {
+        case .sm: return 14
+        case .md: return 16
+        case .lg: return 19
+        }
+    }
+}
 
 // MARK: - Global Liquid Glass Environment Configuration
 
@@ -92,15 +135,18 @@ extension View {
 // MARK: - Optical Specular Rim & Chromatic Prismatic Overlay
 
 /// Renders bilalgursen/liquid-glass's signature studio lighting finish over any glass shape:
-/// 1. Subtle upper-leading top reflection sheen (`topReflection: 0.30`)
-/// 2. Crisp 0.95pt dual-catchlight directional rim (`MIRROR.bounce: 0.60`)
-/// 3. Optional micro-prismatic RGB dispersion hairline (`dispersion: 0.12`)
+/// - On iPadOS 26+ (`nativeGlassMode == true`): NEVER paints a milky white fill veil over Apple's native
+///   `.glassEffect`; renders only a razor-thin (`0.75pt`–`0.95pt`) dual-catchlight specular rim (`shine`)
+///   and optional whisper-subtle `0.65pt` RGB chromatic dispersion hairline (`dispersion`).
+/// - On iOS 17–25 fallback (`nativeGlassMode == false`): renders the full optical model including
+///   upper-leading top reflection sheen, lower caustic bounce, prismatic hairline, and dual-catchlight rim.
 struct LiquidGlassOpticalRimOverlay<S: InsettableShape>: View {
     let shape: S
     let isClear: Bool
     let tint: Color?
     let chromaticRim: Bool
     let isDarkSurface: Bool
+    var nativeGlassMode: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -110,36 +156,38 @@ struct LiquidGlassOpticalRimOverlay<S: InsettableShape>: View {
 
     var body: some View {
         ZStack {
-            // 1. Delicate studio top-leading reflection veil (mirrors `topReflection` in engine.ts)
-            shape
-                .fill(
-                    LinearGradient(
-                        stops: [
-                            .init(color: Color.white.opacity(topSheenOpacity), location: 0.0),
-                            .init(color: Color.white.opacity(topSheenOpacity * 0.25), location: 0.32),
-                            .init(color: Color.clear, location: 0.68)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-
-            // 2. Subtle bottom inner-caustic warm bounce (mirrors `causticStrength: 0.08`)
-            if isClear {
+            if !nativeGlassMode {
+                // 1. Delicate studio top-leading reflection veil (fallback & non-native optical lenses only)
                 shape
-                    .inset(by: 1.0)
-                    .strokeBorder(
+                    .fill(
                         LinearGradient(
-                            colors: [
-                                Color.clear,
-                                Color.clear,
-                                (tint ?? Color.white).opacity(darkLook ? 0.14 : 0.28)
+                            stops: [
+                                .init(color: Color.white.opacity(topSheenOpacity), location: 0.0),
+                                .init(color: Color.white.opacity(topSheenOpacity * 0.25), location: 0.32),
+                                .init(color: Color.clear, location: 0.68)
                             ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 1.1
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
                     )
+
+                // 2. Subtle bottom inner-caustic warm bounce (mirrors `causticStrength: 0.08`)
+                if isClear {
+                    shape
+                        .inset(by: 1.0)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.clear,
+                                    Color.clear,
+                                    (tint ?? Color.white).opacity(darkLook ? 0.14 : 0.28)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 1.0
+                        )
+                }
             }
 
             // 3. Optional chromatic prismatic dispersion hairline (mirrors RGB `bent()` split)
@@ -150,34 +198,34 @@ struct LiquidGlassOpticalRimOverlay<S: InsettableShape>: View {
                         AngularGradient(
                             gradient: Gradient(stops: [
                                 .init(color: Color(red: 0.42, green: 0.86, blue: 1.0).opacity(prismaticOpacity), location: 0.0),
-                                .init(color: Color.white.opacity(prismaticOpacity * 1.15), location: 0.14),
-                                .init(color: Color(red: 1.0, green: 0.84, blue: 0.56).opacity(prismaticOpacity * 0.85), location: 0.32),
+                                .init(color: Color.white.opacity(prismaticOpacity * 1.1), location: 0.14),
+                                .init(color: Color(red: 1.0, green: 0.84, blue: 0.56).opacity(prismaticOpacity * 0.82), location: 0.32),
                                 .init(color: Color.clear, location: 0.48),
-                                .init(color: Color(red: 0.66, green: 0.60, blue: 1.0).opacity(prismaticOpacity * 0.90), location: 0.64),
-                                .init(color: Color(red: 0.36, green: 0.82, blue: 1.0).opacity(prismaticOpacity * 0.95), location: 0.82),
+                                .init(color: Color(red: 0.66, green: 0.60, blue: 1.0).opacity(prismaticOpacity * 0.86), location: 0.64),
+                                .init(color: Color(red: 0.36, green: 0.82, blue: 1.0).opacity(prismaticOpacity * 0.90), location: 0.82),
                                 .init(color: Color(red: 0.42, green: 0.86, blue: 1.0).opacity(prismaticOpacity), location: 1.0)
                             ]),
                             center: .center,
                             angle: .degrees(-35)
                         ),
-                        lineWidth: 0.9
+                        lineWidth: nativeGlassMode ? 0.65 : 0.85
                     )
             }
 
-            // 4. Precision studio dual-catchlight specular rim (bright upper-leading + bounced lower-trailing)
+            // 4. Precision studio dual-catchlight specular rim (bright upper-leading key + lower-trailing echo)
             shape
                 .strokeBorder(
                     LinearGradient(
                         stops: [
                             .init(color: Color.white.opacity(rimTopOpacity), location: 0.0),
-                            .init(color: Color.white.opacity(rimMidOpacity), location: 0.36),
-                            .init(color: Color.black.opacity(darkLook ? 0.22 : 0.05), location: 0.64),
+                            .init(color: Color.white.opacity(rimMidOpacity), location: 0.34),
+                            .init(color: Color.black.opacity(nativeGlassMode ? (darkLook ? 0.12 : 0.03) : (darkLook ? 0.22 : 0.05)), location: 0.64),
                             .init(color: (tint ?? Color.white).opacity(rimBounceOpacity), location: 1.0)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: isClear ? 1.05 : 0.9
+                    lineWidth: nativeGlassMode ? (isClear ? 0.95 : 0.75) : (isClear ? 1.05 : 0.9)
                 )
         }
         .allowsHitTesting(false)
@@ -190,23 +238,38 @@ struct LiquidGlassOpticalRimOverlay<S: InsettableShape>: View {
     }
 
     private var prismaticOpacity: Double {
+        if nativeGlassMode {
+            if isDarkSurface { return 0.18 }
+            return isClear ? (darkLook ? 0.24 : 0.28) : (darkLook ? 0.16 : 0.20)
+        }
         if isDarkSurface { return 0.22 }
         if isClear { return darkLook ? 0.30 : 0.38 }
         return darkLook ? 0.22 : 0.28
     }
 
     private var rimTopOpacity: Double {
+        if nativeGlassMode {
+            if isDarkSurface { return 0.36 }
+            return isClear ? (darkLook ? 0.46 : 0.76) : (darkLook ? 0.32 : 0.62)
+        }
         if isDarkSurface { return 0.44 }
         if isClear { return darkLook ? 0.56 : 0.92 }
         return darkLook ? 0.40 : 0.82
     }
 
     private var rimMidOpacity: Double {
+        if nativeGlassMode {
+            return darkLook ? 0.06 : 0.14
+        }
         if isDarkSurface { return 0.12 }
         return darkLook ? 0.10 : 0.24
     }
 
     private var rimBounceOpacity: Double {
+        if nativeGlassMode {
+            if isDarkSurface { return 0.18 }
+            return isClear ? (darkLook ? 0.22 : 0.34) : (darkLook ? 0.14 : 0.24)
+        }
         if isDarkSurface { return 0.22 }
         if isClear { return darkLook ? 0.26 : 0.48 }
         return darkLook ? 0.18 : 0.36
@@ -216,12 +279,13 @@ struct LiquidGlassOpticalRimOverlay<S: InsettableShape>: View {
 // MARK: - Primary Liquid Glass 2.0 Surface Modifier
 
 /// Applies genuine Apple iPadOS 26 Liquid Glass (`glassEffect`) enhanced with bilalgursen/liquid-glass
-/// optical specular rim, top-reflection sheen, and micro-prismatic dispersion — plus an optical fallback for iOS 17–25.
+/// hairline specular rim & micro-prismatic dispersion — plus an optical fallback for iOS 17–25.
 struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     let interactive: Bool
     let tint: Color?
     let clear: Bool
+    let material: LiquidGlassMaterialMode?
     let shadowRadius: CGFloat
     let showOpticalRim: Bool
 
@@ -229,25 +293,21 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.liquidGlassConfig) private var glassConfig
 
     private var effectiveClear: Bool {
+        if let material {
+            return material == .clear
+        }
         if clear { return true }
         return glassConfig.qualityMode == .clearOptical && tint == nil
     }
 
     private var frostedBoostOpacity: Double {
-        guard glassConfig.qualityMode == .frostedSoft, !clear else { return 0.0 }
-        return colorScheme == .dark ? 0.14 : 0.26
+        guard glassConfig.qualityMode == .frostedSoft, !effectiveClear else { return 0.0 }
+        return colorScheme == .dark ? 0.14 : 0.22
     }
 
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
-                .background {
-                    if frostedBoostOpacity > 0 {
-                        shape
-                            .fill(colorScheme == .dark ? Color(white: 0.14).opacity(frostedBoostOpacity) : Color.white.opacity(frostedBoostOpacity))
-                            .allowsHitTesting(false)
-                    }
-                }
                 .glassEffect(resolvedGlass, in: shape)
                 .overlay {
                     if showOpticalRim {
@@ -256,7 +316,8 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
                             isClear: effectiveClear,
                             tint: tint,
                             chromaticRim: glassConfig.powerSavingActive ? false : glassConfig.chromaticRim,
-                            isDarkSurface: false
+                            isDarkSurface: false,
+                            nativeGlassMode: true
                         )
                     }
                 }
@@ -292,7 +353,8 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
                             isClear: effectiveClear,
                             tint: tint,
                             chromaticRim: glassConfig.powerSavingActive ? false : glassConfig.chromaticRim,
-                            isDarkSurface: false
+                            isDarkSurface: false,
+                            nativeGlassMode: false
                         )
                     }
                 }
@@ -305,6 +367,11 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
         var g: Glass = effectiveClear ? .clear : .regular
         if let tint {
             g = g.tint(tint)
+        } else if frostedBoostOpacity > 0 {
+            let softTint = colorScheme == .dark
+                ? Color(white: 0.14).opacity(frostedBoostOpacity * 1.6)
+                : Color.white.opacity(frostedBoostOpacity * 1.4)
+            g = g.tint(softTint)
         }
         if interactive && !glassConfig.powerSavingActive {
             g = g.interactive(true)
@@ -319,6 +386,7 @@ extension View {
         interactive: Bool = false,
         tint: Color? = nil,
         clear: Bool = false,
+        material: LiquidGlassMaterialMode? = nil,
         shadowRadius: CGFloat = 12,
         showOpticalRim: Bool = true
     ) -> some View {
@@ -328,28 +396,89 @@ extension View {
                 interactive: interactive,
                 tint: tint,
                 clear: clear,
+                material: material,
                 shadowRadius: shadowRadius,
                 showOpticalRim: showOpticalRim
             )
         )
     }
 
-    func liquidGlassPill(interactive: Bool = true, tint: Color? = nil, clear: Bool = false) -> some View {
-        liquidGlass(in: Capsule(), interactive: interactive, tint: tint, clear: clear, shadowRadius: 10)
+    func liquidGlassPill(
+        interactive: Bool = true,
+        tint: Color? = nil,
+        clear: Bool = false,
+        material: LiquidGlassMaterialMode? = nil
+    ) -> some View {
+        liquidGlass(in: Capsule(), interactive: interactive, tint: tint, clear: clear, material: material, shadowRadius: 10)
     }
 
-    func liquidGlassCircle(interactive: Bool = true, tint: Color? = nil, clear: Bool = false) -> some View {
-        liquidGlass(in: Circle(), interactive: interactive, tint: tint, clear: clear, shadowRadius: 10)
+    func liquidGlassCircle(
+        interactive: Bool = true,
+        tint: Color? = nil,
+        clear: Bool = false,
+        material: LiquidGlassMaterialMode? = nil
+    ) -> some View {
+        liquidGlass(in: Circle(), interactive: interactive, tint: tint, clear: clear, material: material, shadowRadius: 10)
     }
 
-    func liquidGlassCard(cornerRadius: CGFloat = 28, interactive: Bool = false, tint: Color? = nil, clear: Bool = false) -> some View {
+    func liquidGlassCard(
+        cornerRadius: CGFloat = 28,
+        interactive: Bool = false,
+        tint: Color? = nil,
+        clear: Bool = false,
+        material: LiquidGlassMaterialMode? = nil
+    ) -> some View {
         liquidGlass(
             in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
             interactive: interactive,
             tint: tint,
             clear: clear,
+            material: material,
             shadowRadius: 18
         )
+    }
+}
+
+// MARK: - Plain Surface Panel ("Glass on the controls, plain panels")
+
+/// Lightweight semantic panel matching `bilalgursen/liquid-glass`'s layout discipline:
+/// never wrap sidebars, inspectors, settings groups, or long scrolling lists in live GPU `.glassEffect`.
+/// Zero live refraction cost and crisp visual contrast so the glass controls *inside* pop!
+struct LiquidGlassPlainPanelModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background(
+                shape.fill(
+                    colorScheme == .dark
+                        ? Color(uiColor: .secondarySystemGroupedBackground).opacity(0.86)
+                        : Color(uiColor: .systemBackground).opacity(0.90)
+                )
+            )
+            .overlay(
+                shape.strokeBorder(
+                    colorScheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.07),
+                    lineWidth: 0.65
+                )
+            )
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.16 : 0.04),
+                radius: 8,
+                y: 2
+            )
+    }
+}
+
+extension View {
+    func plainSurfacePanel(cornerRadius: CGFloat = 20) -> some View {
+        modifier(LiquidGlassPlainPanelModifier(cornerRadius: cornerRadius))
+    }
+
+    func liquidGlassPlainPanel(cornerRadius: CGFloat = 20) -> some View {
+        plainSurfacePanel(cornerRadius: cornerRadius)
     }
 }
 
@@ -375,7 +504,8 @@ struct DarkLiquidGlassCardModifier: ViewModifier {
                         isClear: false,
                         tint: Color.white,
                         chromaticRim: glassConfig.powerSavingActive ? false : glassConfig.chromaticRim,
-                        isDarkSurface: true
+                        isDarkSurface: true,
+                        nativeGlassMode: true
                     )
                 }
         } else {
@@ -407,29 +537,50 @@ extension View {
     }
 }
 
-// MARK: - Bilal `LIGHT` Internal Press Illumination Button Style
+// MARK: - Bilal `LIGHT` Internal Press Illumination Button Style ("Press" Verb)
 
-/// Reproduces bilalgursen/liquid-glass's `LIGHT` press illumination + gentle gel swell:
-/// pressing illuminates the glass from within (`rise: 0.24s`), releasing lets the glow bloom and fade (`fade: 0.42s`).
-/// Safe inside `ScrollView`, `Menu`, and multi-button toolbars (never blocks touch or scroll gestures).
+/// Reproduces bilalgursen/liquid-glass's `GlassButton` ("Press" verb):
+/// - Pressing SWELLS the glass gently (`scale: 1.035` by default when `swell: true`, or explicit custom `scale`)
+///   while illuminating it from within (`LIGHT.rise: 0.24s` -> `LIGHT.fade: 0.42s`).
+/// - Safe inside `ScrollView`, `Menu`, and multi-button toolbars (never blocks touch or scroll gestures).
 struct LiquidGlassPressButtonStyle: ButtonStyle {
     let pressedScale: CGFloat
     let cornerRadius: CGFloat
     let glowTint: Color
+    let material: LiquidGlassMaterialMode
+    let swell: Bool
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.liquidGlassConfig) private var glassConfig
 
-    init(scale: CGFloat = 0.96, cornerRadius: CGFloat = 999, glowTint: Color = .white) {
-        self.pressedScale = scale
+    init(
+        scale: CGFloat? = nil,
+        swell: Bool = true,
+        cornerRadius: CGFloat = 999,
+        glowTint: Color = .white,
+        material: LiquidGlassMaterialMode = .clear
+    ) {
+        if let scale {
+            self.pressedScale = scale
+            self.swell = scale >= 1.0
+        } else {
+            self.swell = swell
+            self.pressedScale = swell ? 1.035 : 0.96
+        }
         self.cornerRadius = cornerRadius
         self.glowTint = glowTint
+        self.material = material
     }
 
     func makeBody(configuration: Configuration) -> some View {
         let activePhysics = glassConfig.interactivePhysics && !reduceMotion
-        let glowStrength: Double = colorScheme == .dark ? 0.18 : 0.30
+        let baseGlow: Double = colorScheme == .dark ? 0.20 : 0.32
+        let glowStrength: Double = material == .tinted ? baseGlow * 0.85 : baseGlow
+        let scaleX: CGFloat = (configuration.isPressed && activePhysics) ? pressedScale : 1.0
+        let scaleY: CGFloat = (configuration.isPressed && activePhysics)
+            ? (pressedScale >= 1.0 ? pressedScale : max(0.92, pressedScale - 0.01))
+            : 1.0
 
         configuration.label
             .overlay {
@@ -444,7 +595,7 @@ struct LiquidGlassPressButtonStyle: ButtonStyle {
                                 ],
                                 center: .center,
                                 startRadius: 2,
-                                endRadius: 80
+                                endRadius: 84
                             )
                         )
                         .allowsHitTesting(false)
@@ -454,13 +605,12 @@ struct LiquidGlassPressButtonStyle: ButtonStyle {
                         )
                 }
             }
-            .scaleEffect(
-                x: (configuration.isPressed && activePhysics) ? pressedScale : 1.0,
-                y: (configuration.isPressed && activePhysics) ? max(0.92, pressedScale - 0.01) : 1.0
-            )
-            .opacity(configuration.isPressed ? 0.92 : 1.0)
+            .scaleEffect(x: scaleX, y: scaleY)
+            .opacity(configuration.isPressed ? (swell ? 0.98 : 0.92) : 1.0)
             .animation(
-                configuration.isPressed ? InkMotion.tactilePress : (activePhysics ? InkMotion.glassPress : InkMotion.tactilePress),
+                configuration.isPressed
+                    ? (activePhysics ? InkMotion.glassPress : InkMotion.tactilePress)
+                    : (activePhysics ? InkMotion.glassPress : InkMotion.tactilePress),
                 value: configuration.isPressed
             )
     }
@@ -470,11 +620,19 @@ extension ButtonStyle where Self == LiquidGlassPressButtonStyle {
     static var liquidGlassPress: LiquidGlassPressButtonStyle { LiquidGlassPressButtonStyle() }
 
     static func liquidGlassPress(
-        scale: CGFloat = 0.96,
+        scale: CGFloat? = nil,
+        swell: Bool = true,
         cornerRadius: CGFloat = 999,
-        glowTint: Color = .white
+        glowTint: Color = .white,
+        material: LiquidGlassMaterialMode = .clear
     ) -> LiquidGlassPressButtonStyle {
-        LiquidGlassPressButtonStyle(scale: scale, cornerRadius: cornerRadius, glowTint: glowTint)
+        LiquidGlassPressButtonStyle(
+            scale: scale,
+            swell: swell,
+            cornerRadius: cornerRadius,
+            glowTint: glowTint,
+            material: material
+        )
     }
 }
 

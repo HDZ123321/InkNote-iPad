@@ -45,6 +45,7 @@ final class DraftStore: ObservableObject {
         cache.totalCostLimit = 36 * 1024 * 1024
         return cache
     }()
+    private var lastThumbnailSignatures: [UUID: String] = [:]
     private var memoryWarningCancellable: AnyCancellable? = nil
     private let baseDir: URL
     private let drawingsDir: URL
@@ -358,6 +359,7 @@ final class DraftStore: ObservableObject {
         thumbnailWorkItems.removeValue(forKey: draftId)?.cancel()
         pendingDrawingsToFlush.removeValue(forKey: draftId)
         thumbnailCache.removeObject(forKey: draftId.uuidString as NSString)
+        lastThumbnailSignatures.removeValue(forKey: draftId)
         try? fm.removeItem(at: drawingURL(for: draftId))
         try? fm.removeItem(at: thumbnailURL(for: draftId))
         persistMetadata()
@@ -563,6 +565,30 @@ final class DraftStore: ObservableObject {
 
     // MARK: - Cached Thumbnails (0.001ms RAM Lookups for 120Hz Home Gallery Scrolling!)
 
+    private func decodedImageByteCost(_ image: UIImage) -> Int {
+        if let cgImage = image.cgImage {
+            return max(1, cgImage.bytesPerRow * cgImage.height)
+        }
+        let w = max(1, image.size.width * image.scale)
+        let h = max(1, image.size.height * image.scale)
+        return max(1, Int(w * h * 4))
+    }
+
+    private func thumbnailSignature(for draft: Draft, drawing: PKDrawing) -> String {
+        let db = drawing.bounds
+        let boundsSig: String
+        if !db.isNull && !db.isEmpty && db.width.isFinite && db.height.isFinite {
+            boundsSig = "\(Int(db.origin.x.rounded()))_\(Int(db.origin.y.rounded()))_\(Int(db.width.rounded()))_\(Int(db.height.rounded()))"
+        } else {
+            boundsSig = "empty"
+        }
+        let firstImgSig = draft.imageItems.first?.fileName ?? ""
+        let firstTextSig = draft.textItems.first?.text ?? ""
+        let docSig = draft.kind == .document ? "\(draft.displayTitle)|\(draft.documentMarkdown.hashValue)" : ""
+        let pdfSig = draft.pdfFileName ?? ""
+        return "\(draft.kind.rawValue)|\(draft.canvasTheme.rawValue)|\(Int(draft.canvasWidth.rounded()))x\(Int(draft.canvasHeight.rounded()))|\(drawing.strokes.count)|\(boundsSig)|\(firstImgSig)|\(firstTextSig.hashValue)|\(docSig)|\(pdfSig)"
+    }
+
     func thumbnailImage(for draftId: UUID) -> UIImage? {
         let key = draftId.uuidString as NSString
         if let cached = thumbnailCache.object(forKey: key) {
@@ -570,13 +596,27 @@ final class DraftStore: ObservableObject {
         }
         let url = thumbnailURL(for: draftId)
         guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return nil }
-        thumbnailCache.setObject(img, forKey: key, cost: data.count)
+        thumbnailCache.setObject(img, forKey: key, cost: decodedImageByteCost(img))
         return img
     }
 
-    func regenerateThumbnail(for draft: Draft, drawing: PKDrawing) {
-        let size = CGSize(width: 360, height: 360)
-        let renderer = UIGraphicsImageRenderer(size: size)
+    func regenerateThumbnail(for draft: Draft, drawing: PKDrawing, force: Bool = false) {
+        let sig = thumbnailSignature(for: draft, drawing: drawing)
+        let key = draft.id.uuidString as NSString
+        let url = thumbnailURL(for: draft.id)
+        if !force,
+           lastThumbnailSignatures[draft.id] == sig,
+           (thumbnailCache.object(forKey: key) != nil || fm.fileExists(atPath: url.path)) {
+            return
+        }
+
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let size = CGSize(width: 540, height: 540)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+
         let img = renderer.image { ctx in
             let rect = CGRect(origin: .zero, size: size)
             draft.canvasTheme.uiColor.setFill()
@@ -588,11 +628,15 @@ final class DraftStore: ObservableObject {
                 let thumb = firstPage.thumbnail(of: size, for: .cropBox)
                 thumb.draw(in: rect)
                 if !drawing.strokes.isEmpty {
-                    var inkImage: UIImage?
-                    UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                        inkImage = drawing.image(from: drawing.bounds, scale: 1.0)
+                    let db = drawing.bounds
+                    if !db.isNull && !db.isEmpty && db.width.isFinite && db.height.isFinite && db.width > 0 && db.height > 0 {
+                        let safeScale = max(0.05, min(1.0, 540.0 / max(db.width, db.height, 1.0)))
+                        var inkImage: UIImage?
+                        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                            inkImage = drawing.image(from: db, scale: safeScale)
+                        }
+                        inkImage?.draw(in: rect.insetBy(dx: 24, dy: 24))
                     }
-                    inkImage?.draw(in: rect.insetBy(dx: 16, dy: 16))
                 }
                 return
             }
@@ -601,22 +645,22 @@ final class DraftStore: ObservableObject {
                 let titlePara = NSMutableParagraphStyle()
                 titlePara.lineBreakMode = .byTruncatingTail
                 let titleAttrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 21, weight: .bold),
+                    .font: UIFont.systemFont(ofSize: 31, weight: .bold),
                     .foregroundColor: draft.canvasTheme.isDark ? UIColor.white : UIColor(white: 0.12, alpha: 1.0),
                     .paragraphStyle: titlePara
                 ]
                 let bodyPara = NSMutableParagraphStyle()
-                bodyPara.lineSpacing = 4
+                bodyPara.lineSpacing = 6
                 bodyPara.lineBreakMode = .byTruncatingTail
                 let bodyAttrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 14.5, weight: .regular),
+                    .font: UIFont.systemFont(ofSize: 21.5, weight: .regular),
                     .foregroundColor: draft.canvasTheme.isDark ? UIColor(white: 0.78, alpha: 1.0) : UIColor(white: 0.30, alpha: 1.0),
                     .paragraphStyle: bodyPara
                 ]
                 let drawOptions: NSStringDrawingOptions = [.usesLineFragmentOrigin, .truncatesLastVisibleLine]
                 // Reserve top-right clearance for the card's "文档" badge
                 (draft.displayTitle as NSString).draw(
-                    with: CGRect(x: 24, y: 26, width: 244, height: 30),
+                    with: CGRect(x: 36, y: 39, width: 366, height: 45),
                     options: drawOptions,
                     attributes: titleAttrs,
                     context: nil
@@ -625,11 +669,11 @@ final class DraftStore: ObservableObject {
                     ? UIColor.white.withAlphaComponent(0.14)
                     : UIColor.black.withAlphaComponent(0.08)
                 dividerColor.setFill()
-                ctx.fill(CGRect(x: 24, y: 64, width: 312, height: 1))
+                ctx.fill(CGRect(x: 36, y: 96, width: 468, height: 1.5))
 
                 let cleanBody = draft.documentMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
                 (cleanBody as NSString).draw(
-                    with: CGRect(x: 24, y: 76, width: 312, height: 244),
+                    with: CGRect(x: 36, y: 114, width: 468, height: 366),
                     options: drawOptions,
                     attributes: bodyAttrs,
                     context: nil
@@ -638,9 +682,10 @@ final class DraftStore: ObservableObject {
             }
 
             // Infinite / Vertical / Blank Paged drawing preview
+            let db = drawing.bounds
             let sourceRect: CGRect
-            if !drawing.bounds.isNull && drawing.bounds.width > 10 && drawing.bounds.height > 10 {
-                let inset = drawing.bounds.insetBy(dx: -80, dy: -80)
+            if !db.isNull && !db.isEmpty && db.width.isFinite && db.height.isFinite && db.width > 10 && db.height > 10 {
+                let inset = db.insetBy(dx: -80, dy: -80)
                 let side = max(inset.width, inset.height, 600)
                 sourceRect = CGRect(x: inset.midX - side / 2, y: inset.midY - side / 2, width: side, height: side)
             } else {
@@ -649,33 +694,45 @@ final class DraftStore: ObservableObject {
                 sourceRect = CGRect(x: cx, y: cy, width: 1000, height: 1000)
             }
 
-            let style: UIUserInterfaceStyle = draft.canvasTheme.isDark ? .dark : .light
-            var strokeImage: UIImage?
-            UITraitCollection(userInterfaceStyle: style).performAsCurrent {
-                strokeImage = drawing.image(from: sourceRect, scale: 1.0)
+            if !drawing.strokes.isEmpty,
+               sourceRect.width.isFinite, sourceRect.height.isFinite,
+               sourceRect.width > 0, sourceRect.height > 0 {
+                let safeScale = max(0.02, min(1.0, 540.0 / max(sourceRect.width, sourceRect.height, 1.0)))
+                let style: UIUserInterfaceStyle = draft.canvasTheme.isDark ? .dark : .light
+                var strokeImage: UIImage?
+                UITraitCollection(userInterfaceStyle: style).performAsCurrent {
+                    strokeImage = drawing.image(from: sourceRect, scale: safeScale)
+                }
+                strokeImage?.draw(in: rect)
             }
-            strokeImage?.draw(in: rect)
 
             if drawing.strokes.isEmpty, let firstImg = draft.imageItems.first, let uiImg = loadMediaImage(named: firstImg.fileName) {
-                uiImg.draw(in: rect.insetBy(dx: 28, dy: 28))
+                uiImg.draw(in: rect.insetBy(dx: 42, dy: 42))
             } else if drawing.strokes.isEmpty, let firstText = draft.textItems.first {
                 let attrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 20, weight: .medium),
+                    .font: UIFont.systemFont(ofSize: 30, weight: .medium),
                     .foregroundColor: draft.canvasTheme.isDark ? UIColor.white.withAlphaComponent(0.85) : UIColor.darkGray
                 ]
-                firstText.text.draw(in: rect.insetBy(dx: 24, dy: 28), withAttributes: attrs)
+                firstText.text.draw(in: rect.insetBy(dx: 36, dy: 42), withAttributes: attrs)
             }
         }
 
-        let key = draft.id.uuidString as NSString
-        thumbnailCache.setObject(img, forKey: key, cost: 360 * 360 * 4)
+        lastThumbnailSignatures[draft.id] = sig
+        thumbnailCache.setObject(img, forKey: key, cost: decodedImageByteCost(img))
         thumbnailVersion[draft.id, default: 0] += 1
-        let url = thumbnailURL(for: draft.id)
         ioQueue.async {
             if let png = img.pngData() {
                 try? png.write(to: url, options: .atomic)
             }
         }
+
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startTime) * 1000.0).rounded())
+        DiagnosticsService.log(
+            .perf,
+            level: elapsedMs > 100 ? .warn : .debug,
+            source: "Thumbnail",
+            "缩略图生成「\(draft.displayTitle)」(\(drawing.strokes.count) 笔) 耗时 \(elapsedMs)ms"
+        )
     }
 
     // MARK: - Media, PDF & Audio Files
@@ -687,7 +744,7 @@ final class DraftStore: ObservableObject {
         guard let data = image.jpegData(compressionQuality: quality) else { return nil }
         do {
             try data.write(to: url, options: .atomic)
-            mediaImageCache.setObject(image, forKey: name as NSString, cost: data.count)
+            mediaImageCache.setObject(image, forKey: name as NSString, cost: decodedImageByteCost(image))
             return name
         } catch {
             return nil
@@ -701,7 +758,7 @@ final class DraftStore: ObservableObject {
         }
         let url = mediaDir.appendingPathComponent(fileName)
         guard let data = try? Data(contentsOf: url), let image = UIImage(data: data) else { return nil }
-        mediaImageCache.setObject(image, forKey: key, cost: data.count)
+        mediaImageCache.setObject(image, forKey: key, cost: decodedImageByteCost(image))
         return image
     }
 
@@ -1041,6 +1098,7 @@ final class DraftStore: ObservableObject {
 
     func clearCache() {
         purgeMemoryCaches(reason: "清理临时缓存")
+        lastThumbnailSignatures.removeAll()
         for dir in [thumbnailsDir, fm.temporaryDirectory] {
             if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
                 for item in items {
@@ -1050,7 +1108,7 @@ final class DraftStore: ObservableObject {
         }
         for draft in drafts where !draft.isTrashed {
             let drawing = loadDrawing(for: draft.id)
-            regenerateThumbnail(for: draft, drawing: drawing)
+            regenerateThumbnail(for: draft, drawing: drawing, force: true)
         }
         DiagnosticsService.log(.feature, level: .info, source: "DraftStore", "已清理磁盘缓存并重建 \(drafts.filter { !$0.isTrashed }.count) 份缩略图")
     }

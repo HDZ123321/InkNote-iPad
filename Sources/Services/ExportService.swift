@@ -314,12 +314,18 @@ enum ExportService {
                 st.text.draw(at: pt, withAttributes: attrs)
             }
 
-            // PencilKit ink
-            if !drawing.strokes.isEmpty {
+            // PencilKit ink (clamped scale prevents >2GB Jetsam bitmap OOM on infinite canvases)
+            if !drawing.strokes.isEmpty
+                && contentRect.width.isFinite
+                && contentRect.height.isFinite
+                && contentRect.width > 0
+                && contentRect.height > 0 {
+                let maxExportDim: CGFloat = 4096
+                let safeInkScale = max(0.1, min(2.0, maxExportDim / max(contentRect.width, contentRect.height, 1.0)))
                 let appearance: UIUserInterfaceStyle = draft.canvasTheme.isDark ? .dark : .light
                 var inkImage: UIImage?
                 UITraitCollection(userInterfaceStyle: appearance).performAsCurrent {
-                    inkImage = drawing.image(from: contentRect, scale: 2.0)
+                    inkImage = drawing.image(from: contentRect, scale: safeInkScale)
                 }
                 inkImage?.draw(in: CGRect(origin: .zero, size: contentRect.size))
             }

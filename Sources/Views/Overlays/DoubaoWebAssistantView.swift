@@ -618,7 +618,7 @@ struct DoubaoWebAssistantView: View {
                     .frame(height: 26)
                     .background(Color.primary.opacity(0.07), in: Capsule())
                 }
-                .buttonStyle(.liquidGlassPress(scale: 0.94))
+                .buttonStyle(.liquidGlassPress)
                 .help("切换移动单列排版 / 桌面完整排版")
 
                 // Adaptation Prompt Toggle
@@ -636,7 +636,7 @@ struct DoubaoWebAssistantView: View {
                     .frame(height: 26)
                     .background(showPromptEditor ? Color.accentColor : Color.accentColor.opacity(0.14), in: Capsule())
                 }
-                .buttonStyle(.liquidGlassPress(scale: 0.94))
+                .buttonStyle(.liquidGlassPress(material: .tinted))
 
                 // Clear Login & Re-Scan QR
                 Button {
@@ -648,7 +648,7 @@ struct DoubaoWebAssistantView: View {
                         .frame(width: 26, height: 26)
                         .background(Color.orange.opacity(0.12), in: Circle())
                 }
-                .buttonStyle(.liquidGlassPress(scale: 0.90))
+                .buttonStyle(.liquidGlassPress)
                 .help("清除登录态并重新扫码登录")
             }
             .padding(.horizontal, 10)
@@ -693,7 +693,7 @@ struct DoubaoWebAssistantView: View {
                                 .padding(.vertical, 6)
                                 .background(Color.accentColor.gradient, in: Capsule())
                         }
-                        .buttonStyle(.liquidGlassPress(scale: 0.96))
+                        .buttonStyle(.liquidGlassPress(material: .tinted))
 
                         Button {
                             UIPasteboard.general.string = customPrompt
@@ -706,7 +706,7 @@ struct DoubaoWebAssistantView: View {
                                 .padding(.vertical, 6)
                                 .background(Color.primary.opacity(0.08), in: Capsule())
                         }
-                        .buttonStyle(.liquidGlassPress(scale: 0.95))
+                        .buttonStyle(.liquidGlassPress)
                     }
                 }
                 .padding(10)
@@ -803,7 +803,7 @@ struct DoubaoWebAssistantView: View {
                 } label: {
                     compactCapsuleLabel(title: "抓取→画布", icon: "arrow.down.doc.fill", tint: .accentColor, prominent: true)
                 }
-                .buttonStyle(.liquidGlassPress(scale: 0.96))
+                .buttonStyle(.liquidGlassPress(material: .tinted))
 
                 // Doubao -> Mind Map
                 Button {
@@ -814,7 +814,7 @@ struct DoubaoWebAssistantView: View {
                 } label: {
                     compactCapsuleLabel(title: "转导图", icon: "point.3.connected.trianglepath.dotted", tint: .green, prominent: false)
                 }
-                .buttonStyle(.liquidGlassPress(scale: 0.96))
+                .buttonStyle(.liquidGlassPress(material: .tinted))
 
                 // Doubao -> Flashcards
                 Button {
@@ -830,7 +830,7 @@ struct DoubaoWebAssistantView: View {
                 } label: {
                     compactCapsuleLabel(title: "闪卡", icon: "rectangle.on.rectangle.angled", tint: .purple, prominent: false)
                 }
-                .buttonStyle(.liquidGlassPress(scale: 0.96))
+                .buttonStyle(.liquidGlassPress(material: .tinted))
 
                 // Smart Formula & 100%-Reliable Clipboard Fallback Menu
                 Menu {
@@ -1038,7 +1038,7 @@ struct DoubaoWebAssistantView: View {
                 .frame(width: 26, height: 26)
                 .background(Color.primary.opacity(0.06), in: Circle())
         }
-        .buttonStyle(.liquidGlassPress(scale: 0.90))
+        .buttonStyle(.liquidGlassPress)
         .disabled(!enabled)
         .help(help)
     }

@@ -61,10 +61,10 @@ struct HomeGalleryView: View {
                                                 .font(.subheadline.weight(.semibold))
                                                 .foregroundStyle(.red)
                                                 .padding(.horizontal, 16)
-                                                .padding(.vertical, 9)
+                                                .frame(height: 40)
                                                 .liquidGlassPill(interactive: false, tint: .red)
                                         }
-                                        .buttonStyle(.liquidGlassPress(scale: 0.94))
+                                        .buttonStyle(.liquidGlassPress)
                                     }
                                 } else {
                                     // Kind filter pill
@@ -139,11 +139,11 @@ struct HomeGalleryView: View {
                                         Image(systemName: isGridView ? "square.grid.2x2" : "list.bullet")
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(.primary)
-                                            .frame(width: 38, height: 38)
+                                            .frame(width: 40, height: 40)
                                             .contentShape(Circle())
                                             .liquidGlassCircle(interactive: false)
                                     }
-                                    .buttonStyle(.liquidGlassPress(scale: 0.93))
+                                    .buttonStyle(.liquidGlassPress)
                                 }
                             }
                         }
@@ -210,10 +210,10 @@ struct HomeGalleryView: View {
                                         Label("新建草稿", systemImage: "plus")
                                             .font(.subheadline.weight(.semibold))
                                             .padding(.horizontal, 18)
-                                            .padding(.vertical, 10)
+                                            .frame(height: 40)
                                             .liquidGlassPill(interactive: false, tint: .accentColor)
                                     }
-                                    .buttonStyle(.liquidGlassPress(scale: 0.95))
+                                    .buttonStyle(.liquidGlassPress)
                                 }
                             }
                         }
@@ -292,13 +292,19 @@ struct HomeGalleryView: View {
                                             Image(systemName: draft.isFavorite ? "star.fill" : "star")
                                                 .foregroundStyle(draft.isFavorite ? .orange : .secondary)
                                                 .frame(width: 34, height: 34)
-                                                .liquidGlassCircle(interactive: false)
+                                                .background(.ultraThinMaterial, in: Circle())
+                                                .overlay(
+                                                    Circle().strokeBorder(
+                                                        colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
+                                                        lineWidth: 0.65
+                                                    )
+                                                )
                                         }
                                         .buttonStyle(.tactile(0.90))
                                     }
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 12)
-                                    .liquidGlassCard(cornerRadius: 20)
+                                    .plainSurfacePanel(cornerRadius: 20)
                                 }
                                 .buttonStyle(.tactile(0.98))
                                 .contextMenu { draftContextMenu(for: draft) }
@@ -546,7 +552,7 @@ struct HomeGalleryView: View {
                             .contentShape(Circle())
                             .liquidGlassCircle(interactive: false, tint: isSelectMode ? .accentColor : nil)
                     }
-                    .buttonStyle(.liquidGlassPress(scale: 0.93))
+                    .buttonStyle(.liquidGlassPress)
 
                     Button {
                         isShowingImporter = true
@@ -559,7 +565,7 @@ struct HomeGalleryView: View {
                             .contentShape(Capsule())
                             .liquidGlassPill(interactive: false)
                     }
-                    .buttonStyle(.liquidGlassPress(scale: 0.95))
+                    .buttonStyle(.liquidGlassPress)
 
                     Menu {
                         Button {
@@ -640,7 +646,7 @@ struct HomeGalleryView: View {
                                     .frame(width: 24, height: 24)
                                     .background(Color.primary.opacity(0.08), in: Circle())
                             }
-                            .buttonStyle(.liquidGlassPress(scale: 0.88))
+                            .buttonStyle(.liquidGlassPress)
                             .transition(.scale(scale: 0.45).combined(with: .opacity))
                         }
                     }
@@ -706,7 +712,7 @@ struct HomeGalleryView: View {
         .font(.subheadline.weight(.medium))
         .foregroundStyle(.primary)
         .padding(.horizontal, 15)
-        .padding(.vertical, 9)
+        .frame(height: 40)
         .liquidGlassPill(interactive: false)
     }
 
@@ -809,6 +815,8 @@ private struct DraftGridCard: View {
     let onTap: () -> Void
     let onToggleFavorite: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
         VStack(spacing: 10) {
             // Thumbnail with independent top-right badge & bottom-right favorite button (no hardcoded vertical padding)
@@ -850,7 +858,13 @@ private struct DraftGridCard: View {
                                     .foregroundStyle(.primary)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 4)
-                                    .liquidGlassPill(interactive: false)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                                    .overlay(
+                                        Capsule().strokeBorder(
+                                            colorScheme == .dark ? Color.white.opacity(0.18) : Color.black.opacity(0.10),
+                                            lineWidth: 0.65
+                                        )
+                                    )
                                     .padding(10)
                             }
                         }
@@ -861,7 +875,13 @@ private struct DraftGridCard: View {
                                 .foregroundStyle(.red)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
-                                .liquidGlassPill(interactive: false)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        Color.red.opacity(0.28),
+                                        lineWidth: 0.65
+                                    )
+                                )
                                 .padding(10)
                         } else if isSelectMode {
                             Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
@@ -883,9 +903,15 @@ private struct DraftGridCard: View {
                             .foregroundStyle(draft.isFavorite ? Color.orange : Color.primary.opacity(0.75))
                             .frame(width: 32, height: 32)
                             .contentShape(Circle())
-                            .liquidGlassCircle(interactive: false)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay(
+                                Circle().strokeBorder(
+                                    colorScheme == .dark ? Color.white.opacity(0.18) : Color.black.opacity(0.10),
+                                    lineWidth: 0.65
+                                )
+                            )
                     }
-                    .buttonStyle(.liquidGlassPress(scale: 0.90))
+                    .buttonStyle(.liquidGlassPress)
                     .padding(10)
                 }
             }

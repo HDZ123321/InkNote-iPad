@@ -62,9 +62,9 @@ struct ImportLayoutPickerView: View {
                         .font(.caption.bold())
                         .foregroundStyle(.primary)
                         .frame(width: 30, height: 30)
-                        .liquidGlassCircle(interactive: false)
+                        .background(Color.primary.opacity(0.08), in: Circle())
                 }
-                .buttonStyle(.liquidGlassPress(scale: 0.90))
+                .buttonStyle(.liquidGlassPress)
             }
 
             // Visual Layout Direction Cards
@@ -177,9 +177,10 @@ struct ImportLayoutPickerView: View {
                         .foregroundStyle(.primary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
-                        .liquidGlassPill(interactive: false)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.7))
                 }
-                .buttonStyle(.liquidGlassPress(scale: 0.96))
+                .buttonStyle(.liquidGlassPress)
 
                 Button {
                     onConfirm(selectedDirection, setAsDefault, pdfAsPagedNotebook)

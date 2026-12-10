@@ -206,7 +206,6 @@ struct FloatingCalculatorView: View {
             .frame(width: 274)
             .darkLiquidGlassCard(cornerRadius: 30)
         }
-        .compositingGroup()
         .offset(x: positionOffset.width, y: positionOffset.height)
         .transaction { txn in
             if isDragging { txn.animation = nil }

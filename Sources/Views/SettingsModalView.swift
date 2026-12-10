@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct SettingsModalView: View {
     @EnvironmentObject private var store: DraftStore
@@ -293,6 +294,36 @@ struct SettingsModalView: View {
         .buttonStyle(.plain)
     }
 
+    private func glassToggleRow(
+        _ title: String,
+        subtitle: String? = nil,
+        isOn: Binding<Bool>,
+        tint: Color = Color(red: 0.20, green: 0.78, blue: 0.35)
+    ) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.body)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.55)
+                withAnimation(InkMotion.glassPress) {
+                    isOn.wrappedValue.toggle()
+                }
+            }
+
+            LiquidGlassSwitch(isOn: isOn, tint: tint, compact: true)
+        }
+        .padding(.vertical, 2)
+    }
+
     private func settingsRow(icon: String, tint: Color, title: String, destination: SettingsDestination) -> some View {
         NavigationLink(value: destination) {
             HStack(spacing: 14) {
@@ -373,8 +404,8 @@ struct SettingsModalView: View {
                             Text(mode.rawValue).tag(mode)
                         }
                     }
-                    Toggle("状态栏", isOn: settingBinding(\.showStatusBar))
-                    Toggle("笔盒", isOn: settingBinding(\.showPenBox))
+                    glassToggleRow("状态栏", isOn: settingBinding(\.showStatusBar))
+                    glassToggleRow("笔盒", isOn: settingBinding(\.showPenBox))
 
                     Picker("笔样式", selection: settingBinding(\.penBoxStyle)) {
                         ForEach(PenBoxVisualStyle.allCases) { style in
@@ -497,29 +528,21 @@ struct SettingsModalView: View {
         case .writingTools:
             Form {
                 Section("笔与书写") {
-                    Toggle(isOn: settingBinding(\.showNativePencilBar)) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("显示原生笔")
-                            Text("是否显示系统 Pencil 工具栏")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    glassToggleRow(
+                        "显示原生笔",
+                        subtitle: "是否显示系统 Pencil 工具栏",
+                        isOn: settingBinding(\.showNativePencilBar)
+                    )
 
-                    Toggle(isOn: settingBinding(\.perfectShapeEnabled)) {
-                        Text("完美形状")
-                    }
+                    glassToggleRow("完美形状", isOn: settingBinding(\.perfectShapeEnabled))
 
-                    Toggle(isOn: settingBinding(\.handwritingBeautify)) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("手写美化")
-                            Text("自动优化新写入文字的整齐度，并尽量保留原有书写风格")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    glassToggleRow(
+                        "手写美化",
+                        subtitle: "自动优化新写入文字的整齐度，并尽量保留原有书写风格",
+                        isOn: settingBinding(\.handwritingBeautify)
+                    )
 
-                    Toggle("马克笔的混合模式", isOn: settingBinding(\.markerBlendMode))
+                    glassToggleRow("马克笔的混合模式", isOn: settingBinding(\.markerBlendMode))
                 }
                 .listRowBackground(glassRowFill)
 
@@ -530,14 +553,11 @@ struct SettingsModalView: View {
                         }
                     }
 
-                    Toggle(isOn: settingBinding(\.eraserAnimationEnabled)) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("擦除粒子与渐隐动画")
-                            Text("擦除时展示橡皮光环、橡皮屑及笔迹渐隐效果")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    glassToggleRow(
+                        "擦除粒子与渐隐动画",
+                        subtitle: "擦除时展示橡皮光环、橡皮屑及笔迹渐隐效果",
+                        isOn: settingBinding(\.eraserAnimationEnabled)
+                    )
 
                     Picker("涂抹擦除", selection: settingBinding(\.scribbleEraseMode)) {
                         ForEach(ScribbleEraseMode.allCases) { mode in
@@ -545,16 +565,13 @@ struct SettingsModalView: View {
                         }
                     }
 
-                    Toggle(isOn: settingBinding(\.eraserAutoDeselect)) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("自动取消选择")
-                            Text("橡皮擦抹一笔后自动切回上一支常用笔")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    glassToggleRow(
+                        "自动取消选择",
+                        subtitle: "橡皮擦抹一笔后自动切回上一支常用笔",
+                        isOn: settingBinding(\.eraserAutoDeselect)
+                    )
 
-                    Toggle("轻捏时临时擦除", isOn: settingBinding(\.squeezeTempErase))
+                    glassToggleRow("轻捏时临时擦除", isOn: settingBinding(\.squeezeTempErase))
                 }
                 .listRowBackground(glassRowFill)
 
@@ -565,14 +582,11 @@ struct SettingsModalView: View {
                         }
                     }
 
-                    Toggle(isOn: settingBinding(\.smartFontSizeAlign)) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("智能字号对齐")
-                            Text("美化后的字号与上次相差不超过 5 pt 时，沿用上次的字号。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    glassToggleRow(
+                        "智能字号对齐",
+                        subtitle: "美化后的字号与上次相差不超过 5 pt 时，沿用上次的字号。",
+                        isOn: settingBinding(\.smartFontSizeAlign)
+                    )
 
                     Stepper("默认字号：\(Int(store.settings.defaultFontSize)) pt", value: settingBinding(\.defaultFontSize), in: 14...36, step: 2)
                 }
@@ -603,26 +617,20 @@ struct SettingsModalView: View {
                 .listRowBackground(glassRowFill)
 
                 Section {
-                    Toggle(isOn: settingBinding(\.presentationTouchDots)) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("演示模式")
-                            Text("在触摸屏幕时，显示触碰点")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    glassToggleRow(
+                        "演示模式",
+                        subtitle: "在触摸屏幕时，显示触碰点",
+                        isOn: settingBinding(\.presentationTouchDots)
+                    )
                 }
                 .listRowBackground(glassRowFill)
 
                 Section("通用") {
-                    Toggle(isOn: settingBinding(\.lockScaleRatio)) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("锁定比例尺")
-                            Text("屏幕方向锁定，锁定方向同时锁定缩放比例")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    glassToggleRow(
+                        "锁定比例尺",
+                        subtitle: "屏幕方向锁定，锁定方向同时锁定缩放比例",
+                        isOn: settingBinding(\.lockScaleRatio)
+                    )
 
                     Picker("画布滑动灵敏度", selection: settingBinding(\.scrollSensitivity)) {
                         ForEach(CanvasScrollSensitivity.allCases) { sens in
@@ -630,19 +638,16 @@ struct SettingsModalView: View {
                         }
                     }
 
-                    Toggle("显示左下角缩放指示器", isOn: settingBinding(\.showZoomBadge))
+                    glassToggleRow("显示左下角缩放指示器", isOn: settingBinding(\.showZoomBadge))
                 }
                 .listRowBackground(glassRowFill)
 
                 Section {
-                    Toggle(isOn: settingBinding(\.keepScreenAwake)) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("保持屏幕活跃")
-                            Text("开启时，会忽略 iOS 睡眠计时器")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    glassToggleRow(
+                        "保持屏幕活跃",
+                        subtitle: "开启时，会忽略 iOS 睡眠计时器",
+                        isOn: settingBinding(\.keepScreenAwake)
+                    )
                 }
                 .listRowBackground(glassRowFill)
             }
@@ -652,47 +657,35 @@ struct SettingsModalView: View {
         case .media:
             Form {
                 Section {
-                    Toggle("自动对齐矫正", isOn: settingBinding(\.autoAlignSnap))
-                    Toggle(isOn: settingBinding(\.showAlignmentGuides)) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("参考线")
-                            Text("打开后，将智能显示对齐参考线")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    glassToggleRow("自动对齐矫正", isOn: settingBinding(\.autoAlignSnap))
+                    glassToggleRow(
+                        "参考线",
+                        subtitle: "打开后，将智能显示对齐参考线",
+                        isOn: settingBinding(\.showAlignmentGuides)
+                    )
                 }
                 .listRowBackground(glassRowFill)
 
                 Section("默认媒体选项") {
-                    Toggle("圆角", isOn: settingBinding(\.mediaRoundedCorners))
+                    glassToggleRow("圆角", isOn: settingBinding(\.mediaRoundedCorners))
 
-                    Toggle(isOn: settingBinding(\.compressImagesInfinite)) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("压缩添加的图片 (无限文稿)")
-                            Text("压缩将占用更小的内存，但可能会损失一些清晰度，应用于无限文稿")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    glassToggleRow(
+                        "压缩添加的图片 (无限文稿)",
+                        subtitle: "压缩将占用更小的内存，但可能会损失一些清晰度，应用于无限文稿",
+                        isOn: settingBinding(\.compressImagesInfinite)
+                    )
 
-                    Toggle(isOn: settingBinding(\.compressImagesNotes)) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("压缩添加的图片 (笔记)")
-                            Text("压缩将占用更小的内存，但可能会损失一些清晰度，应用于笔记/PDF")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    glassToggleRow(
+                        "压缩添加的图片 (笔记)",
+                        subtitle: "压缩将占用更小的内存，但可能会损失一些清晰度，应用于笔记/PDF",
+                        isOn: settingBinding(\.compressImagesNotes)
+                    )
 
-                    Toggle(isOn: settingBinding(\.gifPauseByDefault)) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("GIF 支持暂停或者播放")
-                            Text("如果打开，默认 GIF 将是暂停")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    glassToggleRow(
+                        "GIF 支持暂停或者播放",
+                        subtitle: "如果打开，默认 GIF 将是暂停",
+                        isOn: settingBinding(\.gifPauseByDefault)
+                    )
                 }
                 .listRowBackground(glassRowFill)
 
@@ -773,7 +766,7 @@ struct SettingsModalView: View {
                         }
                     }
 
-                    Toggle("豆包默认使用桌面端排版（完整扫码视图）", isOn: settingBinding(\.doubaoUseDesktopUA))
+                    glassToggleRow("豆包默认使用桌面端排版（完整扫码视图）", isOn: settingBinding(\.doubaoUseDesktopUA), tint: .indigo)
 
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
@@ -847,19 +840,26 @@ struct SettingsModalView: View {
             Form {
                 Section("选择在 AI 助手中显示的快捷指令") {
                     ForEach(AIQuickAction.allCases) { action in
-                        Toggle(isOn: Binding(
-                            get: { !store.settings.aiDisabledActions.contains(action.rawValue) },
-                            set: { enabled in
-                                if enabled {
-                                    store.settings.aiDisabledActions.removeAll { $0 == action.rawValue }
-                                } else if !store.settings.aiDisabledActions.contains(action.rawValue) {
-                                    store.settings.aiDisabledActions.append(action.rawValue)
-                                }
-                                store.saveSettings()
-                            }
-                        )) {
+                        HStack(spacing: 12) {
                             Label(action.title, systemImage: action.systemImage)
+                            Spacer(minLength: 8)
+                            LiquidGlassSwitch(
+                                isOn: Binding(
+                                    get: { !store.settings.aiDisabledActions.contains(action.rawValue) },
+                                    set: { enabled in
+                                        if enabled {
+                                            store.settings.aiDisabledActions.removeAll { $0 == action.rawValue }
+                                        } else if !store.settings.aiDisabledActions.contains(action.rawValue) {
+                                            store.settings.aiDisabledActions.append(action.rawValue)
+                                        }
+                                        store.saveSettings()
+                                    }
+                                ),
+                                tint: .indigo,
+                                compact: true
+                            )
                         }
+                        .padding(.vertical, 2)
                     }
                 }
                 .listRowBackground(glassRowFill)
@@ -902,7 +902,7 @@ struct SettingsModalView: View {
                 .listRowBackground(glassRowFill)
 
                 Section {
-                    Toggle("显示连接符", isOn: settingBinding(\.mindMapShowConnectors))
+                    glassToggleRow("显示连接符", isOn: settingBinding(\.mindMapShowConnectors))
                 } footer: {
                     Text("脑图选项")
                 }
@@ -914,8 +914,8 @@ struct SettingsModalView: View {
         case .handwritingOCR:
             Form {
                 Section {
-                    Toggle("手写识别与搜索 (无限文稿)", isOn: settingBinding(\.ocrInfiniteEnabled))
-                    Toggle("手写识别与搜索 (笔记)", isOn: settingBinding(\.ocrNotesEnabled))
+                    glassToggleRow("手写识别与搜索 (无限文稿)", isOn: settingBinding(\.ocrInfiniteEnabled), tint: .cyan)
+                    glassToggleRow("手写识别与搜索 (笔记)", isOn: settingBinding(\.ocrNotesEnabled), tint: .cyan)
                 } header: {
                     Text("该功能可能导致发热和耗电！")
                 } footer: {
@@ -943,8 +943,8 @@ struct SettingsModalView: View {
         case .utilities:
             Form {
                 Section {
-                    Toggle("标尺", isOn: settingBinding(\.showRulerTool))
-                    Toggle("PPT 视图", isOn: settingBinding(\.enablePPTView))
+                    glassToggleRow("标尺", isOn: settingBinding(\.showRulerTool), tint: .orange)
+                    glassToggleRow("PPT 视图", isOn: settingBinding(\.enablePPTView), tint: .orange)
                 } footer: {
                     Text("开启「标尺」会在画布上显示可自由拖动和双指旋转的半透明标尺；开启「PPT 视图」可在画布右上角菜单一键进入基于大头针的逐帧演示模式。")
                 }
@@ -958,6 +958,14 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.3.0 内存与卡顿根因根治 · 原生液态玻璃 2.1 光学重构") {
+                    Label("彻底消除大画布缩略图/PDF 导出/套索转图的显存 OOM 与主线程冻结：全链路安全限幅笔迹光栅化分辨率（缩略图 ≤540px、套索 ≤2048px、PDF 导出 ≤4096px），跳过无变更重复渲染并以真实像素字节计入 NSCache 上限", systemImage: "bolt.shield.fill")
+                    Label("画布对象层与遮挡胶带层轻量化签名比对：彻底停止保存视口/缩放微调时的 6000×30000 视图树重建，公式卡片改用画布自适应轻量磨砂面板防缩放伪影，并全面移除阻断 iPadOS 26 实时折射的 compositingGroup", systemImage: "square.stack.3d.up.slash")
+                    Label("深度集成 bilalgursen/liquid-glass 全套交互原语：消除 iPadOS 26 原生 .glassEffect 叠层雾感与玻璃套玻璃（支持 embeddedInGlass 内嵌轨道），全面上线共享玻璃按钮组（GlassButtonGroup）、融合异步按钮（GlassActionButton）、镜面复选框（GlassCheckbox）与原生按压膨胀内发光", systemImage: "sparkles.rectangle.stack.fill")
+                    Label("全面落实「玻璃在控件，面板归纯净」：首页筛选栏统一 40pt 控件节奏、设置开关支持整行文字轻触切换、光学体验区支持实时试玩全部液态玻璃控件，消除 26+ 并发 .glassEffect 过绘", systemImage: "ipad.landscape")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.2.0 iPad Air 7 (M3) 深度优化 · 全维度诊断日志中心") {
                     Label("iPad Air 7 (M3) 专项温控与续航调优：新增「智能平衡 / 极致画质 / 长续航冷静」三档性能策略，自动响应机身温控与低电量状态动态降低液态玻璃 GPU 负载", systemImage: "cpu.fill")
                     Label("8GB 统一内存与 60Hz 渲染优化：动态限幅画布高倍率显存占用、优化 CATiledLayer 瓦片层级、消除无意义的视图树重建、缓存 Apple Pencil Pro 悬停光标路径并移除后台空转计时器", systemImage: "memorychip")
@@ -1065,7 +1073,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("4.2.0 (iPad Air 7 M3 专项优化 · 全维度诊断日志中心)").foregroundStyle(.secondary)
+                        Text("4.3.0 (Build 27 · 内存卡顿根治 · Liquid Glass 2.1)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")
@@ -1111,9 +1119,56 @@ private struct LiquidGlassLivePreviewStage: View {
     @State private var tab: PreviewTab = .optics
     @State private var sliderVal: CGFloat = 0.62
     @State private var switchOn: Bool = true
+    @State private var checkOn: Bool = true
+    @State private var selectedGroupIcon: Int = 0
 
     var body: some View {
-        ZStack {
+        VStack(spacing: 11) {
+            HStack(spacing: 10) {
+                Text("实时光学体验区（折射 · 透镜 · 共享体 · 勾选）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.94))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                LiquidGlassSwitch(isOn: $switchOn, tint: .cyan, compact: true)
+            }
+
+            LiquidGlassTravellingTabs(
+                items: PreviewTab.allCases,
+                selection: $tab,
+                title: \.rawValue,
+                compact: true,
+                embeddedInGlass: false
+            )
+
+            LiquidGlassSlider(value: $sliderVal, in: 0...1, tint: .white, trackHeight: 11)
+
+            HStack(spacing: 10) {
+                LiquidGlassCheckbox(isChecked: $checkOn, tint: .cyan)
+                Text("镜面勾选")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.55)
+                        withAnimation(InkMotion.glassPress) {
+                            checkOn.toggle()
+                        }
+                    }
+
+                Spacer(minLength: 6)
+
+                LiquidGlassButtonGroup(size: .sm, material: .clear, spacing: 2) {
+                    previewGroupButton(index: 0, systemName: "sparkles")
+                    LiquidGlassButtonGroupSeparator(length: 14)
+                    previewGroupButton(index: 1, systemName: "wand.and.stars")
+                    LiquidGlassButtonGroupSeparator(length: 14)
+                    previewGroupButton(index: 2, systemName: "drop.fill")
+                }
+            }
+        }
+        .padding(14)
+        .background {
             // Vivid luminous mesh backdrop so clear glass optics & dispersion are unmistakably visible
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .fill(
@@ -1142,33 +1197,32 @@ private struct LiquidGlassLivePreviewStage: View {
                         .offset(x: -20, y: 24)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-
-            VStack(spacing: 12) {
-                HStack {
-                    Text("实时光学体验区（拖拽滑块/切换标签感受折射）")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.92))
-                    Spacer()
-                    LiquidGlassSwitch(isOn: $switchOn, tint: .cyan, compact: true)
-                }
-
-                LiquidGlassTravellingTabs(
-                    items: PreviewTab.allCases,
-                    selection: $tab,
-                    title: \.rawValue,
-                    compact: true
-                )
-
-                LiquidGlassSlider(value: $sliderVal, in: 0...1, tint: .white, trackHeight: 11)
-            }
-            .padding(14)
         }
-        .frame(height: 158)
+    }
+
+    private func previewGroupButton(index: Int, systemName: String) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
+            withAnimation(InkMotion.glassPress) {
+                selectedGroupIcon = index
+            }
+        } label: {
+            Image(systemName: systemName)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(selectedGroupIcon == index ? Color.white : Color.white.opacity(0.76))
+                .frame(width: 30, height: 26)
+                .background(
+                    Capsule()
+                        .fill(selectedGroupIcon == index ? Color.white.opacity(0.22) : Color.clear)
+                )
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.liquidGlassGroupItem)
     }
 }
 
 private extension View {
     func settingsGlassSurface(colorScheme: ColorScheme, cornerRadius: CGFloat = 22) -> some View {
-        self.liquidGlassCard(cornerRadius: cornerRadius, interactive: false)
+        self.plainSurfacePanel(cornerRadius: cornerRadius)
     }
 }

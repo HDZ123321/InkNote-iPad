@@ -44,9 +44,10 @@ struct PenInspectorPopoverView: View {
                         .font(.caption.bold())
                         .foregroundStyle(.primary)
                         .frame(width: 28, height: 28)
-                        .liquidGlassCircle(interactive: true)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassPress)
             }
 
             if tool == .eraser {
@@ -196,7 +197,8 @@ struct PenInspectorPopoverView: View {
                 items: EraserBehaviorMode.allCases,
                 selection: $eraserMode,
                 title: \.rawValue,
-                compact: false
+                compact: false,
+                embeddedInGlass: true
             )
             .frame(maxWidth: .infinity)
         }

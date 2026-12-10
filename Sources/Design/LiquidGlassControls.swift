@@ -22,6 +22,7 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
     var badgeCount: ((Item) -> Int)? = nil
     var darkSurface: Bool = false
     var compact: Bool = false
+    var embeddedInGlass: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -29,6 +30,7 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
 
     @State private var frames: [Int: CGRect] = [:]
     @State private var isDraggingLens: Bool = false
+    @State private var didDragSwitch: Bool = false
     @State private var dragCenterX: CGFloat? = nil
     @State private var isTravelling: Bool = false
     @State private var landingFlashOpacity: Double = 0.0
@@ -121,20 +123,25 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
                     )
             }
         }
-        .modifier(TravellingTabsOuterGlassModifier(applyOuterGlass: !darkSurface))
+        .modifier(TravellingTabsOuterGlassModifier(applyOuterGlass: !darkSurface, embeddedInGlass: embeddedInGlass))
         .onPreferenceChange(TravellingTabFrameKey.self) { updated in
             if frames != updated {
                 frames = updated
             }
         }
         .simultaneousGesture(
-            DragGesture(minimumDistance: 8, coordinateSpace: .named("TravellingTabsSpace"))
+            DragGesture(minimumDistance: 10, coordinateSpace: .named("TravellingTabsSpace"))
                 .updating($isGestureActive) { _, state, _ in
                     state = true
                 }
                 .onChanged { value in
                     guard !items.isEmpty else { return }
+                    let dx = abs(value.translation.width)
+                    let dy = abs(value.translation.height)
                     if !isDraggingLens {
+                        // Directional arbitration: only hijack as lens drag for deliberate horizontal swipes
+                        guard dx > 12 && dx > dy * 1.5 else { return }
+                        didDragSwitch = false
                         withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
                             isDraggingLens = true
                         }
@@ -143,6 +150,7 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
                     if let hitIndex = nearestItemIndex(forX: value.location.x),
                        hitIndex < items.count,
                        items[hitIndex] != selection {
+                        didDragSwitch = true
                         UISelectionFeedbackGenerator().selectionChanged()
                         withAnimation(InkMotion.adaptive(InkMotion.glassSlide, reduceMotion: reduceMotion)) {
                             selection = items[hitIndex]
@@ -151,7 +159,10 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
                 }
                 .onEnded { value in
                     guard isDraggingLens else { return }
-                    if let hitIndex = nearestItemIndex(forX: value.location.x), hitIndex < items.count {
+                    if let hitIndex = nearestItemIndex(forX: value.location.x),
+                       hitIndex < items.count,
+                       items[hitIndex] != selection {
+                        didDragSwitch = true
                         selection = items[hitIndex]
                     }
                     withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
@@ -159,6 +170,9 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
                         dragCenterX = nil
                     }
                     triggerLandingFlash()
+                    DispatchQueue.main.async {
+                        didDragSwitch = false
+                    }
                 }
         )
         .coordinateSpace(name: "TravellingTabsSpace")
@@ -168,11 +182,15 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
                     isDraggingLens = false
                     dragCenterX = nil
                 }
+                DispatchQueue.main.async {
+                    didDragSwitch = false
+                }
             }
         }
         .onDisappear {
             travelTask?.cancel()
             isDraggingLens = false
+            didDragSwitch = false
             dragCenterX = nil
             isTravelling = false
         }
@@ -180,15 +198,15 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
 
     @ViewBuilder
     private func travellingLensPill(rect: CGRect, darkLook: Bool) -> some View {
-        let swellW: CGFloat = lensActive ? rect.width * 1.09 : rect.width
-        let swellH: CGFloat = lensActive ? rect.height * 1.24 : rect.height
+        let swellW: CGFloat = lensActive ? rect.width * 1.07 : rect.width
+        let swellH: CGFloat = lensActive ? rect.height * 1.20 : rect.height
         // Subtract the 4pt outer padding offset since TravellingTabsSpace sits on the padded container
         let offsetX = (rect.minX - 4) - (swellW - rect.width) * 0.5
         let offsetY = (rect.minY - 4) - (swellH - rect.height) * 0.5
 
         ZStack {
             if lensActive {
-                // High-transparency optical glass lens (no nested `.glassEffect` inside outer `.liquidGlassPill` to avoid double-refraction artifacts)
+                // High-transparency optical glass lens (no nested `.glassEffect` inside outer track)
                 Capsule()
                     .fill(
                         LinearGradient(
@@ -221,33 +239,34 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
                             isClear: true,
                             tint: nil,
                             chromaticRim: glassConfig.chromaticRim,
-                            isDarkSurface: darkLook
+                            isDarkSurface: darkLook,
+                            nativeGlassMode: false
                         )
                     }
                     .shadow(color: Color.black.opacity(darkLook ? 0.28 : 0.12), radius: 8, y: 3)
             } else {
-                // Crisp resting frosted highlight pill
+                // Crisp luminous resting pill over tinted recessed glass track
                 Capsule()
                     .fill(
                         darkSurface
-                            ? Color.white.opacity(0.22)
-                            : (darkLook ? Color.white.opacity(0.14) : Color.white.opacity(0.78))
+                            ? Color.white.opacity(0.24)
+                            : (darkLook ? Color.white.opacity(0.20) : Color.white.opacity(0.94))
                     )
                     .overlay(
                         Capsule()
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        Color.white.opacity(darkLook ? 0.34 : 0.90),
-                                        Color.white.opacity(darkLook ? 0.08 : 0.22)
+                                        Color.white.opacity(darkLook ? 0.42 : 0.98),
+                                        Color.white.opacity(darkLook ? 0.10 : 0.30)
                                     ],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 ),
-                                lineWidth: 0.85
+                                lineWidth: 0.9
                             )
                     )
-                    .shadow(color: Color.black.opacity(darkLook ? 0.24 : 0.08), radius: 5, y: 2)
+                    .shadow(color: Color.black.opacity(darkLook ? 0.26 : 0.09), radius: 5, y: 2)
             }
 
             // Brief `GLOW_BRIEF` luminous landing flash
@@ -283,6 +302,7 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
     }
 
     private func selectItem(at idx: Int, triggerTravelLens: Bool) {
+        guard !isDraggingLens && !didDragSwitch else { return }
         guard idx < items.count else { return }
         let target = items[idx]
         guard target != selection else { return }
@@ -328,10 +348,40 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
 
 private struct TravellingTabsOuterGlassModifier: ViewModifier {
     let applyOuterGlass: Bool
+    let embeddedInGlass: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
     func body(content: Content) -> some View {
         if applyOuterGlass {
-            // IMPORTANT: Container holding multiple Buttons MUST use interactive: false
-            content.liquidGlassPill(interactive: false)
+            if embeddedInGlass {
+                let dark = colorScheme == .dark
+                content
+                    .background(
+                        Capsule()
+                            .fill(Color.primary.opacity(dark ? 0.12 : 0.065))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                dark ? Color.white.opacity(0.16) : Color.black.opacity(0.09),
+                                lineWidth: 0.65
+                            )
+                            .allowsHitTesting(false)
+                    )
+            } else {
+                // Tinted recessed glass track so the active pill pops crisply over plain panels.
+                // Container holding multiple Buttons MUST use interactive: false.
+                content
+                    .background(
+                        Capsule()
+                            .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.055))
+                    )
+                    .liquidGlassPill(
+                        interactive: false,
+                        tint: colorScheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.035),
+                        material: .tinted
+                    )
+            }
         } else {
             content
         }
@@ -528,23 +578,25 @@ struct LiquidGlassSlider: View {
     ) -> some View {
         ZStack {
             if activeLens {
-                // Crystal-clear magnifying glass lens while dragging
+                // Crystal-clear magnifying optical glass lens while dragging (zero nested `.glassEffect` double-blur!)
                 Capsule()
-                    .fill(Color.clear)
-                    .liquidGlass(
-                        in: Capsule(),
-                        interactive: false,
-                        tint: nil,
-                        clear: true,
-                        shadowRadius: 12,
-                        showOpticalRim: true
+                    .fill(
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity(colorScheme == .dark ? 0.22 : 0.44), location: 0.0),
+                                .init(color: Color.white.opacity(colorScheme == .dark ? 0.06 : 0.12), location: 0.48),
+                                .init(color: Color.white.opacity(colorScheme == .dark ? 0.14 : 0.26), location: 1.0)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
                     )
                     .overlay(
                         Capsule()
                             .fill(
                                 RadialGradient(
                                     colors: [
-                                        Color.white.opacity(colorScheme == .dark ? 0.16 : 0.28),
+                                        Color.white.opacity(colorScheme == .dark ? 0.16 : 0.30),
                                         Color.clear
                                     ],
                                     center: .center,
@@ -553,6 +605,17 @@ struct LiquidGlassSlider: View {
                                 )
                             )
                     )
+                    .overlay {
+                        LiquidGlassOpticalRimOverlay(
+                            shape: Capsule(),
+                            isClear: true,
+                            tint: nil,
+                            chromaticRim: glassConfig.chromaticRim,
+                            isDarkSurface: colorScheme == .dark,
+                            nativeGlassMode: false
+                        )
+                    }
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.14), radius: 10, y: 4)
             } else {
                 // Crisp frosted white pill at rest (matches bilalgursen/liquid-glass resting thumb)
                 Capsule()
@@ -618,6 +681,7 @@ struct LiquidGlassSwitch: View {
 
     @State private var isPressed: Bool = false
     @State private var isCrossing: Bool = false
+    @State private var isHorizontalDragging: Bool = false
     @State private var dragProgress: CGFloat? = nil
     @State private var crossingTask: Task<Void, Never>? = nil
     @GestureState private var isGestureActive: Bool = false
@@ -657,18 +721,20 @@ struct LiquidGlassSwitch: View {
                 )
                 .frame(width: trackW, height: trackH)
 
-            // Morphing Frosted Knob <-> Clear Optical Lens Droplet
+            // Morphing Frosted Knob <-> Clear Optical Lens Droplet (zero nested `.glassEffect` blur)
             ZStack {
                 if lensClearActive {
                     Capsule()
-                        .fill(Color.clear)
-                        .liquidGlass(
-                            in: Capsule(),
-                            interactive: false,
-                            tint: nil,
-                            clear: true,
-                            shadowRadius: 8,
-                            showOpticalRim: true
+                        .fill(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Color.white.opacity(colorScheme == .dark ? 0.24 : 0.48), location: 0.0),
+                                    .init(color: Color.white.opacity(colorScheme == .dark ? 0.06 : 0.12), location: 0.5),
+                                    .init(color: Color.white.opacity(colorScheme == .dark ? 0.16 : 0.28), location: 1.0)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
                         )
                         .overlay(
                             Capsule()
@@ -681,6 +747,17 @@ struct LiquidGlassSwitch: View {
                                     )
                                 )
                         )
+                        .overlay {
+                            LiquidGlassOpticalRimOverlay(
+                                shape: Capsule(),
+                                isClear: true,
+                                tint: nil,
+                                chromaticRim: glassConfig.chromaticRim,
+                                isDarkSurface: colorScheme == .dark,
+                                nativeGlassMode: false
+                            )
+                        }
+                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.14), radius: 7, y: 2.5)
                 } else {
                     Capsule()
                         .fill(
@@ -710,36 +787,41 @@ struct LiquidGlassSwitch: View {
         }
         .frame(width: trackW, height: trackH)
         .contentShape(Rectangle().inset(by: -6))
-        .gesture(
-            DragGesture(minimumDistance: 0)
+        .onTapGesture {
+            toggleSwitch()
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 10)
                 .updating($isGestureActive) { _, state, _ in
                     state = true
                 }
                 .onChanged { drag in
-                    if !isPressed {
+                    let dx = drag.translation.width
+                    let dy = drag.translation.height
+                    if !isHorizontalDragging {
+                        // Directional arbitration: never hijack vertical ScrollView scrolling!
+                        guard abs(dx) > 8 && abs(dx) > abs(dy) * 1.35 else { return }
+                        isHorizontalDragging = true
                         withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
                             isPressed = true
                         }
                     }
-                    let dx = drag.translation.width
-                    if abs(dx) > 3 {
-                        let start: CGFloat = isOn ? 1.0 : 0.0
-                        dragProgress = min(1.0, max(0.0, start + dx / max(travel, 1)))
-                    }
+                    let start: CGFloat = isOn ? 1.0 : 0.0
+                    dragProgress = min(1.0, max(0.0, start + dx / max(travel, 1)))
                 }
                 .onEnded { drag in
+                    guard isHorizontalDragging else { return }
                     let dx = drag.translation.width
                     let predictedDx = drag.predictedEndTranslation.width
                     let nextValue: Bool
-                    if abs(dx) <= 3 {
-                        nextValue = !isOn
-                    } else if abs(predictedDx - dx) > 18 {
+                    if abs(predictedDx - dx) > 18 {
                         nextValue = (predictedDx - dx) > 0
                     } else {
                         nextValue = (dragProgress ?? (isOn ? 1 : 0)) > 0.5
                     }
 
                     let changed = (nextValue != isOn)
+                    isHorizontalDragging = false
                     dragProgress = nil
 
                     if changed {
@@ -753,7 +835,8 @@ struct LiquidGlassSwitch: View {
                 }
         )
         .onChange(of: isGestureActive) { _, active in
-            if !active && (isPressed || dragProgress != nil) {
+            if !active && (isPressed || isHorizontalDragging || dragProgress != nil) {
+                isHorizontalDragging = false
                 withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
                     isPressed = false
                     dragProgress = nil
@@ -766,8 +849,17 @@ struct LiquidGlassSwitch: View {
         .onDisappear {
             crossingTask?.cancel()
             isPressed = false
+            isHorizontalDragging = false
             dragProgress = nil
             isCrossing = false
+        }
+    }
+
+    private func toggleSwitch() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.65)
+        triggerCrossingLens()
+        withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
+            isOn.toggle()
         }
     }
 
@@ -1020,5 +1112,378 @@ struct LiquidGlassToastPill: View {
         .padding(.trailing, 16)
         .padding(.vertical, 8)
         .liquidGlassPill(interactive: false)
+    }
+}
+
+// MARK: - 6. Shared Single-Body Button Group (`GlassButtonGroup` — "Share" Verb)
+
+private struct GlassButtonGroupPressKey: EnvironmentKey {
+    static let defaultValue: ((Bool) -> Void)? = nil
+}
+
+private extension EnvironmentValues {
+    var glassButtonGroupPressHandler: ((Bool) -> Void)? {
+        get { self[GlassButtonGroupPressKey.self] }
+        set { self[GlassButtonGroupPressKey.self] = newValue }
+    }
+}
+
+/// Hairline separator for placing inside a `LiquidGlassButtonGroup` (never nests glass-on-glass).
+struct LiquidGlassButtonGroupSeparator: View {
+    var vertical: Bool = true
+    var length: CGFloat = 20
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Rectangle()
+            .fill(colorScheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.10))
+            .frame(
+                width: vertical ? 0.75 : length,
+                height: vertical ? length : 0.75
+            )
+            .allowsHitTesting(false)
+    }
+}
+
+/// Interior button style for items placed inside `LiquidGlassButtonGroup`:
+/// illuminates gently inside the shared body and notifies the enclosing glass body to swell subtly.
+struct LiquidGlassButtonGroupItemStyle: ButtonStyle {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.glassButtonGroupPressHandler) private var pressHandler
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                Capsule()
+                    .fill(
+                        configuration.isPressed
+                            ? (colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.07))
+                            : Color.clear
+                    )
+            )
+            .onChange(of: configuration.isPressed) { _, pressed in
+                pressHandler?(pressed)
+            }
+    }
+}
+
+extension ButtonStyle where Self == LiquidGlassButtonGroupItemStyle {
+    static var liquidGlassGroupItem: LiquidGlassButtonGroupItemStyle { LiquidGlassButtonGroupItemStyle() }
+}
+
+/// Unified single body of Liquid Glass (`GlassButtonGroup` — "Share" verb) holding plain interior items
+/// separated by `LiquidGlassButtonGroupSeparator`, with gentle whole-body swell on press — never nesting glass-on-glass!
+struct LiquidGlassButtonGroup<Content: View>: View {
+    var size: LiquidGlassControlSize = .md
+    var material: LiquidGlassMaterialMode = .clear
+    var cornerRadius: CGFloat? = nil
+    var tint: Color? = nil
+    var spacing: CGFloat = 2
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.liquidGlassConfig) private var glassConfig
+
+    @State private var isAnyItemPressed: Bool = false
+
+    var body: some View {
+        let activePhysics = glassConfig.interactivePhysics && !reduceMotion
+        let bodyContent = HStack(spacing: spacing) {
+            content()
+        }
+        .padding(.horizontal, 4)
+        .frame(minHeight: size.height)
+        .environment(\.glassButtonGroupPressHandler) { pressed in
+            if isAnyItemPressed != pressed {
+                isAnyItemPressed = pressed
+            }
+        }
+
+        Group {
+            if let cornerRadius {
+                bodyContent
+                    .liquidGlassCard(
+                        cornerRadius: cornerRadius,
+                        interactive: false,
+                        tint: tint,
+                        material: material
+                    )
+            } else {
+                bodyContent
+                    .liquidGlassPill(
+                        interactive: false,
+                        tint: tint,
+                        material: material
+                    )
+            }
+        }
+        .scaleEffect((isAnyItemPressed && activePhysics) ? 1.022 : 1.0)
+        .animation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion), value: isAnyItemPressed)
+    }
+}
+
+// MARK: - 7. Merging Async Action Button (`GlassActionButton` — "Merge" Verb)
+
+/// Async Liquid Glass action button (`GlassActionButton` — "Merge" verb):
+/// transitions `idle -> pending -> success ✓`, smoothly melting its trailing circular icon droplet
+/// into the glass pill body during execution, flashing on completion, and resetting cleanly.
+struct LiquidGlassActionButton: View {
+    enum Phase: Equatable {
+        case idle
+        case pending
+        case success
+    }
+
+    let title: String
+    var pendingTitle: String? = nil
+    var successTitle: String = "已完成"
+    let icon: String
+    var size: LiquidGlassControlSize = .md
+    var tint: Color = .accentColor
+    var material: LiquidGlassMaterialMode = .tinted
+    let action: @MainActor () async -> Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.liquidGlassConfig) private var glassConfig
+
+    @State private var phase: Phase = .idle
+    @State private var flashOpacity: Double = 0.0
+    @State private var runTask: Task<Void, Never>? = nil
+
+    init(
+        title: String,
+        pendingTitle: String? = nil,
+        successTitle: String = "已完成",
+        icon: String,
+        size: LiquidGlassControlSize = .md,
+        tint: Color = .accentColor,
+        material: LiquidGlassMaterialMode = .tinted,
+        action: @escaping @MainActor () async -> Bool
+    ) {
+        self.title = title
+        self.pendingTitle = pendingTitle
+        self.successTitle = successTitle
+        self.icon = icon
+        self.size = size
+        self.tint = tint
+        self.material = material
+        self.action = action
+    }
+
+    init(
+        title: String,
+        pendingTitle: String? = nil,
+        successTitle: String = "已完成",
+        icon: String,
+        size: LiquidGlassControlSize = .md,
+        tint: Color = .accentColor,
+        material: LiquidGlassMaterialMode = .tinted,
+        action: @escaping @MainActor () async -> Void
+    ) {
+        self.init(
+            title: title,
+            pendingTitle: pendingTitle,
+            successTitle: successTitle,
+            icon: icon,
+            size: size,
+            tint: tint,
+            material: material,
+            action: {
+                await action()
+                return true
+            }
+        )
+    }
+
+    private var isMerged: Bool { phase != .idle }
+
+    var body: some View {
+        Button {
+            triggerAction()
+        } label: {
+            LiquidGlassContainer(spacing: isMerged ? 0 : 8) {
+                HStack(spacing: isMerged ? 0 : 8) {
+                    HStack(spacing: 8) {
+                        if phase == .pending {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(tint)
+                        } else if phase == .success {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: size.iconFontSize, weight: .bold))
+                                .foregroundStyle(.green)
+                                .transition(.scale(scale: 0.5).combined(with: .opacity))
+                        }
+
+                        Text(currentLabel)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(phase == .success ? .green : .primary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, size.horizontalPadding)
+                    .frame(height: size.height)
+                    .overlay {
+                        if flashOpacity > 0.01 {
+                            Capsule()
+                                .fill(Color.white.opacity(flashOpacity))
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .liquidGlassPill(
+                        interactive: false,
+                        tint: phase == .success ? Color.green.opacity(0.22) : tint.opacity(0.18),
+                        material: material
+                    )
+
+                    if !isMerged {
+                        Image(systemName: icon)
+                            .font(.system(size: size.iconFontSize, weight: .semibold))
+                            .foregroundStyle(tint)
+                            .frame(width: size.height, height: size.height)
+                            .liquidGlassCircle(
+                                interactive: false,
+                                tint: tint.opacity(0.18),
+                                material: material
+                            )
+                            .transition(.scale(scale: 0.6).combined(with: .opacity))
+                    }
+                }
+            }
+            .animation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion), value: phase)
+        }
+        .buttonStyle(.liquidGlassPress(material: material))
+        .disabled(phase != .idle)
+        .onDisappear {
+            runTask?.cancel()
+            phase = .idle
+            flashOpacity = 0
+        }
+    }
+
+    private var currentLabel: String {
+        switch phase {
+        case .idle: return title
+        case .pending: return pendingTitle ?? title
+        case .success: return successTitle
+        }
+    }
+
+    private func triggerAction() {
+        guard phase == .idle else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.6)
+        withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
+            phase = .pending
+        }
+        runTask?.cancel()
+        runTask = Task { @MainActor in
+            let ok = await action()
+            guard !Task.isCancelled else { return }
+            if ok {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred(intensity: 0.7)
+                withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
+                    phase = .success
+                    flashOpacity = glassConfig.interactivePhysics && !reduceMotion ? 0.36 : 0.0
+                }
+                if flashOpacity > 0 {
+                    try? await Task.sleep(nanoseconds: 90_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(InkMotion.glassBriefFlash) {
+                        flashOpacity = 0.0
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 1_250_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
+                    phase = .idle
+                }
+            } else {
+                withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
+                    phase = .idle
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 8. Clear-Cap Glass Checkbox (`Checkbox` — "Tick" Verb)
+
+/// Compact `22pt` rounded-square Liquid Glass checkbox under a clear optical cap with spring checkmark.
+struct LiquidGlassCheckbox: View {
+    @Binding var isChecked: Bool
+    var label: String? = nil
+    var tint: Color = .accentColor
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.liquidGlassConfig) private var glassConfig
+
+    var body: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.55)
+            withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
+                isChecked.toggle()
+            }
+        } label: {
+            HStack(spacing: 10) {
+                let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+                ZStack {
+                    shape
+                        .fill(
+                            isChecked
+                                ? AnyShapeStyle(tint.gradient)
+                                : AnyShapeStyle(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06))
+                        )
+
+                    // Clear optical glass cap sheen + crisp specular rim
+                    shape
+                        .fill(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Color.white.opacity(isChecked ? 0.34 : (colorScheme == .dark ? 0.14 : 0.40)), location: 0.0),
+                                    .init(color: Color.clear, location: 0.55)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+
+                    shape
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(isChecked ? 0.65 : (colorScheme == .dark ? 0.28 : 0.72)),
+                                    isChecked ? tint.opacity(0.45) : Color.primary.opacity(0.16)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.9
+                        )
+
+                    if isChecked {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.white)
+                            .transition(.scale(scale: 0.45).combined(with: .opacity))
+                    }
+                }
+                .frame(width: 22, height: 22)
+                .scaleEffect(isChecked && glassConfig.interactivePhysics && !reduceMotion ? 1.0 : 0.96)
+                .shadow(color: isChecked ? tint.opacity(0.28) : Color.clear, radius: 4, y: 1.5)
+
+                if let label {
+                    Text(label)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement()
+        .accessibilityLabel(label ?? "复选框")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityValue(isChecked ? "已勾选" : "未勾选")
     }
 }

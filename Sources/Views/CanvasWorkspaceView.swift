@@ -1373,7 +1373,6 @@ struct CanvasWorkspaceView: View {
         )
         .liquidGlassMorphID("leftToolbarMorph", in: glassMorphNamespace)
         .scaleEffect(isDraggingLeftBar ? 1.08 : (isLeftBarHolding ? 0.96 : 1.0))
-        .compositingGroup()
         .animation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion), value: showCircle)
         .animation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion), value: isDraggingLeftBar)
         .animation(InkMotion.tactilePress, value: isLeftBarHolding)
@@ -1517,7 +1516,6 @@ struct CanvasWorkspaceView: View {
         )
         .liquidGlassMorphID("rightToolbarMorph", in: glassMorphNamespace)
         .scaleEffect(isDraggingRightBar ? 1.08 : (isRightBarHolding ? 0.96 : 1.0))
-        .compositingGroup()
         .animation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion), value: showCircle)
         .animation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion), value: isDraggingRightBar)
         .animation(InkMotion.tactilePress, value: isRightBarHolding)
@@ -2445,8 +2443,9 @@ struct CanvasWorkspaceView: View {
 
     private func rasterizeLassoToImage(subDrawing: PKDrawing, bounds: CGRect) {
         let padded = bounds.insetBy(dx: -16, dy: -16)
-        guard padded.width > 8 && padded.height > 8 else { return }
-        let img = subDrawing.image(from: padded, scale: 2.0)
+        guard padded.width > 8 && padded.height > 8 && padded.width.isFinite && padded.height.isFinite else { return }
+        let safeScale = max(0.25, min(2.0, 2048.0 / max(padded.width, padded.height, 1.0)))
+        let img = subDrawing.image(from: padded, scale: safeScale)
         guard let fileName = store.saveMediaImage(img, compressed: false) else { return }
         var copy = currentDraft
         copy.imageItems.append(
@@ -2466,7 +2465,7 @@ struct CanvasWorkspaceView: View {
     // MARK: - Bottom Corner Controls (Zoom/Lock Left + One-Tap PPT Views Right)
 
     private var zoomAndLockPill: some View {
-        HStack(spacing: 12) {
+        LiquidGlassButtonGroup(size: .md, material: .clear, spacing: 6) {
             if currentDraft.sizePreset.isFixedPaper {
                 Text(currentDraft.sizePreset.displayName)
                     .font(.caption.weight(.semibold))
@@ -2474,6 +2473,7 @@ struct CanvasWorkspaceView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(Color.primary.opacity(0.07), in: Capsule())
+                    .padding(.leading, 4)
             }
 
             Button {
@@ -2482,9 +2482,14 @@ struct CanvasWorkspaceView: View {
                 Text("\(Int((canvasController.zoomScale * 100).rounded()))%")
                     .font(.subheadline.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.primary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.liquidGlassGroupItem)
             .help("点击重置缩放为 100%")
+
+            LiquidGlassButtonGroupSeparator(length: 18)
 
             Button {
                 withAnimation(.snappy) { isCanvasLocked.toggle() }
@@ -2492,19 +2497,18 @@ struct CanvasWorkspaceView: View {
                 Image(systemName: isCanvasLocked ? "lock.fill" : "lock.open")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(isCanvasLocked ? Color.orange : Color.primary)
+                    .frame(width: 34, height: 32)
+                    .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.liquidGlassGroupItem)
             .help(isCanvasLocked ? "已锁定画布缩放与拖动" : "点击锁定画布")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .liquidGlassPill(interactive: false)
         .liquidGlassGelPull(isSmall: false)
     }
 
     private var bookmarksCornerButton: some View {
         let views = currentDraft.bookmarks
-        return HStack(spacing: 6) {
+        return LiquidGlassButtonGroup(size: .md, material: .clear, spacing: 4) {
             if !views.isEmpty {
                 Button {
                     let prev = (currentPPTSlideIndex - 1 + views.count) % views.count
@@ -2515,10 +2519,10 @@ struct CanvasWorkspaceView: View {
                     Image(systemName: "chevron.left")
                         .font(.caption.bold())
                         .foregroundStyle(.primary)
-                        .frame(width: 30, height: 36)
-                        .contentShape(Circle())
+                        .frame(width: 30, height: 32)
+                        .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassGroupItem)
                 .help("上一个 PPT 视图")
 
                 Button {
@@ -2537,11 +2541,11 @@ struct CanvasWorkspaceView: View {
                             .foregroundStyle(.primary)
                     }
                     .padding(.horizontal, 8)
-                    .frame(height: 36)
+                    .frame(height: 32)
                     .background(Color.accentColor.opacity(showBookmarksPopover ? 0.18 : 0.10), in: Capsule())
                     .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassGroupItem)
                 .help("展开 PPT 视图列表（点击直达）")
 
                 Button {
@@ -2553,10 +2557,10 @@ struct CanvasWorkspaceView: View {
                     Image(systemName: "chevron.right")
                         .font(.caption.bold())
                         .foregroundStyle(.primary)
-                        .frame(width: 30, height: 36)
-                        .contentShape(Circle())
+                        .frame(width: 30, height: 32)
+                        .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassGroupItem)
                 .help("下一个 PPT 视图")
             } else {
                 Button {
@@ -2575,14 +2579,14 @@ struct CanvasWorkspaceView: View {
                             .foregroundStyle(.primary)
                     }
                     .padding(.horizontal, 10)
-                    .frame(height: 36)
+                    .frame(height: 32)
                     .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassGroupItem)
                 .help("打开视图与收藏面板")
             }
 
-            Divider().frame(height: 18)
+            LiquidGlassButtonGroupSeparator(length: 18)
 
             // Direct one-tap '+' button to add a PPT View at the current canvas position!
             Button {
@@ -2595,12 +2599,9 @@ struct CanvasWorkspaceView: View {
                     .background(Color.accentColor.gradient, in: Circle())
                     .contentShape(Circle())
             }
-            .buttonStyle(.liquidGlassPress(scale: 0.90))
+            .buttonStyle(.liquidGlassGroupItem)
             .help("在当前位置添加 PPT 视图")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .liquidGlassPill(interactive: false)
         .liquidGlassGelPull(isSmall: false)
     }
 

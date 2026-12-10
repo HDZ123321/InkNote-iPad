@@ -47,6 +47,7 @@ struct AIAssistantPopoverView: View {
     let onSettingsChanged: () -> Void
     let onClose: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var messages: [AIMessage] = []
     @State private var inputText: String = ""
     @State private var isLoading: Bool = false
@@ -193,7 +194,8 @@ struct AIAssistantPopoverView: View {
                         items: AIAssistantMode.allCases,
                         selection: $aiMode,
                         title: \.rawValue,
-                        compact: true
+                        compact: true,
+                        embeddedInGlass: true
                     )
                     .fixedSize(horizontal: true, vertical: true)
                     .onChange(of: aiMode) { _, newMode in
@@ -411,7 +413,17 @@ struct AIAssistantPopoverView: View {
                         }
                     }
                     .padding(12)
-                    .liquidGlassCard(cornerRadius: 20, clear: true)
+                    .background(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.045))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(
+                                colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
+                                lineWidth: 0.75
+                            )
+                    )
                     .padding(.horizontal, 14)
                     .padding(.bottom, 12)
                 }
@@ -423,7 +435,6 @@ struct AIAssistantPopoverView: View {
         }
         .frame(width: panelWidth, height: panelHeight)
         .liquidGlassCard(cornerRadius: 28, interactive: false)
-        .compositingGroup()
         .offset(x: panelOffset.width, y: panelOffset.height)
         .transaction { txn in
             if isDraggingPanel { txn.animation = nil }
@@ -659,7 +670,7 @@ struct AIAssistantPopoverView: View {
             .padding(.vertical, 5)
             .background(Color.primary.opacity(0.065), in: Capsule())
         }
-        .buttonStyle(.liquidGlassPress(scale: 0.94))
+        .buttonStyle(.liquidGlassPress)
     }
 
     private func sendPrompt(_ prompt: String, isMindMap: Bool, appendUserBubble: Bool = true) {

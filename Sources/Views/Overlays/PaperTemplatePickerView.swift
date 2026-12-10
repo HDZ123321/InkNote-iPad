@@ -28,10 +28,11 @@ struct PaperTemplatePickerView: View {
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.caption.bold())
-                        .frame(width: 28, height: 28)
-                        .liquidGlassCircle(interactive: true)
+                        .foregroundStyle(.primary)
+                        .frame(width: 30, height: 30)
+                        .background(Color.primary.opacity(0.08), in: Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassPress)
             }
 
             // Theme color circles

@@ -144,7 +144,7 @@ struct DiagnosticsLogView: View {
                 .background(Color.red.opacity(colorScheme == .dark ? 0.14 : 0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .padding(16)
-        .liquidGlassCard(cornerRadius: 22, interactive: false)
+        .plainSurfacePanel(cornerRadius: 22)
         .overlay(
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .strokeBorder(Color.red.opacity(0.45), lineWidth: 1.2)
@@ -193,7 +193,7 @@ struct DiagnosticsLogView: View {
                         .frame(width: 30, height: 30)
                         .background(Color.primary.opacity(0.08), in: Circle())
                 }
-                .buttonStyle(.liquidGlassPress(scale: 0.92))
+                .buttonStyle(.liquidGlassPress(material: .tinted))
             }
 
             // 2x2 Telemetry Grid
@@ -234,7 +234,7 @@ struct DiagnosticsLogView: View {
             }
         }
         .padding(16)
-        .liquidGlassCard(cornerRadius: 22, interactive: false)
+        .plainSurfacePanel(cornerRadius: 22)
     }
 
     private var thermalBadgeColor: Color {
@@ -321,7 +321,7 @@ struct DiagnosticsLogView: View {
 
             Divider().opacity(0.35)
 
-            Toggle(isOn: settingBinding(\.autoThermalThrottle)) {
+            HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("温控 / 低电量自动降效")
                         .font(.subheadline.weight(.medium))
@@ -329,9 +329,11 @@ struct DiagnosticsLogView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                Spacer(minLength: 8)
+                LiquidGlassSwitch(isOn: settingBinding(\.autoThermalThrottle), tint: .mint, compact: true)
             }
 
-            Toggle(isOn: settingBinding(\.diagnosticsHitchMonitor)) {
+            HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("主线程卡顿监测（仅前台）")
                         .font(.subheadline.weight(.medium))
@@ -339,9 +341,11 @@ struct DiagnosticsLogView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                Spacer(minLength: 8)
+                LiquidGlassSwitch(isOn: settingBinding(\.diagnosticsHitchMonitor), tint: .orange, compact: true)
             }
 
-            Toggle(isOn: settingBinding(\.diagnosticsVerboseLogging)) {
+            HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("详细调试日志 (Debug)")
                         .font(.subheadline.weight(.medium))
@@ -349,35 +353,38 @@ struct DiagnosticsLogView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                Spacer(minLength: 8)
+                LiquidGlassSwitch(isOn: settingBinding(\.diagnosticsVerboseLogging), tint: .blue, compact: true)
             }
 
             Divider().opacity(0.35)
 
-            Button {
-                let before = DiagnosticsService.currentMemoryFootprintMB()
-                store.purgeMemoryCaches(reason: "用户手动清理")
-                let after = DiagnosticsService.currentMemoryFootprintMB()
-                showToast("已释放内存缓存：\(before)MB → \(after)MB")
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "sparkles.rectangle.stack")
-                        .font(.subheadline.weight(.semibold))
-                    Text("立即释放内存缓存（图片 & 缩略图）")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Text("\(diagnostics.memoryFootprintMB) MB")
-                        .font(.caption.monospacedDigit().weight(.bold))
-                        .foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                LiquidGlassActionButton(
+                    title: "立即释放内存缓存（图片 & 缩略图）",
+                    pendingTitle: "正在释放缓存...",
+                    successTitle: "缓存已释放",
+                    icon: "sparkles.rectangle.stack",
+                    size: .md,
+                    tint: .mint,
+                    material: .tinted
+                ) {
+                    let before = DiagnosticsService.currentMemoryFootprintMB()
+                    store.purgeMemoryCaches(reason: "用户手动清理")
+                    try? await Task.sleep(nanoseconds: 160_000_000)
+                    let after = DiagnosticsService.currentMemoryFootprintMB()
+                    showToast("已释放内存缓存：\(before)MB → \(after)MB")
                 }
-                .foregroundStyle(.mint)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Color.mint.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                Spacer(minLength: 4)
+
+                Text("\(diagnostics.memoryFootprintMB) MB")
+                    .font(.caption.monospacedDigit().weight(.bold))
+                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.liquidGlassPress(scale: 0.97))
         }
         .padding(16)
-        .liquidGlassCard(cornerRadius: 22, interactive: false)
+        .plainSurfacePanel(cornerRadius: 22)
     }
 
     // MARK: - 4. Export / Copy / Clear Actions
@@ -398,7 +405,7 @@ struct DiagnosticsLogView: View {
                     .padding(.vertical, 10)
                     .background(Color.accentColor.gradient, in: Capsule())
             }
-            .buttonStyle(.liquidGlassPress(scale: 0.96))
+            .buttonStyle(.liquidGlassPress(material: .tinted))
 
             Button {
                 UIPasteboard.general.string = diagnostics.copyRecentSummary(limit: 80)
@@ -411,7 +418,7 @@ struct DiagnosticsLogView: View {
                     .padding(.vertical, 10)
                     .background(Color.primary.opacity(0.08), in: Capsule())
             }
-            .buttonStyle(.liquidGlassPress(scale: 0.96))
+            .buttonStyle(.liquidGlassPress(material: .tinted))
 
             Button {
                 isConfirmingClear = true
@@ -423,7 +430,7 @@ struct DiagnosticsLogView: View {
                     .padding(.vertical, 10)
                     .background(Color.red.opacity(0.12), in: Capsule())
             }
-            .buttonStyle(.liquidGlassPress(scale: 0.96))
+            .buttonStyle(.liquidGlassPress(material: .tinted))
         }
     }
 
@@ -505,7 +512,7 @@ struct DiagnosticsLogView: View {
             }
         }
         .padding(16)
-        .liquidGlassCard(cornerRadius: 22, interactive: false)
+        .plainSurfacePanel(cornerRadius: 22)
     }
 
     private func categoryFilterPill(

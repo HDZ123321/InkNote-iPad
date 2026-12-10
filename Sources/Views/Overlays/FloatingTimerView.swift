@@ -150,7 +150,6 @@ struct FloatingTimerView: View {
         .padding(16)
         .frame(width: 268)
         .darkLiquidGlassCard(cornerRadius: 28)
-        .compositingGroup()
         .offset(x: offset.width, y: offset.height)
         .transaction { txn in
             if isDragging { txn.animation = nil }

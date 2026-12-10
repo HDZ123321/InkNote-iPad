@@ -104,10 +104,16 @@ enum PDFDocumentService {
                 }
 
                 let drawing = loadPageDrawing(pageItem.id)
-                if !drawing.strokes.isEmpty {
+                if !drawing.strokes.isEmpty
+                    && pageRect.width.isFinite
+                    && pageRect.height.isFinite
+                    && pageRect.width > 0
+                    && pageRect.height > 0 {
+                    let maxExportDim: CGFloat = 4096
+                    let safeInkScale = max(0.1, min(2.0, maxExportDim / max(pageRect.width, pageRect.height, 1.0)))
                     var inkImage: UIImage?
                     UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                        inkImage = drawing.image(from: pageRect, scale: 2.0)
+                        inkImage = drawing.image(from: pageRect, scale: safeInkScale)
                     }
                     inkImage?.draw(in: pageRect)
                 }

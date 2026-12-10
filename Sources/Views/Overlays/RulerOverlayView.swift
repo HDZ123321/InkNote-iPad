@@ -80,7 +80,6 @@ struct RulerOverlayView: View {
         }
         .frame(width: rulerLength, height: rulerHeight)
         .rotationEffect(.degrees(totalAngle))
-        .compositingGroup()
         .offset(x: position.width, y: position.height)
         .transaction { txn in
             if isDragging { txn.animation = nil }

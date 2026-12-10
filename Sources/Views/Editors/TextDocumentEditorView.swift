@@ -29,6 +29,12 @@ struct TextDocumentEditorView: View {
         let text: String
     }
 
+    private enum DocEditorTab: String, CaseIterable, Identifiable {
+        case edit = "编辑"
+        case preview = "阅读预览"
+        var id: String { rawValue }
+    }
+
     private var headings: [HeadingItem] {
         markdown
             .components(separatedBy: .newlines)
@@ -255,52 +261,31 @@ struct TextDocumentEditorView: View {
                     Image(systemName: "chevron.left")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
-                        .frame(width: 38, height: 38)
+                        .frame(width: 40, height: 40)
                         .liquidGlassCircle(interactive: true)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassPress)
 
                 Button {
                     withAnimation(.snappy) { showOutline.toggle() }
                 } label: {
                     Image(systemName: "sidebar.left")
                         .foregroundStyle(showOutline ? Color.accentColor : .primary)
-                        .frame(width: 38, height: 38)
+                        .frame(width: 40, height: 40)
                         .liquidGlassCircle(interactive: true, tint: showOutline ? .accentColor : nil)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassPress)
 
                 Spacer()
 
-                HStack(spacing: 4) {
-                    Button {
-                        withAnimation(.snappy) { isPreviewMode = false }
-                    } label: {
-                        Text("编辑")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(!isPreviewMode ? Color.accentColor : .primary)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 7)
-                            .contentShape(Capsule())
-                            .background(!isPreviewMode ? Color.primary.opacity(0.10) : .clear, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        withAnimation(.snappy) { isPreviewMode = true }
-                    } label: {
-                        Text("阅读预览")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(isPreviewMode ? Color.accentColor : .primary)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 7)
-                            .contentShape(Capsule())
-                            .background(isPreviewMode ? Color.primary.opacity(0.10) : .clear, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(3)
-                .liquidGlassPill(interactive: false)
+                LiquidGlassTravellingTabs(
+                    items: DocEditorTab.allCases,
+                    selection: Binding(
+                        get: { isPreviewMode ? .preview : .edit },
+                        set: { isPreviewMode = ($0 == .preview) }
+                    ),
+                    title: \.rawValue
+                )
 
                 Spacer()
 
@@ -310,20 +295,20 @@ struct TextDocumentEditorView: View {
                     } label: {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(showFindReplace ? Color.accentColor : .primary)
-                            .frame(width: 38, height: 38)
+                            .frame(width: 40, height: 40)
                             .liquidGlassCircle(interactive: true)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.liquidGlassPress)
 
                     Button {
                         withAnimation(.snappy) { showAI.toggle() }
                     } label: {
                         Image(systemName: "sparkle")
                             .foregroundStyle(showAI ? Color.accentColor : .primary)
-                            .frame(width: 38, height: 38)
+                            .frame(width: 40, height: 40)
                             .liquidGlassCircle(interactive: true, tint: showAI ? .accentColor : nil)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.liquidGlassPress)
 
                     Menu {
                         Button { exportPDF() } label: {
@@ -337,7 +322,7 @@ struct TextDocumentEditorView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                             .padding(.horizontal, 14)
-                            .frame(height: 38)
+                            .frame(height: 40)
                             .liquidGlassPill(interactive: true)
                     }
                 }
@@ -373,7 +358,8 @@ struct TextDocumentEditorView: View {
                 .padding(.horizontal, 13)
                 .padding(.vertical, 7)
                 .contentShape(Capsule())
-                .liquidGlassPill(interactive: false)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.65))
         }
         .buttonStyle(.tactile(0.95))
     }

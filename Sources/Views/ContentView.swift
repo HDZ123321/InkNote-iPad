@@ -167,9 +167,9 @@ struct ContentView: View {
                         .font(.subheadline.bold())
                         .foregroundStyle(.primary)
                         .frame(width: 32, height: 32)
-                        .liquidGlassCircle(interactive: false)
+                        .background(Color.primary.opacity(0.08), in: Circle())
                 }
-                .buttonStyle(.tactile(0.90))
+                .buttonStyle(.liquidGlassPress)
                 .disabled(isProcessingIncoming)
             }
 
@@ -196,7 +196,8 @@ struct ContentView: View {
                                     items: [ScanLayoutDirection.vertical, ScanLayoutDirection.horizontal],
                                     selection: $incomingLayoutDirection,
                                     title: { $0 == .vertical ? "竖向（上→下）" : "横向（左→右）" },
-                                    compact: true
+                                    compact: true,
+                                    embeddedInGlass: true
                                 )
                             }
 

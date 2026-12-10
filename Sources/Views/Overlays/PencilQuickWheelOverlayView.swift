@@ -51,9 +51,20 @@ struct PencilQuickWheelOverlayView: View {
                         }
                         .foregroundStyle(.primary)
                         .frame(width: 68, height: 68)
-                        .liquidGlassCircle(interactive: true)
+                        .background(
+                            Circle()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(0.28), Color.primary.opacity(0.08)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                        )
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.42), lineWidth: 0.9))
+                        .shadow(color: Color.black.opacity(0.12), radius: 5, y: 2)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.liquidGlassPress)
 
                     // 6 Radial Tool Buttons
                     ForEach(Array(wheelTools.enumerated()), id: \.element.id) { idx, tool in
