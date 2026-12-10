@@ -147,7 +147,7 @@ struct CanvasWorkspaceView: View {
         store.draft(for: draftId) ?? Draft(id: draftId)
     }
 
-    var body: some View {
+    private var workspaceWithLifecycle: some View {
         workspaceRootZStack
             .onAppear {
                 handleWorkspaceAppear()
@@ -177,6 +177,10 @@ struct CanvasWorkspaceView: View {
                     flushViewportAndDrawingNow()
                 }
             }
+    }
+
+    private var workspaceWithPickersAndSheets: some View {
+        workspaceWithLifecycle
             .background {
                 Color.clear
                     .sheet(isPresented: $isShowingCanvasFileImporter) {
@@ -207,6 +211,10 @@ struct CanvasWorkspaceView: View {
             .sheet(item: $shareFile) { file in
                 ActivityShareSheet(url: file.url)
             }
+    }
+
+    var body: some View {
+        workspaceWithPickersAndSheets
             .confirmationDialog("确定清空本页所有手写笔迹吗？", isPresented: $isConfirmingClear, titleVisibility: .visible) {
                 Button("清空手写", role: .destructive) {
                     canvasController.clearDrawing { empty in
