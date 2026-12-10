@@ -11,21 +11,26 @@ struct LiquidGlassConfig: Equatable, Sendable {
     var qualityMode: LiquidGlassQualityMode = .balanced
     var chromaticRim: Bool = true
     var interactivePhysics: Bool = true
+    var powerSavingActive: Bool = false
 
     init(
         qualityMode: LiquidGlassQualityMode = .balanced,
         chromaticRim: Bool = true,
-        interactivePhysics: Bool = true
+        interactivePhysics: Bool = true,
+        powerSavingActive: Bool = false
     ) {
         self.qualityMode = qualityMode
-        self.chromaticRim = chromaticRim
-        self.interactivePhysics = interactivePhysics
+        self.chromaticRim = powerSavingActive ? false : chromaticRim
+        self.interactivePhysics = powerSavingActive ? false : interactivePhysics
+        self.powerSavingActive = powerSavingActive
     }
 
-    init(from settings: AppSettings) {
+    init(from settings: AppSettings, powerSavingActive: Bool = false) {
+        let isSaving = powerSavingActive || settings.performanceProfile == .eco
         self.qualityMode = settings.liquidGlassStyle
-        self.chromaticRim = settings.glassChromaticRim
-        self.interactivePhysics = settings.glassInteractivePhysics
+        self.chromaticRim = isSaving ? false : settings.glassChromaticRim
+        self.interactivePhysics = isSaving ? false : settings.glassInteractivePhysics
+        self.powerSavingActive = isSaving
     }
 }
 
@@ -250,12 +255,13 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
                             shape: shape,
                             isClear: effectiveClear,
                             tint: tint,
-                            chromaticRim: glassConfig.chromaticRim,
+                            chromaticRim: glassConfig.powerSavingActive ? false : glassConfig.chromaticRim,
                             isDarkSurface: false
                         )
                     }
                 }
         } else {
+            let effectiveShadowRadius = glassConfig.powerSavingActive ? shadowRadius * 0.5 : shadowRadius
             content
                 .background(
                     ZStack {
@@ -285,12 +291,12 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
                             shape: shape,
                             isClear: effectiveClear,
                             tint: tint,
-                            chromaticRim: glassConfig.chromaticRim,
+                            chromaticRim: glassConfig.powerSavingActive ? false : glassConfig.chromaticRim,
                             isDarkSurface: false
                         )
                     }
                 }
-                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: shadowRadius, y: shadowRadius * 0.45)
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: effectiveShadowRadius, y: effectiveShadowRadius * 0.45)
         }
     }
 
@@ -300,7 +306,7 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
         if let tint {
             g = g.tint(tint)
         }
-        if interactive {
+        if interactive && !glassConfig.powerSavingActive {
             g = g.interactive(true)
         }
         return g
@@ -368,11 +374,12 @@ struct DarkLiquidGlassCardModifier: ViewModifier {
                         shape: shape,
                         isClear: false,
                         tint: Color.white,
-                        chromaticRim: glassConfig.chromaticRim,
+                        chromaticRim: glassConfig.powerSavingActive ? false : glassConfig.chromaticRim,
                         isDarkSurface: true
                     )
                 }
         } else {
+            let shadowR: CGFloat = glassConfig.powerSavingActive ? 11 : 22
             content
                 .background(
                     ZStack {
@@ -385,11 +392,11 @@ struct DarkLiquidGlassCardModifier: ViewModifier {
                         shape: shape,
                         isClear: false,
                         tint: Color.white,
-                        chromaticRim: glassConfig.chromaticRim,
+                        chromaticRim: glassConfig.powerSavingActive ? false : glassConfig.chromaticRim,
                         isDarkSurface: true
                     )
                 }
-                .shadow(color: .black.opacity(0.32), radius: 22, y: 12)
+                .shadow(color: .black.opacity(0.32), radius: shadowR, y: shadowR * 0.55)
         }
     }
 }

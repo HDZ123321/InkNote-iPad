@@ -1076,6 +1076,22 @@ enum LiquidGlassQualityMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum PerformanceProfileMode: String, CaseIterable, Identifiable, Codable {
+    case balanced = "智能平衡"
+    case highPerformance = "极致画质"
+    case eco = "长续航冷静"
+
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .balanced: return "针对 iPad Air M3 60Hz 优化，兼顾锐利显示与温控续航"
+        case .highPerformance: return "更高缩放倍率清晰度与完整光学特效，耗电略高"
+        case .eco: return "降低 GPU 折射与光效负载，显著减少机身发热与掉电"
+        }
+    }
+}
+
 enum UndoGestureMode: String, Codable, CaseIterable, Identifiable {
     case doubleTap = "双击"
     case off = "关闭"
@@ -1325,6 +1341,12 @@ struct AppSettings: Codable, Equatable {
     var customStickers: [CustomStickerPreset] = []
     var favoritePaperStyles: [PaperStyle] = [.blank, .lined, .cornell, .coordinate]
 
+    // iPad Air M3 性能温控与诊断日志
+    var performanceProfile: PerformanceProfileMode = .balanced
+    var autoThermalThrottle: Bool = true
+    var diagnosticsHitchMonitor: Bool = true
+    var diagnosticsVerboseLogging: Bool = false
+
     // Legacy compatibility aliases
     var twoFingerUndo: Bool {
         get { undoGesture == .doubleTap }
@@ -1407,6 +1429,10 @@ struct AppSettings: Codable, Equatable {
         enablePPTView = try c.decodeIfPresent(Bool.self, forKey: .enablePPTView) ?? d.enablePPTView
         customStickers = try c.decodeIfPresent([CustomStickerPreset].self, forKey: .customStickers) ?? d.customStickers
         favoritePaperStyles = try c.decodeIfPresent([PaperStyle].self, forKey: .favoritePaperStyles) ?? d.favoritePaperStyles
+        performanceProfile = try c.decodeIfPresent(PerformanceProfileMode.self, forKey: .performanceProfile) ?? d.performanceProfile
+        autoThermalThrottle = try c.decodeIfPresent(Bool.self, forKey: .autoThermalThrottle) ?? d.autoThermalThrottle
+        diagnosticsHitchMonitor = try c.decodeIfPresent(Bool.self, forKey: .diagnosticsHitchMonitor) ?? d.diagnosticsHitchMonitor
+        diagnosticsVerboseLogging = try c.decodeIfPresent(Bool.self, forKey: .diagnosticsVerboseLogging) ?? d.diagnosticsVerboseLogging
     }
 }
 

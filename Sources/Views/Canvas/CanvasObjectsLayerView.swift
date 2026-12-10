@@ -28,7 +28,15 @@ struct CanvasObjectsLayerView: View {
     private var computedDisplayScale: CGFloat {
         let clampedZoom: CGFloat = max(1.0, renderZoomScale)
         let scaled: CGFloat = UIScreen.main.scale * clampedZoom
-        return min(8.0, scaled)
+        let maxScale: CGFloat
+        if settings.performanceProfile == .eco || DiagnosticsService.isPowerSavingActiveSnapshot {
+            maxScale = 2.5
+        } else if settings.performanceProfile == .balanced {
+            maxScale = 4.0
+        } else {
+            maxScale = 5.0
+        }
+        return min(maxScale, scaled)
     }
 
     private var itemCountSignature: [Int] {

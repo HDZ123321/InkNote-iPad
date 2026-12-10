@@ -50,6 +50,7 @@ private struct CanvasLongPressContext: Equatable {
 
 struct CanvasWorkspaceView: View {
     @EnvironmentObject private var store: DraftStore
+    @ObservedObject private var diagnostics = DiagnosticsService.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @Namespace private var glassMorphNamespace
@@ -945,13 +946,33 @@ struct CanvasWorkspaceView: View {
             canvasController.onViewportCenterChanged = { pt in
                 store.activeViewportCenter = pt
             }
+            diagnostics.setActiveContext("画布:\(currentDraft.displayTitle)")
+            DiagnosticsService.log(
+                .feature,
+                level: .info,
+                source: "CanvasWorkspace",
+                "打开画布「\(currentDraft.displayTitle)」(\(currentDraft.kind.rawValue), \(Int(currentDraft.canvasWidth))×\(Int(currentDraft.canvasHeight)), 笔画 \(drawing.strokes.count))"
+            )
+        }
+        .onChange(of: draftId) { _, _ in
+            diagnostics.setActiveContext("画布:\(currentDraft.displayTitle)")
+            DiagnosticsService.log(.feature, level: .info, source: "CanvasWorkspace", "切换画布「\(currentDraft.displayTitle)」")
         }
         .onChange(of: showAIAssistant) { _, visible in
             if visible && !hasActivatedAIAssistant {
                 hasActivatedAIAssistant = true
             }
+            if visible {
+                DiagnosticsService.log(.feature, level: .info, source: "CanvasWorkspace", "打开 AI 助手面板 (模式: \(store.settings.preferredAIMode.rawValue))")
+            }
+        }
+        .onChange(of: diagnostics.isPowerSavingActive) { _, active in
+            if active {
+                showHandwritingToast("已启用冷静省电模式，降低光效与渲染负载")
+            }
         }
         .onDisappear {
+            diagnostics.setActiveContext("首页")
             if let vp = canvasController.validViewportState() {
                 store.saveViewportState(
                     for: draftId,
@@ -2996,14 +3017,17 @@ struct CanvasWorkspaceView: View {
 
     private func executePasteStagedFile(_ staged: IncomingSharedFile, at targetCenter: CGPoint, layoutDirection: ScanLayoutDirection) {
         isPastingFile = true
+        DiagnosticsService.log(.feature, level: .info, source: "CanvasImport", "开始导入文件到画布: \(staged.displayName) (排布: \(layoutDirection.rawValue))")
         Task {
-            let msg = await store.pasteFileOntoCanvas(
-                staged,
-                draftId: draftId,
-                at: targetCenter,
-                asInteractiveCard: false,
-                layoutDirection: layoutDirection
-            )
+            let msg = await DiagnosticsService.measure(.perf, source: "CanvasImport", label: "导入 \(staged.displayName)") {
+                await store.pasteFileOntoCanvas(
+                    staged,
+                    draftId: draftId,
+                    at: targetCenter,
+                    asInteractiveCard: false,
+                    layoutDirection: layoutDirection
+                )
+            }
             await MainActor.run {
                 isPastingFile = false
                 showHandwritingToast(msg)
@@ -3330,8 +3354,10 @@ struct CanvasWorkspaceView: View {
                 drawing: drawing,
                 loadImage: { store.loadMediaImage(named: $0) }
             )
+            DiagnosticsService.log(.feature, level: .info, source: "CanvasExport", "导出 PDF 成功: \(url.lastPathComponent)")
             shareFile = ShareableFile(url: url)
         } catch {
+            DiagnosticsService.log(.error, level: .error, source: "CanvasExport", "导出 PDF 失败: \(error.localizedDescription)")
             alertMessage = "导出 PDF 失败：\(error.localizedDescription)"
         }
     }
@@ -3339,8 +3365,10 @@ struct CanvasWorkspaceView: View {
     private func exportMarkdown() {
         do {
             let url = try ExportService.exportMarkdown(draft: currentDraft)
+            DiagnosticsService.log(.feature, level: .info, source: "CanvasExport", "导出 Markdown 成功: \(url.lastPathComponent)")
             shareFile = ShareableFile(url: url)
         } catch {
+            DiagnosticsService.log(.error, level: .error, source: "CanvasExport", "导出 Markdown 失败: \(error.localizedDescription)")
             alertMessage = "导出 Markdown 失败：\(error.localizedDescription)"
         }
     }

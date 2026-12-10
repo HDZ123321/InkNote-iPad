@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import OSLog
 import PencilKit
@@ -35,15 +36,16 @@ final class DraftStore: ObservableObject {
     private let mediaImageCache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.countLimit = 64
-        cache.totalCostLimit = 140 * 1024 * 1024
+        cache.totalCostLimit = 120 * 1024 * 1024
         return cache
     }()
     private let thumbnailCache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.countLimit = 120
-        cache.totalCostLimit = 40 * 1024 * 1024
+        cache.totalCostLimit = 36 * 1024 * 1024
         return cache
     }()
+    private var memoryWarningCancellable: AnyCancellable? = nil
     private let baseDir: URL
     private let drawingsDir: URL
     private let thumbnailsDir: URL
@@ -88,6 +90,17 @@ final class DraftStore: ObservableObject {
         ensureDirectories()
         loadSettings()
         loadAll()
+
+        let hw = DiagnosticsService.shared.hardware
+        mediaImageCache.totalCostLimit = hw.recommendedMediaCacheMB * 1024 * 1024
+        thumbnailCache.totalCostLimit = hw.recommendedThumbCacheMB * 1024 * 1024
+
+        memoryWarningCancellable = NotificationCenter.default
+            .publisher(for: UIApplication.didReceiveMemoryWarningNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.purgeMemoryCaches(reason: "系统内存警告")
+            }
 
         UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
 
@@ -158,11 +171,13 @@ final class DraftStore: ObservableObject {
 
     func saveSettings() {
         UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
+        DiagnosticsService.shared.applySettings(settings)
         do {
             let data = try encoder.encode(settings)
             try data.write(to: settingsURL, options: .atomic)
         } catch {
             logger.error("Failed to save settings: \(error.localizedDescription, privacy: .public)")
+            DiagnosticsService.log(.error, level: .error, source: "DraftStore", "保存设置失败: \(error.localizedDescription)")
         }
     }
 
@@ -228,6 +243,7 @@ final class DraftStore: ObservableObject {
         drafts.insert(draft, at: 0)
         persistMetadata()
         regenerateThumbnail(for: draft, drawing: PKDrawing())
+        DiagnosticsService.log(.feature, level: .info, source: "DraftStore", "新建草稿「\(draft.displayTitle)」(\(draft.kind.rawValue), \(draft.sizePreset.rawValue))")
         return draft
     }
 
@@ -345,6 +361,7 @@ final class DraftStore: ObservableObject {
         try? fm.removeItem(at: drawingURL(for: draftId))
         try? fm.removeItem(at: thumbnailURL(for: draftId))
         persistMetadata()
+        DiagnosticsService.log(.feature, level: .info, source: "DraftStore", "永久删除草稿 \(draftId.uuidString.prefix(8))")
     }
 
     func emptyTrash() {
@@ -382,6 +399,7 @@ final class DraftStore: ObservableObject {
                     try rawData.write(to: url, options: .atomic)
                 } catch {
                     self.logger.error("Failed to save drawing: \(error.localizedDescription, privacy: .public)")
+                    DiagnosticsService.log(.error, level: .error, source: "DraftStore", "保存手写笔迹失败: \(error.localizedDescription)")
                 }
             }
         }
@@ -415,6 +433,7 @@ final class DraftStore: ObservableObject {
                 try rawData.write(to: url, options: .atomic)
             } catch {
                 logger.error("Failed to save page drawing: \(error.localizedDescription, privacy: .public)")
+                DiagnosticsService.log(.error, level: .error, source: "DraftStore", "保存分页笔迹失败: \(error.localizedDescription)")
             }
         }
 
@@ -1011,7 +1030,17 @@ final class DraftStore: ObservableObject {
         return ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
     }
 
+    func purgeMemoryCaches(reason: String) {
+        let beforeMB = DiagnosticsService.currentMemoryFootprintMB()
+        mediaImageCache.removeAllObjects()
+        thumbnailCache.removeAllObjects()
+        let afterMB = DiagnosticsService.currentMemoryFootprintMB()
+        DiagnosticsService.shared.refreshLiveTelemetry(writeSessionSnapshot: false)
+        DiagnosticsService.log(.perf, level: .info, source: "DraftStore", "释放图像内存缓存（\(reason)）| 内存 \(beforeMB)MB → \(afterMB)MB")
+    }
+
     func clearCache() {
+        purgeMemoryCaches(reason: "清理临时缓存")
         for dir in [thumbnailsDir, fm.temporaryDirectory] {
             if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
                 for item in items {
@@ -1023,6 +1052,7 @@ final class DraftStore: ObservableObject {
             let drawing = loadDrawing(for: draft.id)
             regenerateThumbnail(for: draft, drawing: drawing)
         }
+        DiagnosticsService.log(.feature, level: .info, source: "DraftStore", "已清理磁盘缓存并重建 \(drafts.filter { !$0.isTrashed }.count) 份缩略图")
     }
 
     // MARK: - Backup & Multi-Format Import (PDF / Markdown / Image / JSON)
@@ -1271,6 +1301,7 @@ final class DraftStore: ObservableObject {
                 try data.write(to: url, options: .atomic)
             } catch {
                 log.error("Failed to persist metadata: \(error.localizedDescription, privacy: .public)")
+                DiagnosticsService.log(.error, level: .error, source: "DraftStore", "保存 metadata.json 失败: \(error.localizedDescription)")
             }
         }
         if async {

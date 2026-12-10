@@ -17,7 +17,8 @@ struct CanvasTapeOverlayLayerView: View {
     private var computedDisplayScale: CGFloat {
         let clampedZoom: CGFloat = max(1.0, renderZoomScale)
         let scaled: CGFloat = UIScreen.main.scale * clampedZoom
-        return min(8.0, scaled)
+        let maxScale: CGFloat = DiagnosticsService.isPowerSavingActiveSnapshot ? 2.5 : 4.0
+        return min(maxScale, scaled)
     }
 
     private func snap(_ value: Double) -> Double {

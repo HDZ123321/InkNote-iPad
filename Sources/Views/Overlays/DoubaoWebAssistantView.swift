@@ -362,6 +362,30 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         preferences.allowsContentJavaScript = true
         decisionHandler(.allow, preferences)
     }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            DiagnosticsService.log(.feature, level: .debug, source: "DoubaoWeb", "导航已取消: \(webView.url?.absoluteString ?? "nil")")
+            return
+        }
+        DiagnosticsService.log(.error, level: .error, source: "DoubaoWeb", "网页导航失败 (\(nsError.code)): \(error.localizedDescription)")
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            DiagnosticsService.log(.feature, level: .debug, source: "DoubaoWeb", "预加载导航已取消")
+            return
+        }
+        DiagnosticsService.log(.error, level: .error, source: "DoubaoWeb", "网页加载失败 (\(nsError.code)): \(error.localizedDescription)")
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        DiagnosticsService.log(.crash, level: .error, source: "DoubaoWeb", "WKWebView WebContent 进程被系统终止（疑似内存回收），正在自动恢复豆包页面")
+        let target = webView.url ?? Self.chatURL
+        webView.load(URLRequest(url: target))
+    }
 }
 
 private extension Double {
@@ -953,6 +977,12 @@ struct DoubaoWebAssistantView: View {
                 ? prefix
                 : "\(prefix)\n\n---\n\(trimmed)"
             controller.injectPromptIntoInput(composed) { injected in
+                DiagnosticsService.log(
+                    .feature,
+                    level: .info,
+                    source: "DoubaoWeb",
+                    "发送画布内容到豆包 | 原文 \(trimmed.count) 字 | 结果: \(injected ? "JS 自动填入成功" : "回退剪贴板复制")"
+                )
                 if injected {
                     showStatus("已将画布内容填入豆包输入框")
                 } else {
@@ -966,10 +996,13 @@ struct DoubaoWebAssistantView: View {
     private func grabReplyOrClipboard(_ onText: @escaping (_ text: String, _ fromSelection: Bool) -> Void) {
         controller.extractSelectionOrLatestReply { scraped, fromSelection in
             if let scraped, !scraped.isEmpty {
+                DiagnosticsService.log(.feature, level: .info, source: "DoubaoWeb", "抓取豆包回复成功 | 来源: \(fromSelection ? "网页划选" : "最新回复") | \(scraped.count) 字")
                 onText(scraped, fromSelection)
             } else if let clip = cleanedClipboardText() {
+                DiagnosticsService.log(.feature, level: .info, source: "DoubaoWeb", "网页未抓取到回复，回退使用剪贴板 (\(clip.count) 字)")
                 onText(clip, false)
             } else {
+                DiagnosticsService.log(.error, level: .warn, source: "DoubaoWeb", "抓取豆包回复失败且剪贴板为空")
                 showStatus("未抓到回复，可划选网页文字或点豆包复制后用剪贴板导入")
             }
         }

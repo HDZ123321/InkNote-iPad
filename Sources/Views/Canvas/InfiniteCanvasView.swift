@@ -480,8 +480,8 @@ final class CanvasBackgroundUIView: UIView {
         isOpaque = true
         contentScaleFactor = UIScreen.main.scale
         if let tiled = layer as? CATiledLayer {
-            tiled.levelsOfDetail = 4
-            tiled.levelsOfDetailBias = 3
+            tiled.levelsOfDetail = 3
+            tiled.levelsOfDetailBias = 2
             tiled.tileSize = CGSize(width: 512, height: 512)
         }
     }
@@ -1217,6 +1217,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
 
         // Skip redundant SwiftUI objects-layer tree rebuilds when actively writing mid-stroke or only unrelated chrome changed!
         let desiredInteractive = (activeTool == .select)
+        let currentPowerSaving = DiagnosticsService.shared.isPowerSavingActive
         let shouldRebuildObjects =
             !coord.isActivelyDrawing && (
                 coord.lastObjectsDraft != draft ||
@@ -1226,7 +1227,9 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 coord.lastObjectsFontRaw != settings.handwritingFont.rawValue ||
                 coord.lastObjectsRounded != settings.mediaRoundedCorners ||
                 coord.lastObjectsMindMapConnector != settings.mindMapConnectorStyle ||
-                coord.lastObjectsMindMapDensity != settings.mindMapDensity
+                coord.lastObjectsMindMapDensity != settings.mindMapDensity ||
+                coord.lastObjectsPerformanceProfile != settings.performanceProfile ||
+                coord.lastObjectsPowerSaving != currentPowerSaving
             )
         if shouldRebuildObjects {
             coord.lastObjectsDraft = draft
@@ -1237,6 +1240,8 @@ struct InfiniteCanvasView: UIViewRepresentable {
             coord.lastObjectsRounded = settings.mediaRoundedCorners
             coord.lastObjectsMindMapConnector = settings.mindMapConnectorStyle
             coord.lastObjectsMindMapDensity = settings.mindMapDensity
+            coord.lastObjectsPerformanceProfile = settings.performanceProfile
+            coord.lastObjectsPowerSaving = currentPowerSaving
             coord.objectsHost?.rootView = coord.makeObjectsLayerView(renderZoomScale: coord.settledRenderZoomScale)
             coord.tapeHost?.rootView = coord.makeTapeOverlayLayerView(renderZoomScale: coord.settledRenderZoomScale)
         }
@@ -1378,6 +1383,13 @@ struct InfiniteCanvasView: UIViewRepresentable {
         var lastObjectsRounded: Bool? = nil
         var lastObjectsMindMapConnector: MindMapConnectorStyle? = nil
         var lastObjectsMindMapDensity: MindMapDensity? = nil
+        var lastObjectsPerformanceProfile: PerformanceProfileMode? = nil
+        var lastObjectsPowerSaving: Bool? = nil
+
+        // Cached Apple Pencil Pro hover cursor geometry/style (avoids per-frame UIBezierPath alloc at 60Hz)
+        var lastHoverTool: CanvasToolKind? = nil
+        var lastHoverColor: UIColor? = nil
+        var lastHoverDiameter: CGFloat = -1
 
         let toolPicker = PKToolPicker()
         var loadedDraftId: UUID?
@@ -1494,19 +1506,32 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 let rawDiameter: CGFloat = (parent.activeTool == .eraser)
                     ? max(14, parent.eraserWidth * scale)
                     : max(7, min(38, parent.strokeWidth * scale * 1.45))
-                let r = rawDiameter * 0.5
+                let diameterChanged = abs(rawDiameter - lastHoverDiameter) > 0.25
+                let styleChanged = (lastHoverTool != parent.activeTool) || (lastHoverColor != parent.strokeColor)
+
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
-                host.hoverCursorLayer.isHidden = false
-                host.hoverCursorLayer.path = UIBezierPath(ovalIn: CGRect(x: pt.x - r, y: pt.y - r, width: rawDiameter, height: rawDiameter)).cgPath
-                if parent.activeTool == .eraser {
-                    host.hoverCursorLayer.strokeColor = UIColor.systemPink.withAlphaComponent(0.85).cgColor
-                    host.hoverCursorLayer.fillColor = UIColor.systemPink.withAlphaComponent(0.10).cgColor
-                    host.hoverCursorLayer.lineDashPattern = [4, 3]
-                } else {
-                    host.hoverCursorLayer.strokeColor = parent.strokeColor.withAlphaComponent(0.72).cgColor
-                    host.hoverCursorLayer.fillColor = parent.strokeColor.withAlphaComponent(0.12).cgColor
-                    host.hoverCursorLayer.lineDashPattern = nil
+                if host.hoverCursorLayer.isHidden {
+                    host.hoverCursorLayer.isHidden = false
+                }
+                host.hoverCursorLayer.position = pt
+                if diameterChanged {
+                    lastHoverDiameter = rawDiameter
+                    let r = rawDiameter * 0.5
+                    host.hoverCursorLayer.path = UIBezierPath(ovalIn: CGRect(x: -r, y: -r, width: rawDiameter, height: rawDiameter)).cgPath
+                }
+                if styleChanged {
+                    lastHoverTool = parent.activeTool
+                    lastHoverColor = parent.strokeColor
+                    if parent.activeTool == .eraser {
+                        host.hoverCursorLayer.strokeColor = UIColor.systemPink.withAlphaComponent(0.85).cgColor
+                        host.hoverCursorLayer.fillColor = UIColor.systemPink.withAlphaComponent(0.10).cgColor
+                        host.hoverCursorLayer.lineDashPattern = [4, 3]
+                    } else {
+                        host.hoverCursorLayer.strokeColor = parent.strokeColor.withAlphaComponent(0.72).cgColor
+                        host.hoverCursorLayer.fillColor = parent.strokeColor.withAlphaComponent(0.12).cgColor
+                        host.hoverCursorLayer.lineDashPattern = nil
+                    }
                 }
                 CATransaction.commit()
             default:
@@ -1655,8 +1680,20 @@ struct InfiniteCanvasView: UIViewRepresentable {
         // MARK: - High-DPI Sharpness Refresh on Zoom End (Safe SwiftUI displayScale Update — NEVER Wipes CALayer.contents!)
 
         func refreshObjectsLayerSharpness(zoomScale: CGFloat) {
-            liveCanvasZoomScale = max(0.15, zoomScale)
-            let quantized = max(1.0, min(3.5, (zoomScale * 2.0).rounded() / 2.0))
+            let clampedLive = max(0.15, zoomScale)
+            let maxQuantized: CGFloat
+            if parent.settings.performanceProfile == .eco || DiagnosticsService.isPowerSavingActiveSnapshot {
+                maxQuantized = 2.0
+            } else if parent.settings.performanceProfile == .balanced {
+                maxQuantized = 2.5
+            } else {
+                maxQuantized = 3.0
+            }
+            let quantized = max(1.0, min(maxQuantized, (zoomScale * 2.0).rounded() / 2.0))
+            if abs(quantized - settledRenderZoomScale) < 0.01 && abs(liveCanvasZoomScale - clampedLive) < 0.05 {
+                return
+            }
+            liveCanvasZoomScale = clampedLive
             settledRenderZoomScale = quantized
             DispatchQueue.main.async {
                 self.objectsHost?.rootView = self.makeObjectsLayerView(renderZoomScale: quantized)

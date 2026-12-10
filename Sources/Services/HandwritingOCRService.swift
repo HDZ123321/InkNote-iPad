@@ -13,6 +13,7 @@ enum HandwritingOCRService {
               drawing.bounds.width.isFinite,
               drawing.bounds.height.isFinite else { return "" }
 
+        let startTime = CFAbsoluteTimeGetCurrent()
         let padding: CGFloat = 40
         let rect = drawing.bounds.insetBy(dx: -padding, dy: -padding)
         guard rect.width > 4, rect.height > 4, rect.width.isFinite, rect.height.isFinite else { return "" }
@@ -43,7 +44,15 @@ enum HandwritingOCRService {
             }
         }
 
-        return await recognizeText(from: renderedImage)
+        let recognized = await recognizeText(from: renderedImage)
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startTime) * 1000.0).rounded())
+        DiagnosticsService.log(
+            .perf,
+            level: elapsedMs > 1500 ? .warn : .info,
+            source: "HandwritingOCR",
+            "手写 OCR 完成 | 位图 \(Int(pixelSize.width))×\(Int(pixelSize.height))px | 笔画 \(drawing.strokes.count) | 识别 \(recognized.count) 字 | 耗时 \(elapsedMs)ms"
+        )
+        return recognized
     }
 
     /// Recognizes text from any UIImage using on-device Apple Vision OCR.
@@ -64,6 +73,7 @@ enum HandwritingOCRService {
                     let lines = observations.compactMap { $0.topCandidates(1).first?.string }
                     continuation.resume(returning: lines.joined(separator: "\n"))
                 } catch {
+                    DiagnosticsService.log(.error, level: .error, source: "HandwritingOCR", "Vision OCR 执行异常: \(error.localizedDescription)")
                     continuation.resume(returning: "")
                 }
             }

@@ -1,0 +1,1219 @@
+import Darwin
+import Foundation
+import OSLog
+import QuartzCore
+import SwiftUI
+import UIKit
+import os
+
+// MARK: - Async-Signal-Safe Crash Persistence Globals
+
+private var gCrashSignalPath: UnsafeMutablePointer<CChar>? = nil
+private var gCrashExceptionPath: UnsafeMutablePointer<CChar>? = nil
+private var gPreviousExceptionHandler: (@convention(c) (NSException) -> Void)? = nil
+
+private func inkNoteSignalHandler(_ sig: Int32) {
+    if let path = gCrashSignalPath {
+        let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_TRUNC, mode_t(0o600))
+        if fd >= 0 {
+            let prefix: StaticString = "FATAL_SIGNAL="
+            prefix.withUTF8Buffer { buf in
+                if let base = buf.baseAddress {
+                    _ = Darwin.write(fd, base, buf.count)
+                }
+            }
+            var stackBuf: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0, 0, 10)
+            var n = sig < 0 ? -sig : sig
+            var startIdx = 7
+            withUnsafeMutableBytes(of: &stackBuf) { raw in
+                repeat {
+                    startIdx -= 1
+                    raw[startIdx] = UInt8(48 + (n % 10))
+                    n /= 10
+                } while n > 0 && startIdx > 0
+                if let base = raw.baseAddress {
+                    _ = Darwin.write(fd, base.advanced(by: startIdx), 8 - startIdx)
+                }
+            }
+            _ = Darwin.close(fd)
+        }
+    }
+    Darwin.signal(sig, SIG_DFL)
+    Darwin.raise(sig)
+}
+
+private func inkNoteUncaughtExceptionHandler(_ exception: NSException) {
+    let stack = exception.callStackSymbols.prefix(24).joined(separator: "\n")
+    let payload = """
+    Uncaught NSException: \(exception.name.rawValue)
+    Reason: \(exception.reason ?? "nil")
+    Timestamp: \(ISO8601DateFormatter().string(from: Date()))
+    CallStack:
+    \(stack)
+    """
+    if let path = gCrashExceptionPath {
+        let pathStr = String(cString: path)
+        try? payload.write(toFile: pathStr, atomically: true, encoding: .utf8)
+    }
+    gPreviousExceptionHandler?(exception)
+}
+
+// MARK: - Hardware Profile
+
+struct DeviceHardwareProfile: Equatable, Codable, Sendable {
+    let machineIdentifier: String
+    let displayName: String
+    let ramGB: Double
+    let maxFPS: Int
+    let screenScale: CGFloat
+    let isAirM3: Bool
+    let recommendedMediaCacheMB: Int
+    let recommendedThumbCacheMB: Int
+
+    @MainActor
+    static func detect() -> DeviceHardwareProfile {
+        var systemInfo = utsname()
+        uname(&systemInfo)
+        let machine = Mirror(reflecting: systemInfo.machine).children.reduce(into: "") { acc, element in
+            guard let value = element.value as? Int8, value != 0 else { return }
+            acc.append(Character(UnicodeScalar(UInt8(value))))
+        }
+
+        let displayName: String
+        switch machine {
+        case "iPad15,3", "iPad15,4":
+            displayName = "iPad Air 11\" (M3)"
+        case "iPad15,5", "iPad15,6":
+            displayName = "iPad Air 13\" (M3)"
+        case "iPad14,8", "iPad14,9":
+            displayName = "iPad Air 11\" (M2)"
+        case "iPad14,10", "iPad14,11":
+            displayName = "iPad Air 13\" (M2)"
+        default:
+            displayName = "\(UIDevice.current.model) (\(machine))"
+        }
+
+        let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+        let maxFPS = max(60, UIScreen.main.maximumFramesPerSecond)
+        let screenScale = max(1.0, UIScreen.main.scale)
+        let isAirM3 = machine.hasPrefix("iPad15,3")
+            || machine.hasPrefix("iPad15,4")
+            || machine.hasPrefix("iPad15,5")
+            || machine.hasPrefix("iPad15,6")
+
+        let mediaCacheMB: Int
+        let thumbCacheMB: Int
+        if isAirM3 || ramGB <= 8.5 {
+            mediaCacheMB = 120
+            thumbCacheMB = 36
+        } else if ramGB > 10.0 {
+            mediaCacheMB = 180
+            thumbCacheMB = 48
+        } else {
+            mediaCacheMB = 140
+            thumbCacheMB = 40
+        }
+
+        return DeviceHardwareProfile(
+            machineIdentifier: machine,
+            displayName: displayName,
+            ramGB: ramGB,
+            maxFPS: maxFPS,
+            screenScale: screenScale,
+            isAirM3: isAirM3,
+            recommendedMediaCacheMB: mediaCacheMB,
+            recommendedThumbCacheMB: thumbCacheMB
+        )
+    }
+}
+
+// MARK: - Diagnostic Log Data Models
+
+enum LogCategory: String, CaseIterable, Codable, Identifiable, Sendable {
+    case feature
+    case crash
+    case hitch
+    case perf
+    case power
+    case error
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .feature: return "功能"
+        case .crash: return "闪退"
+        case .hitch: return "卡顿"
+        case .perf: return "性能"
+        case .power: return "耗电"
+        case .error: return "错误"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .feature: return "sparkles"
+        case .crash: return "exclamationmark.octagon.fill"
+        case .hitch: return "tortoise.fill"
+        case .perf: return "gauge.with.dots.needle.67percent"
+        case .power: return "battery.75percent"
+        case .error: return "xmark.circle.fill"
+        }
+    }
+
+    var badgeHex: String {
+        switch self {
+        case .feature: return "#007AFF"
+        case .crash: return "#FF3B30"
+        case .hitch: return "#FF9500"
+        case .perf: return "#34C759"
+        case .power: return "#AF52DE"
+        case .error: return "#FF2D55"
+        }
+    }
+}
+
+enum LogLevel: String, CaseIterable, Codable, Sendable {
+    case debug
+    case info
+    case warn
+    case error
+    case fault
+
+    var upperTag: String {
+        rawValue.uppercased()
+    }
+}
+
+struct DiagnosticLogEntry: Identifiable, Codable, Hashable, Sendable {
+    let id: UUID
+    let timestamp: Date
+    let level: LogLevel
+    let category: LogCategory
+    let source: String
+    let message: String
+    let memoryMB: Int
+    let thermalState: String
+    let batteryPercent: Int
+
+    init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        level: LogLevel,
+        category: LogCategory,
+        source: String,
+        message: String,
+        memoryMB: Int,
+        thermalState: String,
+        batteryPercent: Int
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.level = level
+        self.category = category
+        self.source = source
+        self.message = message
+        self.memoryMB = memoryMB
+        self.thermalState = thermalState
+        self.batteryPercent = batteryPercent
+    }
+}
+
+// MARK: - Session Sentinel Snapshot
+
+private struct ActiveSessionSnapshot: Codable, Sendable {
+    let sessionId: String
+    let startedAt: Date
+    let updatedAt: Date
+    let appVersion: String
+    let activeContext: String
+    let memoryFootprintMB: Int
+    let availableMemoryMB: Int
+    let thermalState: String
+    let batteryPercent: Int
+    let isPowerSavingActive: Bool
+}
+
+// MARK: - Thread-Safe Shared Log State & Rolling File Writer
+
+private final class DiagnosticsSharedCore: @unchecked Sendable {
+    static let shared = DiagnosticsSharedCore()
+
+    let ioQueue = DispatchQueue(label: "com.inknote.diagnostics.io", qos: .utility)
+    let osLogger = Logger(subsystem: "com.inknote.ipad", category: "Diagnostics")
+
+    private let lock = NSLock()
+    private var _verboseLogging: Bool = false
+    private var _cachedBatteryPercent: Int = -1
+    private var _isPowerSavingActive: Bool = false
+    private let maxFileBytes: UInt64 = 2_000_000
+    private let maxArchiveCount: Int = 4
+
+    let logsDir: URL
+    let currentLogURL: URL
+    let signalCrashURL: URL
+    let exceptionCrashURL: URL
+    let sessionActiveURL: URL
+
+    private let lineTimestampFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return df
+    }()
+
+    private let archiveTimestampFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyyMMdd_HHmmss"
+        return df
+    }()
+
+    private init() {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+        let baseDir = docs.appendingPathComponent("InkNoteProData", isDirectory: true)
+        self.logsDir = baseDir.appendingPathComponent("Logs", isDirectory: true)
+        self.currentLogURL = logsDir.appendingPathComponent("inknote_current.log")
+        self.signalCrashURL = logsDir.appendingPathComponent("crash_signal.log")
+        self.exceptionCrashURL = logsDir.appendingPathComponent("crash_exception.log")
+        self.sessionActiveURL = logsDir.appendingPathComponent("session_active.json")
+        try? fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+    }
+
+    var verboseLogging: Bool {
+        get { lock.withLock { _verboseLogging } }
+        set { lock.withLock { _verboseLogging = newValue } }
+    }
+
+    var cachedBatteryPercent: Int {
+        get { lock.withLock { _cachedBatteryPercent } }
+        set { lock.withLock { _cachedBatteryPercent = newValue } }
+    }
+
+    var isPowerSavingActive: Bool {
+        get { lock.withLock { _isPowerSavingActive } }
+        set { lock.withLock { _isPowerSavingActive = newValue } }
+    }
+
+    func formatLine(_ entry: DiagnosticLogEntry) -> String {
+        let ts = lock.withLock { lineTimestampFormatter.string(from: entry.timestamp) }
+        let singleLineMsg = entry.message
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " | ")
+        let batStr = entry.batteryPercent >= 0 ? "\(entry.batteryPercent)%" : "--%"
+        return "[\(ts)] [\(entry.level.upperTag)] [\(entry.category.rawValue.uppercased())] [\(entry.source)] [MEM:\(entry.memoryMB)MB|THM:\(entry.thermalState)|BAT:\(batStr)] \(singleLineMsg)"
+    }
+
+    func appendLineToDisk(_ line: String) {
+        ioQueue.async { [self] in
+            let fm = FileManager.default
+            try? fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+            rotateIfNeeded(fm: fm)
+            guard let data = (line + "\n").data(using: .utf8) else { return }
+            if fm.fileExists(atPath: currentLogURL.path) {
+                if let handle = try? FileHandle(forWritingTo: currentLogURL) {
+                    defer { try? handle.close() }
+                    _ = try? handle.seekToEnd()
+                    try? handle.write(contentsOf: data)
+                }
+            } else {
+                try? data.write(to: currentLogURL, options: .atomic)
+            }
+        }
+    }
+
+    private func rotateIfNeeded(fm: FileManager) {
+        guard let attrs = try? fm.attributesOfItem(atPath: currentLogURL.path),
+              let fileSize = (attrs[.size] as? NSNumber)?.uint64Value,
+              fileSize >= maxFileBytes else {
+            return
+        }
+        let stamp = lock.withLock { archiveTimestampFormatter.string(from: Date()) }
+        let archiveURL = logsDir.appendingPathComponent("inknote_\(stamp).log")
+        try? fm.moveItem(at: currentLogURL, to: archiveURL)
+        pruneArchives(fm: fm)
+    }
+
+    private func pruneArchives(fm: FileManager) {
+        guard let files = try? fm.contentsOfDirectory(
+            at: logsDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let archives = files.filter { url in
+            let name = url.lastPathComponent
+            return name.hasPrefix("inknote_") && name.hasSuffix(".log") && name != "inknote_current.log"
+        }.sorted { lhs, rhs in
+            let d1 = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let d2 = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return d1 > d2
+        }
+        if archives.count > maxArchiveCount {
+            for oldURL in archives.dropFirst(maxArchiveCount) {
+                try? fm.removeItem(at: oldURL)
+            }
+        }
+    }
+
+    func loadRecentEntries(limit: Int) -> [DiagnosticLogEntry] {
+        guard let text = try? String(contentsOf: currentLogURL, encoding: .utf8), !text.isEmpty else {
+            return []
+        }
+        let lines = text.split(whereSeparator: \.isNewline).suffix(limit)
+        var parsed: [DiagnosticLogEntry] = []
+        parsed.reserveCapacity(lines.count)
+        for rawLine in lines {
+            if let entry = parseLine(String(rawLine)) {
+                parsed.append(entry)
+            }
+        }
+        return parsed
+    }
+
+    private func parseLine(_ line: String) -> DiagnosticLogEntry? {
+        // Expected: [yyyy-MM-dd HH:mm:ss.SSS] [LEVEL] [CAT] [SRC] [MEM:xxMB|THM:xxx|BAT:xx%] message
+        guard line.hasPrefix("[") else { return nil }
+        var remainder = line[...]
+        var brackets: [String] = []
+        for _ in 0..<5 {
+            guard remainder.first == "[",
+                  let closeIdx = remainder.firstIndex(of: "]") else { break }
+            let token = String(remainder[remainder.index(after: remainder.startIndex)..<closeIdx])
+            brackets.append(token)
+            remainder = remainder[remainder.index(after: closeIdx)...].drop(while: { $0 == " " })
+        }
+        guard brackets.count == 5 else { return nil }
+
+        let date = lock.withLock { lineTimestampFormatter.date(from: brackets[0]) } ?? Date()
+        let level = LogLevel(rawValue: brackets[1].lowercased()) ?? .info
+        let category = LogCategory(rawValue: brackets[2].lowercased()) ?? .feature
+        let source = brackets[3]
+        let telemetryParts = brackets[4].split(separator: "|")
+        var mem = 0
+        var thm = "nominal"
+        var bat = -1
+        for part in telemetryParts {
+            if part.hasPrefix("MEM:") {
+                let num = part.dropFirst(4).replacingOccurrences(of: "MB", with: "")
+                mem = Int(num) ?? 0
+            } else if part.hasPrefix("THM:") {
+                thm = String(part.dropFirst(4))
+            } else if part.hasPrefix("BAT:") {
+                let num = part.dropFirst(4).replacingOccurrences(of: "%", with: "")
+                bat = Int(num) ?? -1
+            }
+        }
+        return DiagnosticLogEntry(
+            timestamp: date,
+            level: level,
+            category: category,
+            source: source,
+            message: String(remainder),
+            memoryMB: mem,
+            thermalState: thm,
+            batteryPercent: bat
+        )
+    }
+
+    func clearAllLogFiles() {
+        ioQueue.async { [self] in
+            let fm = FileManager.default
+            guard let files = try? fm.contentsOfDirectory(at: logsDir, includingPropertiesForKeys: nil) else { return }
+            for file in files {
+                let name = file.lastPathComponent
+                if name.hasPrefix("inknote_") && name.hasSuffix(".log") {
+                    try? fm.removeItem(at: file)
+                }
+            }
+        }
+    }
+
+    func readCurrentLogTail(maxBytes: Int = 180_000) -> String {
+        ioQueue.sync { [self] in
+            guard let data = try? Data(contentsOf: currentLogURL), !data.isEmpty else { return "" }
+            if data.count <= maxBytes {
+                return String(data: data, encoding: .utf8) ?? ""
+            }
+            let slice = data.suffix(maxBytes)
+            return "... (truncated earlier lines)\n" + (String(decoding: slice, as: UTF8.self))
+        }
+    }
+}
+
+// MARK: - DisplayLink Weak Target Proxy
+
+@MainActor
+private final class DisplayLinkProxy: NSObject {
+    weak var owner: DiagnosticsService?
+
+    init(owner: DiagnosticsService) {
+        self.owner = owner
+    }
+
+    @objc func handleTick(_ link: CADisplayLink) {
+        owner?.processDisplayLinkTick(link)
+    }
+}
+
+// MARK: - Main Diagnostics & Telemetry Service
+
+@MainActor
+final class DiagnosticsService: ObservableObject {
+    static let shared = DiagnosticsService()
+
+    let hardware: DeviceHardwareProfile
+
+    @Published private(set) var entries: [DiagnosticLogEntry] = []
+    @Published var lastCrashSummary: String? = nil
+
+    // Hitch / Jank Telemetry
+    @Published var hitchCount: Int = 0
+    @Published var severeHitchCount: Int = 0
+    @Published var lastHitchMs: Int = 0
+    @Published var estimatedFPS: Int = 60
+
+    // Memory, Thermal & Battery Telemetry
+    @Published var memoryFootprintMB: Int = 0
+    @Published var availableMemoryMB: Int = 0
+    @Published var thermalState: ProcessInfo.ThermalState = .nominal
+    @Published var isLowPowerMode: Bool = false
+    @Published var batteryPercent: Int = -1
+    @Published var batteryStateLabel: String = "未知"
+    @Published var sessionBatteryDropPercent: Int = 0
+    @Published var estimatedDrainPerHour: Double? = nil
+    @Published var isPowerSavingActive: Bool = false
+    @Published var activeContext: String = "首页"
+
+    private let maxInMemoryEntries = 500
+    private let sessionId = UUID().uuidString
+    private let sessionStartDate = Date()
+
+    private var hasStarted = false
+    private var isForegroundActive = true
+    private var performanceProfile: PerformanceProfileMode = .balanced
+    private var autoThermalThrottle: Bool = true
+    private var hitchMonitorEnabled: Bool = true
+
+    // Battery session tracking
+    private var sessionStartBatteryPercent: Int? = nil
+    private var activeAccumulatedSeconds: TimeInterval = 0
+    private var activeResumedAt: Date? = Date()
+
+    // DisplayLink hitch detector state
+    private var displayLink: CADisplayLink? = nil
+    private var displayLinkProxy: DisplayLinkProxy? = nil
+    private var lastFrameTimestamp: CFTimeInterval = 0
+    private var fpsWindowStart: CFTimeInterval = 0
+    private var fpsFrameCounter: Int = 0
+    private var lastHitchLogUptime: CFTimeInterval = 0
+
+    // Periodic telemetry timer
+    private var telemetryTimer: Timer? = nil
+    private var lastHeartbeatDate: Date = .distantPast
+    private var observerTokens: [NSObjectProtocol] = []
+
+    private init() {
+        self.hardware = DeviceHardwareProfile.detect()
+        self.estimatedFPS = hardware.maxFPS
+        self.entries = DiagnosticsSharedCore.shared.loadRecentEntries(limit: maxInMemoryEntries)
+    }
+
+    // MARK: - Lifecycle & Configuration
+
+    func start(settings: AppSettings) {
+        applySettings(settings)
+        guard !hasStarted else { return }
+        hasStarted = true
+
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        refreshBatterySnapshot(captureBaselineIfNeeded: true)
+        refreshLiveTelemetry(writeSessionSnapshot: false)
+
+        // 1. Inspect previous session crash / OOM / Watchdog artifacts BEFORE overwriting
+        inspectPreviousSessionArtifacts()
+
+        // 2. Install uncaught NSException & POSIX signal handlers
+        installCrashHandlers()
+
+        // 3. Observe system thermal, power, memory & battery notifications
+        installSystemObservers()
+
+        // 4. Mark active session & start foreground telemetry + hitch monitor
+        isForegroundActive = true
+        activeResumedAt = Date()
+        recomputePowerSavingState(logTransition: false)
+        writeActiveSessionSnapshot()
+        startTelemetryTimer()
+        updateHitchMonitorState()
+
+        Self.log(
+            .feature,
+            level: .info,
+            source: "Launch",
+            "应用启动 | \(hardware.displayName) (\(hardware.machineIdentifier)) | RAM \(String(format: "%.1f", hardware.ramGB))GB | \(hardware.maxFPS)Hz @\(Int(hardware.screenScale))x | 性能档位: \(performanceProfile.rawValue)"
+        )
+    }
+
+    func applySettings(_ settings: AppSettings) {
+        let prevProfile = performanceProfile
+        let prevAutoThrottle = autoThermalThrottle
+        let prevHitch = hitchMonitorEnabled
+
+        performanceProfile = settings.performanceProfile
+        autoThermalThrottle = settings.autoThermalThrottle
+        hitchMonitorEnabled = settings.diagnosticsHitchMonitor
+        DiagnosticsSharedCore.shared.verboseLogging = settings.diagnosticsVerboseLogging
+
+        recomputePowerSavingState(logTransition: hasStarted)
+
+        if hasStarted && prevHitch != hitchMonitorEnabled {
+            updateHitchMonitorState()
+            Self.log(.perf, level: .info, source: "Diagnostics", "主线程卡顿监测已\(hitchMonitorEnabled ? "开启" : "关闭")")
+        }
+        if hasStarted && (prevProfile != performanceProfile || prevAutoThrottle != autoThermalThrottle) {
+            Self.log(.power, level: .info, source: "PowerGovernor", "性能配置更新: 档位=\(performanceProfile.rawValue), 自动温控降效=\(autoThermalThrottle ? "开" : "关"), 当前省电降效=\(isPowerSavingActive ? "激活" : "关闭")")
+        }
+    }
+
+    func markScenePhase(_ phase: ScenePhase) {
+        guard hasStarted else { return }
+        switch phase {
+        case .active:
+            if !isForegroundActive {
+                isForegroundActive = true
+                activeResumedAt = Date()
+            }
+            refreshLiveTelemetry(writeSessionSnapshot: true)
+            startTelemetryTimer()
+            updateHitchMonitorState()
+            Self.log(.feature, level: .debug, source: "ScenePhase", "进入前台活跃状态 (Context: \(activeContext))")
+
+        case .inactive:
+            stopHitchMonitor()
+            writeActiveSessionSnapshot()
+
+        case .background:
+            if isForegroundActive {
+                if let resumed = activeResumedAt {
+                    activeAccumulatedSeconds += max(0, Date().timeIntervalSince(resumed))
+                }
+                activeResumedAt = nil
+                isForegroundActive = false
+            }
+            stopHitchMonitor()
+            stopTelemetryTimer()
+            clearActiveSessionSnapshot()
+            Self.log(.power, level: .info, source: "ScenePhase", "进入后台，已停止前台遥测与卡顿监听（零后台耗电）")
+
+        @unknown default:
+            break
+        }
+    }
+
+    func setActiveContext(_ context: String) {
+        guard activeContext != context else { return }
+        activeContext = context
+        if hasStarted && isForegroundActive {
+            writeActiveSessionSnapshot()
+        }
+    }
+
+    func dismissCrashBanner() {
+        lastCrashSummary = nil
+    }
+
+    // MARK: - Nonisolated Public Logging & Measurement API
+
+    nonisolated static func log(
+        _ category: LogCategory,
+        level: LogLevel = .info,
+        source: String,
+        _ message: String
+    ) {
+        let core = DiagnosticsSharedCore.shared
+        if level == .debug && !core.verboseLogging {
+            return
+        }
+
+        let memMB = currentMemoryFootprintMB()
+        let thm = thermalLabel(ProcessInfo.processInfo.thermalState)
+        let bat = core.cachedBatteryPercent
+        let entry = DiagnosticLogEntry(
+            level: level,
+            category: category,
+            source: source,
+            message: message,
+            memoryMB: memMB,
+            thermalState: thm,
+            batteryPercent: bat
+        )
+
+        let line = core.formatLine(entry)
+        core.appendLineToDisk(line)
+
+        switch level {
+        case .debug:
+            core.osLogger.debug("\(line, privacy: .public)")
+        case .info:
+            core.osLogger.info("\(line, privacy: .public)")
+        case .warn:
+            core.osLogger.warning("\(line, privacy: .public)")
+        case .error:
+            core.osLogger.error("\(line, privacy: .public)")
+        case .fault:
+            core.osLogger.fault("\(line, privacy: .public)")
+        }
+
+        Task { @MainActor in
+            DiagnosticsService.shared.appendInMemory(entry)
+        }
+    }
+
+    nonisolated static func measure<T>(
+        _ category: LogCategory,
+        source: String,
+        label: String,
+        operation: () async throws -> T
+    ) async rethrows -> T {
+        let start = CFAbsoluteTimeGetCurrent()
+        do {
+            let result = try await operation()
+            let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - start) * 1000.0).rounded())
+            let level: LogLevel = elapsedMs > 800 ? .warn : .info
+            log(category, level: level, source: source, "\(label) 耗时 \(elapsedMs)ms")
+            return result
+        } catch {
+            let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - start) * 1000.0).rounded())
+            log(.error, level: .error, source: source, "\(label) 失败 (\(elapsedMs)ms): \(error.localizedDescription)")
+            throw error
+        }
+    }
+
+    nonisolated static var isPowerSavingActiveSnapshot: Bool {
+        DiagnosticsSharedCore.shared.isPowerSavingActive
+    }
+
+    // MARK: - Static Memory & Thermal Helpers
+
+    nonisolated static func currentMemoryFootprintMB() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let kerr = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        guard kerr == KERN_SUCCESS else { return 0 }
+        return Int(info.phys_footprint / 1_048_576)
+    }
+
+    nonisolated static func availableMemoryMB() -> Int {
+        Int(os_proc_available_memory()) / 1_048_576
+    }
+
+    nonisolated static func thermalLabel(_ state: ProcessInfo.ThermalState) -> String {
+        switch state {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown"
+        }
+    }
+
+    var thermalDisplayChinese: String {
+        switch thermalState {
+        case .nominal: return "正常冷静"
+        case .fair: return "微温"
+        case .serious: return "明显发热"
+        case .critical: return "严重过热"
+        @unknown default: return "未知"
+        }
+    }
+
+    // MARK: - Crash, Signal & OOM/Watchdog Sentinel
+
+    private func inspectPreviousSessionArtifacts() {
+        let fm = FileManager.default
+        let core = DiagnosticsSharedCore.shared
+        var crashDetails: [String] = []
+
+        if fm.fileExists(atPath: core.exceptionCrashURL.path),
+           let content = try? String(contentsOf: core.exceptionCrashURL, encoding: .utf8),
+           !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            crashDetails.append("[NSException]\n\(content.trimmingCharacters(in: .whitespacesAndNewlines))")
+            archiveCrashFile(core.exceptionCrashURL, prefix: "archived_exception")
+        }
+
+        if fm.fileExists(atPath: core.signalCrashURL.path),
+           let content = try? String(contentsOf: core.signalCrashURL, encoding: .utf8),
+           !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            let decodedSig = describeSignalPayload(trimmed)
+            crashDetails.append("[POSIX Signal]\n\(decodedSig)")
+            archiveCrashFile(core.signalCrashURL, prefix: "archived_signal")
+        }
+
+        if !crashDetails.isEmpty {
+            let merged = crashDetails.joined(separator: "\n\n")
+            lastCrashSummary = merged
+            Self.log(.crash, level: .fault, source: "CrashSentinel", "检测到上次会话崩溃记录：\(merged.prefix(320))")
+            try? fm.removeItem(at: core.sessionActiveURL)
+            return
+        }
+
+        // No explicit signal/exception file, check whether previous session exited cleanly
+        if fm.fileExists(atPath: core.sessionActiveURL.path),
+           let data = try? Data(contentsOf: core.sessionActiveURL) {
+            let dec = JSONDecoder()
+            dec.dateDecodingStrategy = .iso8601
+            if let snap = try? dec.decode(ActiveSessionSnapshot.self, from: data) {
+                let df = DateFormatter()
+                df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+                let summary = """
+                检测到上次异常退出（疑似系统 Jetsam 内存回收/OOM 或 Watchdog 强杀）
+                上次最后活跃时间：\(df.string(from: snap.updatedAt))
+                停留界面：\(snap.activeContext)
+                退出前内存占用：\(snap.memoryFootprintMB) MB（剩余可用 \(snap.availableMemoryMB) MB）
+                温控状态：\(snap.thermalState) | 电量：\(snap.batteryPercent >= 0 ? "\(snap.batteryPercent)%" : "未知") | 省电降效：\(snap.isPowerSavingActive ? "开启" : "关闭")
+                """
+                lastCrashSummary = summary
+                Self.log(.crash, level: .fault, source: "OOMSentinel", "检测到上次异常退出（疑似系统 Jetsam 内存回收/OOM 或 Watchdog 强杀）| 界面:\(snap.activeContext) | MEM:\(snap.memoryFootprintMB)MB (余\(snap.availableMemoryMB)MB) | THM:\(snap.thermalState)")
+            } else {
+                let summary = "检测到上次异常退出（疑似系统 Jetsam 内存回收/OOM 或 Watchdog 强杀）"
+                lastCrashSummary = summary
+                Self.log(.crash, level: .fault, source: "OOMSentinel", summary)
+            }
+            try? fm.removeItem(at: core.sessionActiveURL)
+        }
+    }
+
+    private func describeSignalPayload(_ raw: String) -> String {
+        guard let eqIdx = raw.firstIndex(of: "="),
+              let sigNum = Int32(raw[raw.index(after: eqIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return raw
+        }
+        let name: String
+        switch sigNum {
+        case SIGABRT: name = "SIGABRT (Abort / 断言或未捕获异常)"
+        case SIGSEGV: name = "SIGSEGV (非法内存访问 / 空指针)"
+        case SIGBUS: name = "SIGBUS (总线错误 / 内存对齐异常)"
+        case SIGILL: name = "SIGILL (非法 CPU 指令)"
+        case SIGFPE: name = "SIGFPE (算术异常)"
+        case SIGTRAP: name = "SIGTRAP (Swift 运行时 Trap / 越界或强制解包失败)"
+        default: name = "Signal(\(sigNum))"
+        }
+        return "\(raw) — \(name)"
+    }
+
+    private func archiveCrashFile(_ url: URL, prefix: String) {
+        let fm = FileManager.default
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd_HHmmss"
+        let dest = DiagnosticsSharedCore.shared.logsDir.appendingPathComponent("\(prefix)_\(df.string(from: Date())).log")
+        try? fm.moveItem(at: url, to: dest)
+        try? fm.removeItem(at: url)
+    }
+
+    private func installCrashHandlers() {
+        let core = DiagnosticsSharedCore.shared
+        if gCrashSignalPath == nil {
+            gCrashSignalPath = Darwin.strdup(core.signalCrashURL.path)
+        }
+        if gCrashExceptionPath == nil {
+            gCrashExceptionPath = Darwin.strdup(core.exceptionCrashURL.path)
+        }
+
+        gPreviousExceptionHandler = NSGetUncaughtExceptionHandler()
+        NSSetUncaughtExceptionHandler(inkNoteUncaughtExceptionHandler)
+
+        let signalsToCatch: [Int32] = [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP]
+        for sig in signalsToCatch {
+            Darwin.signal(sig, inkNoteSignalHandler)
+        }
+    }
+
+    private func writeActiveSessionSnapshot() {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.2.0"
+        let snap = ActiveSessionSnapshot(
+            sessionId: sessionId,
+            startedAt: sessionStartDate,
+            updatedAt: Date(),
+            appVersion: version,
+            activeContext: activeContext,
+            memoryFootprintMB: memoryFootprintMB,
+            availableMemoryMB: availableMemoryMB,
+            thermalState: Self.thermalLabel(thermalState),
+            batteryPercent: batteryPercent,
+            isPowerSavingActive: isPowerSavingActive
+        )
+        let url = DiagnosticsSharedCore.shared.sessionActiveURL
+        DiagnosticsSharedCore.shared.ioQueue.async {
+            let enc = JSONEncoder()
+            enc.dateEncodingStrategy = .iso8601
+            if let data = try? enc.encode(snap) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    private func clearActiveSessionSnapshot() {
+        let url = DiagnosticsSharedCore.shared.sessionActiveURL
+        DiagnosticsSharedCore.shared.ioQueue.async {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    // MARK: - Main-Thread Hitch / Jank Monitor
+
+    private func updateHitchMonitorState() {
+        if isForegroundActive && hitchMonitorEnabled {
+            startHitchMonitor()
+        } else {
+            stopHitchMonitor()
+        }
+    }
+
+    private func startHitchMonitor() {
+        guard displayLink == nil else { return }
+        lastFrameTimestamp = 0
+        fpsWindowStart = 0
+        fpsFrameCounter = 0
+        let proxy = DisplayLinkProxy(owner: self)
+        let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.handleTick(_:)))
+        link.add(to: .main, forMode: .common)
+        self.displayLinkProxy = proxy
+        self.displayLink = link
+    }
+
+    private func stopHitchMonitor() {
+        displayLink?.invalidate()
+        displayLink = nil
+        displayLinkProxy = nil
+        lastFrameTimestamp = 0
+        fpsWindowStart = 0
+        fpsFrameCounter = 0
+    }
+
+    fileprivate func processDisplayLinkTick(_ link: CADisplayLink) {
+        let now = link.timestamp
+        if lastFrameTimestamp == 0 {
+            lastFrameTimestamp = now
+            fpsWindowStart = now
+            fpsFrameCounter = 0
+            return
+        }
+
+        let delta = now - lastFrameTimestamp
+        lastFrameTimestamp = now
+        fpsFrameCounter += 1
+
+        // Update estimatedFPS at most once every 2 seconds to avoid SwiftUI re-render overhead
+        let windowElapsed = now - fpsWindowStart
+        if windowElapsed >= 2.0 {
+            let rawFPS = Int((Double(fpsFrameCounter) / windowElapsed).rounded())
+            let clamped = max(1, min(hardware.maxFPS, rawFPS))
+            if abs(clamped - estimatedFPS) >= 2 {
+                estimatedFPS = clamped
+            }
+            fpsWindowStart = now
+            fpsFrameCounter = 0
+        }
+
+        let expectedInterval = 1.0 / Double(max(60, hardware.maxFPS))
+        guard delta >= max(0.18, expectedInterval * 10.0) else { return }
+
+        let hitchMs = Int((delta * 1000.0).rounded())
+        hitchCount += 1
+        lastHitchMs = hitchMs
+        let isSevere = delta >= 0.50
+        if isSevere {
+            severeHitchCount += 1
+        }
+
+        // Rate-limit hitch log emission to >= 2.5s between logs
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if uptime - lastHitchLogUptime >= 2.5 {
+            lastHitchLogUptime = uptime
+            let mem = Self.currentMemoryFootprintMB()
+            let thm = Self.thermalLabel(ProcessInfo.processInfo.thermalState)
+            Self.log(
+                .hitch,
+                level: isSevere ? .error : .warn,
+                source: "MainThread",
+                "主线程掉帧卡顿 \(hitchMs)ms | 场景: \(activeContext) | 内存: \(mem)MB | 温控: \(thm)"
+            )
+        }
+    }
+
+    // MARK: - System Observers & Periodic Telemetry Timer
+
+    private func installSystemObservers() {
+        let nc = NotificationCenter.default
+
+        let t1 = nc.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let old = self.thermalState
+                self.thermalState = ProcessInfo.processInfo.thermalState
+                if old != self.thermalState {
+                    Self.log(.power, level: (self.thermalState == .serious || self.thermalState == .critical) ? .warn : .info, source: "Thermal", "设备温控状态变化: \(Self.thermalLabel(old)) → \(Self.thermalLabel(self.thermalState))")
+                }
+                self.recomputePowerSavingState(logTransition: true)
+            }
+        }
+
+        let t2 = nc.addObserver(forName: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+                Self.log(.power, level: .info, source: "PowerState", "系统低电量模式: \(self.isLowPowerMode ? "已开启" : "已关闭")")
+                self.recomputePowerSavingState(logTransition: true)
+            }
+        }
+
+        let t3 = nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.refreshLiveTelemetry(writeSessionSnapshot: true)
+                Self.log(.perf, level: .warn, source: "MemoryWarning", "收到系统内存警告 | 当前占用 \(self.memoryFootprintMB)MB | 剩余可用 \(self.availableMemoryMB)MB | 场景: \(self.activeContext)")
+            }
+        }
+
+        let t4 = nc.addObserver(forName: UIDevice.batteryLevelDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.refreshBatterySnapshot(captureBaselineIfNeeded: true)
+                self.recomputePowerSavingState(logTransition: true)
+            }
+        }
+
+        let t5 = nc.addObserver(forName: UIDevice.batteryStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.refreshBatterySnapshot(captureBaselineIfNeeded: false)
+            }
+        }
+
+        observerTokens = [t1, t2, t3, t4, t5]
+    }
+
+    private func startTelemetryTimer() {
+        guard telemetryTimer == nil else { return }
+        let timer = Timer(timeInterval: 15.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.onTelemetryTimerTick()
+            }
+        }
+        timer.tolerance = 3.0
+        RunLoop.main.add(timer, forMode: .common)
+        telemetryTimer = timer
+    }
+
+    private func stopTelemetryTimer() {
+        telemetryTimer?.invalidate()
+        telemetryTimer = nil
+    }
+
+    private func onTelemetryTimerTick() {
+        guard isForegroundActive else { return }
+        refreshLiveTelemetry(writeSessionSnapshot: true)
+
+        // Emit a lightweight heartbeat every 5 minutes
+        if Date().timeIntervalSince(lastHeartbeatDate) >= 300 {
+            lastHeartbeatDate = Date()
+            let drainText = estimatedDrainPerHour.map { String(format: "%.1f%%/h", $0) } ?? "--"
+            Self.log(
+                .power,
+                level: .info,
+                source: "Heartbeat",
+                "5分钟遥测 | 内存 \(memoryFootprintMB)MB (余 \(availableMemoryMB)MB) | 温控 \(Self.thermalLabel(thermalState)) | 电量 \(batteryPercent >= 0 ? "\(batteryPercent)%" : "--") (本轮-\(sessionBatteryDropPercent)%, 估算 \(drainText)) | 卡顿 \(hitchCount)次 | 场景 \(activeContext)"
+            )
+        }
+    }
+
+    func refreshLiveTelemetry(writeSessionSnapshot: Bool = false) {
+        memoryFootprintMB = Self.currentMemoryFootprintMB()
+        availableMemoryMB = Self.availableMemoryMB()
+        thermalState = ProcessInfo.processInfo.thermalState
+        isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        refreshBatterySnapshot(captureBaselineIfNeeded: true)
+        recomputePowerSavingState(logTransition: hasStarted)
+        if writeSessionSnapshot && isForegroundActive {
+            writeActiveSessionSnapshot()
+        }
+    }
+
+    private func refreshBatterySnapshot(captureBaselineIfNeeded: Bool) {
+        let device = UIDevice.current
+        let rawLevel = device.batteryLevel
+        let pct = rawLevel >= 0 ? Int((rawLevel * 100.0).rounded()) : -1
+        batteryPercent = pct
+        DiagnosticsSharedCore.shared.cachedBatteryPercent = pct
+
+        switch device.batteryState {
+        case .unplugged: batteryStateLabel = "使用电池"
+        case .charging: batteryStateLabel = "充电中"
+        case .full: batteryStateLabel = "已充满"
+        case .unknown: batteryStateLabel = "未知"
+        @unknown default: batteryStateLabel = "未知"
+        }
+
+        if captureBaselineIfNeeded, sessionStartBatteryPercent == nil, pct >= 0 {
+            sessionStartBatteryPercent = pct
+        }
+
+        if let startPct = sessionStartBatteryPercent, pct >= 0 {
+            let drop = max(0, startPct - pct)
+            sessionBatteryDropPercent = drop
+
+            var totalActive = activeAccumulatedSeconds
+            if let resumed = activeResumedAt {
+                totalActive += max(0, Date().timeIntervalSince(resumed))
+            }
+            // Only compute drain rate after at least 3 minutes of active foreground usage and while discharging
+            if device.batteryState == .unplugged, totalActive >= 180, drop > 0 {
+                let hours = totalActive / 3600.0
+                estimatedDrainPerHour = Double(drop) / hours
+            } else if device.batteryState == .charging || device.batteryState == .full {
+                estimatedDrainPerHour = nil
+            }
+        }
+    }
+
+    private func recomputePowerSavingState(logTransition: Bool) {
+        let shouldSave: Bool
+        if performanceProfile == .eco {
+            shouldSave = true
+        } else if autoThermalThrottle {
+            let thermalHot = (thermalState == .serious || thermalState == .critical)
+            let lowBat = (batteryPercent > 0 && batteryPercent <= 15)
+            shouldSave = thermalHot || isLowPowerMode || lowBat
+        } else {
+            shouldSave = false
+        }
+
+        DiagnosticsSharedCore.shared.isPowerSavingActive = shouldSave
+        if isPowerSavingActive != shouldSave {
+            isPowerSavingActive = shouldSave
+            if logTransition {
+                Self.log(
+                    .power,
+                    level: shouldSave ? .warn : .info,
+                    source: "PowerGovernor",
+                    shouldSave
+                        ? "自适应省电降效已激活（档位:\(performanceProfile.rawValue), 温控:\(Self.thermalLabel(thermalState)), 低电量模式:\(isLowPowerMode), 电量:\(batteryPercent)%）"
+                        : "自适应省电降效已解除，恢复标准画质与光学特效"
+                )
+            }
+        }
+    }
+
+    private func appendInMemory(_ entry: DiagnosticLogEntry) {
+        entries.append(entry)
+        if entries.count > maxInMemoryEntries {
+            entries.removeFirst(entries.count - maxInMemoryEntries)
+        }
+    }
+
+    // MARK: - Export & Log Management
+
+    func copyRecentSummary(limit: Int = 80) -> String {
+        let slice = entries.suffix(limit)
+        let lines = slice.map { DiagnosticsSharedCore.shared.formatLine($0) }
+        var header = "=== InkNote Diagnostics Summary (\(hardware.displayName)) ===\n"
+        header += "MEM: \(memoryFootprintMB)MB (avail \(availableMemoryMB)MB) | THM: \(Self.thermalLabel(thermalState)) | BAT: \(batteryPercent >= 0 ? "\(batteryPercent)%" : "--") | Hitches: \(hitchCount) (severe: \(severeHitchCount)) | PowerSaving: \(isPowerSavingActive)\n"
+        if let crash = lastCrashSummary {
+            header += "\n[Last Crash / Abnormal Exit]\n\(crash)\n"
+        }
+        header += "\n[Recent \(lines.count) Logs]\n"
+        return header + lines.joined(separator: "\n")
+    }
+
+    func exportDiagnosticReportURL(settings: AppSettings, draftCount: Int) -> URL? {
+        refreshLiveTelemetry(writeSessionSnapshot: false)
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyyMMdd-HHmmss"
+        let nowStr = df.string(from: Date())
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.2.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "26"
+        let drainDesc = estimatedDrainPerHour.map { String(format: "%.2f%%/h", $0) } ?? "N/A"
+
+        var report = """
+        ============================================================
+        InkNote 诊断日志报告 (Diagnostics & Telemetry Report)
+        ============================================================
+        Generated At: \(ISO8601DateFormatter().string(from: Date()))
+        App Version: \(version) (Build \(build))
+        Draft Count: \(draftCount)
+        Active Context: \(activeContext)
+
+        --- Hardware Profile ---
+        Model: \(hardware.displayName)
+        Machine ID: \(hardware.machineIdentifier)
+        Physical RAM: \(String(format: "%.2f", hardware.ramGB)) GB
+        Display: \(hardware.maxFPS)Hz @\(Int(hardware.screenScale))x
+        Is iPad Air M3: \(hardware.isAirM3)
+        Cache Targets: Media \(hardware.recommendedMediaCacheMB)MB / Thumb \(hardware.recommendedThumbCacheMB)MB
+
+        --- Performance & Power Settings ---
+        Performance Profile: \(settings.performanceProfile.rawValue)
+        Auto Thermal Throttle: \(settings.autoThermalThrottle)
+        Hitch Monitor Enabled: \(settings.diagnosticsHitchMonitor)
+        Verbose Logging: \(settings.diagnosticsVerboseLogging)
+        Liquid Glass Style: \(settings.liquidGlassStyle.rawValue) (ChromaticRim: \(settings.glassChromaticRim), InteractivePhysics: \(settings.glassInteractivePhysics))
+        Power Saving Active Now: \(isPowerSavingActive)
+
+        --- Live Telemetry ---
+        Memory Footprint (phys_footprint): \(memoryFootprintMB) MB
+        Available Memory: \(availableMemoryMB) MB
+        Thermal State: \(Self.thermalLabel(thermalState)) (\(thermalDisplayChinese))
+        Low Power Mode: \(isLowPowerMode)
+        Battery: \(batteryPercent >= 0 ? "\(batteryPercent)%" : "Unknown") (\(batteryStateLabel))
+        Session Battery Drop: \(sessionBatteryDropPercent)% (Estimated Drain: \(drainDesc))
+        Estimated FPS: \(estimatedFPS)
+        Main-Thread Hitches: \(hitchCount) (Severe >=500ms: \(severeHitchCount), Last: \(lastHitchMs)ms)
+
+        """
+
+        if let crash = lastCrashSummary {
+            report += """
+            --- Last Crash / Abnormal Exit Sentinel ---
+            \(crash)
+
+            """
+        } else {
+            report += "--- Last Crash / Abnormal Exit Sentinel ---\nNone recorded.\n\n"
+        }
+
+        let inMemLines = entries.map { DiagnosticsSharedCore.shared.formatLine($0) }.joined(separator: "\n")
+        report += """
+        --- In-Memory Log Buffer (\(entries.count) entries) ---
+        \(inMemLines)
+
+        --- Persistent Current Log Tail (inknote_current.log) ---
+        \(DiagnosticsSharedCore.shared.readCurrentLogTail())
+        """
+
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("InkNote-Diagnostics-\(nowStr).txt")
+        do {
+            try report.write(to: fileURL, atomically: true, encoding: .utf8)
+            Self.log(.feature, level: .info, source: "Diagnostics", "已导出完整诊断报告: \(fileURL.lastPathComponent)")
+            return fileURL
+        } catch {
+            Self.log(.error, level: .error, source: "Diagnostics", "导出诊断报告失败: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    func clearLogs() {
+        entries.removeAll()
+        hitchCount = 0
+        severeHitchCount = 0
+        lastHitchMs = 0
+        DiagnosticsSharedCore.shared.clearAllLogFiles()
+        Self.log(.feature, level: .info, source: "Diagnostics", "已清空历史诊断日志")
+    }
+}

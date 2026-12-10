@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsModalView: View {
     @EnvironmentObject private var store: DraftStore
+    @ObservedObject private var diagnostics = DiagnosticsService.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
@@ -24,6 +25,7 @@ struct SettingsModalView: View {
         case mindMap
         case handwritingOCR
         case utilities
+        case diagnostics
         case whatsNew
         case about
     }
@@ -99,6 +101,8 @@ struct SettingsModalView: View {
                         settingsRow(icon: "text.viewfinder", tint: .cyan, title: "手写识别与搜索", destination: .handwritingOCR)
                         glassDivider
                         settingsRow(icon: "ruler.fill", tint: .orange, title: "其他辅助工具", destination: .utilities)
+                        glassDivider
+                        diagnosticsSettingsRow
                     }
                     .settingsGlassSurface(colorScheme: colorScheme)
 
@@ -240,6 +244,7 @@ struct SettingsModalView: View {
             set: {
                 store.settings[keyPath: keyPath] = $0
                 store.saveSettings()
+                DiagnosticsService.shared.applySettings(store.settings)
             }
         )
     }
@@ -250,6 +255,42 @@ struct SettingsModalView: View {
             .foregroundStyle(.secondary)
             .padding(.leading, 12)
             .padding(.bottom, -10)
+    }
+
+    private var diagnosticsSettingsRow: some View {
+        let hasCrash = diagnostics.lastCrashSummary != nil
+        let hasHitches = diagnostics.hitchCount > 0
+        return NavigationLink(value: SettingsDestination.diagnostics) {
+            HStack(spacing: 14) {
+                settingsIconBadge(icon: "gauge.with.dots.needle.67percent", tint: .mint)
+                Text("性能与诊断日志")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                Spacer()
+                if hasCrash {
+                    Label("异常退出", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.red.opacity(0.14), in: Capsule())
+                } else if hasHitches {
+                    Text("\(diagnostics.hitchCount) 卡顿")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                }
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func settingsRow(icon: String, tint: Color, title: String, destination: SettingsDestination) -> some View {
@@ -911,8 +952,19 @@ struct SettingsModalView: View {
             }
             .navigationTitle("其他辅助工具")
 
+        // 9. 性能与诊断日志
+        case .diagnostics:
+            DiagnosticsLogView()
+
         case .whatsNew:
             Form {
+                Section("InkNote 4.2.0 iPad Air 7 (M3) 深度优化 · 全维度诊断日志中心") {
+                    Label("iPad Air 7 (M3) 专项温控与续航调优：新增「智能平衡 / 极致画质 / 长续航冷静」三档性能策略，自动响应机身温控与低电量状态动态降低液态玻璃 GPU 负载", systemImage: "cpu.fill")
+                    Label("8GB 统一内存与 60Hz 渲染优化：动态限幅画布高倍率显存占用、优化 CATiledLayer 瓦片层级、消除无意义的视图树重建、缓存 Apple Pencil Pro 悬停光标路径并移除后台空转计时器", systemImage: "memorychip")
+                    Label("全维度诊断日志中心：覆盖功能日志、闪退/信号/OOM 异常退出哨兵、主线程卡顿监测（仅前台零后台耗电）、实时内存/温控/掉电遥测与一键导出完整诊断报告", systemImage: "gauge.with.dots.needle.67percent")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.1.4 豆包「发画布」闪退彻底修复 · OCR 内存与线程安全加固") {
                     Label("修复网页豆包点击「发画布」菜单指令闪退：手写 OCR 渲染移回主线程并严格限制位图尺寸（≤2048px），杜绝大画布显存越界与 OOM", systemImage: "checkmark.shield.fill")
                     Label("修复 Vision OCR 异步回调潜在双重 resume 风险，并将画布上下文读取改为 @MainActor 快照与增量更新，不再打断当前视口", systemImage: "cpu.fill")
@@ -1013,7 +1065,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("4.1.4 (豆包「发画布」防闪退 · OCR 线程与内存加固)").foregroundStyle(.secondary)
+                        Text("4.2.0 (iPad Air 7 M3 专项优化 · 全维度诊断日志中心)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")
@@ -1030,19 +1082,19 @@ struct SettingsModalView: View {
     private func runBatchOCR() {
         isRunningBatchOCR = true
         let allDrafts = store.drafts.filter { !$0.isTrashed }
+        DiagnosticsService.log(.feature, level: .info, source: "BatchOCR", "开始批量手写索引，共 \(allDrafts.count) 篇草稿")
         Task {
             for draft in allDrafts {
                 let drawing = store.loadDrawing(for: draft.id)
                 let recognized = await HandwritingOCRService.recognizeText(from: drawing, darkCanvas: draft.canvasTheme.isDark)
-                var updated = draft
-                updated.recognizedText = recognized
                 await MainActor.run {
-                    store.updateDraft(updated, bumpDate: false)
+                    store.updateRecognizedText(recognized, for: draft.id)
                 }
             }
             await MainActor.run {
                 isRunningBatchOCR = false
                 statusBanner = "已完成 \(allDrafts.count) 篇草稿的离线手写索引！"
+                DiagnosticsService.log(.feature, level: .info, source: "BatchOCR", "批量手写索引完成，共处理 \(allDrafts.count) 篇草稿")
             }
         }
     }

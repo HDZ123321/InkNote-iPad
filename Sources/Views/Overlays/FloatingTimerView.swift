@@ -20,8 +20,6 @@ struct FloatingTimerView: View {
     @State private var isDragging: Bool = false
     @GestureState private var isWindowGestureActive: Bool = false
 
-    private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-
     private var windowDragGesture: some Gesture {
         DragGesture(minimumDistance: 4, coordinateSpace: .global)
             .updating($isWindowGestureActive) { _, state, _ in
@@ -162,16 +160,20 @@ struct FloatingTimerView: View {
                 finishWindowDrag()
             }
         }
-        .onReceive(ticker) { _ in
+        .task(id: isRunning) {
             guard isRunning else { return }
-            if mode == .countdown {
-                if remainingSeconds > 0 {
-                    remainingSeconds -= 1
+            while !Task.isCancelled && isRunning {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled && isRunning else { break }
+                if mode == .countdown {
+                    if remainingSeconds > 0 {
+                        remainingSeconds -= 1
+                    } else {
+                        isRunning = false
+                    }
                 } else {
-                    isRunning = false
+                    elapsedSeconds += 1
                 }
-            } else {
-                elapsedSeconds += 1
             }
         }
     }
