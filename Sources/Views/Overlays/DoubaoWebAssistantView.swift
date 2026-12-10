@@ -460,41 +460,81 @@ enum AIFormulaExtractor {
     static func prettifyLaTeX(_ raw: String) -> String {
         var result = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Convert \frac{a}{b} -> (a)/(b) and \sqrt{...} -> √(...) iteratively for nested cases
+        // Convert \frac{a}{b} -> (a)/(b), \sqrt{...} -> √(...), \vec{x} -> x⃗ iteratively for nested cases
         for _ in 0..<5 {
             let prev = result
             result = replacingRegex(#"\\frac\{([^{}]+)\}\{([^{}]+)\}"#, in: result, with: "($1)/($2)")
             result = replacingRegex(#"\\sqrt\{([^{}]+)\}"#, in: result, with: "√($1)")
+            result = replacingRegex(#"\\vec\{([^{}]+)\}"#, in: result, with: "$1⃗")
             if result == prev { break }
         }
 
         let symbolReplacements: [(String, String)] = [
+            (#"\\leftrightarrow(?![A-Za-z])"#, "↔"),
+            (#"\\Rightarrow(?![A-Za-z])"#, "⇒"),
             (#"\\rightarrow(?![A-Za-z])"#, "→"),
+            (#"\\leftarrow(?![A-Za-z])"#, "←"),
+            (#"\\partial(?![A-Za-z])"#, "∂"),
             (#"\\approx(?![A-Za-z])"#, "≈"),
+            (#"\\lambda(?![A-Za-z])"#, "λ"),
+            (#"\\forall(?![A-Za-z])"#, "∀"),
+            (#"\\exists(?![A-Za-z])"#, "∃"),
             (#"\\times(?![A-Za-z])"#, "×"),
             (#"\\infty(?![A-Za-z])"#, "∞"),
             (#"\\alpha(?![A-Za-z])"#, "α"),
             (#"\\theta(?![A-Za-z])"#, "θ"),
             (#"\\Delta(?![A-Za-z])"#, "Δ"),
+            (#"\\sigma(?![A-Za-z])"#, "σ"),
+            (#"\\omega(?![A-Za-z])"#, "ω"),
+            (#"\\gamma(?![A-Za-z])"#, "γ"),
+            (#"\\nabla(?![A-Za-z])"#, "∇"),
+            (#"\\equiv(?![A-Za-z])"#, "≡"),
+            (#"\\cdot(?![A-Za-z])"#, "·"),
             (#"\\beta(?![A-Za-z])"#, "β"),
+            (#"\\prod(?![A-Za-z])"#, "∏"),
+            (#"\\circ(?![A-Za-z])"#, "°"),
             (#"\\div(?![A-Za-z])"#, "÷"),
             (#"\\leq(?![A-Za-z])"#, "≤"),
             (#"\\geq(?![A-Za-z])"#, "≥"),
             (#"\\neq(?![A-Za-z])"#, "≠"),
             (#"\\int(?![A-Za-z])"#, "∫"),
             (#"\\sum(?![A-Za-z])"#, "∑"),
+            (#"\\lim(?![A-Za-z])"#, "lim"),
+            (#"\\sin(?![A-Za-z])"#, "sin"),
+            (#"\\cos(?![A-Za-z])"#, "cos"),
+            (#"\\tan(?![A-Za-z])"#, "tan"),
+            (#"\\log(?![A-Za-z])"#, "log"),
+            (#"\\phi(?![A-Za-z])"#, "φ"),
             (#"\\pm(?![A-Za-z])"#, "±"),
+            (#"\\mp(?![A-Za-z])"#, "∓"),
             (#"\\to(?![A-Za-z])"#, "→"),
-            (#"\\pi(?![A-Za-z])"#, "π")
+            (#"\\pi(?![A-Za-z])"#, "π"),
+            (#"\\mu(?![A-Za-z])"#, "μ"),
+            (#"\\le(?![A-Za-z])"#, "≤"),
+            (#"\\ge(?![A-Za-z])"#, "≥"),
+            (#"\\ne(?![A-Za-z])"#, "≠"),
+            (#"\\ln(?![A-Za-z])"#, "ln"),
+            (#"\\in(?![A-Za-z])"#, "∈")
         ]
         for (pattern, symbol) in symbolReplacements {
             result = replacingRegex(pattern, in: result, with: symbol)
         }
 
+        // Common subscripts and superscripts
+        result = result.replacingOccurrences(of: "_{0}", with: "₀")
+        result = result.replacingOccurrences(of: "_{1}", with: "₁")
+        result = result.replacingOccurrences(of: "_{2}", with: "₂")
+        result = replacingRegex(#"_0(?![0-9])"#, in: result, with: "₀")
+        result = replacingRegex(#"_1(?![0-9])"#, in: result, with: "₁")
+        result = replacingRegex(#"_2(?![0-9])"#, in: result, with: "₂")
         result = result.replacingOccurrences(of: "^{2}", with: "²")
         result = result.replacingOccurrences(of: "^{3}", with: "³")
+        result = result.replacingOccurrences(of: "^{-1}", with: "⁻¹")
+        result = result.replacingOccurrences(of: "^{∞}", with: "^∞")
         result = replacingRegex(#"\^2(?![0-9])"#, in: result, with: "²")
         result = replacingRegex(#"\^3(?![0-9])"#, in: result, with: "³")
+        result = replacingRegex(#"\^\{([^{}]+)\}"#, in: result, with: "^($1)")
+        result = replacingRegex(#"_\{([^{}]+)\}"#, in: result, with: "_$1")
 
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }

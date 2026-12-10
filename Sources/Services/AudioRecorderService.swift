@@ -17,7 +17,7 @@ final class AudioRecorderService: NSObject, ObservableObject {
     private var activeFileName: String?
 
     func startRecording(targetURL: URL, fileName: String) {
-        stopPlayback()
+        stopPlayback(deactivateSession: false)
         lastError = nil
 
         let session = AVAudioSession.sharedInstance()
@@ -26,10 +26,17 @@ final class AudioRecorderService: NSObject, ObservableObject {
                 guard let self else { return }
                 guard granted else {
                     self.lastError = "未获得麦克风权限，请在 iPad「设置 → 隐私与安全性 → 麦克风」中允许 InkNote 访问。"
+                    DiagnosticsService.log(.feature, level: .warn, source: "AudioRecorder", "开始录音失败：未获得麦克风权限")
+                    self.deactivateAudioSessionIfIdle()
                     return
                 }
                 do {
-                    try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+                    #if compiler(>=6.2)
+                    let categoryOptions: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
+                    #else
+                    let categoryOptions: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetooth]
+                    #endif
+                    try session.setCategory(.playAndRecord, mode: .default, options: categoryOptions)
                     try session.setActive(true)
 
                     let settings: [String: Any] = [
@@ -48,8 +55,11 @@ final class AudioRecorderService: NSObject, ObservableObject {
                     self.recordingElapsed = 0
                     self.isRecording = true
                     self.startTickTimer()
+                    DiagnosticsService.log(.feature, level: .info, source: "AudioRecorder", "开始录音: \(fileName)")
                 } catch {
                     self.lastError = "无法开始录音：\(error.localizedDescription)"
+                    DiagnosticsService.log(.error, level: .error, source: "AudioRecorder", "无法开始录音: \(error.localizedDescription)")
+                    self.deactivateAudioSessionIfIdle()
                 }
             }
         }
@@ -63,6 +73,9 @@ final class AudioRecorderService: NSObject, ObservableObject {
         activeFileName = nil
         isRecording = false
         stopTickTimer()
+        deactivateAudioSessionIfIdle()
+
+        DiagnosticsService.log(.feature, level: .info, source: "AudioRecorder", "停止录音: \(fileName) | 时长 \(Self.formatDuration(duration))")
 
         let df = DateFormatter()
         df.dateFormat = "HH:mm"
@@ -79,7 +92,7 @@ final class AudioRecorderService: NSObject, ObservableObject {
             return
         }
 
-        stopPlayback()
+        stopPlayback(deactivateSession: false)
         lastError = nil
 
         do {
@@ -98,8 +111,11 @@ final class AudioRecorderService: NSObject, ObservableObject {
             self.playbackDuration = p.duration
             self.playbackProgress = 0
             self.startTickTimer()
+            DiagnosticsService.log(.feature, level: .info, source: "AudioRecorder", "开始回放录音: \(recording.fileName) (\(String(format: "%g", playbackRate))x)")
         } catch {
             self.lastError = "无法播放录音：\(error.localizedDescription)"
+            DiagnosticsService.log(.error, level: .error, source: "AudioRecorder", "无法播放录音: \(error.localizedDescription)")
+            deactivateAudioSessionIfIdle()
         }
     }
 
@@ -111,7 +127,7 @@ final class AudioRecorderService: NSObject, ObservableObject {
         }
     }
 
-    func stopPlayback() {
+    func stopPlayback(deactivateSession: Bool = true) {
         player?.stop()
         player = nil
         playingRecordingId = nil
@@ -119,7 +135,15 @@ final class AudioRecorderService: NSObject, ObservableObject {
         playbackDuration = 0
         if !isRecording {
             stopTickTimer()
+            if deactivateSession {
+                deactivateAudioSessionIfIdle()
+            }
         }
+    }
+
+    private func deactivateAudioSessionIfIdle() {
+        guard !isRecording && playingRecordingId == nil else { return }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func startTickTimer() {

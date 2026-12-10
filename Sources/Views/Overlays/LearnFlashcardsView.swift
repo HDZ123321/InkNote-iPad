@@ -18,17 +18,41 @@ struct LearnFlashcardsView: View {
                         description: Text("请使用 AI 助手的「制作闪卡」指令，让 AI 以「正面：... / 背面：...」格式输出即可开启互动翻转练习。")
                     )
                 } else {
-                    let current = cards[index]
+                    let safeIndex = min(max(0, index), cards.count - 1)
+                    let current = cards[safeIndex]
+                    let isMastered = masteredIds.contains(current.id)
+                    let masteryProgress = Double(masteredIds.count) / Double(max(1, cards.count))
 
-                    HStack {
-                        Text("进度：\(index + 1) / \(cards.count)")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("已掌握 \(masteredIds.count) 张")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.green)
+                    VStack(spacing: 10) {
+                        HStack {
+                            Text("进度：\(safeIndex + 1) / \(cards.count)")
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("已掌握 \(masteredIds.count) / \(cards.count) 张")
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.green)
+                        }
+
+                        GeometryReader { barGeo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.primary.opacity(0.08))
+                                Capsule()
+                                    .fill(
+                                        LinearGradient(
+                                            colors: [Color.green.opacity(0.85), Color.mint],
+                                            startPoint: .leading,
+                                            endPoint: .trailing
+                                        )
+                                    )
+                                    .frame(width: max(0, barGeo.size.width * CGFloat(min(1.0, max(0.0, masteryProgress)))))
+                                    .animation(.spring(response: 0.35, dampingFraction: 0.82), value: masteredIds.count)
+                            }
+                        }
+                        .frame(height: 6)
                     }
+                    .frame(maxWidth: 580)
                     .padding(.horizontal, 28)
 
                     // Interactive flip card
@@ -70,49 +94,64 @@ struct LearnFlashcardsView: View {
                         }
                     }
 
-                    HStack(spacing: 16) {
+                    HStack(spacing: 14) {
                         Button {
-                            withAnimation {
-                                index = max(0, index - 1)
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+                                index = max(0, safeIndex - 1)
                                 isFlipped = false
                             }
                         } label: {
                             Label("上一张", systemImage: "chevron.left")
-                                .frame(width: 110)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(safeIndex == 0 ? Color.secondary.opacity(0.5) : Color.primary)
+                                .frame(width: 116, height: 42)
+                                .liquidGlassPill(interactive: false)
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(index == 0)
+                        .buttonStyle(.liquidGlassPress)
+                        .disabled(safeIndex == 0)
 
                         Button {
-                            if masteredIds.contains(current.id) {
-                                masteredIds.remove(current.id)
-                            } else {
-                                masteredIds.insert(current.id)
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+                                if isMastered {
+                                    masteredIds.remove(current.id)
+                                } else {
+                                    masteredIds.insert(current.id)
+                                }
                             }
                         } label: {
                             Label(
-                                masteredIds.contains(current.id) ? "已掌握" : "标记已掌握",
-                                systemImage: masteredIds.contains(current.id) ? "checkmark.circle.fill" : "circle"
+                                isMastered ? "已掌握" : "标记已掌握",
+                                systemImage: isMastered ? "checkmark.circle.fill" : "circle"
                             )
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20)
+                            .frame(height: 42)
+                            .background((isMastered ? Color.green : Color.accentColor).gradient, in: Capsule())
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(masteredIds.contains(current.id) ? .green : .accentColor)
+                        .buttonStyle(.liquidGlassPress(material: .tinted))
 
                         Button {
-                            withAnimation {
-                                index = min(cards.count - 1, index + 1)
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+                                index = min(cards.count - 1, safeIndex + 1)
                                 isFlipped = false
                             }
                         } label: {
                             Label("下一张", systemImage: "chevron.right")
-                                .frame(width: 110)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(safeIndex >= cards.count - 1 ? Color.secondary.opacity(0.5) : Color.primary)
+                                .frame(width: 116, height: 42)
+                                .liquidGlassPill(interactive: false)
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(index >= cards.count - 1)
+                        .buttonStyle(.liquidGlassPress)
+                        .disabled(safeIndex >= cards.count - 1)
                     }
                 }
             }
             .padding()
+            .onChange(of: cards.count) { _, newCount in
+                index = min(max(0, index), max(0, newCount - 1))
+            }
             .navigationTitle("Learn 闪卡练习")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

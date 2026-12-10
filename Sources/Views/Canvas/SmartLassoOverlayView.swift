@@ -27,6 +27,8 @@ struct SmartLassoOverlayView: View {
     @State private var scaleFactor: CGFloat = 1.0
     @State private var isDraggingSelection = false
     @State private var isScalingSelection = false
+    @GestureState private var isMoveGestureActive: Bool = false
+    @GestureState private var isScaleGestureActive: Bool = false
 
     private let quickRecolorPalette = [
         "#1C1C1E", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE", "#5AC8FA", "#FFFFFF"
@@ -68,7 +70,7 @@ struct SmartLassoOverlayView: View {
 
                 // Active animated dashed freeform lasso loop while drawing
                 if lassoScreenPoints.count >= 2 {
-                    TimelineView(.animation) { timeline in
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
                         let phase = CGFloat(timeline.date.timeIntervalSinceReferenceDate * 36)
                         Canvas { ctx, _ in
                             var path = Path()
@@ -118,18 +120,24 @@ struct SmartLassoOverlayView: View {
                                 .offset(x: 12, y: 12)
                                 .gesture(
                                     DragGesture(minimumDistance: 2, coordinateSpace: .named("SmartLassoSpace"))
+                                        .updating($isScaleGestureActive) { _, state, _ in
+                                            state = true
+                                        }
                                         .onChanged { val in
                                             isScalingSelection = true
                                             let baseDiag = max(40, hypot(box.width, box.height))
                                             let delta = (val.translation.width + val.translation.height) * 0.7
                                             scaleFactor = max(0.35, min(3.0, (baseDiag + delta) / baseDiag))
                                         }
-                                        .onEnded { _ in
+                                        .onEnded { val in
                                             isScalingSelection = false
-                                            if let cb = selectedCanvasBounds, abs(scaleFactor - 1.0) > 0.02 {
-                                                onScaleStrokes(selectedIndices, scaleFactor, CGPoint(x: cb.midX, y: cb.midY))
-                                            }
+                                            let baseDiag = max(40, hypot(box.width, box.height))
+                                            let delta = (val.translation.width + val.translation.height) * 0.7
+                                            let finalScale = max(0.35, min(3.0, (baseDiag + delta) / baseDiag))
                                             scaleFactor = 1.0
+                                            if let cb = selectedCanvasBounds, abs(finalScale - 1.0) > 0.02 {
+                                                onScaleStrokes(selectedIndices, finalScale, CGPoint(x: cb.midX, y: cb.midY))
+                                            }
                                         }
                                 )
                         }
@@ -139,6 +147,9 @@ struct SmartLassoOverlayView: View {
                         }
                         .gesture(
                             DragGesture(minimumDistance: 3, coordinateSpace: .named("SmartLassoSpace"))
+                                .updating($isMoveGestureActive) { _, state, _ in
+                                    state = true
+                                }
                                 .onChanged { val in
                                     isDraggingSelection = true
                                     moveDeltaScreen = val.translation
@@ -200,6 +211,24 @@ struct SmartLassoOverlayView: View {
         .onChange(of: drawing.strokes.count) { _, newCount in
             // Prune out-of-range indices safely
             selectedIndices = selectedIndices.filter { $0 < newCount }
+        }
+        .onChange(of: isMoveGestureActive) { _, active in
+            if !active && (isDraggingSelection || moveDeltaScreen != .zero) {
+                isDraggingSelection = false
+                moveDeltaScreen = .zero
+            }
+        }
+        .onChange(of: isScaleGestureActive) { _, active in
+            if !active && (isScalingSelection || scaleFactor != 1.0) {
+                isScalingSelection = false
+                scaleFactor = 1.0
+            }
+        }
+        .onDisappear {
+            isDraggingSelection = false
+            isScalingSelection = false
+            moveDeltaScreen = .zero
+            scaleFactor = 1.0
         }
     }
 

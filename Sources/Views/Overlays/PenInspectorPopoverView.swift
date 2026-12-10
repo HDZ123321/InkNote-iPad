@@ -116,7 +116,7 @@ struct PenInspectorPopoverView: View {
                             Circle().stroke(isChosen ? Color.accentColor : Color.clear, lineWidth: 2)
                         )
                     }
-                    .buttonStyle(.liquidGlassPress(scale: 0.90))
+                    .buttonStyle(.liquidGlassPress)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -177,7 +177,7 @@ struct PenInspectorPopoverView: View {
                             )
                             .scaleEffect(isSelected ? 1.1 : 1.0)
                     }
-                    .buttonStyle(.liquidGlassPress(scale: 0.88))
+                    .buttonStyle(.liquidGlassPress)
                 }
             }
         }
@@ -233,7 +233,7 @@ struct PenInspectorPopoverView: View {
                                 .frame(width: max(10, min(32, size * 0.62)), height: max(10, min(32, size * 0.62)))
                         }
                     }
-                    .buttonStyle(.liquidGlassPress(scale: 0.90))
+                    .buttonStyle(.liquidGlassPress)
                 }
             }
             .frame(maxWidth: .infinity)

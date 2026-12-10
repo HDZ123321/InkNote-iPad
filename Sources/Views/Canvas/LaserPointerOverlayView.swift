@@ -12,11 +12,13 @@ struct LaserPointerOverlayView: View {
     @State private var points: [TrailPoint] = []
     @State private var currentStrokeId = UUID()
     @State private var headPoint: CGPoint? = nil
+    @State private var isAnimatingFade: Bool = false
+    @State private var idleStopTask: Task<Void, Never>? = nil
 
     private let fadeDuration: TimeInterval = 1.15
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isAnimatingFade && headPoint == nil)) { timeline in
             let now = timeline.date
             Canvas { context, _ in
                 let active = points.filter { now.timeIntervalSince($0.time) < fadeDuration }
@@ -59,6 +61,11 @@ struct LaserPointerOverlayView: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
+                        idleStopTask?.cancel()
+                        idleStopTask = nil
+                        if !isAnimatingFade {
+                            isAnimatingFade = true
+                        }
                         headPoint = value.location
                         let nowTime = Date()
                         points.append(TrailPoint(point: value.location, time: nowTime, strokeId: currentStrokeId))
@@ -69,8 +76,26 @@ struct LaserPointerOverlayView: View {
                     .onEnded { _ in
                         headPoint = nil
                         currentStrokeId = UUID()
+                        idleStopTask?.cancel()
+                        let delayNs = UInt64((fadeDuration + 0.15) * 1_000_000_000)
+                        idleStopTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: delayNs)
+                            guard !Task.isCancelled else { return }
+                            let now = Date()
+                            points.removeAll { now.timeIntervalSince($0.time) >= fadeDuration }
+                            if headPoint == nil && points.isEmpty {
+                                isAnimatingFade = false
+                            }
+                        }
                     }
             )
+        }
+        .onDisappear {
+            idleStopTask?.cancel()
+            idleStopTask = nil
+            headPoint = nil
+            points.removeAll()
+            isAnimatingFade = false
         }
     }
 }

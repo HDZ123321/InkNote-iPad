@@ -336,7 +336,7 @@ struct ProdraftsImageCard: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .liquidGlassPill(interactive: false)
+        .canvasFloatingBarSurface()
     }
 
     private var imageStyleInlineBar: some View {
@@ -389,7 +389,7 @@ struct ProdraftsImageCard: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
-        .liquidGlassPill(interactive: false)
+        .canvasFloatingBarSurface()
     }
 
     // MARK: - Corner Resize & 360-Degree Vector Orange Rotation Handles
@@ -568,6 +568,22 @@ struct ProdraftsTextStickyCard: View {
         isDraggingMove || isResizing
     }
 
+    private func commitTextEdit() {
+        if localText != item.text {
+            var copy = item
+            copy.text = localText
+            onUpdate(copy)
+        }
+    }
+
+    private func itemWithPendingText() -> CanvasTextItem {
+        var copy = item
+        if isEditingText || localText != item.text {
+            copy.text = localText
+        }
+        return copy
+    }
+
     var body: some View {
         let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + moveOffset.width + liveCenterShiftX
         let centerY = CGFloat(item.y) + baseHeight * 0.5 + moveOffset.height + liveCenterShiftY
@@ -583,60 +599,86 @@ struct ProdraftsTextStickyCard: View {
         }
         .zIndex(isSelected ? 52 : 2)
         .onAppear { localText = item.text }
-        .onChange(of: item.text) { _, newVal in if localText != newVal { localText = newVal } }
+        .onChange(of: item.text) { _, newVal in
+            if !isEditingText && localText != newVal {
+                localText = newVal
+            }
+        }
+        .onChange(of: isTextFieldFocused) { _, focused in
+            if !focused && isEditingText {
+                commitTextEdit()
+            }
+        }
         .onChange(of: isSelected) { _, sel in
             if !sel {
+                if isEditingText {
+                    commitTextEdit()
+                }
                 activeSubPanel = nil
                 isEditingText = false
                 isTextFieldFocused = false
             }
         }
+        .onDisappear {
+            if isEditingText || localText != item.text {
+                commitTextEdit()
+            }
+        }
     }
 
     // CRITICAL: Single-tap selects (renders pure Text -> ZERO TextField/Scribble stealing corner or move drags!).
-    // Double-tap OR tap "编辑" (pencil) in top bar activates TextField!
+    // Double-tap OR tap "编辑" (pencil) in top bar activates TextField; while editing, zero outer tap/drag gestures hijack cursor selection!
     private var cardWithHandlesView: some View {
-        textContentBox
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                guard isCanvasSelectMode else { return }
-                onSelect()
-                isEditingText = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    isTextFieldFocused = true
-                }
-            }
-            .onTapGesture(count: 1) {
-                guard isCanvasSelectMode else { return }
-                withAnimation(InkMotion.popover) {
-                    onSelect()
-                }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                    .onChanged { val in
-                        guard isCanvasSelectMode && !isEditingText else { return }
-                        if !isSelected { onSelect() }
-                        isDraggingMove = true
-                        moveOffset = val.translation
+        let editingActive = isCanvasSelectMode && isSelected && isEditingText
+
+        return Group {
+            if editingActive {
+                textContentBox
+            } else {
+                textContentBox
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        guard isCanvasSelectMode else { return }
+                        onSelect()
+                        localText = item.text
+                        isEditingText = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            isTextFieldFocused = true
+                        }
                     }
-                    .onEnded { val in
-                        guard isCanvasSelectMode && !isEditingText else { return }
-                        isDraggingMove = false
-                        var copy = item
-                        copy.x += Double(val.translation.width)
-                        copy.y += Double(val.translation.height)
-                        onUpdate(copy)
-                        moveOffset = .zero
+                    .onTapGesture(count: 1) {
+                        guard isCanvasSelectMode else { return }
+                        withAnimation(InkMotion.popover) {
+                            onSelect()
+                        }
                     }
-            )
-            .padding(handlePad)
-            .overlay {
-                if isCanvasSelectMode && isSelected {
-                    selectionHandlesOverlay
-                }
+                    .gesture(
+                        DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
+                            .onChanged { val in
+                                guard isCanvasSelectMode && !isEditingText else { return }
+                                if !isSelected { onSelect() }
+                                isDraggingMove = true
+                                moveOffset = val.translation
+                            }
+                            .onEnded { val in
+                                guard isCanvasSelectMode && !isEditingText else { return }
+                                isDraggingMove = false
+                                var copy = item
+                                copy.x += Double(val.translation.width)
+                                copy.y += Double(val.translation.height)
+                                onUpdate(copy)
+                                moveOffset = .zero
+                            }
+                    )
             }
-            .rotationEffect(.degrees(item.rotationDegrees))
+        }
+        .padding(handlePad)
+        .overlay {
+            if isCanvasSelectMode && isSelected && !isEditingText {
+                selectionHandlesOverlay
+            }
+        }
+        .rotationEffect(.degrees(item.rotationDegrees))
     }
 
     private var textContentBox: some View {
@@ -659,13 +701,6 @@ struct ProdraftsTextStickyCard: View {
                     .foregroundStyle(Color(hex: item.colorHex))
                     .textFieldStyle(.plain)
                     .focused($isTextFieldFocused)
-                    .onChange(of: localText) { _, newValue in
-                        if newValue != item.text {
-                            var copy = item
-                            copy.text = newValue
-                            onUpdate(copy)
-                        }
-                    }
             } else {
                 let displayStr = item.text.isEmpty ? (item.isSticky ? "双击编辑便签..." : "双击输入文字...") : item.text
                 let displayColor: Color = item.text.isEmpty ? Color.secondary.opacity(0.6) : Color(hex: item.colorHex)
@@ -758,13 +793,24 @@ struct ProdraftsTextStickyCard: View {
     private var textActionCapsule: some View {
         HStack(spacing: 2) {
             ProdraftsToolbarIconButton(icon: isEditingText ? "checkmark.circle.fill" : "pencil", isActive: isEditingText) {
-                isEditingText.toggle()
-                isTextFieldFocused = isEditingText
+                if isEditingText {
+                    commitTextEdit()
+                    isTextFieldFocused = false
+                    isEditingText = false
+                } else {
+                    localText = item.text
+                    isEditingText = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        isTextFieldFocused = true
+                    }
+                }
             }
             .help(isEditingText ? "完成编辑" : "编辑文字")
 
             ProdraftsToolbarIconButton(icon: "sparkle") {
-                onAskAI(item.text)
+                let currentText = isEditingText ? localText : item.text
+                if isEditingText { commitTextEdit() }
+                onAskAI(currentText)
             }
             .help("问 AI")
 
@@ -798,7 +844,7 @@ struct ProdraftsTextStickyCard: View {
             .help("调节字号")
 
             Button {
-                var copy = item
+                var copy = itemWithPendingText()
                 copy.isBold.toggle()
                 onUpdate(copy)
             } label: {
@@ -812,7 +858,7 @@ struct ProdraftsTextStickyCard: View {
             .help("加粗")
 
             Button {
-                var copy = item
+                var copy = itemWithPendingText()
                 copy.isUnderlined.toggle()
                 onUpdate(copy)
             } label: {
@@ -836,17 +882,18 @@ struct ProdraftsTextStickyCard: View {
             Divider().frame(height: 18).padding(.horizontal, 4)
 
             ProdraftsToolbarIconButton(icon: "doc.on.doc") {
-                UIPasteboard.general.string = item.text
+                UIPasteboard.general.string = isEditingText ? localText : item.text
                 onToast("已复制文字到剪贴板")
             }
 
             ProdraftsToolbarIconButton(icon: "scissors") {
-                UIPasteboard.general.string = item.text
+                UIPasteboard.general.string = isEditingText ? localText : item.text
                 onDelete()
                 onToast("已剪切文字")
             }
 
             ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
+                if isEditingText { commitTextEdit() }
                 onDuplicate()
                 onToast("已创建副本")
             }
@@ -857,7 +904,7 @@ struct ProdraftsTextStickyCard: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .liquidGlassPill(interactive: false)
+        .canvasFloatingBarSurface()
     }
 
     @ViewBuilder
@@ -867,7 +914,7 @@ struct ProdraftsTextStickyCard: View {
             HStack(spacing: 10) {
                 ForEach(textColors, id: \.self) { hex in
                     Button {
-                        var copy = item
+                        var copy = itemWithPendingText()
                         copy.colorHex = hex
                         onUpdate(copy)
                     } label: {
@@ -883,12 +930,12 @@ struct ProdraftsTextStickyCard: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .liquidGlassPill(interactive: false)
+            .canvasFloatingBarSurface()
 
         case .fontSize:
             HStack(spacing: 10) {
                 Button {
-                    var copy = item
+                    var copy = itemWithPendingText()
                     copy.fontSize = max(12, copy.fontSize - 2)
                     onUpdate(copy)
                 } label: {
@@ -903,7 +950,7 @@ struct ProdraftsTextStickyCard: View {
                     value: Binding(
                         get: { item.fontSize },
                         set: { val in
-                            var copy = item
+                            var copy = itemWithPendingText()
                             copy.fontSize = val.rounded()
                             onUpdate(copy)
                         }
@@ -914,7 +961,7 @@ struct ProdraftsTextStickyCard: View {
                 .frame(width: 130)
 
                 Button {
-                    var copy = item
+                    var copy = itemWithPendingText()
                     copy.fontSize = min(56, copy.fontSize + 2)
                     onUpdate(copy)
                 } label: {
@@ -931,12 +978,12 @@ struct ProdraftsTextStickyCard: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
-            .liquidGlassPill(interactive: false)
+            .canvasFloatingBarSurface()
 
         case .style:
             HStack(spacing: 8) {
                 Button {
-                    var copy = item
+                    var copy = itemWithPendingText()
                     copy.isSticky = false
                     copy.colorHex = isDarkCanvas ? "#F2F2F7" : "#1C1C1E"
                     onUpdate(copy)
@@ -952,7 +999,7 @@ struct ProdraftsTextStickyCard: View {
 
                 ForEach(stickyColors, id: \.self) { hex in
                     Button {
-                        var copy = item
+                        var copy = itemWithPendingText()
                         copy.isSticky = true
                         copy.stickyColorHex = hex
                         copy.colorHex = "#1C1C1E"
@@ -973,7 +1020,7 @@ struct ProdraftsTextStickyCard: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .liquidGlassPill(interactive: false)
+            .canvasFloatingBarSurface()
         }
     }
 

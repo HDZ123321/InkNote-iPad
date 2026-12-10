@@ -169,7 +169,9 @@ enum ExportService {
                 contentRect = contentRect.isNull ? r : contentRect.union(r)
             }
             for formula in draft.formulaItems {
-                let r = CGRect(x: formula.x - 160, y: formula.y - 40, width: 320, height: 80)
+                let fw = formula.width ?? 340.0
+                let fh = formula.height ?? 116.0
+                let r = CGRect(x: formula.x - fw * 0.5, y: formula.y - fh * 0.5, width: fw, height: fh)
                 contentRect = contentRect.isNull ? r : contentRect.union(r)
             }
 
@@ -294,14 +296,56 @@ enum ExportService {
                 summary.draw(in: r, withAttributes: attrs)
             }
 
-            // Formula cards
+            // Formula cards (CanvasFormulaItem stores x/y as card CENTER)
             for f in draft.formulaItems {
-                let r = CGRect(x: f.x + originOffset.x - 140, y: f.y + originOffset.y - 24, width: 420, height: 80)
+                let fw = CGFloat(f.width ?? 340.0)
+                let fh = CGFloat(f.height ?? 116.0)
+                let cardRect = CGRect(
+                    x: CGFloat(f.x) - fw * 0.5 + originOffset.x,
+                    y: CGFloat(f.y) - fh * 0.5 + originOffset.y,
+                    width: fw,
+                    height: fh
+                )
+                let cardPath = UIBezierPath(roundedRect: cardRect, cornerRadius: 18)
+                let fillCol = draft.canvasTheme.isDark
+                    ? UIColor(white: 0.14, alpha: 0.94)
+                    : UIColor.white.withAlphaComponent(0.95)
+                fillCol.setFill()
+                cardPath.fill()
+
+                UIColor(hex: f.accentHex).withAlphaComponent(0.32).setStroke()
+                cardPath.lineWidth = 1.2
+                cardPath.stroke()
+
+                let serifBase = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .body)
+                    .withDesign(.serif)?
+                    .withSymbolicTraits(.traitItalic)
+                let formulaFont = serifBase.map { UIFont(descriptor: $0, size: CGFloat(f.fontSize)) }
+                    ?? UIFont.italicSystemFont(ofSize: CGFloat(f.fontSize))
+                let para = NSMutableParagraphStyle()
+                para.alignment = .left
+                para.lineBreakMode = .byWordWrapping
+                let textColor = draft.canvasTheme.isDark ? UIColor.white : UIColor(hex: f.accentHex)
                 let attrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.italicSystemFont(ofSize: CGFloat(f.fontSize)),
-                    .foregroundColor: UIColor(hex: f.accentHex)
+                    .font: formulaFont,
+                    .foregroundColor: textColor,
+                    .paragraphStyle: para
                 ]
-                f.formula.draw(in: r, withAttributes: attrs)
+                let textBox = cardRect.insetBy(dx: 18, dy: 14)
+                let bounding = (f.formula as NSString).boundingRect(
+                    with: CGSize(width: textBox.width, height: textBox.height),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: attrs,
+                    context: nil
+                )
+                let yOffset = max(0, (textBox.height - bounding.height) * 0.5)
+                let drawRect = CGRect(
+                    x: textBox.minX,
+                    y: textBox.minY + yOffset,
+                    width: textBox.width,
+                    height: max(bounding.height, textBox.height - yOffset)
+                )
+                f.formula.draw(in: drawRect, withAttributes: attrs)
             }
 
             // Stickers

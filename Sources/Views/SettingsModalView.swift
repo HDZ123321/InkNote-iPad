@@ -958,6 +958,15 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.4.0 全功能深度精修 · 倒计时/数学公式/无限画布OCR/全卡片零掉焦大升级") {
+                    Label("秒表与专注倒计时全面重构：支持自由自定义倒计时时长与快捷预设，计时中自动切换顶部胶囊实时读秒与到时提醒，全面采用 60Hz 低功耗驱动并杜绝手势中断卡死", systemImage: "timer")
+                    Label("数学公式卡片与 LaTeX 编辑器大升级：全新独立公式录入弹窗与画布内双击编辑，支持常用模板、符号快输与实时美化预览，彻底消除编辑时失焦与手势冲突", systemImage: "function")
+                    Label("无限画布空间分块 OCR & 视口优先识别：超大画布自动按空间网格分块识别并优先解析当前视口，彻底解决手写字缩太小识别率骤降问题，同步强化 PDF 分页编辑、录音、导出与豆包助手稳定性", systemImage: "text.viewfinder")
+                    Label("全卡片零掉焦 & 画布工具栏无畸变重构：文本框、便利贴、公式、形状标注、表格、网页网址与思维导图节点全部改为提交时落盘且编辑态零手势劫持；所有画布内对象工具栏全面迁移至缩放无畸变 .canvasFloatingBarSurface()", systemImage: "rectangle.and.pencil.and.ellipsis")
+                    Label("交互物理与细节满血收官：智能套索升级 60Hz 刷新与 @GestureState 中断恢复、Learn 闪卡新增安全越界防护与掌握度进度条、全应用统一原生液态玻璃按压膨胀手感", systemImage: "sparkles.rectangle.stack.fill")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.3.0 内存与卡顿根因根治 · 原生液态玻璃 2.1 光学重构") {
                     Label("彻底消除大画布缩略图/PDF 导出/套索转图的显存 OOM 与主线程冻结：全链路安全限幅笔迹光栅化分辨率（缩略图 ≤540px、套索 ≤2048px、PDF 导出 ≤4096px），跳过无变更重复渲染并以真实像素字节计入 NSCache 上限", systemImage: "bolt.shield.fill")
                     Label("画布对象层与遮挡胶带层轻量化签名比对：彻底停止保存视口/缩放微调时的 6000×30000 视图树重建，公式卡片改用画布自适应轻量磨砂面板防缩放伪影，并全面移除阻断 iPadOS 26 实时折射的 compositingGroup", systemImage: "square.stack.3d.up.slash")
@@ -1073,7 +1082,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("4.3.0 (Build 27 · 内存卡顿根治 · Liquid Glass 2.1)").foregroundStyle(.secondary)
+                        Text("4.4.0 (全功能三轮精修 · 倒计时/公式/分块OCR/全卡片零掉焦)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")

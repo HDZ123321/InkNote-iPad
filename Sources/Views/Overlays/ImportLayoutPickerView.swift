@@ -198,7 +198,7 @@ struct ImportLayoutPickerView: View {
                     .padding(.vertical, 12)
                     .background(Color.accentColor.gradient, in: Capsule())
                 }
-                .buttonStyle(.liquidGlassPress(scale: 0.96))
+                .buttonStyle(.liquidGlassPress(material: .tinted))
             }
         }
         .padding(22)
@@ -277,7 +277,7 @@ struct ImportLayoutPickerView: View {
             )
             .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
-        .buttonStyle(.liquidGlassPress(scale: 0.96, cornerRadius: 18))
+        .buttonStyle(.liquidGlassPress(cornerRadius: 18))
     }
 
     private func pageThumbRect(w: CGFloat, h: CGFloat, active: Bool) -> some View {

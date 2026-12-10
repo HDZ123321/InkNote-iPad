@@ -588,7 +588,7 @@ struct ProdraftsMindMapCard: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .liquidGlassPill(interactive: false)
+        .canvasFloatingBarSurface()
     }
 
     // MARK: - Selected Node Floating Liquid Glass Capsule
@@ -755,7 +755,7 @@ struct ProdraftsMindMapCard: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .liquidGlassPill(interactive: false)
+        .canvasFloatingBarSurface()
     }
 
     @ViewBuilder
@@ -782,7 +782,7 @@ struct ProdraftsMindMapCard: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .liquidGlassPill(interactive: false)
+            .canvasFloatingBarSurface()
 
         case .fontSize:
             HStack(spacing: 10) {
@@ -822,7 +822,7 @@ struct ProdraftsMindMapCard: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
-            .liquidGlassPill(interactive: false)
+            .canvasFloatingBarSurface()
 
         case .style:
             HStack(spacing: 8) {
@@ -843,7 +843,7 @@ struct ProdraftsMindMapCard: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .liquidGlassPill(interactive: false)
+            .canvasFloatingBarSurface()
         }
     }
 
@@ -1021,14 +1021,62 @@ private struct ProdraftsMindMapNodeCell: View {
     var body: some View {
         Group {
             if isEditingTitle {
+                // Zero outer tap gesture hijack over TextField while editing so cursor placement & text selection work cleanly
+                nodeSurface
+            } else {
+                nodeSurface
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        onDoubleTapEdit()
+                    }
+                    .onTapGesture(count: 1) {
+                        onTapSelect()
+                    }
+            }
+        }
+        .onAppear {
+            editingText = node.title
+            if isEditingTitle {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isFocused = true }
+            }
+        }
+        .onChange(of: node.title) { _, val in
+            if !isEditingTitle && editingText != val {
+                editingText = val
+            }
+        }
+        .onChange(of: isFocused) { _, focused in
+            if !focused {
+                commitIfNeeded()
+            }
+        }
+        .onChange(of: isEditingTitle) { _, editing in
+            if editing {
+                editingText = node.title
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isFocused = true }
+            } else {
+                commitIfNeeded()
+                isFocused = false
+            }
+        }
+        .onDisappear {
+            commitIfNeeded()
+        }
+    }
+
+    private var nodeSurface: some View {
+        Group {
+            if isEditingTitle {
                 TextField("输入想法...", text: $editingText)
                     .font(.system(size: scaledFontSize, weight: isBold ? .bold : .regular))
                     .underline(node.isUnderlined)
                     .foregroundStyle(textColor)
                     .fixedSize(horizontal: true, vertical: false)
                     .focused($isFocused)
-                    .onChange(of: editingText) { _, val in
-                        if val != node.title { onCommitTitle(val) }
+                    .submitLabel(.done)
+                    .onSubmit {
+                        commitIfNeeded()
+                        isFocused = false
                     }
             } else {
                 Text(node.title.isEmpty ? "新想法" : node.title)
@@ -1056,21 +1104,11 @@ private struct ProdraftsMindMapNodeCell: View {
                     .strokeBorder(textColor.opacity(0.45), lineWidth: 1.4)
             }
         }
-        .contentShape(Rectangle())
-        .onTapGesture(count: 2) {
-            onDoubleTapEdit()
-        }
-        .onTapGesture(count: 1) {
-            onTapSelect()
-        }
-        .onAppear { editingText = node.title }
-        .onChange(of: node.title) { _, val in if editingText != val { editingText = val } }
-        .onChange(of: isEditingTitle) { _, editing in
-            if editing {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isFocused = true }
-            } else {
-                isFocused = false
-            }
+    }
+
+    private func commitIfNeeded() {
+        if editingText != node.title {
+            onCommitTitle(editingText)
         }
     }
 }

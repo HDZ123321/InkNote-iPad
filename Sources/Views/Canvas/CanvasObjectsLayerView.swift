@@ -656,7 +656,7 @@ private struct CanvasStickerCard: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .liquidGlassPill(interactive: false)
+        .canvasFloatingBarSurface()
         .scaleEffect(barScale, anchor: .bottom)
         .offset(y: -(26 + 14 * barScale))
         .transition(.inkMaterialize(anchor: .bottom))
@@ -690,12 +690,26 @@ private struct CanvasFormulaCard: View {
 
     private let handlePad: CGFloat = 34
     private let accentPalette = ["#5856D6", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#1C1C1E"]
-    private let quickMathSymbols = ["∑", "∫", "√", "π", "α", "β", "θ", "Δ", "∞", "±", "×", "÷", "≤", "≥", "≠", "≈", "²", "³", "→"]
+    private let quickMathSymbols = ["∑", "∫", "√", "π", "α", "β", "θ", "Δ", "∞", "±", "×", "÷", "≤", "≥", "≠", "≈", "²", "³", "→", "^", "_", "(", ")", "/", "="]
+    private let quickFormulaTemplates: [(label: String, formula: String)] = [
+        ("二次公式", "x = (-b ± √(b² - 4ac)) / (2a)"),
+        ("定积分", "∫₀^∞ e^(-x²) dx = √π / 2"),
+        ("分式", "(a + b) / (c + d)"),
+        ("勾股", "a² + b² = c²"),
+        ("极限", "lim(x→0) (sin x)/x = 1"),
+        ("求和", "∑(k=1..n) k = n(n+1)/2"),
+        ("欧拉", "e^(iπ) + 1 = 0"),
+        ("矩阵/向量", "|v⃗| = √(x² + y² + z²)")
+    ]
 
     private var baseW: CGFloat { CGFloat(item.width ?? 340) }
     private var baseH: CGFloat { CGFloat(item.height ?? 116) }
     private var effectiveW: CGFloat { max(180, min(1100, baseW + liveRectDelta.width)) }
     private var effectiveH: CGFloat { max(74, min(720, baseH + liveRectDelta.height)) }
+    private var editModeW: CGFloat { max(effectiveW, 380) }
+    private var editModeH: CGFloat { max(effectiveH, 232) }
+    private var displayW: CGFloat { isEditingFormula ? editModeW : effectiveW }
+    private var displayH: CGFloat { isEditingFormula ? editModeH : effectiveH }
     private var effectiveFontSize: CGFloat {
         max(14, min(76, CGFloat(item.fontSize) * liveFontRatio))
     }
@@ -703,6 +717,29 @@ private struct CanvasFormulaCard: View {
         max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale)))
     }
     private var isTransforming: Bool { isDragging || isResizing }
+
+    private var prettifiedPreview: String {
+        AIFormulaExtractor.prettifyLaTeX(formulaText)
+    }
+
+    private func commitFormulaEdit(prettify: Bool = false) {
+        let trimmed = formulaText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalText = prettify ? AIFormulaExtractor.prettifyLaTeX(trimmed) : trimmed
+        if prettify && finalText != formulaText {
+            formulaText = finalText
+        }
+        if finalText != item.formula {
+            var copy = item
+            copy.formula = finalText
+            onUpdate(copy)
+        }
+    }
+
+    private func finishFormulaEditing() {
+        commitFormulaEdit()
+        isFieldFocused = false
+        isEditingFormula = false
+    }
 
     var body: some View {
         let centerX = CGFloat(item.x) + dragOffset.width + liveRectDelta.origin.x
@@ -718,116 +755,217 @@ private struct CanvasFormulaCard: View {
         }
         .zIndex(isSelected ? 53 : 3)
         .onAppear { formulaText = item.formula }
-        .onChange(of: item.formula) { _, val in if formulaText != val { formulaText = val } }
+        .onChange(of: item.formula) { _, val in
+            if !isEditingFormula && formulaText != val {
+                formulaText = val
+            }
+        }
+        .onChange(of: isFieldFocused) { _, focused in
+            if !focused && isEditingFormula {
+                commitFormulaEdit()
+            }
+        }
         .onChange(of: isSelected) { _, sel in
             if !sel {
+                if isEditingFormula {
+                    commitFormulaEdit()
+                }
                 isEditingFormula = false
                 isFieldFocused = false
                 showColorRow = false
             }
         }
+        .onDisappear {
+            if isEditingFormula || formulaText != item.formula {
+                commitFormulaEdit()
+            }
+        }
+    }
+
+    private var formulaCardDragGesture: some Gesture {
+        DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
+            .onChanged { val in
+                guard isInteractive && !isEditingFormula else { return }
+                if !isSelected { onSelect() }
+                isDragging = true
+                dragOffset = val.translation
+            }
+            .onEnded { val in
+                guard isInteractive && !isEditingFormula else { return }
+                isDragging = false
+                var copy = item
+                copy.x += Double(val.translation.width)
+                copy.y += Double(val.translation.height)
+                onUpdate(copy)
+                dragOffset = .zero
+            }
+    }
+
+    @ViewBuilder
+    private var formulaCardSurface: some View {
+        let showBlue = isInteractive && isSelected
+        let editingActive = showBlue && isEditingFormula
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "function")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color(hex: item.accentHex))
+                Text(editingActive ? "正在编辑公式" : "数学公式")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                if editingActive {
+                    Button {
+                        formulaText = AIFormulaExtractor.prettifyLaTeX(formulaText)
+                    } label: {
+                        Label("美化 LaTeX", systemImage: "wand.and.stars")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color(hex: item.accentHex))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color(hex: item.accentHex).opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        finishFormulaEditing()
+                    } label: {
+                        Text("完成")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3)
+                            .background(Color(hex: "#34C759"), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if editingActive {
+                TextField("输入公式或 LaTeX，如 \\frac{a}{b}、\\sqrt{x^2+y^2}", text: $formulaText, axis: .vertical)
+                    .font(.system(size: min(effectiveFontSize, 26), weight: .medium, design: .serif))
+                    .italic()
+                    .foregroundStyle(isDarkCanvas ? .white : Color(hex: item.accentHex))
+                    .textFieldStyle(.plain)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .lineLimit(1...4)
+                    .focused($isFieldFocused)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.primary.opacity(isDarkCanvas ? 0.10 : 0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                // Automatic live prettified preview whenever LaTeX differs from raw input
+                let preview = prettifiedPreview
+                if !preview.isEmpty && preview != formulaText.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    HStack(spacing: 6) {
+                        Text("预览")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(preview)
+                            .font(.system(size: 16, weight: .medium, design: .serif))
+                            .italic()
+                            .foregroundStyle(isDarkCanvas ? .white.opacity(0.92) : Color(hex: item.accentHex))
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.75)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color(hex: item.accentHex).opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+
+                // Quick Formula Templates Strip
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(quickFormulaTemplates, id: \.label) { tpl in
+                            Button {
+                                formulaText = tpl.formula
+                            } label: {
+                                Text(tpl.label)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(isDarkCanvas ? .white.opacity(0.92) : Color(hex: item.accentHex))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color(hex: item.accentHex).opacity(isDarkCanvas ? 0.24 : 0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                // Quick Math Symbol Strip
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(quickMathSymbols, id: \.self) { sym in
+                            Button {
+                                formulaText += sym
+                            } label: {
+                                Text(sym)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(isDarkCanvas ? .white : .primary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.primary.opacity(isDarkCanvas ? 0.16 : 0.08), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            } else {
+                Text(item.formula.isEmpty ? "双击编辑公式..." : item.formula)
+                    .font(.system(size: effectiveFontSize, weight: .medium, design: .serif))
+                    .italic()
+                    .foregroundStyle(isDarkCanvas ? .white : Color(hex: item.accentHex))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .minimumScaleFactor(0.55)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .frame(width: displayW, height: displayH, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(isDarkCanvas ? Color(white: 0.14).opacity(0.94) : Color.white.opacity(0.95))
+                .shadow(color: Color.black.opacity(isDarkCanvas ? 0.28 : 0.08), radius: 10, y: 4)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(
+                    showBlue ? (isEditingFormula ? Color(hex: "#34C759") : Color(hex: "#007AFF")) : Color(hex: item.accentHex).opacity(0.32),
+                    lineWidth: showBlue ? 1.8 : 1.2
+                )
+                .allowsHitTesting(false)
+        )
     }
 
     private var formulaStage: some View {
-        let stageW = effectiveW + handlePad * 2
-        let stageH = effectiveH + handlePad * 2
+        let stageW = displayW + handlePad * 2
+        let stageH = displayH + handlePad * 2
         let showBlue = isInteractive && isSelected
+        let editingActive = showBlue && isEditingFormula
 
         return ZStack {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "function")
-                        .font(.caption.bold())
-                        .foregroundStyle(Color(hex: item.accentHex))
-                    Text(isEditingFormula ? "正在编辑公式" : "数学公式")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                }
-
-                if showBlue && isEditingFormula {
-                    TextField("输入公式，如 ∫₀^∞ e^(-x²) dx = √π/2", text: $formulaText, axis: .vertical)
-                        .font(.system(size: effectiveFontSize, weight: .medium, design: .serif))
-                        .italic()
-                        .foregroundStyle(isDarkCanvas ? .white : Color(hex: item.accentHex))
-                        .textFieldStyle(.plain)
-                        .focused($isFieldFocused)
-                        .onChange(of: formulaText) { _, val in
-                            if val != item.formula {
-                                var copy = item
-                                copy.formula = val
-                                onUpdate(copy)
-                            }
-                        }
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(quickMathSymbols, id: \.self) { sym in
-                                Button(sym) {
-                                    formulaText += sym
-                                }
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color.primary.opacity(0.08), in: Capsule())
-                                .buttonStyle(.tactile(0.92))
-                            }
-                        }
+            if editingActive {
+                // Zero tap/drag gesture hijack over TextField & horizontal ScrollViews while editing!
+                formulaCardSurface
+            } else {
+                formulaCardSurface
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        guard isInteractive else { return }
+                        onSelect()
+                        formulaText = item.formula
+                        isEditingFormula = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isFieldFocused = true }
                     }
-                } else {
-                    Text(item.formula.isEmpty ? "双击编辑公式..." : item.formula)
-                        .font(.system(size: effectiveFontSize, weight: .medium, design: .serif))
-                        .italic()
-                        .foregroundStyle(isDarkCanvas ? .white : Color(hex: item.accentHex))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                        .minimumScaleFactor(0.55)
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
-            .frame(width: effectiveW, height: isEditingFormula ? max(effectiveH, 148) : effectiveH, alignment: .topLeading)
-            .background(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(isDarkCanvas ? Color(white: 0.14).opacity(0.92) : Color.white.opacity(0.94))
-                    .shadow(color: Color.black.opacity(isDarkCanvas ? 0.28 : 0.08), radius: 10, y: 4)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(
-                        showBlue ? (isEditingFormula ? Color(hex: "#34C759") : Color(hex: "#007AFF")) : Color(hex: item.accentHex).opacity(0.32),
-                        lineWidth: showBlue ? 1.8 : 1.2
-                    )
-                    .allowsHitTesting(false)
-            )
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                guard isInteractive else { return }
-                onSelect()
-                isEditingFormula = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isFieldFocused = true }
-            }
-            .onTapGesture(count: 1) {
-                guard isInteractive else { return }
-                withAnimation(InkMotion.popover) { onSelect() }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                    .onChanged { val in
-                        guard isInteractive && !isEditingFormula else { return }
-                        if !isSelected { onSelect() }
-                        isDragging = true
-                        dragOffset = val.translation
+                    .onTapGesture(count: 1) {
+                        guard isInteractive else { return }
+                        withAnimation(InkMotion.popover) { onSelect() }
                     }
-                    .onEnded { val in
-                        guard isInteractive && !isEditingFormula else { return }
-                        isDragging = false
-                        var copy = item
-                        copy.x += Double(val.translation.width)
-                        copy.y += Double(val.translation.height)
-                        onUpdate(copy)
-                        dragOffset = .zero
-                    }
-            )
+                    .gesture(formulaCardDragGesture)
+            }
 
             // 4-Corner Resize Handles (Scales BOTH Card Size + Formula Font Together!)
             if showBlue && !isEditingFormula {
@@ -841,7 +979,7 @@ private struct CanvasFormulaCard: View {
                     .position(x: handlePad + effectiveW, y: handlePad + effectiveH)
             }
         }
-        .frame(width: stageW, height: isEditingFormula ? max(stageH, 148 + handlePad * 2) : stageH)
+        .frame(width: stageW, height: stageH)
     }
 
     private func formulaCornerHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
@@ -884,7 +1022,6 @@ private struct CanvasFormulaCard: View {
     private var formulaFloatingTopBar: some View {
         if isInteractive && isSelected && !isTransforming {
             let barScale = max(0.45, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
-            let displayH = isEditingFormula ? max(effectiveH, 148) : effectiveH
             let unscaledHalfH: CGFloat = showColorRow ? 48 : 24
             let offsetY = -(displayH * 0.5 + unscaledHalfH + 16 * barScale)
 
@@ -907,19 +1044,25 @@ private struct CanvasFormulaCard: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .liquidGlassPill(interactive: false)
+                    .canvasFloatingBarSurface()
                     .transition(.inkMaterialize(anchor: .bottom))
                 }
 
                 HStack(spacing: 2) {
                     ProdraftsToolbarIconButton(icon: isEditingFormula ? "checkmark.circle.fill" : "pencil", isActive: isEditingFormula) {
-                        isEditingFormula.toggle()
-                        isFieldFocused = isEditingFormula
+                        if isEditingFormula {
+                            finishFormulaEditing()
+                        } else {
+                            formulaText = item.formula
+                            isEditingFormula = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isFieldFocused = true }
+                        }
                     }
                     .help(isEditingFormula ? "完成编辑" : "编辑公式")
 
                     ProdraftsToolbarIconButton(icon: "sparkle") {
-                        onAskAI("请帮我详细讲解并推导这个数学公式：\(item.formula)")
+                        let currentFormula = isEditingFormula ? formulaText : item.formula
+                        onAskAI("请帮我详细讲解并推导这个数学公式：\(currentFormula)")
                     }
                     .help("AI 讲解公式")
 
@@ -950,11 +1093,12 @@ private struct CanvasFormulaCard: View {
                     Divider().frame(height: 18).padding(.horizontal, 3)
 
                     ProdraftsToolbarIconButton(icon: "doc.on.doc") {
-                        UIPasteboard.general.string = item.formula
+                        UIPasteboard.general.string = isEditingFormula ? formulaText : item.formula
                         onToast("已复制公式")
                     }
 
                     ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
+                        if isEditingFormula { commitFormulaEdit() }
                         onDuplicate()
                     }
 
@@ -964,7 +1108,7 @@ private struct CanvasFormulaCard: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .liquidGlassPill(interactive: false)
+                .canvasFloatingBarSurface()
             }
             .scaleEffect(barScale, anchor: .bottom)
             .offset(y: offsetY)
@@ -1005,6 +1149,22 @@ private struct CanvasShapeCard: View {
     }
     private var isTransforming: Bool { isDragging || isResizing }
 
+    private func commitLabelEdit() {
+        if localLabel != item.label {
+            var copy = item
+            copy.label = localLabel
+            onUpdate(copy)
+        }
+    }
+
+    private func itemWithPendingLabel() -> CanvasShapeItem {
+        var copy = item
+        if isEditingLabel || localLabel != item.label {
+            copy.label = localLabel
+        }
+        return copy
+    }
+
     var body: some View {
         let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + dragOffset.width + liveRectDelta.origin.x
         let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + dragOffset.height + liveRectDelta.origin.y
@@ -1019,94 +1179,125 @@ private struct CanvasShapeCard: View {
         }
         .zIndex(isSelected ? 49 : 2)
         .onAppear { localLabel = item.label }
-        .onChange(of: item.label) { _, v in if localLabel != v { localLabel = v } }
+        .onChange(of: item.label) { _, v in
+            if !isEditingLabel && localLabel != v {
+                localLabel = v
+            }
+        }
+        .onChange(of: isLabelFocused) { _, focused in
+            if !focused && isEditingLabel {
+                commitLabelEdit()
+            }
+        }
         .onChange(of: isSelected) { _, sel in
             if !sel {
+                if isEditingLabel {
+                    commitLabelEdit()
+                }
                 isEditingLabel = false
                 isLabelFocused = false
                 showColorRow = false
             }
         }
+        .onDisappear {
+            if isEditingLabel || localLabel != item.label {
+                commitLabelEdit()
+            }
+        }
+    }
+
+    private var shapeBodySurface: some View {
+        let showBlue = isInteractive && isSelected
+
+        return ZStack {
+            shapeVisual
+                .frame(width: effectiveW, height: effectiveH)
+
+            if item.kind != .arrowRight {
+                if showBlue && isEditingLabel {
+                    TextField("输入标注...", text: $localLabel)
+                        .multilineTextAlignment(.center)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(isDarkCanvas ? .white : .primary)
+                        .padding(.horizontal, 12)
+                        .focused($isLabelFocused)
+                        .onSubmit {
+                            commitLabelEdit()
+                            isLabelFocused = false
+                            isEditingLabel = false
+                        }
+                } else if !item.label.isEmpty {
+                    Text(item.label)
+                        .multilineTextAlignment(.center)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(isDarkCanvas ? .white : .primary)
+                        .padding(.horizontal, 12)
+                }
+            }
+        }
+        .frame(width: effectiveW, height: effectiveH)
     }
 
     private var shapeStage: some View {
         let stageW = effectiveW + handlePad * 2
         let stageH = effectiveH + handlePad * 2
+        let showBlue = isInteractive && isSelected
+        let editingActive = showBlue && isEditingLabel
 
         return ZStack {
-            ZStack {
-                shapeVisual
-                    .frame(width: effectiveW, height: effectiveH)
-
-                if item.kind != .arrowRight {
-                    if isInteractive && isSelected && isEditingLabel {
-                        TextField("输入标注...", text: $localLabel)
-                            .multilineTextAlignment(.center)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(isDarkCanvas ? .white : .primary)
-                            .padding(.horizontal, 12)
-                            .focused($isLabelFocused)
-                            .onChange(of: localLabel) { _, val in
-                                if val != item.label {
-                                    var copy = item
-                                    copy.label = val
-                                    onUpdate(copy)
-                                }
+            if editingActive {
+                // Zero tap/drag gesture hijack over TextField while editing shape label
+                shapeBodySurface
+            } else {
+                shapeBodySurface
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        guard isInteractive && item.kind != .arrowRight else { return }
+                        onSelect()
+                        localLabel = item.label
+                        isEditingLabel = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isLabelFocused = true }
+                    }
+                    .onTapGesture(count: 1) {
+                        guard isInteractive else { return }
+                        withAnimation(InkMotion.popover) { onSelect() }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
+                            .onChanged { val in
+                                guard isInteractive && !isEditingLabel else { return }
+                                if !isSelected { onSelect() }
+                                isDragging = true
+                                dragOffset = val.translation
                             }
-                    } else if !item.label.isEmpty {
-                        Text(item.label)
-                            .multilineTextAlignment(.center)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(isDarkCanvas ? .white : .primary)
-                            .padding(.horizontal, 12)
-                    }
-                }
+                            .onEnded { val in
+                                guard isInteractive && !isEditingLabel else { return }
+                                isDragging = false
+                                var copy = item
+                                copy.x += Double(val.translation.width)
+                                copy.y += Double(val.translation.height)
+                                onUpdate(copy)
+                                dragOffset = .zero
+                            }
+                    )
             }
-            .frame(width: effectiveW, height: effectiveH)
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                guard isInteractive && item.kind != .arrowRight else { return }
-                onSelect()
-                isEditingLabel = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isLabelFocused = true }
-            }
-            .onTapGesture(count: 1) {
-                guard isInteractive else { return }
-                withAnimation(InkMotion.popover) { onSelect() }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                    .onChanged { val in
-                        guard isInteractive && !isEditingLabel else { return }
-                        if !isSelected { onSelect() }
-                        isDragging = true
-                        dragOffset = val.translation
-                    }
-                    .onEnded { val in
-                        guard isInteractive && !isEditingLabel else { return }
-                        isDragging = false
-                        var copy = item
-                        copy.x += Double(val.translation.width)
-                        copy.y += Double(val.translation.height)
-                        onUpdate(copy)
-                        dragOffset = .zero
-                    }
-            )
 
-            if isInteractive && isSelected {
+            if showBlue {
                 Rectangle()
-                    .stroke(Color(hex: "#007AFF").opacity(0.9), style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
+                    .stroke((isEditingLabel ? Color(hex: "#34C759") : Color(hex: "#007AFF")).opacity(0.9), style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
                     .frame(width: effectiveW, height: effectiveH)
                     .allowsHitTesting(false)
 
-                shapeCornerHandle(signX: -1, signY: -1, color: Color(hex: "#007AFF"))
-                    .position(x: handlePad, y: handlePad)
-                shapeCornerHandle(signX: 1, signY: -1, color: Color(hex: "#007AFF"))
-                    .position(x: handlePad + effectiveW, y: handlePad)
-                shapeCornerHandle(signX: -1, signY: 1, color: Color(hex: "#007AFF"))
-                    .position(x: handlePad, y: handlePad + effectiveH)
-                shapeCornerHandle(signX: 1, signY: 1, color: Color(hex: "#34C759"))
-                    .position(x: handlePad + effectiveW, y: handlePad + effectiveH)
+                if !isEditingLabel {
+                    shapeCornerHandle(signX: -1, signY: -1, color: Color(hex: "#007AFF"))
+                        .position(x: handlePad, y: handlePad)
+                    shapeCornerHandle(signX: 1, signY: -1, color: Color(hex: "#007AFF"))
+                        .position(x: handlePad + effectiveW, y: handlePad)
+                    shapeCornerHandle(signX: -1, signY: 1, color: Color(hex: "#007AFF"))
+                        .position(x: handlePad, y: handlePad + effectiveH)
+                    shapeCornerHandle(signX: 1, signY: 1, color: Color(hex: "#34C759"))
+                        .position(x: handlePad + effectiveW, y: handlePad + effectiveH)
+                }
             }
         }
         .frame(width: stageW, height: stageH)
@@ -1124,7 +1315,7 @@ private struct CanvasShapeCard: View {
                     HStack(spacing: 10) {
                         ForEach(strokePalette, id: \.self) { hex in
                             Button {
-                                var copy = item
+                                var copy = itemWithPendingLabel()
                                 copy.strokeColorHex = hex
                                 onUpdate(copy)
                             } label: {
@@ -1138,15 +1329,22 @@ private struct CanvasShapeCard: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .liquidGlassPill(interactive: false)
+                    .canvasFloatingBarSurface()
                     .transition(.inkMaterialize(anchor: .bottom))
                 }
 
                 HStack(spacing: 2) {
                     if item.kind != .arrowRight {
                         ProdraftsToolbarIconButton(icon: isEditingLabel ? "checkmark.circle.fill" : "pencil", isActive: isEditingLabel) {
-                            isEditingLabel.toggle()
-                            isLabelFocused = isEditingLabel
+                            if isEditingLabel {
+                                commitLabelEdit()
+                                isLabelFocused = false
+                                isEditingLabel = false
+                            } else {
+                                localLabel = item.label
+                                isEditingLabel = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isLabelFocused = true }
+                            }
                         }
                         .help("编辑标注文字")
                     }
@@ -1165,7 +1363,7 @@ private struct CanvasShapeCard: View {
                     .help("形状颜色")
 
                     ProdraftsToolbarIconButton(icon: item.fillOpacity > 0.05 ? "circle.inset.filled" : "circle", isActive: item.fillOpacity > 0.05) {
-                        var copy = item
+                        var copy = itemWithPendingLabel()
                         copy.fillOpacity = (copy.fillOpacity < 0.05) ? 0.16 : (copy.fillOpacity < 0.28 ? 0.35 : 0.0)
                         onUpdate(copy)
                     }
@@ -1174,6 +1372,7 @@ private struct CanvasShapeCard: View {
                     Divider().frame(height: 18).padding(.horizontal, 3)
 
                     ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
+                        if isEditingLabel { commitLabelEdit() }
                         onDuplicate()
                     }
                     .help("复制形状")
@@ -1185,7 +1384,7 @@ private struct CanvasShapeCard: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .liquidGlassPill(interactive: false)
+                .canvasFloatingBarSurface()
             }
             .scaleEffect(barScale, anchor: .bottom)
             .offset(y: offsetY)
@@ -1350,96 +1549,108 @@ private struct CanvasTableCard: View {
         }
     }
 
+    private var tableBodySurface: some View {
+        let showBlue = isInteractive && isSelected
+
+        return VStack(alignment: .leading, spacing: 0) {
+            // Compact header strip strictly bounded to totalTableWidth (NEVER stretches to 6000pt!)
+            HStack(spacing: 6) {
+                Image(systemName: "tablecells")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.accentColor)
+                Text(item.title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("\(rowCount)行 × \(colCount)列")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .frame(width: totalTableWidth, height: 32)
+            .background(Color.accentColor.opacity(0.10))
+
+            // Grid rows strictly bounded to totalTableWidth!
+            VStack(spacing: 0) {
+                ForEach(Array(item.rows.enumerated()), id: \.offset) { rIdx, row in
+                    HStack(spacing: 0) {
+                        ForEach(Array(row.enumerated()), id: \.offset) { cIdx, cell in
+                            TableCellField(
+                                value: cell,
+                                isHeader: rIdx == 0,
+                                isDarkCanvas: isDarkCanvas,
+                                isEditing: showBlue && isEditingCells,
+                                width: effectiveColWidth,
+                                height: effectiveRowHeight,
+                                onCommit: { newVal in
+                                    var copy = item
+                                    if rIdx < copy.rows.count && cIdx < copy.rows[rIdx].count {
+                                        copy.rows[rIdx][cIdx] = newVal
+                                        onUpdate(copy)
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+            .frame(width: totalTableWidth)
+        }
+        .frame(width: totalTableWidth, height: totalTableHeight)
+        .background(isDarkCanvas ? Color(white: 0.14) : Color.white.opacity(0.96))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    showBlue ? (isEditingCells ? Color(hex: "#34C759") : Color(hex: "#007AFF")) : Color.primary.opacity(0.16),
+                    lineWidth: showBlue ? 1.8 : 1.0
+                )
+                .allowsHitTesting(false)
+        )
+        .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+    }
+
     private var tableStage: some View {
         let stageW = totalTableWidth + handlePad * 2
         let stageH = totalTableHeight + handlePad * 2
         let showBlue = isInteractive && isSelected
+        let editingActive = showBlue && isEditingCells
 
         return ZStack {
-            VStack(alignment: .leading, spacing: 0) {
-                // Compact header strip strictly bounded to totalTableWidth (NEVER stretches to 6000pt!)
-                HStack(spacing: 6) {
-                    Image(systemName: "tablecells")
-                        .font(.caption.bold())
-                        .foregroundStyle(Color.accentColor)
-                    Text(item.title)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text("\(rowCount)行 × \(colCount)列")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 10)
-                .frame(width: totalTableWidth, height: 32)
-                .background(Color.accentColor.opacity(0.10))
-
-                // Grid rows strictly bounded to totalTableWidth!
-                VStack(spacing: 0) {
-                    ForEach(Array(item.rows.enumerated()), id: \.offset) { rIdx, row in
-                        HStack(spacing: 0) {
-                            ForEach(Array(row.enumerated()), id: \.offset) { cIdx, cell in
-                                TableCellField(
-                                    value: cell,
-                                    isHeader: rIdx == 0,
-                                    isDarkCanvas: isDarkCanvas,
-                                    isEditing: showBlue && isEditingCells,
-                                    width: effectiveColWidth,
-                                    height: effectiveRowHeight,
-                                    onCommit: { newVal in
-                                        var copy = item
-                                        if rIdx < copy.rows.count && cIdx < copy.rows[rIdx].count {
-                                            copy.rows[rIdx][cIdx] = newVal
-                                            onUpdate(copy)
-                                        }
-                                    }
-                                )
+            if editingActive {
+                // Zero outer tap/drag gesture interference while editing individual table cells
+                tableBodySurface
+            } else {
+                tableBodySurface
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        guard isInteractive else { return }
+                        onSelect()
+                        isEditingCells = true
+                    }
+                    .onTapGesture(count: 1) {
+                        guard isInteractive else { return }
+                        withAnimation(InkMotion.popover) { onSelect() }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
+                            .onChanged { val in
+                                guard isInteractive && !isEditingCells else { return }
+                                if !isSelected { onSelect() }
+                                isDragging = true
+                                dragOffset = val.translation
                             }
-                        }
-                    }
-                }
-                .frame(width: totalTableWidth)
-            }
-            .frame(width: totalTableWidth, height: totalTableHeight)
-            .background(isDarkCanvas ? Color(white: 0.14) : Color.white.opacity(0.96))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(
-                        showBlue ? (isEditingCells ? Color(hex: "#34C759") : Color(hex: "#007AFF")) : Color.primary.opacity(0.16),
-                        lineWidth: showBlue ? 1.8 : 1.0
+                            .onEnded { val in
+                                guard isInteractive && !isEditingCells else { return }
+                                isDragging = false
+                                var copy = item
+                                copy.x += Double(val.translation.width)
+                                copy.y += Double(val.translation.height)
+                                onUpdate(copy)
+                                dragOffset = .zero
+                            }
                     )
-                    .allowsHitTesting(false)
-            )
-            .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                guard isInteractive else { return }
-                onSelect()
-                isEditingCells = true
             }
-            .onTapGesture(count: 1) {
-                guard isInteractive else { return }
-                withAnimation(InkMotion.popover) { onSelect() }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                    .onChanged { val in
-                        guard isInteractive && !isEditingCells else { return }
-                        if !isSelected { onSelect() }
-                        isDragging = true
-                        dragOffset = val.translation
-                    }
-                    .onEnded { val in
-                        guard isInteractive && !isEditingCells else { return }
-                        isDragging = false
-                        var copy = item
-                        copy.x += Double(val.translation.width)
-                        copy.y += Double(val.translation.height)
-                        onUpdate(copy)
-                        dragOffset = .zero
-                    }
-            )
 
             // Right-edge blue column-width handle + bottom-right green W+H handle!
             if showBlue && !isEditingCells {
@@ -1496,6 +1707,9 @@ private struct CanvasTableCard: View {
 
             HStack(spacing: 3) {
                 ProdraftsToolbarIconButton(icon: isEditingCells ? "checkmark.circle.fill" : "pencil", isActive: isEditingCells) {
+                    if isEditingCells {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
                     isEditingCells.toggle()
                 }
                 .help(isEditingCells ? "完成单元格编辑" : "编辑表格内容")
@@ -1558,7 +1772,7 @@ private struct CanvasTableCard: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .liquidGlassPill(interactive: false)
+            .canvasFloatingBarSurface()
             .scaleEffect(barScale, anchor: .bottom)
             .offset(y: offsetY)
             .transition(.inkMaterialize(anchor: .bottom))
@@ -1601,6 +1815,13 @@ private struct TableCellField: View {
     let onCommit: (String) -> Void
 
     @State private var draftText: String = ""
+    @FocusState private var isCellFocused: Bool
+
+    private func commitIfNeeded() {
+        if draftText != value {
+            onCommit(draftText)
+        }
+    }
 
     var body: some View {
         Group {
@@ -1608,8 +1829,10 @@ private struct TableCellField: View {
                 TextField(isHeader ? "列标题" : "内容", text: $draftText)
                     .font(isHeader ? .subheadline.bold() : .subheadline)
                     .textFieldStyle(.plain)
-                    .onChange(of: draftText) { _, val in
-                        if val != value { onCommit(val) }
+                    .focused($isCellFocused)
+                    .onSubmit {
+                        commitIfNeeded()
+                        isCellFocused = false
                     }
             } else {
                 Text(value.isEmpty ? " " : value)
@@ -1624,6 +1847,23 @@ private struct TableCellField: View {
         .background(isHeader ? Color.accentColor.opacity(0.12) : Color.clear)
         .overlay(Rectangle().stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
         .onAppear { draftText = value }
-        .onChange(of: value) { _, v in if draftText != v { draftText = v } }
+        .onChange(of: value) { _, v in
+            if !isCellFocused && draftText != v {
+                draftText = v
+            }
+        }
+        .onChange(of: isCellFocused) { _, focused in
+            if !focused {
+                commitIfNeeded()
+            }
+        }
+        .onChange(of: isEditing) { _, editing in
+            if !editing {
+                commitIfNeeded()
+            }
+        }
+        .onDisappear {
+            commitIfNeeded()
+        }
     }
 }

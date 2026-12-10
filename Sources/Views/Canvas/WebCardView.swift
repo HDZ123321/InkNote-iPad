@@ -65,6 +65,33 @@ struct CanvasWebCardView: View {
     private var handleScale: CGFloat { max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale))) }
     private var isTransforming: Bool { isDragging || isResizing }
 
+    private func normalizedURLString(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return trimmed
+        }
+        return "https://" + trimmed
+    }
+
+    private func commitAndLoadURL() {
+        let normalized = normalizedURLString(urlDraft)
+        guard !normalized.isEmpty else {
+            urlDraft = item.urlString
+            isURLFocused = false
+            isEditingURL = false
+            return
+        }
+        urlDraft = normalized
+        var copy = item
+        copy.urlString = normalized
+        onUpdate(copy)
+        reloadToken += 1
+        isURLFocused = false
+        isEditingURL = false
+    }
+
     var body: some View {
         let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + dragOffset.width + liveRectDelta.origin.x
         let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + dragOffset.height + liveRectDelta.origin.y
@@ -79,6 +106,11 @@ struct CanvasWebCardView: View {
         }
         .zIndex(isSelected ? 52 : 2)
         .onAppear { urlDraft = item.urlString }
+        .onChange(of: item.urlString) { _, newURL in
+            if !isEditingURL && urlDraft != newURL {
+                urlDraft = newURL
+            }
+        }
         .onChange(of: isSelected) { _, sel in
             if !sel {
                 isEditingURL = false
@@ -87,71 +119,95 @@ struct CanvasWebCardView: View {
         }
     }
 
+    private var webHeaderBar: some View {
+        let showBlue = isInteractive && isSelected
+        let editingActive = showBlue && isEditingURL
+
+        return HStack(spacing: 8) {
+            Image(systemName: "globe")
+                .font(.caption.bold())
+                .foregroundStyle(Color.accentColor)
+
+            if editingActive {
+                TextField("输入网址...", text: $urlDraft)
+                    .font(.caption)
+                    .textFieldStyle(.plain)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .submitLabel(.go)
+                    .focused($isURLFocused)
+                    .onSubmit {
+                        commitAndLoadURL()
+                    }
+
+                Button {
+                    commitAndLoadURL()
+                } label: {
+                    Text("载入")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.accentColor, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Text(item.title.isEmpty ? item.urlString : item.title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(.ultraThinMaterial)
+    }
+
     private var webStage: some View {
         let stageW = effectiveW + handlePad * 2
         let stageH = effectiveH + handlePad * 2
         let showBlue = isInteractive && isSelected
+        let editingActive = showBlue && isEditingURL
 
         return ZStack {
             VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Image(systemName: "globe")
-                        .font(.caption.bold())
-                        .foregroundStyle(Color.accentColor)
-
-                    if showBlue && isEditingURL {
-                        TextField("输入网址...", text: $urlDraft)
-                            .font(.caption)
-                            .textFieldStyle(.plain)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .focused($isURLFocused)
-                            .onSubmit {
-                                var copy = item
-                                copy.urlString = urlDraft
-                                onUpdate(copy)
-                                reloadToken += 1
-                                isEditingURL = false
-                            }
-                    } else {
-                        Text(item.title.isEmpty ? item.urlString : item.title)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(.ultraThinMaterial)
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    guard isInteractive else { return }
-                    onSelect()
-                    isEditingURL = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isURLFocused = true }
-                }
-                .onTapGesture(count: 1) {
-                    guard isInteractive else { return }
-                    withAnimation(InkMotion.popover) { onSelect() }
-                }
-                .gesture(
-                    DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                        .onChanged { val in
-                            guard isInteractive && !isEditingURL else { return }
-                            if !isSelected { onSelect() }
-                            isDragging = true
-                            dragOffset = val.translation
+                if editingActive {
+                    // Zero tap/drag gesture hijack over URL TextField & "载入" button while editing
+                    webHeaderBar
+                } else {
+                    webHeaderBar
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            guard isInteractive else { return }
+                            onSelect()
+                            urlDraft = item.urlString
+                            isEditingURL = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isURLFocused = true }
                         }
-                        .onEnded { val in
-                            guard isInteractive && !isEditingURL else { return }
-                            isDragging = false
-                            var copy = item
-                            copy.x += Double(val.translation.width)
-                            copy.y += Double(val.translation.height)
-                            onUpdate(copy)
-                            dragOffset = .zero
+                        .onTapGesture(count: 1) {
+                            guard isInteractive else { return }
+                            withAnimation(InkMotion.popover) { onSelect() }
                         }
-                )
+                        .gesture(
+                            DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
+                                .onChanged { val in
+                                    guard isInteractive && !isEditingURL else { return }
+                                    if !isSelected { onSelect() }
+                                    isDragging = true
+                                    dragOffset = val.translation
+                                }
+                                .onEnded { val in
+                                    guard isInteractive && !isEditingURL else { return }
+                                    isDragging = false
+                                    var copy = item
+                                    copy.x += Double(val.translation.width)
+                                    copy.y += Double(val.translation.height)
+                                    onUpdate(copy)
+                                    dragOffset = .zero
+                                }
+                        )
+                }
 
                 Divider()
 
@@ -190,13 +246,12 @@ struct CanvasWebCardView: View {
             HStack(spacing: 2) {
                 ProdraftsToolbarIconButton(icon: isEditingURL ? "checkmark.circle.fill" : "pencil", isActive: isEditingURL) {
                     if isEditingURL {
-                        var copy = item
-                        copy.urlString = urlDraft
-                        onUpdate(copy)
-                        reloadToken += 1
+                        commitAndLoadURL()
+                    } else {
+                        urlDraft = item.urlString
+                        isEditingURL = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isURLFocused = true }
                     }
-                    isEditingURL.toggle()
-                    isURLFocused = isEditingURL
                 }
                 .help("编辑网址")
 
@@ -217,7 +272,7 @@ struct CanvasWebCardView: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .liquidGlassPill(interactive: false)
+            .canvasFloatingBarSurface()
             .scaleEffect(barScale, anchor: .bottom)
             .offset(y: offsetY)
             .transition(.inkMaterialize(anchor: .bottom))

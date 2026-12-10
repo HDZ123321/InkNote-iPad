@@ -2,16 +2,26 @@ import SwiftUI
 
 /// Interactive draggable & rotatable translucent on-canvas ruler (标尺).
 struct RulerOverlayView: View {
+    var containerSize: CGSize = CGSize(width: 1194, height: 834)
     let onClose: () -> Void
 
     @State private var position: CGSize = .zero
     @State private var dragStartPosition: CGSize? = nil
     @State private var isDragging: Bool = false
+    @GestureState private var isDragGestureActive: Bool = false
     @State private var angleDegrees: Double = 0
     @State private var gestureRotation: Angle = .zero
 
     private let rulerLength: CGFloat = 520
     private let rulerHeight: CGFloat = 62
+
+    private var dragBounds: (minX: CGFloat, maxX: CGFloat, minY: CGFloat, maxY: CGFloat) {
+        let safeW = max(containerSize.width, 360)
+        let safeH = max(containerSize.height, 420)
+        let halfW = max(80, safeW * 0.5 - 64)
+        let halfH = max(80, safeH * 0.5 - 76)
+        return (-halfW, halfW, -halfH, halfH)
+    }
 
     var body: some View {
         let totalAngle = angleDegrees + gestureRotation.degrees
@@ -43,38 +53,47 @@ struct RulerOverlayView: View {
             }
 
             // Center controls
-            HStack(spacing: 12) {
+            HStack(spacing: 8) {
                 Button {
                     withAnimation(.snappy) { angleDegrees = snapAngle(angleDegrees - 15) }
                 } label: {
                     Image(systemName: "rotate.left")
                         .font(.caption.bold())
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassPress)
 
-                Text("\(Int(totalAngle.rounded()))°")
-                    .font(.caption.bold().monospacedDigit())
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color.accentColor.opacity(0.15), in: Capsule())
-                    .onTapGesture {
-                        withAnimation(.snappy) { angleDegrees = 0 }
-                    }
+                Button {
+                    withAnimation(.snappy) { angleDegrees = 0 }
+                } label: {
+                    Text("\(Int(totalAngle.rounded()))°")
+                        .font(.caption.bold().monospacedDigit())
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 28)
+                        .background(Color.accentColor.opacity(0.15), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.liquidGlassPress)
 
                 Button {
                     withAnimation(.snappy) { angleDegrees = snapAngle(angleDegrees + 15) }
                 } label: {
                     Image(systemName: "rotate.right")
                         .font(.caption.bold())
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassPress)
 
                 Button(action: onClose) {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassPress)
             }
             .foregroundStyle(.primary)
         }
@@ -86,21 +105,24 @@ struct RulerOverlayView: View {
         }
         .gesture(
             DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .updating($isDragGestureActive) { _, state, _ in
+                    state = true
+                }
                 .onChanged { val in
                     if dragStartPosition == nil {
                         dragStartPosition = position
                         isDragging = true
                     }
                     if let start = dragStartPosition {
+                        let b = dragBounds
                         position = CGSize(
-                            width: start.width + val.translation.width,
-                            height: start.height + val.translation.height
+                            width: InkPhysics.rubberBandClamp(start.width + val.translation.width, min: b.minX - 24, max: b.maxX + 24),
+                            height: InkPhysics.rubberBandClamp(start.height + val.translation.height, min: b.minY - 24, max: b.maxY + 24)
                         )
                     }
                 }
                 .onEnded { _ in
-                    dragStartPosition = nil
-                    isDragging = false
+                    finishRulerDrag()
                 }
         )
         .simultaneousGesture(
@@ -111,6 +133,38 @@ struct RulerOverlayView: View {
                     gestureRotation = .zero
                 }
         )
+        .onAppear {
+            clampPositionToBounds(animated: false)
+        }
+        .onChange(of: containerSize) { _, _ in
+            clampPositionToBounds(animated: false)
+        }
+        .onChange(of: isDragGestureActive) { _, active in
+            if !active && isDragging {
+                finishRulerDrag()
+            }
+        }
+    }
+
+    private func finishRulerDrag() {
+        dragStartPosition = nil
+        isDragging = false
+        clampPositionToBounds(animated: true)
+    }
+
+    private func clampPositionToBounds(animated: Bool) {
+        let b = dragBounds
+        let cx = min(max(position.width, b.minX), b.maxX)
+        let cy = min(max(position.height, b.minY), b.maxY)
+        if cx != position.width || cy != position.height {
+            if animated {
+                withAnimation(InkMotion.momentumSnap) {
+                    position = CGSize(width: cx, height: cy)
+                }
+            } else {
+                position = CGSize(width: cx, height: cy)
+            }
+        }
     }
 
     private func snapAngle(_ raw: Double) -> Double {

@@ -1072,11 +1072,11 @@ final class DiagnosticsService: ObservableObject {
             if let resumed = activeResumedAt {
                 totalActive += max(0, Date().timeIntervalSince(resumed))
             }
-            // Only compute drain rate after at least 3 minutes of active foreground usage and while discharging
-            if device.batteryState == .unplugged, totalActive >= 180, drop > 0 {
+            // iPadOS quantizes UIDevice.batteryLevel in coarse steps; require >= 15 min active foreground usage AND >= 2% drop while discharging
+            if device.batteryState == .unplugged, totalActive >= 900, drop >= 2 {
                 let hours = totalActive / 3600.0
                 estimatedDrainPerHour = Double(drop) / hours
-            } else if device.batteryState == .charging || device.batteryState == .full {
+            } else {
                 estimatedDrainPerHour = nil
             }
         }
@@ -1131,54 +1131,119 @@ final class DiagnosticsService: ObservableObject {
         return header + lines.joined(separator: "\n")
     }
 
-    func exportDiagnosticReportURL(settings: AppSettings, draftCount: Int) -> URL? {
+    private struct ReportExportSnapshot: Sendable {
+        let version: String
+        let build: String
+        let draftCount: Int
+        let activeContext: String
+        let hardware: DeviceHardwareProfile
+        let performanceProfileRaw: String
+        let autoThermalThrottle: Bool
+        let hitchMonitorEnabled: Bool
+        let verboseLogging: Bool
+        let liquidGlassStyleRaw: String
+        let glassChromaticRim: Bool
+        let glassInteractivePhysics: Bool
+        let isPowerSavingActive: Bool
+        let memoryFootprintMB: Int
+        let availableMemoryMB: Int
+        let thermalStateLabel: String
+        let thermalDisplayChinese: String
+        let isLowPowerMode: Bool
+        let batteryPercent: Int
+        let batteryStateLabel: String
+        let sessionBatteryDropPercent: Int
+        let estimatedDrainPerHour: Double?
+        let estimatedFPS: Int
+        let hitchCount: Int
+        let severeHitchCount: Int
+        let lastHitchMs: Int
+        let lastCrashSummary: String?
+        let entries: [DiagnosticLogEntry]
+    }
+
+    private func makeReportSnapshot(settings: AppSettings, draftCount: Int) -> ReportExportSnapshot {
         refreshLiveTelemetry(writeSessionSnapshot: false)
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.4.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "28"
+        return ReportExportSnapshot(
+            version: version,
+            build: build,
+            draftCount: draftCount,
+            activeContext: activeContext,
+            hardware: hardware,
+            performanceProfileRaw: settings.performanceProfile.rawValue,
+            autoThermalThrottle: settings.autoThermalThrottle,
+            hitchMonitorEnabled: settings.diagnosticsHitchMonitor,
+            verboseLogging: settings.diagnosticsVerboseLogging,
+            liquidGlassStyleRaw: settings.liquidGlassStyle.rawValue,
+            glassChromaticRim: settings.glassChromaticRim,
+            glassInteractivePhysics: settings.glassInteractivePhysics,
+            isPowerSavingActive: isPowerSavingActive,
+            memoryFootprintMB: memoryFootprintMB,
+            availableMemoryMB: availableMemoryMB,
+            thermalStateLabel: Self.thermalLabel(thermalState),
+            thermalDisplayChinese: thermalDisplayChinese,
+            isLowPowerMode: isLowPowerMode,
+            batteryPercent: batteryPercent,
+            batteryStateLabel: batteryStateLabel,
+            sessionBatteryDropPercent: sessionBatteryDropPercent,
+            estimatedDrainPerHour: estimatedDrainPerHour,
+            estimatedFPS: estimatedFPS,
+            hitchCount: hitchCount,
+            severeHitchCount: severeHitchCount,
+            lastHitchMs: lastHitchMs,
+            lastCrashSummary: lastCrashSummary,
+            entries: entries
+        )
+    }
+
+    nonisolated private static func assembleAndWriteReport(_ snap: ReportExportSnapshot) -> URL? {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyyMMdd-HHmmss"
-        let nowStr = df.string(from: Date())
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.2.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "26"
-        let drainDesc = estimatedDrainPerHour.map { String(format: "%.2f%%/h", $0) } ?? "N/A"
+        let now = Date()
+        let nowStr = df.string(from: now)
+        let drainDesc = snap.estimatedDrainPerHour.map { String(format: "%.2f%%/h", $0) } ?? "N/A"
 
         var report = """
         ============================================================
         InkNote 诊断日志报告 (Diagnostics & Telemetry Report)
         ============================================================
-        Generated At: \(ISO8601DateFormatter().string(from: Date()))
-        App Version: \(version) (Build \(build))
-        Draft Count: \(draftCount)
-        Active Context: \(activeContext)
+        Generated At: \(ISO8601DateFormatter().string(from: now))
+        App Version: \(snap.version) (Build \(snap.build))
+        Draft Count: \(snap.draftCount)
+        Active Context: \(snap.activeContext)
 
         --- Hardware Profile ---
-        Model: \(hardware.displayName)
-        Machine ID: \(hardware.machineIdentifier)
-        Physical RAM: \(String(format: "%.2f", hardware.ramGB)) GB
-        Display: \(hardware.maxFPS)Hz @\(Int(hardware.screenScale))x
-        Is iPad Air M3: \(hardware.isAirM3)
-        Cache Targets: Media \(hardware.recommendedMediaCacheMB)MB / Thumb \(hardware.recommendedThumbCacheMB)MB
+        Model: \(snap.hardware.displayName)
+        Machine ID: \(snap.hardware.machineIdentifier)
+        Physical RAM: \(String(format: "%.2f", snap.hardware.ramGB)) GB
+        Display: \(snap.hardware.maxFPS)Hz @\(Int(snap.hardware.screenScale))x
+        Is iPad Air M3: \(snap.hardware.isAirM3)
+        Cache Targets: Media \(snap.hardware.recommendedMediaCacheMB)MB / Thumb \(snap.hardware.recommendedThumbCacheMB)MB
 
         --- Performance & Power Settings ---
-        Performance Profile: \(settings.performanceProfile.rawValue)
-        Auto Thermal Throttle: \(settings.autoThermalThrottle)
-        Hitch Monitor Enabled: \(settings.diagnosticsHitchMonitor)
-        Verbose Logging: \(settings.diagnosticsVerboseLogging)
-        Liquid Glass Style: \(settings.liquidGlassStyle.rawValue) (ChromaticRim: \(settings.glassChromaticRim), InteractivePhysics: \(settings.glassInteractivePhysics))
-        Power Saving Active Now: \(isPowerSavingActive)
+        Performance Profile: \(snap.performanceProfileRaw)
+        Auto Thermal Throttle: \(snap.autoThermalThrottle)
+        Hitch Monitor Enabled: \(snap.hitchMonitorEnabled)
+        Verbose Logging: \(snap.verboseLogging)
+        Liquid Glass Style: \(snap.liquidGlassStyleRaw) (ChromaticRim: \(snap.glassChromaticRim), InteractivePhysics: \(snap.glassInteractivePhysics))
+        Power Saving Active Now: \(snap.isPowerSavingActive)
 
         --- Live Telemetry ---
-        Memory Footprint (phys_footprint): \(memoryFootprintMB) MB
-        Available Memory: \(availableMemoryMB) MB
-        Thermal State: \(Self.thermalLabel(thermalState)) (\(thermalDisplayChinese))
-        Low Power Mode: \(isLowPowerMode)
-        Battery: \(batteryPercent >= 0 ? "\(batteryPercent)%" : "Unknown") (\(batteryStateLabel))
-        Session Battery Drop: \(sessionBatteryDropPercent)% (Estimated Drain: \(drainDesc))
-        Estimated FPS: \(estimatedFPS)
-        Main-Thread Hitches: \(hitchCount) (Severe >=500ms: \(severeHitchCount), Last: \(lastHitchMs)ms)
+        Memory Footprint (phys_footprint): \(snap.memoryFootprintMB) MB
+        Available Memory: \(snap.availableMemoryMB) MB
+        Thermal State: \(snap.thermalStateLabel) (\(snap.thermalDisplayChinese))
+        Low Power Mode: \(snap.isLowPowerMode)
+        Battery: \(snap.batteryPercent >= 0 ? "\(snap.batteryPercent)%" : "Unknown") (\(snap.batteryStateLabel))
+        Session Battery Drop: \(snap.sessionBatteryDropPercent)% (Estimated Drain: \(drainDesc))
+        Estimated FPS: \(snap.estimatedFPS)
+        Main-Thread Hitches: \(snap.hitchCount) (Severe >=500ms: \(snap.severeHitchCount), Last: \(snap.lastHitchMs)ms)
 
         """
 
-        if let crash = lastCrashSummary {
+        if let crash = snap.lastCrashSummary {
             report += """
             --- Last Crash / Abnormal Exit Sentinel ---
             \(crash)
@@ -1188,13 +1253,14 @@ final class DiagnosticsService: ObservableObject {
             report += "--- Last Crash / Abnormal Exit Sentinel ---\nNone recorded.\n\n"
         }
 
-        let inMemLines = entries.map { DiagnosticsSharedCore.shared.formatLine($0) }.joined(separator: "\n")
+        let core = DiagnosticsSharedCore.shared
+        let inMemLines = snap.entries.map { core.formatLine($0) }.joined(separator: "\n")
         report += """
-        --- In-Memory Log Buffer (\(entries.count) entries) ---
+        --- In-Memory Log Buffer (\(snap.entries.count) entries) ---
         \(inMemLines)
 
         --- Persistent Current Log Tail (inknote_current.log) ---
-        \(DiagnosticsSharedCore.shared.readCurrentLogTail())
+        \(core.readCurrentLogTail())
         """
 
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("InkNote-Diagnostics-\(nowStr).txt")
@@ -1206,6 +1272,18 @@ final class DiagnosticsService: ObservableObject {
             Self.log(.error, level: .error, source: "Diagnostics", "导出诊断报告失败: \(error.localizedDescription)")
             return nil
         }
+    }
+
+    func exportDiagnosticReportAsync(settings: AppSettings, draftCount: Int) async -> URL? {
+        let snapshot = makeReportSnapshot(settings: settings, draftCount: draftCount)
+        return await Task.detached(priority: .userInitiated) {
+            DiagnosticsService.assembleAndWriteReport(snapshot)
+        }.value
+    }
+
+    func exportDiagnosticReportURL(settings: AppSettings, draftCount: Int) -> URL? {
+        let snapshot = makeReportSnapshot(settings: settings, draftCount: draftCount)
+        return Self.assembleAndWriteReport(snapshot)
     }
 
     func clearLogs() {

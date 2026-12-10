@@ -826,6 +826,20 @@ final class InfiniteCanvasController: ObservableObject {
         validViewportCenter(requireReady: false) ?? CGPoint(x: 1200, y: 1200)
     }
 
+    /// Returns the currently visible viewport rectangle in unzoomed canvas coordinates, or `nil` if scrollView is not laid out yet.
+    func visibleCanvasRect() -> CGRect? {
+        guard let sv = scrollView, sv.bounds.width > 40, sv.bounds.height > 40 else { return nil }
+        let scale = max(sv.zoomScale, 0.1)
+        let originX = sv.contentOffset.x / scale
+        let originY = sv.contentOffset.y / scale
+        let width = sv.bounds.width / scale
+        let height = sv.bounds.height / scale
+        guard originX.isFinite, originY.isFinite, width.isFinite, height.isFinite, width > 10, height > 10 else {
+            return nil
+        }
+        return CGRect(x: originX, y: originY, width: width, height: height)
+    }
+
     func applyTool(
         kind: CanvasToolKind,
         color: UIColor,
@@ -1752,13 +1766,17 @@ struct InfiniteCanvasView: UIViewRepresentable {
             }
 
             for formula in d.formulaItems {
-                let fw = CGFloat(formula.width ?? 320.0)
-                let fh = CGFloat(formula.height ?? 116.0)
+                let isSel = (hitTestRegistry.activeSelectedId == formula.id)
+                let baseW = CGFloat(formula.width ?? 340.0)
+                let baseH = CGFloat(formula.height ?? 116.0)
+                let fw = isSel ? max(baseW, 380.0) : baseW
+                let fh = isSel ? max(baseH, 232.0) : baseH
+                let topPad = isSel ? toolbarTopPad : handlePad
                 let expanded = CGRect(
                     x: CGFloat(formula.x) - fw * 0.5 - handlePad,
-                    y: CGFloat(formula.y) - fh * 0.5 - toolbarTopPad,
+                    y: CGFloat(formula.y) - fh * 0.5 - topPad,
                     width: fw + handlePad * 2,
-                    height: fh + toolbarTopPad + handlePad
+                    height: fh + topPad + handlePad
                 )
                 if expanded.contains(pt) {
                     return true

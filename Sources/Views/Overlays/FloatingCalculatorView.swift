@@ -1,12 +1,16 @@
 import SwiftUI
 
 struct FloatingCalculatorView: View {
+    var containerSize: CGSize = CGSize(width: 1194, height: 834)
     let onRecognizeHandwrittenMath: () async -> (formula: String, result: String?)
     let onInsertToCanvas: (String) -> Void
     let onClose: () -> Void
 
+    private let cardWidth: CGFloat = 274
+
     @State private var expression: String = ""
     @State private var displayText: String = "0"
+    @State private var justEvaluated: Bool = false
     @State private var history: [String] = []
     @State private var showScientific = false
     @State private var showHistory = false
@@ -15,6 +19,23 @@ struct FloatingCalculatorView: View {
     @State private var positionOffset: CGSize = .zero
     @State private var dragStartOffset: CGSize? = nil
     @State private var isDragging: Bool = false
+    @GestureState private var isDragGestureActive: Bool = false
+
+    private var dragBounds: (minX: CGFloat, maxX: CGFloat, minY: CGFloat, maxY: CGFloat) {
+        // FloatingCalculatorView is inset at leading: 22, top: 84 in CanvasWorkspaceView
+        let safeW = max(containerSize.width, 360)
+        let safeH = max(containerSize.height, 480)
+        var estimatedH: CGFloat = 415
+        if aiHintText != nil { estimatedH += 64 }
+        if showHistory { estimatedH += 92 }
+        if showScientific { estimatedH += 84 }
+        let clampedEstH = min(estimatedH, safeH - 120)
+        let minX: CGFloat = -14
+        let maxX: CGFloat = max(minX, safeW - cardWidth - 36)
+        let minY: CGFloat = -68
+        let maxY: CGFloat = max(minY, safeH - clampedEstH - 96)
+        return (minX, maxX, minY, maxY)
+    }
 
     private let sciKeys: [[String]] = [
         ["(", ")", "^", "√"],
@@ -72,7 +93,7 @@ struct FloatingCalculatorView: View {
                         }
 
                         Button {
-                            let textToInsert = expression.isEmpty ? displayText : "\(expression) = \(displayText)"
+                            let textToInsert = (expression.isEmpty || expression == displayText) ? displayText : "\(expression) = \(displayText)"
                             onInsertToCanvas(textToInsert)
                         } label: {
                             Image(systemName: "arrow.left.arrow.right")
@@ -101,6 +122,7 @@ struct FloatingCalculatorView: View {
                                     .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.30))
                             }
                         }
+                        .disabled(isRecognizingAI)
 
                         Button(action: onClose) {
                             Image(systemName: "xmark")
@@ -130,6 +152,7 @@ struct FloatingCalculatorView: View {
                                         if let ans = entry.components(separatedBy: " = ").last {
                                             expression = ans
                                             displayText = ans
+                                            justEvaluated = true
                                             showHistory = false
                                         }
                                     } label: {
@@ -186,7 +209,7 @@ struct FloatingCalculatorView: View {
                                             .frame(maxWidth: .infinity, minHeight: 34)
                                             .background(Color.white.opacity(0.14), in: Capsule())
                                     }
-                                    .buttonStyle(.tactile(0.94))
+                                    .buttonStyle(.liquidGlassPress(material: .tinted))
                                 }
                             }
                         }
@@ -203,42 +226,70 @@ struct FloatingCalculatorView: View {
                 }
             }
             .padding(14)
-            .frame(width: 274)
+            .frame(width: cardWidth)
             .darkLiquidGlassCard(cornerRadius: 30)
         }
         .offset(x: positionOffset.width, y: positionOffset.height)
         .transaction { txn in
             if isDragging { txn.animation = nil }
         }
+        .onAppear {
+            clampOffsetToBounds(animated: false)
+        }
+        .onChange(of: containerSize) { _, _ in
+            clampOffsetToBounds(animated: false)
+        }
+        .onChange(of: isDragGestureActive) { _, active in
+            if !active && isDragging {
+                finishCalculatorDrag()
+            }
+        }
     }
 
     private var calculatorDragGesture: some Gesture {
         DragGesture(minimumDistance: 2, coordinateSpace: .global)
+            .updating($isDragGestureActive) { _, state, _ in
+                state = true
+            }
             .onChanged { value in
                 if dragStartOffset == nil {
                     dragStartOffset = positionOffset
                     isDragging = true
                 }
                 if let start = dragStartOffset {
+                    let b = dragBounds
                     let rawX = start.width + value.translation.width
                     let rawY = start.height + value.translation.height
                     positionOffset = CGSize(
-                        width: InkPhysics.rubberBandClamp(rawX, min: -40, max: 960),
-                        height: InkPhysics.rubberBandClamp(rawY, min: -80, max: 520)
+                        width: InkPhysics.rubberBandClamp(rawX, min: b.minX - 20, max: b.maxX + 20),
+                        height: InkPhysics.rubberBandClamp(rawY, min: b.minY - 20, max: b.maxY + 20)
                     )
                 }
             }
             .onEnded { _ in
-                dragStartOffset = nil
-                isDragging = false
-                let clampedX = min(max(positionOffset.width, -20), 920)
-                let clampedY = min(max(positionOffset.height, -60), 480)
-                if clampedX != positionOffset.width || clampedY != positionOffset.height {
-                    withAnimation(InkMotion.momentumSnap) {
-                        positionOffset = CGSize(width: clampedX, height: clampedY)
-                    }
-                }
+                finishCalculatorDrag()
             }
+    }
+
+    private func finishCalculatorDrag() {
+        dragStartOffset = nil
+        isDragging = false
+        clampOffsetToBounds(animated: true)
+    }
+
+    private func clampOffsetToBounds(animated: Bool) {
+        let b = dragBounds
+        let clampedX = min(max(positionOffset.width, b.minX), b.maxX)
+        let clampedY = min(max(positionOffset.height, b.minY), b.maxY)
+        if clampedX != positionOffset.width || clampedY != positionOffset.height {
+            if animated {
+                withAnimation(InkMotion.momentumSnap) {
+                    positionOffset = CGSize(width: clampedX, height: clampedY)
+                }
+            } else {
+                positionOffset = CGSize(width: clampedX, height: clampedY)
+            }
+        }
     }
 
     private func calcTopPill(icon: String, isActive: Bool, action: @escaping () -> Void) -> some View {
@@ -249,7 +300,7 @@ struct FloatingCalculatorView: View {
                 .frame(width: 34, height: 34)
                 .background(Color.white.opacity(0.14), in: Circle())
         }
-        .buttonStyle(.liquidGlassPress(scale: 0.92))
+        .buttonStyle(.liquidGlassPress(material: .tinted))
     }
 
     private func keypadRow(_ keys: [String]) -> some View {
@@ -271,7 +322,7 @@ struct FloatingCalculatorView: View {
                     .frame(maxWidth: .infinity, minHeight: 50)
                     .background(backgroundColor(for: key), in: Capsule())
                 }
-                .buttonStyle(.liquidGlassPress(scale: 0.93))
+                .buttonStyle(.liquidGlassPress(material: .tinted))
             }
         }
     }
@@ -297,6 +348,31 @@ struct FloatingCalculatorView: View {
     }
 
     private func appendToken(_ token: String) {
+        if displayText == "格式错误" {
+            expression = ""
+            justEvaluated = false
+        }
+
+        if token == "^" {
+            if justEvaluated {
+                if expression != displayText {
+                    expression = displayText
+                }
+                justEvaluated = false
+            }
+            if expression.isEmpty {
+                expression = "0"
+            }
+            expression += "^"
+            displayText = expression
+            return
+        }
+
+        if justEvaluated && ["sin", "cos", "tan", "(", "π", "√"].contains(token) {
+            expression = ""
+        }
+        justEvaluated = false
+
         if ["sin", "cos", "tan"].contains(token) {
             expression += "\(token)("
         } else {
@@ -311,7 +387,9 @@ struct FloatingCalculatorView: View {
         case "AC":
             expression = ""
             displayText = "0"
+            justEvaluated = false
         case "⌫":
+            justEvaluated = false
             if displayText == "格式错误" {
                 expression = ""
                 displayText = "0"
@@ -320,16 +398,12 @@ struct FloatingCalculatorView: View {
                 displayText = expression.isEmpty ? "0" : expression
             }
         case "+/-":
-            if expression.hasPrefix("-") {
-                expression.removeFirst()
-            } else if !expression.isEmpty {
-                expression = "-" + expression
-            }
-            displayText = expression.isEmpty ? "0" : expression
+            toggleSign()
         case "=":
             let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 displayText = "0"
+                justEvaluated = false
                 return
             }
             if let value = MathEvaluator.evaluate(trimmed) {
@@ -337,22 +411,83 @@ struct FloatingCalculatorView: View {
                 history.append("\(trimmed) = \(formatted)")
                 displayText = formatted
                 expression = formatted
+                justEvaluated = true
             } else {
                 displayText = "格式错误"
+                justEvaluated = false
             }
         default:
             if displayText == "格式错误" {
                 expression = ""
+                justEvaluated = false
             }
+
+            let isContinuationOp = binaryOps.contains(key) || key == "%"
+            if justEvaluated {
+                if isContinuationOp {
+                    if expression != displayText {
+                        expression = displayText
+                    }
+                } else {
+                    expression = ""
+                }
+                justEvaluated = false
+            }
+
             if binaryOps.contains(key), let last = expression.last, binaryOps.contains(String(last)) {
                 expression.removeLast()
             }
-            expression += key
+
+            if key == "." && expression.isEmpty {
+                expression = "0."
+            } else {
+                expression += key
+            }
             displayText = expression
         }
     }
 
+    private func toggleSign() {
+        guard displayText != "格式错误" else { return }
+        if justEvaluated && expression != displayText {
+            expression = displayText
+        }
+        guard !expression.isEmpty && expression != "0" else { return }
+
+        // 1. Single number (with optional leading '-') -> toggle leading '-'
+        if expression.range(of: #"^-?[0-9]*\.?[0-9]+$"#, options: .regularExpression) != nil {
+            if expression.hasPrefix("-") {
+                expression.removeFirst()
+            } else {
+                expression = "-" + expression
+            }
+            displayText = expression.isEmpty ? "0" : expression
+            justEvaluated = false
+            return
+        }
+
+        // 2. Ends with parenthesized negative number "(-N)" -> unwrap to "N"
+        if let negRange = expression.range(of: #"\(-([0-9]*\.?[0-9]+)\)$"#, options: .regularExpression) {
+            let inner = String(expression[negRange])
+                .dropFirst(2) // drop "(-"
+                .dropLast(1)  // drop ")"
+            expression.replaceSubrange(negRange, with: inner)
+            displayText = expression
+            justEvaluated = false
+            return
+        }
+
+        // 3. Ends with positive trailing number "N" -> wrap as "(-N)"
+        if let numRange = expression.range(of: #"([0-9]*\.?[0-9]+)$"#, options: .regularExpression) {
+            let num = String(expression[numRange])
+            expression.replaceSubrange(numRange, with: "(-\(num))")
+            displayText = expression
+            justEvaluated = false
+        }
+    }
+
     private func runAIMathRecognition() {
+        guard !isRecognizingAI else { return }
         isRecognizingAI = true
         Task {
             let outcome = await onRecognizeHandwrittenMath()
@@ -361,11 +496,13 @@ struct FloatingCalculatorView: View {
                 if let res = outcome.result {
                     expression = outcome.formula
                     displayText = res
+                    justEvaluated = true
                     history.append("\(outcome.formula) = \(res)")
                     aiHintText = "已识别手写算式：\(outcome.formula) = \(res)"
                 } else if !outcome.formula.isEmpty {
                     expression = outcome.formula
                     displayText = outcome.formula
+                    justEvaluated = false
                     aiHintText = "已识别到内容「\(outcome.formula)」，可微调后按 = 计算。"
                 } else {
                     aiHintText = "未在画布中检测到手写算式，请先在画布写下例如 125×48 后再点 AI。"

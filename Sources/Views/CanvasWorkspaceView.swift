@@ -124,9 +124,11 @@ struct CanvasWorkspaceView: View {
 
     @State private var isPromptingWebURL = false
     @State private var webURLInput = "https://zh.wikipedia.org"
+    @State private var showFormulaInputSheet = false
 
     @StateObject private var audioService = AudioRecorderService()
     @StateObject private var eraserAnimController = EraserAnimationController()
+    @StateObject private var focusTimer = FocusTimerController()
 
     // Search & OCR
     @State private var canvasSearchQuery = ""
@@ -175,6 +177,8 @@ struct CanvasWorkspaceView: View {
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .inactive || newPhase == .background {
                     flushViewportAndDrawingNow()
+                } else if newPhase == .active {
+                    focusTimer.syncWallClock()
                 }
             }
     }
@@ -210,6 +214,26 @@ struct CanvasWorkspaceView: View {
             }
             .sheet(item: $shareFile) { file in
                 ActivityShareSheet(url: file.url)
+            }
+            .sheet(isPresented: $showFormulaInputSheet, onDismiss: {
+                pendingInsertCanvasPoint = nil
+            }) {
+                FormulaInputSheetView(
+                    isDarkCanvas: currentDraft.canvasTheme.isDark,
+                    onInsert: { formula, accentHex, fontSize in
+                        let pt = pendingInsertCanvasPoint
+                        pendingInsertCanvasPoint = nil
+                        showFormulaInputSheet = false
+                        insertFormulaItem(formula: formula, accentHex: accentHex, fontSize: fontSize, at: pt)
+                    },
+                    onCancel: {
+                        pendingInsertCanvasPoint = nil
+                        showFormulaInputSheet = false
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
             }
     }
 
@@ -293,6 +317,7 @@ struct CanvasWorkspaceView: View {
     }
 
     private func handleWorkspaceDisappear() {
+        focusTimer.invalidateTickTimer()
         diagnostics.setActiveContext("首页")
         flushViewportAndDrawingNow()
         store.activeViewportCenter = nil
@@ -518,7 +543,7 @@ struct CanvasWorkspaceView: View {
 
                     // On-Canvas Draggable / Rotatable Ruler (标尺)
                     if store.settings.showRulerTool {
-                        RulerOverlayView {
+                        RulerOverlayView(containerSize: geo.size) {
                             store.settings.showRulerTool = false
                             store.saveSettings()
                         }
@@ -816,20 +841,24 @@ struct CanvasWorkspaceView: View {
 
             // Floating Calculator Overlay (left side, draggable)
             if showCalculator {
-                HStack {
-                    FloatingCalculatorView(
-                        onRecognizeHandwrittenMath: {
-                            await recognizeHandwrittenMathOnCanvas()
-                        },
-                        onInsertToCanvas: { text in
-                            insertTextItem(text: text, isSticky: true, stickyColorHex: "#FFF3B0")
-                        },
-                        onClose: {
-                            withAnimation(.snappy) { showCalculator = false }
-                        }
-                    )
-                    .padding(.leading, 22)
-                    .padding(.top, 84)
+                VStack {
+                    HStack {
+                        FloatingCalculatorView(
+                            containerSize: geo.size,
+                            onRecognizeHandwrittenMath: {
+                                await recognizeHandwrittenMathOnCanvas()
+                            },
+                            onInsertToCanvas: { text in
+                                insertTextItem(text: text, isSticky: true, stickyColorHex: "#FFF3B0")
+                            },
+                            onClose: {
+                                withAnimation(.snappy) { showCalculator = false }
+                            }
+                        )
+                        .padding(.leading, 22)
+                        .padding(.top, 84)
+                        Spacer()
+                    }
                     Spacer()
                 }
                 .transition(.inkMaterialize(anchor: .topLeading, reduceMotion: reduceMotion))
@@ -839,7 +868,10 @@ struct CanvasWorkspaceView: View {
             if showTimer {
                 VStack {
                     HStack {
-                        FloatingTimerView {
+                        FloatingTimerView(
+                            controller: focusTimer,
+                            containerSize: geo.size
+                        ) {
                             withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) { showTimer = false }
                         }
                         .padding(.leading, 22)
@@ -1814,10 +1846,8 @@ struct CanvasWorkspaceView: View {
                 withAnimation(.snappy) { showCalculator.toggle() }
             }
 
-            // Floating Focus Timer
-            capsuleIconButton(icon: "timer", isActive: showTimer, size: btnSide, fontSize: iconFontSize, help: "秒表与专注倒计时") {
-                withAnimation(.snappy) { showTimer.toggle() }
-            }
+            // Floating Focus Timer (shows live orange dot / active readout even while minimized)
+            focusTimerToolbarButton(isVertical: isVertical, btnSide: btnSide, iconFontSize: iconFontSize)
 
             // Classroom Audio Recorder (adapts cleanly to vertical or horizontal)
             Button {
@@ -1951,7 +1981,8 @@ struct CanvasWorkspaceView: View {
                 }
 
                 Button {
-                    insertFormulaItem()
+                    pendingInsertCanvasPoint = nil
+                    showFormulaInputSheet = true
                 } label: {
                     Label("插入数学公式卡片", systemImage: "function")
                 }
@@ -2163,6 +2194,73 @@ struct CanvasWorkspaceView: View {
         inspectingTool = nil
     }
 
+    private func focusTimerToolbarButton(isVertical: Bool, btnSide: CGFloat, iconFontSize: CGFloat) -> some View {
+        let timerAlerting = focusTimer.isAnyRunning || focusTimer.didFinishCountdown
+        let compactReadout = showTimer ? nil : focusTimer.activeCompactReadout
+        return Button {
+            withAnimation(.snappy) { showTimer.toggle() }
+        } label: {
+            Group {
+                if isVertical {
+                    VStack(spacing: 1) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "timer")
+                                .font(.system(size: iconFontSize, weight: .semibold))
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(timerAlerting ? Color.orange : (showTimer ? Color.accentColor : Color.primary))
+                            if timerAlerting {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 2, y: -2)
+                            }
+                        }
+                        if let compactReadout {
+                            Text(compactReadout)
+                                .font(.system(size: 8, weight: .bold).monospacedDigit())
+                                .foregroundStyle(.orange)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(width: btnSide, height: btnSide)
+                } else {
+                    HStack(spacing: 4) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "timer")
+                                .font(.system(size: iconFontSize, weight: .semibold))
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(timerAlerting ? Color.orange : (showTimer ? Color.accentColor : Color.primary))
+                            if timerAlerting {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 2, y: -2)
+                            }
+                        }
+                        if let compactReadout {
+                            Text(compactReadout)
+                                .font(.caption2.bold().monospacedDigit())
+                                .foregroundStyle(.orange)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, compactReadout != nil ? 8 : 0)
+                    .frame(minWidth: btnSide, minHeight: btnSide)
+                }
+            }
+            .contentShape(Capsule())
+            .background(
+                Capsule()
+                    .fill(timerAlerting ? Color.orange.opacity(0.15) : (showTimer ? Color.accentColor.opacity(0.16) : Color.clear))
+                    .overlay(
+                        Capsule().strokeBorder(timerAlerting ? Color.orange.opacity(0.32) : (showTimer ? Color.accentColor.opacity(0.28) : Color.clear), lineWidth: 0.85)
+                    )
+            )
+        }
+        .buttonStyle(.liquidGlassPress)
+        .help("秒表与专注倒计时")
+    }
+
     private func capsuleIconButton(
         icon: String,
         isActive: Bool,
@@ -2186,7 +2284,7 @@ struct CanvasWorkspaceView: View {
                         )
                 )
         }
-        .buttonStyle(.liquidGlassPress(scale: 0.92))
+        .buttonStyle(.liquidGlassPress)
         .help(help)
     }
 
@@ -2883,7 +2981,8 @@ struct CanvasWorkspaceView: View {
 
                 longPressActionTile(icon: "function", title: "公式", tint: .indigo) {
                     canvasLongPressContext = nil
-                    insertFormulaItem(at: pt)
+                    pendingInsertCanvasPoint = pt
+                    showFormulaInputSheet = true
                 }
 
                 longPressActionTile(icon: "globe", title: "网页", tint: .blue) {
@@ -2957,7 +3056,7 @@ struct CanvasWorkspaceView: View {
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .buttonStyle(.liquidGlassPress(scale: 0.94, cornerRadius: 12))
+        .buttonStyle(.liquidGlassPress(cornerRadius: 12))
     }
 
     private func addPPTViewAtCurrentViewport(customName: String? = nil, customPoint: CGPoint? = nil) {
@@ -3298,36 +3397,79 @@ struct CanvasWorkspaceView: View {
         activeTool = .select
     }
 
-    private func insertFormulaItem(formula: String = "∫₀^∞ e^(-x²) dx = √π / 2", at point: CGPoint? = nil) {
+    private func insertFormulaItem(
+        formula: String = "∫₀^∞ e^(-x²) dx = √π / 2",
+        accentHex: String = "#5856D6",
+        fontSize: Double = 26,
+        at point: CGPoint? = nil
+    ) {
         let center = point ?? canvasController.currentViewportCenter()
         let cleaned = formula.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = cleaned.isEmpty ? "∫₀^∞ e^(-x²) dx = √π / 2" : AIFormulaExtractor.prettifyLaTeX(cleaned)
+        let lines = resolved.components(separatedBy: .newlines)
+        let maxChars = lines.map(\.count).max() ?? resolved.count
+        let estimatedW = max(320.0, min(580.0, Double(maxChars) * (fontSize * 0.62) + 84.0))
+        let estimatedH = max(116.0, min(380.0, Double(max(1, lines.count)) * (fontSize * 1.55) + 64.0))
         var copy = currentDraft
         copy.formulaItems.append(
             CanvasFormulaItem(
-                formula: cleaned.isEmpty ? "∫₀^∞ e^(-x²) dx = √π / 2" : cleaned,
+                formula: resolved,
                 x: Double(center.x),
-                y: Double(center.y)
+                y: Double(center.y),
+                width: estimatedW,
+                height: estimatedH,
+                fontSize: fontSize,
+                accentHex: accentHex
             )
         )
         store.updateDraft(copy)
         activeTool = .select
+        DiagnosticsService.log(
+            .feature,
+            level: .info,
+            source: "Formula",
+            "插入数学公式卡片 (\(Int(estimatedW))×\(Int(estimatedH))): \(String(resolved.prefix(64)))"
+        )
     }
 
     private func recognizeHandwrittenMathOnCanvas() async -> (formula: String, result: String?) {
-        let text = await HandwritingOCRService.recognizeText(from: drawing, darkCanvas: currentDraft.canvasTheme.isDark)
-        let lines = text
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        let isDark = currentDraft.canvasTheme.isDark
+        let visibleRect = canvasController.visibleCanvasRect()
 
-        // Try evaluating lines from newest/bottom to top
-        for line in lines.reversed() {
-            if let value = MathEvaluator.evaluate(line) {
-                return (MathEvaluator.normalizeExpression(line), MathEvaluator.formatNumber(value))
+        func evaluateLines(_ text: String) -> (match: (String, String)?, lastLine: String?) {
+            let lines = text
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            for line in lines.reversed() {
+                if let value = MathEvaluator.evaluate(line) {
+                    return ((MathEvaluator.normalizeExpression(line), MathEvaluator.formatNumber(value)), lines.last)
+                }
             }
+            return (nil, lines.last)
         }
 
-        return (lines.last ?? "", nil)
+        var viewportFallback: String? = nil
+        if let visibleRect {
+            let viewportText = await HandwritingOCRService.recognizeText(
+                from: drawing,
+                visibleRect: visibleRect,
+                darkCanvas: isDark
+            )
+            let eval = evaluateLines(viewportText)
+            if let match = eval.match {
+                return (match.0, match.1)
+            }
+            viewportFallback = eval.lastLine
+        }
+
+        let fullText = await HandwritingOCRService.recognizeText(from: drawing, darkCanvas: isDark)
+        let fullEval = evaluateLines(fullText)
+        if let match = fullEval.match {
+            return (match.0, match.1)
+        }
+
+        return (viewportFallback ?? fullEval.lastLine ?? "", nil)
     }
 
     @MainActor

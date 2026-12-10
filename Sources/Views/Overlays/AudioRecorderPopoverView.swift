@@ -20,8 +20,12 @@ struct AudioRecorderPopoverView: View {
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.caption.bold())
+                        .foregroundStyle(.primary)
+                        .frame(width: 30, height: 30)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassPress)
             }
 
             if let err = audioService.lastError {
@@ -50,7 +54,7 @@ struct AudioRecorderPopoverView: View {
                     .padding(.vertical, 10)
                     .background(audioService.isRecording ? Color.red : Color.accentColor, in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassPress(material: .tinted))
 
                 if audioService.isRecording {
                     Text(AudioRecorderService.formatDuration(audioService.recordingElapsed))
@@ -67,17 +71,20 @@ struct AudioRecorderPopoverView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 ForEach(rates, id: \.self) { r in
-                    Button("\(String(format: "%g", r))x") {
+                    Button {
                         audioService.setRate(r)
+                    } label: {
+                        Text("\(String(format: "%g", r))x")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule().fill(audioService.playbackRate == r ? Color.accentColor : Color(uiColor: .secondarySystemBackground))
+                            )
+                            .foregroundStyle(audioService.playbackRate == r ? .white : .primary)
+                            .contentShape(Capsule())
                     }
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        Capsule().fill(audioService.playbackRate == r ? Color.accentColor : Color(uiColor: .secondarySystemBackground))
-                    )
-                    .foregroundStyle(audioService.playbackRate == r ? .white : .primary)
-                    .buttonStyle(.plain)
+                    .buttonStyle(.liquidGlassPress)
                 }
             }
 

@@ -10,6 +10,7 @@ struct DiagnosticsLogView: View {
     @State private var searchText: String = ""
     @State private var expandedEntryIds: Set<UUID> = []
     @State private var shareFile: ShareableFile? = nil
+    @State private var isExportingReport: Bool = false
     @State private var toastMessage: String? = nil
     @State private var isConfirmingClear: Bool = false
 
@@ -248,11 +249,11 @@ struct DiagnosticsLogView: View {
     }
 
     private var batteryDetailText: String {
-        let dropStr = "本轮掉电 \(diagnostics.sessionBatteryDropPercent)%"
+        let drop = diagnostics.sessionBatteryDropPercent
         if let drain = diagnostics.estimatedDrainPerHour {
-            return "\(dropStr) · 估算 \(String(format: "%.1f", drain))%/小时"
+            return "本轮掉电 \(drop)% · 估算 \(String(format: "%.1f", drain))%/小时"
         }
-        return "\(dropStr) · 估算需连续亮屏 ≥3 分钟"
+        return "本轮掉电 \(drop)% · 估算需连续亮屏 ≥15 分钟"
     }
 
     private func telemetryTile(title: String, value: String, detail: String, icon: String, tint: Color) -> some View {
@@ -393,19 +394,39 @@ struct DiagnosticsLogView: View {
     private var logActionsRow: some View {
         HStack(spacing: 10) {
             Button {
-                if let url = diagnostics.exportDiagnosticReportURL(settings: store.settings, draftCount: store.drafts.count) {
-                    shareFile = ShareableFile(url: url)
-                } else {
-                    showToast("导出诊断报告失败")
+                guard !isExportingReport else { return }
+                isExportingReport = true
+                let settingsSnapshot = store.settings
+                let draftCount = store.drafts.count
+                Task {
+                    let url = await diagnostics.exportDiagnosticReportAsync(settings: settingsSnapshot, draftCount: draftCount)
+                    await MainActor.run {
+                        isExportingReport = false
+                        if let url {
+                            shareFile = ShareableFile(url: url)
+                        } else {
+                            showToast("导出诊断报告失败")
+                        }
+                    }
                 }
             } label: {
-                Label("导出完整报告 (.txt)", systemImage: "square.and.arrow.up")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(Color.accentColor.gradient, in: Capsule())
+                HStack(spacing: 6) {
+                    if isExportingReport {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(0.75)
+                    } else {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    Text(isExportingReport ? "正在生成报告..." : "导出完整报告 (.txt)")
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(Color.accentColor.gradient, in: Capsule())
             }
+            .disabled(isExportingReport)
             .buttonStyle(.liquidGlassPress(material: .tinted))
 
             Button {

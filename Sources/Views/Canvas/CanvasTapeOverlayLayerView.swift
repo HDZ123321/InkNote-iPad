@@ -303,7 +303,7 @@ private struct OpaqueReviewTapeCard: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .liquidGlassPill(interactive: false)
+            .canvasFloatingBarSurface()
             .scaleEffect(barScale, anchor: .bottom)
             .offset(y: offsetY)
             .transition(.inkMaterialize(anchor: .bottom))

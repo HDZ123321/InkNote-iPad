@@ -331,6 +331,7 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
 
 struct PagedPDFEditorView: View {
     @EnvironmentObject private var store: DraftStore
+    @Environment(\.scenePhase) private var scenePhase
     let draftId: UUID
     let onBack: () -> Void
 
@@ -415,26 +416,37 @@ struct PagedPDFEditorView: View {
                     Spacer()
 
                     // Bottom quick page switcher Liquid Glass capsule
-                    HStack(spacing: 16) {
+                    HStack(spacing: 10) {
                         Button {
                             goToPage(currentPageIndex - 1)
                         } label: {
                             Image(systemName: "chevron.left")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(width: 36, height: 36)
+                                .contentShape(Circle())
                         }
+                        .buttonStyle(.liquidGlassPress)
                         .disabled(currentPageIndex <= 0)
+                        .opacity(currentPageIndex <= 0 ? 0.35 : 1)
 
                         Text("第 \(currentPageIndex + 1) / \(pages.count) 页")
                             .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .padding(.horizontal, 4)
 
                         Button {
                             goToPage(currentPageIndex + 1)
                         } label: {
                             Image(systemName: "chevron.right")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(width: 36, height: 36)
+                                .contentShape(Circle())
                         }
+                        .buttonStyle(.liquidGlassPress)
                         .disabled(currentPageIndex >= pages.count - 1)
+                        .opacity(currentPageIndex >= pages.count - 1 ? 0.35 : 1)
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
                     .liquidGlassPill(interactive: false)
                     .padding(.bottom, 16)
                 }
@@ -453,6 +465,7 @@ struct PagedPDFEditorView: View {
             }
         }
         .onAppear {
+            DiagnosticsService.shared.setActiveContext("PDF:\(draft.displayTitle)")
             if let pdfName = draft.pdfFileName {
                 pdfDocument = store.loadPDFDocument(named: pdfName)
             }
@@ -462,6 +475,15 @@ struct PagedPDFEditorView: View {
                 store.updateDraft(copy, bumpDate: false)
             }
             loadPage(at: 0)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .inactive || phase == .background {
+                saveCurrentPageDrawing()
+            }
+        }
+        .onDisappear {
+            saveCurrentPageDrawing()
+            DiagnosticsService.shared.setActiveContext("首页")
         }
         .sheet(item: $shareFile) { file in
             ActivityShareSheet(url: file.url)
@@ -479,24 +501,29 @@ struct PagedPDFEditorView: View {
     // MARK: - Toolbars
 
     private var leftToolsBar: some View {
-        HStack(spacing: 6) {
-            Button(action: onBack) {
+        HStack(spacing: 2) {
+            Button {
+                saveCurrentPageDrawing()
+                onBack()
+            } label: {
                 Image(systemName: "chevron.left")
                     .font(.subheadline.bold())
-                    .frame(width: 34, height: 34)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.liquidGlassPress)
 
             Button {
                 withAnimation(.snappy) { showThumbnails.toggle() }
             } label: {
                 Image(systemName: "sidebar.left")
                     .foregroundStyle(showThumbnails ? Color.accentColor : .primary)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.liquidGlassPress)
 
-            Divider().frame(height: 18)
+            Divider().frame(height: 18).padding(.horizontal, 2)
 
             ForEach(tools) { tool in
                 Button {
@@ -505,13 +532,14 @@ struct PagedPDFEditorView: View {
                     Image(systemName: tool.systemImage)
                         .font(.subheadline)
                         .foregroundStyle(activeTool == tool ? Color.accentColor : .primary)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 36, height: 36)
                         .background(Circle().fill(activeTool == tool ? Color.accentColor.opacity(0.16) : .clear))
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassPress)
             }
 
-            Divider().frame(height: 18)
+            Divider().frame(height: 18).padding(.horizontal, 2)
 
             ForEach(colors, id: \.self) { hex in
                 Button {
@@ -522,8 +550,10 @@ struct PagedPDFEditorView: View {
                         .fill(Color(hex: hex))
                         .frame(width: 18, height: 18)
                         .overlay(Circle().stroke(selectedColorHex == hex ? Color.accentColor : .clear, lineWidth: 2))
+                        .frame(width: 36, height: 36)
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassPress)
             }
 
             Button {
@@ -531,21 +561,21 @@ struct PagedPDFEditorView: View {
             } label: {
                 Image(systemName: "paintpalette")
                     .foregroundStyle(showNativePicker ? Color.accentColor : .primary)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 36, height: 36)
                     .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.liquidGlassPress)
 
-            Divider().frame(height: 18)
+            Divider().frame(height: 18).padding(.horizontal, 2)
 
             Button {
                 pageController.undo()
             } label: {
                 Image(systemName: "arrow.uturn.backward")
-                    .frame(width: 30, height: 30)
+                    .frame(width: 36, height: 36)
                     .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.liquidGlassPress)
             .disabled(!pageController.canUndo)
             .opacity(pageController.canUndo ? 1 : 0.35)
 
@@ -553,28 +583,29 @@ struct PagedPDFEditorView: View {
                 pageController.redo()
             } label: {
                 Image(systemName: "arrow.uturn.forward")
-                    .frame(width: 30, height: 30)
+                    .frame(width: 36, height: 36)
                     .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.liquidGlassPress)
             .disabled(!pageController.canRedo)
             .opacity(pageController.canRedo ? 1 : 0.35)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
         .liquidGlassPill(interactive: false)
     }
 
     private var rightNavBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Button {
                 toggleCurrentPageBookmark()
             } label: {
                 Image(systemName: activePage.isBookmarked ? "bookmark.fill" : "bookmark")
                     .foregroundStyle(activePage.isBookmarked ? .orange : .primary)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.liquidGlassPress)
 
             if pdfDocument != nil {
                 Button {
@@ -582,9 +613,10 @@ struct PagedPDFEditorView: View {
                 } label: {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(showSearchPopover ? Color.accentColor : .primary)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassPress)
             }
 
             Menu {
@@ -597,7 +629,8 @@ struct PagedPDFEditorView: View {
                 }
             } label: {
                 Image(systemName: "doc.badge.plus")
-                    .frame(width: 34, height: 34)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Circle())
             }
 
             Button {
@@ -605,14 +638,16 @@ struct PagedPDFEditorView: View {
             } label: {
                 Label("导出 PDF", systemImage: "square.and.arrow.up")
                     .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 36)
+                    .background(Color.accentColor, in: Capsule())
+                    .contentShape(Capsule())
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            .buttonStyle(.liquidGlassPress(material: .tinted))
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
         .liquidGlassPill(interactive: false)
     }
 
@@ -705,9 +740,14 @@ struct PagedPDFEditorView: View {
                     .font(.headline)
                 Spacer()
                 Button { showSearchPopover = false } label: {
-                    Image(systemName: "xmark").font(.caption.bold())
+                    Image(systemName: "xmark")
+                        .font(.caption.bold())
+                        .foregroundStyle(.primary)
+                        .frame(width: 30, height: 30)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassPress)
             }
 
             HStack {
@@ -763,8 +803,17 @@ struct PagedPDFEditorView: View {
         return CGSize(width: 820, height: 1160)
     }
 
+    private func saveCurrentPageDrawing() {
+        let safePages = pages
+        guard currentPageIndex >= 0 && currentPageIndex < safePages.count else { return }
+        store.savePageDrawing(currentDrawing, draftId: draftId, pageId: safePages[currentPageIndex].id)
+    }
+
     private func goToPage(_ index: Int) {
         let clamped = max(0, min(index, pages.count - 1))
+        if clamped != currentPageIndex {
+            saveCurrentPageDrawing()
+        }
         loadPage(at: clamped)
     }
 

@@ -482,6 +482,57 @@ extension View {
     }
 }
 
+// MARK: - Zoom-Safe Canvas Floating Bar Surface (Zero `.glassEffect` Distortion in Zoomed UIHostingController)
+
+/// Lightweight, zoom-invariant floating toolbar surface for canvas object action bars living
+/// inside the zoomed `6000×30000` `UIHostingController`.
+/// Renders `.ultraThinMaterial` + crisp specular hairline border + subtle shadow, avoiding
+/// iPadOS 26 `.glassEffect` refractive distortion and GPU VRAM bloat at high zoom levels.
+struct CanvasFloatingBarSurfaceModifier: ViewModifier {
+    let cornerRadius: CGFloat?
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        let rimGradient = LinearGradient(
+            stops: [
+                .init(color: Color.white.opacity(colorScheme == .dark ? 0.28 : 0.62), location: 0.0),
+                .init(color: Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10), location: 0.55),
+                .init(color: Color.white.opacity(colorScheme == .dark ? 0.14 : 0.30), location: 1.0)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        let shadowColor = Color.black.opacity(colorScheme == .dark ? 0.30 : 0.10)
+
+        if let cornerRadius {
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            content
+                .background(.ultraThinMaterial, in: shape)
+                .overlay(
+                    shape
+                        .strokeBorder(rimGradient, lineWidth: 0.8)
+                        .allowsHitTesting(false)
+                )
+                .shadow(color: shadowColor, radius: 10, y: 4)
+        } else {
+            content
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(rimGradient, lineWidth: 0.8)
+                        .allowsHitTesting(false)
+                )
+                .shadow(color: shadowColor, radius: 10, y: 4)
+        }
+    }
+}
+
+extension View {
+    func canvasFloatingBarSurface(cornerRadius: CGFloat? = nil) -> some View {
+        modifier(CanvasFloatingBarSurfaceModifier(cornerRadius: cornerRadius))
+    }
+}
+
 // MARK: - Smoked Obsidian Liquid Glass (Calculator & Focus Timer)
 
 /// Smoked dark Liquid Glass surface tuned to bilalgursen/liquid-glass's DARK glass card spec:
