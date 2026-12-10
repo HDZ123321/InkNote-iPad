@@ -18,13 +18,48 @@ struct FloatingTimerView: View {
     @State private var offset: CGSize = .zero
     @State private var dragStartOffset: CGSize? = nil
     @State private var isDragging: Bool = false
+    @GestureState private var isWindowGestureActive: Bool = false
 
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
+    private var windowDragGesture: some Gesture {
+        DragGesture(minimumDistance: 4, coordinateSpace: .global)
+            .updating($isWindowGestureActive) { _, state, _ in
+                state = true
+            }
+            .onChanged { val in
+                if dragStartOffset == nil {
+                    dragStartOffset = offset
+                    isDragging = true
+                }
+                if let start = dragStartOffset {
+                    offset = CGSize(
+                        width: InkPhysics.rubberBandClamp(start.width + val.translation.width, min: -40, max: 960),
+                        height: InkPhysics.rubberBandClamp(start.height + val.translation.height, min: -80, max: 560)
+                    )
+                }
+            }
+            .onEnded { _ in
+                finishWindowDrag()
+            }
+    }
+
+    private func finishWindowDrag() {
+        dragStartOffset = nil
+        isDragging = false
+        let cx = min(max(offset.width, -20), 920)
+        let cy = min(max(offset.height, -60), 520)
+        if cx != offset.width || cy != offset.height {
+            withAnimation(InkMotion.momentumSnap) {
+                offset = CGSize(width: cx, height: cy)
+            }
+        }
+    }
+
     var body: some View {
         VStack(spacing: 12) {
-            // Draggable header
-            HStack {
+            // Header: Travelling Tabs stay completely free of the window drag gesture
+            HStack(spacing: 8) {
                 LiquidGlassTravellingTabs(
                     items: TimerMode.allCases,
                     selection: $mode,
@@ -32,8 +67,18 @@ struct FloatingTimerView: View {
                     darkSurface: true,
                     compact: true
                 )
+                .fixedSize(horizontal: true, vertical: true)
 
-                Spacer()
+                // Dedicated drag handle spacer between tabs and close button
+                ZStack {
+                    Color.clear
+                    Capsule()
+                        .fill(Color.white.opacity(0.28))
+                        .frame(width: 24, height: 4)
+                }
+                .frame(maxWidth: .infinity, minHeight: 32)
+                .contentShape(Rectangle())
+                .gesture(windowDragGesture)
 
                 Button(action: onClose) {
                     Image(systemName: "xmark")
@@ -42,42 +87,18 @@ struct FloatingTimerView: View {
                         .frame(width: 26, height: 26)
                         .background(Color.white.opacity(0.16), in: Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassPress(scale: 0.90))
             }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                    .onChanged { val in
-                        if dragStartOffset == nil {
-                            dragStartOffset = offset
-                            isDragging = true
-                        }
-                        if let start = dragStartOffset {
-                            offset = CGSize(
-                                width: InkPhysics.rubberBandClamp(start.width + val.translation.width, min: -40, max: 960),
-                                height: InkPhysics.rubberBandClamp(start.height + val.translation.height, min: -80, max: 560)
-                            )
-                        }
-                    }
-                    .onEnded { _ in
-                        dragStartOffset = nil
-                        isDragging = false
-                        let cx = min(max(offset.width, -20), 920)
-                        let cy = min(max(offset.height, -60), 520)
-                        if cx != offset.width || cy != offset.height {
-                            withAnimation(InkMotion.momentumSnap) {
-                                offset = CGSize(width: cx, height: cy)
-                            }
-                        }
-                    }
-            )
 
-            // Time readout
+            // Time readout (also draggable for effortless window repositioning)
             Text(formattedDisplay)
                 .font(.system(size: 42, weight: .bold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(mode == .countdown && remainingSeconds == 0 ? .orange : .white)
                 .padding(.vertical, 4)
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+                .gesture(windowDragGesture)
 
             if mode == .countdown && !isRunning {
                 HStack(spacing: 8) {
@@ -135,6 +156,11 @@ struct FloatingTimerView: View {
         .offset(x: offset.width, y: offset.height)
         .transaction { txn in
             if isDragging { txn.animation = nil }
+        }
+        .onChange(of: isWindowGestureActive) { _, active in
+            if !active && isDragging {
+                finishWindowDrag()
+            }
         }
         .onReceive(ticker) { _ in
             guard isRunning else { return }

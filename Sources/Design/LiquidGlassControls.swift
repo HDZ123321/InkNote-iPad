@@ -12,8 +12,9 @@ private struct TravellingTabFrameKey: PreferenceKey {
 }
 
 /// Segmented control inspired by bilalgursen/liquid-glass `GlassTabs` + `GlassLens`:
-/// - Tapping another segment swells the highlight into a clear refracting glass lens as it travels, then settles with a brief optical flash.
+/// - Tapping another segment swells the highlight into a clear optical lens as it travels, then settles with a brief flash.
 /// - Dragging a finger horizontally grabs the swollen clear optical lens live across options with haptic detents.
+/// - Strictly preserves intrinsic `HStack` height & width (never uses `.position(...)` inside an unconstrained `ZStack`).
 struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
     let items: [Item]
     @Binding var selection: Item
@@ -32,6 +33,7 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
     @State private var isTravelling: Bool = false
     @State private var landingFlashOpacity: Double = 0.0
     @State private var travelTask: Task<Void, Never>? = nil
+    @GestureState private var isGestureActive: Bool = false
 
     private var selectedIndex: Int {
         items.firstIndex(of: selection) ?? 0
@@ -63,56 +65,51 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
         let vPad: CGFloat = compact ? 6 : 9
         let minH: CGFloat = compact ? 28 : 36
 
-        ZStack(alignment: .topLeading) {
-            // Travelling Optical Lens (renders beneath labels so labels stay crisp, swells into clear glass during travel/drag!)
+        HStack(spacing: 4) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                let isSelected = (selection == item)
+                Button {
+                    selectItem(at: idx, triggerTravelLens: true)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(title(item))
+                            .font((compact ? Font.caption : Font.subheadline).weight(.semibold))
+                            .lineLimit(1)
+                        if let count = badgeCount?(item), count > 0 {
+                            Text("\(count)")
+                                .font(.caption2.bold().monospacedDigit())
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.red.opacity(0.88), in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .foregroundStyle(
+                        isSelected
+                            ? (darkSurface ? Color.white : Color.accentColor)
+                            : (darkSurface ? Color.white.opacity(0.72) : Color.primary.opacity(0.80))
+                    )
+                    .padding(.horizontal, hPad)
+                    .padding(.vertical, vPad)
+                    .frame(minHeight: minH)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(
+                            key: TravellingTabFrameKey.self,
+                            value: [idx: proxy.frame(in: .named("TravellingTabsSpace"))]
+                        )
+                    }
+                )
+            }
+        }
+        .background(alignment: .topLeading) {
+            // Travelling Optical Lens anchored inside background with `.offset` so the component NEVER expands beyond HStack's intrinsic size
             if let rect = resolvedLensRect {
                 travellingLensPill(rect: rect, darkLook: darkLook)
             }
-
-            HStack(spacing: 4) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                    let isSelected = (selection == item)
-                    Button {
-                        selectItem(at: idx, triggerTravelLens: true)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(title(item))
-                                .font((compact ? Font.caption : Font.subheadline).weight(.semibold))
-                                .lineLimit(1)
-                            if let count = badgeCount?(item), count > 0 {
-                                Text("\(count)")
-                                    .font(.caption2.bold().monospacedDigit())
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.red.opacity(0.88), in: Capsule())
-                                    .foregroundStyle(.white)
-                            }
-                        }
-                        .foregroundStyle(
-                            isSelected
-                                ? (darkSurface ? Color.white : Color.accentColor)
-                                : (darkSurface ? Color.white.opacity(0.72) : Color.primary.opacity(0.80))
-                        )
-                        .padding(.horizontal, hPad)
-                        .padding(.vertical, vPad)
-                        .frame(minHeight: minH)
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .background(
-                        GeometryReader { proxy in
-                            Color.clear.preference(
-                                key: TravellingTabFrameKey.self,
-                                value: [idx: proxy.frame(in: .named("TravellingTabsSpace"))]
-                            )
-                        }
-                    )
-                }
-            }
-        }
-        .coordinateSpace(name: "TravellingTabsSpace")
-        .onPreferenceChange(TravellingTabFrameKey.self) { updated in
-            frames = updated
         }
         .padding(4)
         .background {
@@ -125,8 +122,16 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
             }
         }
         .modifier(TravellingTabsOuterGlassModifier(applyOuterGlass: !darkSurface))
+        .onPreferenceChange(TravellingTabFrameKey.self) { updated in
+            if frames != updated {
+                frames = updated
+            }
+        }
         .simultaneousGesture(
             DragGesture(minimumDistance: 8, coordinateSpace: .named("TravellingTabsSpace"))
+                .updating($isGestureActive) { _, state, _ in
+                    state = true
+                }
                 .onChanged { value in
                     guard !items.isEmpty else { return }
                     if !isDraggingLens {
@@ -156,8 +161,20 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
                     triggerLandingFlash()
                 }
         )
+        .coordinateSpace(name: "TravellingTabsSpace")
+        .onChange(of: isGestureActive) { _, active in
+            if !active && (isDraggingLens || dragCenterX != nil) {
+                withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
+                    isDraggingLens = false
+                    dragCenterX = nil
+                }
+            }
+        }
         .onDisappear {
             travelTask?.cancel()
+            isDraggingLens = false
+            dragCenterX = nil
+            isTravelling = false
         }
     }
 
@@ -165,28 +182,31 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
     private func travellingLensPill(rect: CGRect, darkLook: Bool) -> some View {
         let swellW: CGFloat = lensActive ? rect.width * 1.09 : rect.width
         let swellH: CGFloat = lensActive ? rect.height * 1.24 : rect.height
-        let centerX = rect.midX
-        let centerY = rect.midY
+        // Subtract the 4pt outer padding offset since TravellingTabsSpace sits on the padded container
+        let offsetX = (rect.minX - 4) - (swellW - rect.width) * 0.5
+        let offsetY = (rect.minY - 4) - (swellH - rect.height) * 0.5
 
         ZStack {
             if lensActive {
-                // Crystal-clear swollen refracting optical lens while gliding or dragging
+                // High-transparency optical glass lens (no nested `.glassEffect` inside outer `.liquidGlassPill` to avoid double-refraction artifacts)
                 Capsule()
-                    .fill(Color.clear)
-                    .liquidGlass(
-                        in: Capsule(),
-                        interactive: false,
-                        tint: nil,
-                        clear: true,
-                        shadowRadius: 8,
-                        showOpticalRim: true
+                    .fill(
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity(darkLook ? 0.24 : 0.56), location: 0.0),
+                                .init(color: Color.white.opacity(darkLook ? 0.08 : 0.22), location: 0.45),
+                                .init(color: Color.white.opacity(darkLook ? 0.14 : 0.34), location: 1.0)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
                     )
                     .overlay(
                         Capsule()
                             .fill(
                                 RadialGradient(
                                     colors: [
-                                        Color.white.opacity(darkLook ? 0.22 : 0.42),
+                                        Color.white.opacity(darkLook ? 0.22 : 0.46),
                                         Color.clear
                                     ],
                                     center: .center,
@@ -195,6 +215,16 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
                                 )
                             )
                     )
+                    .overlay {
+                        LiquidGlassOpticalRimOverlay(
+                            shape: Capsule(),
+                            isClear: true,
+                            tint: nil,
+                            chromaticRim: glassConfig.chromaticRim,
+                            isDarkSurface: darkLook
+                        )
+                    }
+                    .shadow(color: Color.black.opacity(darkLook ? 0.28 : 0.12), radius: 8, y: 3)
             } else {
                 // Crisp resting frosted highlight pill
                 Capsule()
@@ -237,13 +267,13 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
             }
         }
         .frame(width: swellW, height: swellH)
-        .position(x: centerX, y: centerY)
+        .offset(x: offsetX, y: offsetY)
         .allowsHitTesting(false)
         .animation(
             isDraggingLens
                 ? .interactiveSpring(response: 0.14, dampingFraction: 0.88)
                 : InkMotion.adaptive(InkMotion.glassSlide, reduceMotion: reduceMotion),
-            value: centerX
+            value: rect
         )
         .animation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion), value: lensActive)
     }
@@ -331,6 +361,7 @@ struct LiquidGlassSlider: View {
     @State private var lastDragX: CGFloat? = nil
     @State private var lastDragTime: TimeInterval = 0
     @State private var hitBoundaryHaptic: Bool = false
+    @GestureState private var isGestureActive: Bool = false
 
     private var normalized: CGFloat {
         let span = max(range.upperBound - range.lowerBound, 0.0001)
@@ -428,6 +459,9 @@ struct LiquidGlassSlider: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($isGestureActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { drag in
                         let now = CACurrentMediaTime()
                         if !isDragging {
@@ -449,15 +483,14 @@ struct LiquidGlassSlider: View {
                         updateValue(forFraction: frac)
                     }
                     .onEnded { _ in
-                        withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
-                            isDragging = false
-                            velocityX = 0
-                        }
-                        lastDragX = nil
-                        hitBoundaryHaptic = false
-                        onEditingChanged?(false)
+                        resetSliderGesture()
                     }
             )
+            .onChange(of: isGestureActive) { _, active in
+                if !active && isDragging {
+                    resetSliderGesture()
+                }
+            }
         }
         .frame(height: 36)
         .accessibilityElement()
@@ -473,6 +506,16 @@ struct LiquidGlassSlider: View {
                 break
             }
         }
+    }
+
+    private func resetSliderGesture() {
+        withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
+            isDragging = false
+            velocityX = 0
+        }
+        lastDragX = nil
+        hitBoundaryHaptic = false
+        onEditingChanged?(false)
     }
 
     @ViewBuilder
@@ -577,6 +620,7 @@ struct LiquidGlassSwitch: View {
     @State private var isCrossing: Bool = false
     @State private var dragProgress: CGFloat? = nil
     @State private var crossingTask: Task<Void, Never>? = nil
+    @GestureState private var isGestureActive: Bool = false
 
     private var trackW: CGFloat { compact ? 48 : 56 }
     private var trackH: CGFloat { compact ? 27 : 31 }
@@ -668,6 +712,9 @@ struct LiquidGlassSwitch: View {
         .contentShape(Rectangle().inset(by: -6))
         .gesture(
             DragGesture(minimumDistance: 0)
+                .updating($isGestureActive) { _, state, _ in
+                    state = true
+                }
                 .onChanged { drag in
                     if !isPressed {
                         withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
@@ -705,11 +752,22 @@ struct LiquidGlassSwitch: View {
                     }
                 }
         )
+        .onChange(of: isGestureActive) { _, active in
+            if !active && (isPressed || dragProgress != nil) {
+                withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
+                    isPressed = false
+                    dragProgress = nil
+                }
+            }
+        }
         .accessibilityElement()
         .accessibilityAddTraits(.isButton)
         .accessibilityValue(isOn ? "已开启" : "已关闭")
         .onDisappear {
             crossingTask?.cancel()
+            isPressed = false
+            dragProgress = nil
+            isCrossing = false
         }
     }
 
@@ -749,6 +807,7 @@ struct LiquidGlassSlideToConfirm: View {
     @State private var isCompleted: Bool = false
     @State private var completionGlow: Double = 0
     @State private var resetTask: Task<Void, Never>? = nil
+    @GestureState private var isGestureActive: Bool = false
 
     private let trackHeight: CGFloat = 50
     private let thumbRestW: CGFloat = 50
@@ -860,6 +919,9 @@ struct LiquidGlassSlideToConfirm: View {
             .contentShape(Capsule())
             .gesture(
                 DragGesture(minimumDistance: 2)
+                    .updating($isGestureActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { drag in
                         guard !isCompleted else { return }
                         if !isDragging {
@@ -903,10 +965,20 @@ struct LiquidGlassSlideToConfirm: View {
                         }
                     }
             )
+            .onChange(of: isGestureActive) { _, active in
+                if !active && isDragging && !isCompleted {
+                    withAnimation(InkMotion.adaptive(InkMotion.glassGelRelease, reduceMotion: reduceMotion)) {
+                        isDragging = false
+                        progress = 0.0
+                    }
+                }
+            }
         }
         .frame(height: trackHeight)
         .onDisappear {
             resetTask?.cancel()
+            isDragging = false
+            if !isCompleted { progress = 0 }
         }
     }
 }

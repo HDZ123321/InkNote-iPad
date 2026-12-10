@@ -488,6 +488,7 @@ struct LiquidGlassGelPullModifier: ViewModifier {
     @State private var scaleX: CGFloat = 1.0
     @State private var scaleY: CGFloat = 1.0
     @State private var isPulling: Bool = false
+    @GestureState private var isGestureActive: Bool = false
 
     func body(content: Content) -> some View {
         let enabled = glassConfig.interactivePhysics && !reduceMotion
@@ -507,6 +508,9 @@ struct LiquidGlassGelPullModifier: ViewModifier {
             .offset(pullOffset)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 8, coordinateSpace: .global)
+                    .updating($isGestureActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { value in
                         guard enabled else { return }
                         isPulling = true
@@ -522,15 +526,23 @@ struct LiquidGlassGelPullModifier: ViewModifier {
                         }
                     }
                     .onEnded { _ in
-                        guard isPulling else { return }
-                        isPulling = false
-                        withAnimation(InkMotion.adaptive(InkMotion.glassGelRelease, reduceMotion: reduceMotion)) {
-                            pullOffset = .zero
-                            scaleX = 1.0
-                            scaleY = 1.0
-                        }
+                        resetPull()
                     }
             )
+            .onChange(of: isGestureActive) { _, active in
+                if !active && (isPulling || pullOffset != .zero || scaleX != 1.0 || scaleY != 1.0) {
+                    resetPull()
+                }
+            }
+    }
+
+    private func resetPull() {
+        isPulling = false
+        withAnimation(InkMotion.adaptive(InkMotion.glassGelRelease, reduceMotion: reduceMotion)) {
+            pullOffset = .zero
+            scaleX = 1.0
+            scaleY = 1.0
+        }
     }
 }
 

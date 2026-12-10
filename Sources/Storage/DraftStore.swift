@@ -486,16 +486,42 @@ final class DraftStore: ObservableObject {
             }
 
             if draft.kind == .document {
+                let titlePara = NSMutableParagraphStyle()
+                titlePara.lineBreakMode = .byTruncatingTail
                 let titleAttrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 22, weight: .bold),
-                    .foregroundColor: draft.canvasTheme.isDark ? UIColor.white : UIColor.black
+                    .font: UIFont.systemFont(ofSize: 21, weight: .bold),
+                    .foregroundColor: draft.canvasTheme.isDark ? UIColor.white : UIColor(white: 0.12, alpha: 1.0),
+                    .paragraphStyle: titlePara
                 ]
+                let bodyPara = NSMutableParagraphStyle()
+                bodyPara.lineSpacing = 4
+                bodyPara.lineBreakMode = .byTruncatingTail
                 let bodyAttrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 15, weight: .regular),
-                    .foregroundColor: draft.canvasTheme.isDark ? UIColor.lightGray : UIColor.darkGray
+                    .font: UIFont.systemFont(ofSize: 14.5, weight: .regular),
+                    .foregroundColor: draft.canvasTheme.isDark ? UIColor(white: 0.78, alpha: 1.0) : UIColor(white: 0.30, alpha: 1.0),
+                    .paragraphStyle: bodyPara
                 ]
-                draft.displayTitle.draw(in: CGRect(x: 24, y: 24, width: 312, height: 36), withAttributes: titleAttrs)
-                draft.documentMarkdown.draw(in: CGRect(x: 24, y: 68, width: 312, height: 268), withAttributes: bodyAttrs)
+                let drawOptions: NSStringDrawingOptions = [.usesLineFragmentOrigin, .truncatesLastVisibleLine]
+                // Reserve top-right clearance for the card's "文档" badge
+                (draft.displayTitle as NSString).draw(
+                    with: CGRect(x: 24, y: 26, width: 244, height: 30),
+                    options: drawOptions,
+                    attributes: titleAttrs,
+                    context: nil
+                )
+                let dividerColor = draft.canvasTheme.isDark
+                    ? UIColor.white.withAlphaComponent(0.14)
+                    : UIColor.black.withAlphaComponent(0.08)
+                dividerColor.setFill()
+                ctx.fill(CGRect(x: 24, y: 64, width: 312, height: 1))
+
+                let cleanBody = draft.documentMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+                (cleanBody as NSString).draw(
+                    with: CGRect(x: 24, y: 76, width: 312, height: 244),
+                    options: drawOptions,
+                    attributes: bodyAttrs,
+                    context: nil
+                )
                 return
             }
 

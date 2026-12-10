@@ -83,6 +83,7 @@ struct HomeGalleryView: View {
                                     } label: {
                                         glassFilterLabel(store.selectedKindFilter?.shortName ?? "类型")
                                     }
+                                    .tint(.primary)
 
                                     // Folder filter pill
                                     Menu {
@@ -111,6 +112,7 @@ struct HomeGalleryView: View {
                                     } label: {
                                         glassFilterLabel(activeFolderName)
                                     }
+                                    .tint(.primary)
 
                                     // Sort pill
                                     Menu {
@@ -124,6 +126,7 @@ struct HomeGalleryView: View {
                                     } label: {
                                         glassFilterLabel(store.sortOption.displayName)
                                     }
+                                    .tint(.primary)
 
                                     // Grid / List toggle circle
                                     Button {
@@ -479,8 +482,9 @@ struct HomeGalleryView: View {
                         .frame(width: 48, height: 48)
                         .liquidGlassCircle(interactive: true)
                 }
+                .tint(.primary)
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 // Center Segmented Liquid Glass Pill: 草稿 | 收藏夹 | 废纸篓
                 LiquidGlassSegmentedControl(
@@ -489,8 +493,9 @@ struct HomeGalleryView: View {
                     title: \.displayName,
                     badgeCount: { tab in tab == .trash ? store.trashCount : 0 }
                 )
+                .fixedSize(horizontal: true, vertical: false)
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 // Right Liquid Glass Controls: Select, 导入, +, 搜索
                 HStack(spacing: 10) {
@@ -576,12 +581,13 @@ struct HomeGalleryView: View {
                     } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 20, weight: .bold))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(Color.accentColor)
                             .frame(width: 48, height: 48)
                             .liquidGlassCircle(interactive: false)
                     } primaryAction: {
                         isShowingNewDraftSheet = true
                     }
+                    .tint(.accentColor)
 
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
@@ -607,7 +613,8 @@ struct HomeGalleryView: View {
                     }
                     .animation(InkMotion.glassPress, value: store.searchText.isEmpty)
                     .padding(.horizontal, 16)
-                    .frame(width: 220, height: 48)
+                    .frame(minWidth: 130, idealWidth: 210, maxWidth: 220)
+                    .frame(height: 48)
                     .liquidGlassPill(interactive: false)
                 }
             }
@@ -750,9 +757,10 @@ private struct DraftGridCard: View {
     let onToggleFavorite: () -> Void
 
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            Button(action: onTap) {
-                VStack(spacing: 10) {
+        VStack(spacing: 10) {
+            // Thumbnail with independent top-right badge & bottom-right favorite button (no hardcoded vertical padding)
+            ZStack(alignment: .bottomTrailing) {
+                Button(action: onTap) {
                     ZStack(alignment: .bottomTrailing) {
                         Group {
                             if let thumbnail {
@@ -782,7 +790,7 @@ private struct DraftGridCard: View {
                                 )
                         )
                         .shadow(color: .black.opacity(0.08), radius: 12, y: 5)
-                        .overlay(alignment: .topLeading) {
+                        .overlay(alignment: .topTrailing) {
                             if draft.kind != .infinite {
                                 Text(draft.kind == .pagedPDF && draft.pdfFileName != nil ? "PDF" : draft.kind.shortName)
                                     .font(.system(size: 10, weight: .bold))
@@ -810,36 +818,40 @@ private struct DraftGridCard: View {
                                 .padding(10)
                         }
                     }
-
-                    VStack(spacing: 2) {
-                        Text(draft.displayTitle)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-
-                        Text(HomeGalleryView.formatCardDate(draft.updatedAt))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                 }
+                .buttonStyle(.tactile(0.97))
+
+                // Independent Favorite Star Button layered cleanly on thumbnail bottom-right (tapping star never triggers card open)
+                if !isSelectMode && !draft.isTrashed {
+                    Button(action: onToggleFavorite) {
+                        Image(systemName: draft.isFavorite ? "star.fill" : "star")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(draft.isFavorite ? Color.orange : Color.primary.opacity(0.75))
+                            .frame(width: 32, height: 32)
+                            .contentShape(Circle())
+                            .liquidGlassCircle(interactive: false)
+                    }
+                    .buttonStyle(.liquidGlassPress(scale: 0.90))
+                    .padding(10)
+                }
+            }
+
+            Button(action: onTap) {
+                VStack(spacing: 2) {
+                    Text(draft.displayTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Text(HomeGalleryView.formatCardDate(draft.updatedAt))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.tactile(0.97))
-
-            // Independent Favorite Star Button layered cleanly over card bottom-right (above title area)
-            if !isSelectMode && !draft.isTrashed {
-                Button(action: onToggleFavorite) {
-                    Image(systemName: draft.isFavorite ? "star.fill" : "star")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(draft.isFavorite ? Color.orange : Color.primary.opacity(0.75))
-                        .frame(width: 32, height: 32)
-                        .contentShape(Circle())
-                        .liquidGlassCircle(interactive: false)
-                }
-                .buttonStyle(.tactile(0.90))
-                .padding(.trailing, 10)
-                .padding(.bottom, 52)
-            }
+            .buttonStyle(.plain)
         }
     }
 }

@@ -919,7 +919,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("4.0.0 (Liquid Glass 2.0 光学折射 · 透镜滑块开关 · 游走标签与触控物理)").foregroundStyle(.secondary)
+                        Text("4.0.1 (Liquid Glass 2.0 · 布局与手势复位精修版)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")
