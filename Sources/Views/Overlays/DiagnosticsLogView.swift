@@ -374,6 +374,7 @@ struct DiagnosticsLogView: View {
                     try? await Task.sleep(nanoseconds: 160_000_000)
                     let after = DiagnosticsService.currentMemoryFootprintMB()
                     showToast("已释放内存缓存：\(before)MB → \(after)MB")
+                    return true
                 }
 
                 Spacer(minLength: 4)

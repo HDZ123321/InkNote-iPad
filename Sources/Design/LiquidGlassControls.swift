@@ -1271,31 +1271,6 @@ struct LiquidGlassActionButton: View {
         self.action = action
     }
 
-    init(
-        title: String,
-        pendingTitle: String? = nil,
-        successTitle: String = "已完成",
-        icon: String,
-        size: LiquidGlassControlSize = .md,
-        tint: Color = .accentColor,
-        material: LiquidGlassMaterialMode = .tinted,
-        action: @escaping @MainActor () async -> Void
-    ) {
-        self.init(
-            title: title,
-            pendingTitle: pendingTitle,
-            successTitle: successTitle,
-            icon: icon,
-            size: size,
-            tint: tint,
-            material: material,
-            action: {
-                await action()
-                return true
-            }
-        )
-    }
-
     private var isMerged: Bool { phase != .idle }
 
     var body: some View {
