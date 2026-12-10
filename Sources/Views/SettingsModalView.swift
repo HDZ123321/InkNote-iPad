@@ -913,6 +913,14 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.1.2 AI 面板大面积空白彻底修复 · 三档分屏 · 划选抓取与公式直插") {
+                    Label("修复 AI 面板顶部大面积空白：约束标题拖拽区固定高度，网页豆包与 API 助手视口立即扩大近 3 倍", systemImage: "rectangle.expand.vertical")
+                    Label("三档自适应窗口布局：支持「悬浮窗 / 右侧全高分屏 / 宽屏大视图」一键循环切换，双击顶部把手亦可快速切换", systemImage: "rectangle.righthalf.inset.filled")
+                    Label("豆包网页版增强：新增顶部「一键新建对话」按钮、优先抓取网页划选文本插入画布、以及从回复/剪贴板一键提取 LaTeX 公式卡片", systemImage: "function")
+                    Label("API 助手体验升级：对话底部新增快捷追问胶囊（总结要点/转导图/出闪卡/通俗举例/重新生成），每条回复支持一键复制与公式卡片提取", systemImage: "sparkles")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.1.1 视口精准恢复 · 网页豆包大屏适配 · 手势级防误触") {
                     Label("视口恢复彻底修复：首帧布局完成后精准恢复上次停留位置与缩放比例，退出/切后台同步落盘，异步 OCR 局部更新绝不覆盖视口", systemImage: "viewfinder.circle.fill")
                     Label("网页版豆包体验重构：支持常规/宽屏自适应大视口、标准 iPhone 移动单列排版、A-/A+ 网页缩放、单行极简胶囊栏与零重载持久化状态", systemImage: "sparkles.tv.fill")
@@ -990,7 +998,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("4.1.1 (视口精准恢复 · 豆包大屏零重载 · 手势防误触)").foregroundStyle(.secondary)
+                        Text("4.1.2 (AI 顶部空白修复 · 三档分屏 · 划选抓取 · 公式卡片直插)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")

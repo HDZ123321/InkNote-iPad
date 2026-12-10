@@ -141,6 +141,10 @@ struct TextDocumentEditorView: View {
                                         markdown += "\n\n## AI 思维导图大纲\n" + md
                                         persistChanges()
                                     },
+                                    onInsertFormulaToCanvas: { formula in
+                                        markdown += "\n\n$$\n\(formula)\n$$\n"
+                                        persistChanges()
+                                    },
                                     onOpenAISettings: {
                                         showAISettings = true
                                     },
@@ -149,8 +153,8 @@ struct TextDocumentEditorView: View {
                                     },
                                     onClose: { withAnimation(.snappy) { showAI = false } }
                                 )
-                                .padding(.trailing, 16)
-                                .padding(.top, 56)
+                                .padding(.trailing, 14)
+                                .padding(.top, 14)
                             }
                             Spacer()
                         }

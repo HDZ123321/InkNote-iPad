@@ -1,5 +1,35 @@
 import SwiftUI
 
+enum AIPanelLayoutMode: String, CaseIterable {
+    case floating = "悬浮窗"
+    case sideDock = "右侧分屏"
+    case widescreen = "宽屏大视图"
+
+    var next: AIPanelLayoutMode {
+        switch self {
+        case .floating: return .sideDock
+        case .sideDock: return .widescreen
+        case .widescreen: return .floating
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .floating: return "rectangle.righthalf.inset.filled"
+        case .sideDock: return "arrow.up.left.and.arrow.down.right"
+        case .widescreen: return "rectangle.compress.vertical"
+        }
+    }
+
+    var nextHelpText: String {
+        switch self {
+        case .floating: return "切换为右侧分屏（边写笔记边用 AI）"
+        case .sideDock: return "展开宽屏大视图（适合桌面版与扫码）"
+        case .widescreen: return "还原常规悬浮窗"
+        }
+    }
+}
+
 struct AIAssistantPopoverView: View {
     let settings: AppSettings
     @Binding var aiMode: AIAssistantMode
@@ -12,6 +42,7 @@ struct AIAssistantPopoverView: View {
     var onClearSelection: (() -> Void)? = nil
     let onInsertTextToCanvas: (String) -> Void
     let onInsertMindMapToCanvas: (String) -> Void
+    var onInsertFormulaToCanvas: ((String) -> Void)? = nil
     let onOpenAISettings: () -> Void
     let onSettingsChanged: () -> Void
     let onClose: () -> Void
@@ -20,11 +51,12 @@ struct AIAssistantPopoverView: View {
     @State private var inputText: String = ""
     @State private var isLoading: Bool = false
     @State private var includeCanvasContext: Bool = true
-    @State private var isExpanded: Bool = false
+    @State private var layoutMode: AIPanelLayoutMode = .floating
     @State private var hasMountedDoubao: Bool = false
     @State private var errorMessage: String?
+    @State private var copiedMessageId: UUID? = nil
     @State private var activeFlashcards: [LearnFlashcard]? = nil
-    @State private var panelOffset: CGSize = .zero
+    @State private var panelOffset: CGSize = CGSize(width: 0, height: 64)
     @State private var dragStartOffset: CGSize? = nil
     @State private var isDraggingPanel: Bool = false
     @GestureState private var isDragGestureActive: Bool = false
@@ -42,34 +74,43 @@ struct AIAssistantPopoverView: View {
         let screenW = max(360, containerSize.width)
         let screenH = max(500, containerSize.height)
         let isDoubao = (aiMode == .doubaoWeb)
-        if isDoubao {
-            if isExpanded {
-                let w = min(screenW - 24, max(420, min(920, screenW * 0.82)))
-                let h = max(440, screenH - 96)
-                return CGSize(width: w, height: h)
-            } else {
-                let w = min(screenW - 24, max(360, min(540, screenW * 0.46)))
-                let h = max(420, min(screenH - 110, 760))
-                return CGSize(width: w, height: h)
-            }
-        } else {
-            if isExpanded {
-                let w = min(screenW - 24, max(400, min(560, screenW * 0.56)))
+        switch layoutMode {
+        case .floating:
+            if isDoubao {
+                let w = min(screenW - 24, max(360, min(500, screenW * 0.44)))
                 let h = max(440, min(screenH - 96, 720))
                 return CGSize(width: w, height: h)
             } else {
-                let w = min(screenW - 24, max(340, min(410, screenW * 0.36)))
-                let h = max(420, min(screenH - 116, 580))
+                let w = min(screenW - 24, max(340, min(420, screenW * 0.37)))
+                let h = max(440, min(screenH - 104, 610))
                 return CGSize(width: w, height: h)
             }
+        case .sideDock:
+            let w = min(screenW - 24, max(380, min(isDoubao ? 560 : 480, screenW * 0.46)))
+            let h = max(480, screenH - 28)
+            return CGSize(width: w, height: h)
+        case .widescreen:
+            let w = min(screenW - 24, max(440, min(isDoubao ? 940 : 660, screenW * (isDoubao ? 0.84 : 0.62))))
+            let h = max(480, screenH - 28)
+            return CGSize(width: w, height: h)
         }
     }
 
     private var dragBounds: (minX: CGFloat, maxX: CGFloat, minY: CGFloat, maxY: CGFloat) {
         let size = resolvedPanelSize
-        let leftRoom = max(24, containerSize.width - size.width - 36)
-        let bottomRoom = max(16, containerSize.height - size.height - 92)
-        return (-leftRoom, 16, -56, bottomRoom)
+        let leftRoom = max(12, containerSize.width - size.width - 28)
+        let bottomRoom = max(0, containerSize.height - size.height - 28)
+        return (-leftRoom, 8, 0, bottomRoom)
+    }
+
+    private var defaultOffsetForCurrentMode: CGSize {
+        switch layoutMode {
+        case .floating:
+            let b = dragBounds
+            return CGSize(width: 0, height: min(64, b.maxY))
+        case .sideDock, .widescreen:
+            return .zero
+        }
     }
 
     private var panelDragGesture: some Gesture {
@@ -115,8 +156,8 @@ struct AIAssistantPopoverView: View {
         let panelHeight = size.height
 
         VStack(spacing: 0) {
-            // Compact Draggable Grip + Mode Switcher Bar (isolated from TravellingTabs so switching mode never drags the panel!)
-            VStack(spacing: 3) {
+            // Compact Draggable Grip + Mode Switcher Bar (strictly bounded height — ZERO greedy blank space!)
+            VStack(spacing: 2) {
                 ZStack {
                     Color.clear
                     Capsule()
@@ -124,9 +165,15 @@ struct AIAssistantPopoverView: View {
                         .frame(width: 44, height: 4)
                 }
                 .frame(maxWidth: .infinity)
-                .frame(height: 12)
+                .frame(height: 14)
                 .contentShape(Rectangle())
                 .gesture(panelDragGesture)
+                .onTapGesture(count: 2) {
+                    withAnimation(InkMotion.drawer) {
+                        layoutMode = layoutMode.next
+                        panelOffset = defaultOffsetForCurrentMode
+                    }
+                }
 
                 HStack(spacing: 8) {
                     if !isDoubao {
@@ -156,9 +203,10 @@ struct AIAssistantPopoverView: View {
                         onSettingsChanged()
                     }
 
-                    // Draggable empty space between switcher and trailing buttons
+                    // Draggable empty space between switcher and trailing buttons (explicit fixed height so it NEVER expands vertically!)
                     Color.clear
-                        .frame(maxWidth: .infinity, minHeight: 26)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 30)
                         .contentShape(Rectangle())
                         .gesture(panelDragGesture)
 
@@ -183,16 +231,15 @@ struct AIAssistantPopoverView: View {
 
                     Button {
                         withAnimation(InkMotion.drawer) {
-                            isExpanded.toggle()
-                            // Re-clamp drag offset cleanly when toggling regular <-> widescreen so panel never clips off-screen
-                            panelOffset = .zero
+                            layoutMode = layoutMode.next
+                            panelOffset = defaultOffsetForCurrentMode
                         }
                     } label: {
-                        Image(systemName: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                        Image(systemName: layoutMode.systemImage)
                             .font(.subheadline.weight(.medium))
                     }
                     .buttonStyle(.tactile(0.92))
-                    .help(isExpanded ? "还原常规窗口" : "展开宽屏大视图")
+                    .help(layoutMode.nextHelpText)
 
                     Button(action: onClose) {
                         Image(systemName: "xmark")
@@ -201,9 +248,11 @@ struct AIAssistantPopoverView: View {
                     .buttonStyle(.tactile(0.92))
                 }
                 .foregroundStyle(.primary)
+                .frame(height: 36)
                 .padding(.horizontal, 12)
-                .padding(.bottom, 5)
+                .padding(.bottom, 4)
             }
+            .fixedSize(horizontal: false, vertical: true)
 
             // Quoted Smart Lasso Selection Banner (shared by BOTH API & Web Doubao modes!)
             if let selectionText = selectionBanner, !selectionText.isEmpty {
@@ -239,11 +288,12 @@ struct AIAssistantPopoverView: View {
                         controller: doubaoController,
                         customPrompt: $doubaoCustomPrompt,
                         useDesktopUA: $doubaoUseDesktopUA,
-                        isExpanded: isExpanded,
+                        isExpanded: layoutMode == .widescreen,
                         canvasContextProvider: canvasContextProvider,
                         selectionBanner: selectionBanner,
                         onInsertTextToCanvas: onInsertTextToCanvas,
                         onInsertMindMapToCanvas: onInsertMindMapToCanvas,
+                        onInsertFormulaToCanvas: onInsertFormulaToCanvas,
                         onOpenFlashcards: { cards in
                             activeFlashcards = cards
                         },
@@ -280,6 +330,37 @@ struct AIAssistantPopoverView: View {
                         .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
                         .padding(.horizontal, 16)
                         .padding(.bottom, 8)
+                    }
+
+                    // Quick Follow-Up Chips when chatting in API Mode
+                    if !messages.isEmpty && !isLoading {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                apiQuickChip("总结要点", icon: "list.bullet.rectangle") {
+                                    sendPrompt("请用简洁要点总结上面的核心内容，方便贴入画布笔记。", isMindMap: false)
+                                }
+                                apiQuickChip("转导图", icon: "point.3.connected.trianglepath.dotted") {
+                                    sendPrompt("请将上述内容整理为纯 Markdown 思维导图（仅用 # / ## / - 层级）。", isMindMap: true)
+                                }
+                                apiQuickChip("出闪卡", icon: "rectangle.on.rectangle.angled") {
+                                    sendPrompt("请根据上述内容生成 5 张复习抽背闪卡，严格按 Q: 问题 换行 A: 答案 格式输出。", isMindMap: false)
+                                }
+                                apiQuickChip("通俗举例", icon: "lightbulb") {
+                                    sendPrompt("请用一个通俗易懂的例子再解释一遍关键概念。", isMindMap: false)
+                                }
+                                if let lastUser = messages.last(where: { $0.isUser }) {
+                                    apiQuickChip("重新生成", icon: "arrow.clockwise") {
+                                        if messages.last?.isUser == false {
+                                            messages.removeLast()
+                                        }
+                                        sendPrompt(lastUser.content, isMindMap: false, appendUserBubble: false)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                        }
+                        .frame(height: 30)
+                        .padding(.bottom, 4)
                     }
 
                     // Bottom input capsule
@@ -326,9 +407,9 @@ struct AIAssistantPopoverView: View {
                         }
                     }
                     .padding(12)
-                    .liquidGlassCard(cornerRadius: 22, clear: true)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
+                    .liquidGlassCard(cornerRadius: 20, clear: true)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 12)
                 }
                 .opacity(isDoubao ? 0 : 1)
                 .allowsHitTesting(!isDoubao)
@@ -347,6 +428,7 @@ struct AIAssistantPopoverView: View {
             if aiMode == .doubaoWeb {
                 hasMountedDoubao = true
             }
+            panelOffset = defaultOffsetForCurrentMode
         }
         .onChange(of: containerSize) { _, _ in
             finishPanelDrag()
@@ -462,34 +544,62 @@ struct AIAssistantPopoverView: View {
                                 .foregroundStyle(msg.isUser ? .white : .primary)
 
                             if !msg.isUser {
-                                HStack(spacing: 8) {
-                                    Button {
-                                        onInsertTextToCanvas(msg.content)
-                                    } label: {
-                                        Label("插入画布", systemImage: "plus.rectangle.on.rectangle")
-                                            .font(.caption2.weight(.medium))
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-
-                                    Button {
-                                        onInsertMindMapToCanvas(msg.content)
-                                    } label: {
-                                        Label("生成思维导图", systemImage: "point.3.connected.trianglepath.dotted")
-                                            .font(.caption2.weight(.medium))
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-
-                                    let parsedCards = LearnFlashcard.parse(from: msg.content)
-                                    if !parsedCards.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
                                         Button {
-                                            activeFlashcards = parsedCards
+                                            onInsertTextToCanvas(msg.content)
                                         } label: {
-                                            Label("Learn 闪卡(\(parsedCards.count))", systemImage: "rectangle.on.rectangle.angled")
+                                            Label("插入画布", systemImage: "plus.rectangle.on.rectangle")
                                                 .font(.caption2.weight(.medium))
                                         }
-                                        .buttonStyle(.borderedProminent)
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+
+                                        Button {
+                                            onInsertMindMapToCanvas(msg.content)
+                                        } label: {
+                                            Label("生成导图", systemImage: "point.3.connected.trianglepath.dotted")
+                                                .font(.caption2.weight(.medium))
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+
+                                        if let onInsertFormulaToCanvas,
+                                           let extractedFormula = AIFormulaExtractor.extract(from: msg.content) {
+                                            Button {
+                                                onInsertFormulaToCanvas(extractedFormula)
+                                            } label: {
+                                                Label("公式卡片", systemImage: "function")
+                                                    .font(.caption2.weight(.medium))
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.mini)
+                                        }
+
+                                        let parsedCards = LearnFlashcard.parse(from: msg.content)
+                                        if !parsedCards.isEmpty {
+                                            Button {
+                                                activeFlashcards = parsedCards
+                                            } label: {
+                                                Label("闪卡(\(parsedCards.count))", systemImage: "rectangle.on.rectangle.angled")
+                                                    .font(.caption2.weight(.medium))
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                            .controlSize(.mini)
+                                        }
+
+                                        Button {
+                                            UIPasteboard.general.string = msg.content
+                                            copiedMessageId = msg.id
+                                            Task { @MainActor in
+                                                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                                if copiedMessageId == msg.id { copiedMessageId = nil }
+                                            }
+                                        } label: {
+                                            Label(copiedMessageId == msg.id ? "已复制" : "复制", systemImage: copiedMessageId == msg.id ? "checkmark" : "doc.on.doc")
+                                                .font(.caption2.weight(.medium))
+                                        }
+                                        .buttonStyle(.bordered)
                                         .controlSize(.mini)
                                     }
                                 }
@@ -532,9 +642,27 @@ struct AIAssistantPopoverView: View {
         }
     }
 
-    private func sendPrompt(_ prompt: String, isMindMap: Bool) {
+    private func apiQuickChip(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundStyle(.primary.opacity(0.85))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Color.primary.opacity(0.065), in: Capsule())
+        }
+        .buttonStyle(.liquidGlassPress(scale: 0.94))
+    }
+
+    private func sendPrompt(_ prompt: String, isMindMap: Bool, appendUserBubble: Bool = true) {
         errorMessage = nil
-        messages.append(AIMessage(isUser: true, content: prompt))
+        if appendUserBubble {
+            messages.append(AIMessage(isUser: true, content: prompt))
+        }
         isLoading = true
 
         Task {

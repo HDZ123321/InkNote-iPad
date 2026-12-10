@@ -244,10 +244,14 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         }
     }
 
-    /// Scrapes the latest assistant reply from Doubao's DOM with multi-selector fallback.
-    func extractLatestReply(completion: @escaping (String?) -> Void) {
+    /// Scrapes user-highlighted selection first (if >= 2 chars), otherwise grabs the latest assistant reply from Doubao's DOM.
+    func extractSelectionOrLatestReply(completion: @escaping (_ text: String?, _ fromSelection: Bool) -> Void) {
         let js = """
         (function() {
+            const selText = (window.getSelection ? (window.getSelection().toString() || '') : '').trim();
+            if (selText.length >= 2) {
+                return { text: selText.replace(/\\n{3,}/g, '\\n\\n'), fromSelection: true };
+            }
             const selectors = [
                 '[data-testid="receive_message"] [data-testid="message_text_content"]',
                 '[data-testid*="receive_message"] .flow-markdown-body',
@@ -271,21 +275,23 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                     break;
                 }
             }
-            if (candidates.length === 0) return '';
+            if (candidates.length === 0) return { text: '', fromSelection: false };
             const last = candidates[candidates.length - 1];
             let text = (last.innerText || '').trim();
             text = text.replace(/\\n{3,}/g, '\\n\\n');
-            return text;
+            return { text: text, fromSelection: false };
         })();
         """
 
         webView.evaluateJavaScript(js) { result, _ in
-            let raw = (result as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let dict = result as? [String: Any]
+            let raw = (dict?["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fromSel = (dict?["fromSelection"] as? Bool) ?? false
             Task { @MainActor in
                 if let raw, !raw.isEmpty {
-                    completion(raw)
+                    completion(raw, fromSel)
                 } else {
-                    completion(nil)
+                    completion(nil, false)
                 }
             }
         }
@@ -333,7 +339,53 @@ private struct DoubaoWebViewContainer: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
 
-// MARK: - Embedded Doubao Web Assistant Panel View (Compact Chrome, 82%+ Pure Web Viewport)
+// MARK: - Lightweight Formula Extraction Helper (Shared by Web Doubao & API Assistant)
+
+enum AIFormulaExtractor {
+    static func extract(from text: String) -> String? {
+        let patterns = [
+            #"\$\$([\s\S]+?)\$\$"#,
+            #"\\\[([\s\S]+?)\\\]"#,
+            #"\$([^\n\$]{2,180}?)\$"#,
+            #"\\\(([^\n]{2,180}?)\\\)"#
+        ]
+        var found: [String] = []
+        let nsText = text as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { continue }
+            for match in regex.matches(in: text, options: [], range: fullRange) where match.numberOfRanges > 1 {
+                let raw = nsText.substring(with: match.range(at: 1))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if raw.count >= 2 && !found.contains(raw) {
+                    found.append(raw)
+                    if found.count >= 3 { break }
+                }
+            }
+            if !found.isEmpty { break }
+        }
+
+        if !found.isEmpty {
+            return found.joined(separator: "\n")
+        }
+
+        // Fallback: lines containing common math symbols or equations
+        let mathLines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { line in
+                line.count >= 3 && line.count <= 120 &&
+                (line.contains("=") || line.contains("∫") || line.contains("∑") || line.contains("√") || line.contains("\\frac"))
+            }
+        if !mathLines.isEmpty {
+            return mathLines.prefix(3).joined(separator: "\n")
+        }
+        return nil
+    }
+}
+
+// MARK: - Embedded Doubao Web Assistant Panel View (Compact Chrome, 85%+ Pure Web Viewport)
 
 struct DoubaoWebAssistantView: View {
     @ObservedObject var controller: DoubaoWebController
@@ -344,6 +396,7 @@ struct DoubaoWebAssistantView: View {
     var selectionBanner: String? = nil
     let onInsertTextToCanvas: (String) -> Void
     let onInsertMindMapToCanvas: (String) -> Void
+    var onInsertFormulaToCanvas: ((String) -> Void)? = nil
     let onOpenFlashcards: ([LearnFlashcard]) -> Void
     let onSettingsChanged: () -> Void
 
@@ -364,6 +417,10 @@ struct DoubaoWebAssistantView: View {
                 }
                 browserIconButton("arrow.clockwise", enabled: true, help: "刷新豆包页面") {
                     controller.reload()
+                }
+                browserIconButton("square.and.pencil", enabled: true, help: "开启新的豆包对话") {
+                    controller.goHome()
+                    showStatus("已新建豆包对话")
                 }
 
                 Spacer(minLength: 2)
@@ -605,11 +662,11 @@ struct DoubaoWebAssistantView: View {
                 }
                 .tint(.indigo)
 
-                // Doubao -> Canvas Textbox
+                // Doubao -> Canvas Textbox (grabs highlighted selection first, else latest reply, else clipboard)
                 Button {
-                    grabReplyOrClipboard { text in
+                    grabReplyOrClipboard { text, fromSelection in
                         onInsertTextToCanvas(text)
-                        showStatus("已将豆包回复插入画布文本框")
+                        showStatus(fromSelection ? "已将网页划选内容插入画布" : "已将豆包回复插入画布文本框")
                     }
                 } label: {
                     compactCapsuleLabel(title: "抓取→画布", icon: "arrow.down.doc.fill", tint: .accentColor, prominent: true)
@@ -618,7 +675,7 @@ struct DoubaoWebAssistantView: View {
 
                 // Doubao -> Mind Map
                 Button {
-                    grabReplyOrClipboard { text in
+                    grabReplyOrClipboard { text, _ in
                         onInsertMindMapToCanvas(text)
                         showStatus("已按 Markdown 结构生成画布思维导图")
                     }
@@ -629,7 +686,7 @@ struct DoubaoWebAssistantView: View {
 
                 // Doubao -> Flashcards
                 Button {
-                    grabReplyOrClipboard { text in
+                    grabReplyOrClipboard { text, _ in
                         let cards = LearnFlashcard.parse(from: text)
                         if !cards.isEmpty {
                             onOpenFlashcards(cards)
@@ -643,8 +700,23 @@ struct DoubaoWebAssistantView: View {
                 }
                 .buttonStyle(.liquidGlassPress(scale: 0.96))
 
-                // 100%-Reliable Clipboard Fallback Menu
+                // Smart Formula & 100%-Reliable Clipboard Fallback Menu
                 Menu {
+                    if let onInsertFormulaToCanvas {
+                        Button {
+                            grabReplyOrClipboard { text, _ in
+                                if let formula = AIFormulaExtractor.extract(from: text) {
+                                    onInsertFormulaToCanvas(formula)
+                                    showStatus("已提取公式并插入画布公式卡片")
+                                } else {
+                                    showStatus("未检测到数学公式，可先让豆包输出 LaTeX 公式")
+                                }
+                            }
+                        } label: {
+                            Label("提取公式 → 画布公式卡片", systemImage: "function")
+                        }
+                        Divider()
+                    }
                     Button {
                         if let clip = cleanedClipboardText() {
                             onInsertTextToCanvas(clip)
@@ -664,6 +736,19 @@ struct DoubaoWebAssistantView: View {
                         }
                     } label: {
                         Label("剪贴板 → 思维导图", systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+                    if let onInsertFormulaToCanvas {
+                        Button {
+                            if let clip = cleanedClipboardText() {
+                                let formula = AIFormulaExtractor.extract(from: clip) ?? clip
+                                onInsertFormulaToCanvas(formula)
+                                showStatus("已从剪贴板插入公式卡片")
+                            } else {
+                                showStatus("剪贴板为空")
+                            }
+                        } label: {
+                            Label("剪贴板 → 公式卡片", systemImage: "x.squareroot")
+                        }
                     }
                     Button {
                         if let clip = cleanedClipboardText() {
@@ -695,7 +780,7 @@ struct DoubaoWebAssistantView: View {
                         .background(Color.primary.opacity(0.08), in: Circle())
                 }
                 .tint(.primary)
-                .help("剪贴板一键导入兜底菜单")
+                .help("公式提取与剪贴板一键导入菜单")
             }
             .padding(.horizontal, 10)
             .padding(.top, 4)
@@ -765,14 +850,14 @@ struct DoubaoWebAssistantView: View {
         }
     }
 
-    private func grabReplyOrClipboard(_ onText: @escaping (String) -> Void) {
-        controller.extractLatestReply { scraped in
+    private func grabReplyOrClipboard(_ onText: @escaping (_ text: String, _ fromSelection: Bool) -> Void) {
+        controller.extractSelectionOrLatestReply { scraped, fromSelection in
             if let scraped, !scraped.isEmpty {
-                onText(scraped)
+                onText(scraped, fromSelection)
             } else if let clip = cleanedClipboardText() {
-                onText(clip)
+                onText(clip, false)
             } else {
-                showStatus("未抓到回复，请先点豆包复制按钮再用右侧剪贴板导入")
+                showStatus("未抓到回复，可划选网页文字或点豆包复制后用剪贴板导入")
             }
         }
     }

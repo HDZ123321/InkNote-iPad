@@ -729,6 +729,9 @@ struct CanvasWorkspaceView: View {
                             onInsertMindMapToCanvas: { md in
                                 insertMindMapFromMarkdown(md)
                             },
+                            onInsertFormulaToCanvas: { formula in
+                                insertFormulaItem(formula: formula)
+                            },
                             onOpenAISettings: {
                                 settingsInitialSection = .ai
                                 showSettingsModal = true
@@ -741,8 +744,8 @@ struct CanvasWorkspaceView: View {
                                 withAnimation(.snappy) { showAIAssistant = false }
                             }
                         )
-                        .padding(.trailing, 16)
-                        .padding(.top, 76)
+                        .padding(.trailing, 14)
+                        .padding(.top, 14)
                     }
                     Spacer()
                 }
@@ -3250,12 +3253,13 @@ struct CanvasWorkspaceView: View {
         activeTool = .select
     }
 
-    private func insertFormulaItem(at point: CGPoint? = nil) {
+    private func insertFormulaItem(formula: String = "∫₀^∞ e^(-x²) dx = √π / 2", at point: CGPoint? = nil) {
         let center = point ?? canvasController.currentViewportCenter()
+        let cleaned = formula.trimmingCharacters(in: .whitespacesAndNewlines)
         var copy = currentDraft
         copy.formulaItems.append(
             CanvasFormulaItem(
-                formula: "∫₀^∞ e^(-x²) dx = √π / 2",
+                formula: cleaned.isEmpty ? "∫₀^∞ e^(-x²) dx = √π / 2" : cleaned,
                 x: Double(center.x),
                 y: Double(center.y)
             )
