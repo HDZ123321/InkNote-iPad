@@ -25,13 +25,13 @@ struct FloatingTimerView: View {
         VStack(spacing: 12) {
             // Draggable header
             HStack {
-                Picker("模式", selection: $mode) {
-                    ForEach(TimerMode.allCases) { m in
-                        Text(m.rawValue).tag(m)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 150)
+                LiquidGlassTravellingTabs(
+                    items: TimerMode.allCases,
+                    selection: $mode,
+                    title: \.rawValue,
+                    darkSurface: true,
+                    compact: true
+                )
 
                 Spacer()
 
@@ -91,7 +91,7 @@ struct FloatingTimerView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(presetMinutes == min ? Color.orange : Color.white.opacity(0.16), in: Capsule())
-                        .buttonStyle(.tactile(0.94))
+                        .buttonStyle(.liquidGlassPress(scale: 0.93))
                     }
                 }
             }
@@ -111,7 +111,7 @@ struct FloatingTimerView: View {
                         .frame(maxWidth: .infinity, minHeight: 38)
                         .background(Color.white.opacity(0.18), in: Capsule())
                 }
-                .buttonStyle(.tactile(0.95))
+                .buttonStyle(.liquidGlassPress(scale: 0.94))
 
                 Button {
                     if mode == .countdown && remainingSeconds == 0 {
@@ -125,7 +125,7 @@ struct FloatingTimerView: View {
                         .frame(maxWidth: .infinity, minHeight: 38)
                         .background(isRunning ? Color.red.opacity(0.85) : Color.orange, in: Capsule())
                 }
-                .buttonStyle(.tactile(0.95))
+                .buttonStyle(.liquidGlassPress(scale: 0.94))
             }
         }
         .padding(16)

@@ -51,6 +51,7 @@ private struct CanvasLongPressContext: Equatable {
 struct CanvasWorkspaceView: View {
     @EnvironmentObject private var store: DraftStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var glassMorphNamespace
     let draftId: UUID
     let onBack: () -> Void
 
@@ -348,20 +349,14 @@ struct CanvasWorkspaceView: View {
                         .zIndex(35)
                     }
 
-                    // Subtle Top-Center Handwriting Feedback Micro-Toast (swipe up along entrance axis to dismiss)
+                    // Subtle Top-Center Handwriting Feedback Micro-Toast (Liquid Glass Toaster + swipe-up elastic dismiss)
                     if let feedback = handwritingFeedbackToast {
                         VStack {
-                            HStack(spacing: 6) {
-                                Image(systemName: "sparkles")
-                                    .font(.caption.bold())
-                                    .foregroundStyle(Color.accentColor)
-                                Text(feedback)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .liquidGlassPill(interactive: false)
+                            LiquidGlassToastPill(
+                                icon: "sparkles",
+                                message: feedback,
+                                tint: .accentColor
+                            )
                             .offset(y: topToastSwipeOffsetY)
                             .gesture(
                                 DragGesture(minimumDistance: 4, coordinateSpace: .global)
@@ -1239,6 +1234,7 @@ struct CanvasWorkspaceView: View {
             in: RoundedRectangle(cornerRadius: showCircle ? 30 : toolbarCornerRadius, style: .continuous),
             interactive: false
         )
+        .liquidGlassMorphID("leftToolbarMorph", in: glassMorphNamespace)
         .scaleEffect(isDraggingLeftBar ? 1.08 : (isLeftBarHolding ? 0.96 : 1.0))
         .compositingGroup()
         .animation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion), value: showCircle)
@@ -1382,6 +1378,7 @@ struct CanvasWorkspaceView: View {
             in: RoundedRectangle(cornerRadius: showCircle ? 30 : toolbarCornerRadius, style: .continuous),
             interactive: false
         )
+        .liquidGlassMorphID("rightToolbarMorph", in: glassMorphNamespace)
         .scaleEffect(isDraggingRightBar ? 1.08 : (isRightBarHolding ? 0.96 : 1.0))
         .compositingGroup()
         .animation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion), value: showCircle)
@@ -1538,9 +1535,16 @@ struct CanvasWorkspaceView: View {
                             .symbolRenderingMode(.hierarchical)
                             .foregroundStyle(activeTool == tool ? Color.accentColor : Color.primary)
                             .frame(width: btnSide, height: btnSide)
-                            .background(
-                                Circle().fill(activeTool == tool ? Color.accentColor.opacity(0.16) : Color.clear)
-                            )
+                            .background {
+                                if activeTool == tool {
+                                    Circle()
+                                        .fill(Color.accentColor.opacity(0.16))
+                                        .overlay(
+                                            Circle().strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.9)
+                                        )
+                                        .matchedGeometryEffect(id: "ActiveToolLens", in: glassMorphNamespace)
+                                }
+                            }
                     }
                 }
                 .contentShape(Rectangle())
@@ -2023,10 +2027,14 @@ struct CanvasWorkspaceView: View {
                 .frame(width: size, height: size)
                 .contentShape(Circle())
                 .background(
-                    Circle().fill(isActive ? Color.accentColor.opacity(0.16) : Color.clear)
+                    Circle()
+                        .fill(isActive ? Color.accentColor.opacity(0.16) : Color.clear)
+                        .overlay(
+                            Circle().strokeBorder(isActive ? Color.accentColor.opacity(0.28) : Color.clear, lineWidth: 0.85)
+                        )
                 )
         }
-        .buttonStyle(.tactile(0.92))
+        .buttonStyle(.liquidGlassPress(scale: 0.92))
         .help(help)
     }
 
@@ -2337,6 +2345,7 @@ struct CanvasWorkspaceView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .liquidGlassPill(interactive: false)
+        .liquidGlassGelPull(isSmall: false)
     }
 
     private var bookmarksCornerButton: some View {
@@ -2432,12 +2441,13 @@ struct CanvasWorkspaceView: View {
                     .background(Color.accentColor.gradient, in: Circle())
                     .contentShape(Circle())
             }
-            .buttonStyle(.tactile(0.90))
+            .buttonStyle(.liquidGlassPress(scale: 0.90))
             .help("在当前位置添加 PPT 视图")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .liquidGlassPill(interactive: false)
+        .liquidGlassGelPull(isSmall: false)
     }
 
     private var pptViewsDrawerCard: some View {
@@ -2792,7 +2802,7 @@ struct CanvasWorkspaceView: View {
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .buttonStyle(.tactile(0.94))
+        .buttonStyle(.liquidGlassPress(scale: 0.94, cornerRadius: 12))
     }
 
     private func addPPTViewAtCurrentViewport(customName: String? = nil, customPoint: CGPoint? = nil) {

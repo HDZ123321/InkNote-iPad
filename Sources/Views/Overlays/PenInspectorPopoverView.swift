@@ -115,13 +115,12 @@ struct PenInspectorPopoverView: View {
                             Circle().stroke(isChosen ? Color.accentColor : Color.clear, lineWidth: 2)
                         )
                     }
-                    .buttonStyle(.tactile(0.92))
+                    .buttonStyle(.liquidGlassPress(scale: 0.90))
                 }
             }
             .frame(maxWidth: .infinity)
 
-            Slider(value: $strokeWidth, in: 1.0...24.0, step: 0.5)
-                .tint(Color(hex: colorHex))
+            LiquidGlassSlider(value: $strokeWidth, in: 1.0...24.0, step: 0.5, tint: Color(hex: colorHex))
         }
 
         if tool == .highlighter {
@@ -135,8 +134,7 @@ struct PenInspectorPopoverView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                Slider(value: $highlighterOpacity, in: 0.18...0.75, step: 0.02)
-                    .tint(Color(hex: colorHex))
+                LiquidGlassSlider(value: $highlighterOpacity, in: 0.18...0.75, step: 0.02, tint: Color(hex: colorHex))
             }
         }
 
@@ -178,7 +176,7 @@ struct PenInspectorPopoverView: View {
                             )
                             .scaleEffect(isSelected ? 1.1 : 1.0)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.liquidGlassPress(scale: 0.88))
                 }
             }
         }
@@ -188,38 +186,22 @@ struct PenInspectorPopoverView: View {
 
     @ViewBuilder
     private var eraserInspectorContent: some View {
-        // Eraser Mode Switcher
+        // Eraser Mode Switcher (Travelling Liquid Glass Lens Tabs)
         VStack(alignment: .leading, spacing: 6) {
             Text("擦除方式")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
-            HStack(spacing: 8) {
-                ForEach(EraserBehaviorMode.allCases) { mode in
-                    let active = (eraserMode == mode)
-                    Button {
-                        withAnimation(.snappy) { eraserMode = mode }
-                    } label: {
-                        VStack(spacing: 3) {
-                            Image(systemName: mode == .pixel ? "eraser.line.dashed" : "eraser.fill")
-                                .font(.body.weight(.semibold))
-                            Text(mode.rawValue)
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(active ? Color.white : Color.primary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(active ? Color.pink.gradient : Color.primary.opacity(0.07).gradient)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
+            LiquidGlassTravellingTabs(
+                items: EraserBehaviorMode.allCases,
+                selection: $eraserMode,
+                title: \.rawValue,
+                compact: false
+            )
+            .frame(maxWidth: .infinity)
         }
 
-        // Live Circular Eraser Size Preview + Slider
+        // Live Circular Eraser Size Preview + Expanding Lens Slider
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("橡皮擦直径")
@@ -237,7 +219,7 @@ struct PenInspectorPopoverView: View {
                 ForEach(eraserWidthPresets, id: \.self) { size in
                     let active = abs(eraserWidth - size) < 4
                     Button {
-                        withAnimation(.snappy) { eraserWidth = size }
+                        withAnimation(InkMotion.glassPress) { eraserWidth = size }
                     } label: {
                         ZStack {
                             Circle()
@@ -249,16 +231,15 @@ struct PenInspectorPopoverView: View {
                                 .frame(width: max(10, min(32, size * 0.62)), height: max(10, min(32, size * 0.62)))
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.liquidGlassPress(scale: 0.90))
                 }
             }
             .frame(maxWidth: .infinity)
 
-            Slider(value: $eraserWidth, in: 10...64, step: 2)
-                .tint(.pink)
+            LiquidGlassSlider(value: $eraserWidth, in: 10...64, step: 2, tint: .pink)
         }
 
-        Toggle(isOn: $eraserAnimationEnabled) {
+        HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("擦除粒子与渐隐动画")
                     .font(.subheadline.weight(.medium))
@@ -266,8 +247,9 @@ struct PenInspectorPopoverView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+            Spacer()
+            LiquidGlassSwitch(isOn: $eraserAnimationEnabled, tint: .pink, compact: true)
         }
-        .tint(.pink)
     }
 }
 

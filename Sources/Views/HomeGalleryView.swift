@@ -62,7 +62,7 @@ struct HomeGalleryView: View {
                                                 .padding(.vertical, 9)
                                                 .liquidGlassPill(interactive: false, tint: .red)
                                         }
-                                        .buttonStyle(.tactile(0.94))
+                                        .buttonStyle(.liquidGlassPress(scale: 0.94))
                                     }
                                 } else {
                                     // Kind filter pill
@@ -138,7 +138,7 @@ struct HomeGalleryView: View {
                                             .contentShape(Circle())
                                             .liquidGlassCircle(interactive: false)
                                     }
-                                    .buttonStyle(.tactile(0.94))
+                                    .buttonStyle(.liquidGlassPress(scale: 0.93))
                                 }
                             }
                         }
@@ -208,7 +208,7 @@ struct HomeGalleryView: View {
                                             .padding(.vertical, 10)
                                             .liquidGlassPill(interactive: false, tint: .accentColor)
                                     }
-                                    .buttonStyle(.tactile(0.96))
+                                    .buttonStyle(.liquidGlassPress(scale: 0.95))
                                 }
                             }
                         }
@@ -330,14 +330,12 @@ struct HomeGalleryView: View {
             if isImportingDocument {
                 VStack {
                     Spacer()
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text("正在解析文档并生成高清画布页...")
-                            .font(.subheadline.weight(.medium))
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 12)
-                    .liquidGlassPill(interactive: false)
+                    LiquidGlassToastPill(
+                        icon: "doc.fill",
+                        message: "正在解析文档并生成高清画布页...",
+                        tint: .accentColor,
+                        isLoading: true
+                    )
                     .padding(.bottom, 36)
                 }
                 .transition(.inkMaterialize(anchor: .bottom))
@@ -510,7 +508,7 @@ struct HomeGalleryView: View {
                             .contentShape(Circle())
                             .liquidGlassCircle(interactive: false, tint: isSelectMode ? .accentColor : nil)
                     }
-                    .buttonStyle(.tactile(0.94))
+                    .buttonStyle(.liquidGlassPress(scale: 0.93))
 
                     Button {
                         isShowingImporter = true
@@ -523,7 +521,7 @@ struct HomeGalleryView: View {
                             .contentShape(Capsule())
                             .liquidGlassPill(interactive: false)
                     }
-                    .buttonStyle(.tactile(0.96))
+                    .buttonStyle(.liquidGlassPress(scale: 0.95))
 
                     Menu {
                         Button {
@@ -592,13 +590,22 @@ struct HomeGalleryView: View {
                         TextField("搜索", text: $store.searchText)
                             .font(.subheadline)
                         if !store.searchText.isEmpty {
-                            Button { store.searchText = "" } label: {
-                                Image(systemName: "xmark.circle.fill")
+                            Button {
+                                withAnimation(InkMotion.glassPress) {
+                                    store.searchText = ""
+                                }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .bold))
                                     .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 24)
+                                    .background(Color.primary.opacity(0.08), in: Circle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.liquidGlassPress(scale: 0.88))
+                            .transition(.scale(scale: 0.45).combined(with: .opacity))
                         }
                     }
+                    .animation(InkMotion.glassPress, value: store.searchText.isEmpty)
                     .padding(.horizontal, 16)
                     .frame(width: 220, height: 48)
                     .liquidGlassPill(interactive: false)

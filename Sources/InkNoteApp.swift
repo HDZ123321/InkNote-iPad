@@ -9,6 +9,7 @@ struct InkNoteApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(store)
+                .environment(\.liquidGlassConfig, LiquidGlassConfig(from: store.settings))
                 .preferredColorScheme(store.settings.appearanceMode.colorScheme)
                 .onOpenURL { url in
                     store.stageIncomingSharedFile(url)

@@ -58,8 +58,7 @@ struct SettingsModalView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Toggle("", isOn: settingBinding(\.pencilOnly))
-                            .labelsHidden()
+                        LiquidGlassSwitch(isOn: settingBinding(\.pencilOnly), tint: .green)
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
@@ -95,34 +94,41 @@ struct SettingsModalView: View {
                     }
                     .settingsGlassSurface(colorScheme: colorScheme)
 
-                    // 清理缓存
-                    Button {
-                        store.clearCache()
-                        cacheSize = store.cacheSizeDescription()
-                        statusBanner = "已清理临时导出缓存并重建缩略图。"
-                    } label: {
+                    // 清理缓存（液态玻璃滑动确认）
+                    VStack(alignment: .leading, spacing: 12) {
                         HStack(spacing: 14) {
                             settingsIconBadge(icon: "trash.fill", tint: .pink)
-                            Text("清理缓存")
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(.primary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("清理临时缓存")
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Text("清理导出缓存并重建画布缩略图，不会删除您的草稿")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                             Spacer()
                             Text(cacheSize)
-                                .font(.caption.monospacedDigit())
+                                .font(.caption.monospacedDigit().weight(.semibold))
                                 .foregroundStyle(.secondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.primary.opacity(0.06), in: Capsule())
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Color.primary.opacity(0.07), in: Capsule())
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                        .settingsGlassSurface(colorScheme: colorScheme)
+
+                        LiquidGlassSlideToConfirm(
+                            title: "向右滑动清理缓存",
+                            successTitle: "已清理并重建缩略图",
+                            icon: "sparkles",
+                            tint: .pink
+                        ) {
+                            store.clearCache()
+                            cacheSize = store.cacheSizeDescription()
+                            statusBanner = "已清理临时导出缓存并重建缩略图。"
+                        }
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                    .settingsGlassSurface(colorScheme: colorScheme)
 
                     // 新功能 & 关于
                     VStack(spacing: 0) {
@@ -266,6 +272,52 @@ struct SettingsModalView: View {
         // 1. 外观与显示
         case .appearance:
             Form {
+                Section("液态玻璃 2.0 光学引擎") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("光学折射质感")
+                            .font(.subheadline.weight(.semibold))
+                        LiquidGlassTravellingTabs(
+                            items: LiquidGlassQualityMode.allCases,
+                            selection: settingBinding(\.liquidGlassStyle),
+                            title: \.rawValue,
+                            compact: false
+                        )
+                        .frame(maxWidth: .infinity)
+                        Text(store.settings.liquidGlassStyle.subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("棱镜色散光边")
+                                .font(.body)
+                            Text("在玻璃倒角边缘呈现细微的光学色散与双高光反射")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        LiquidGlassSwitch(isOn: settingBinding(\.glassChromaticRim), tint: .cyan, compact: true)
+                    }
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("触控内发光与液态透镜物理")
+                                .font(.body)
+                            Text("开启按钮按压内发光、滑块与开关光学膨胀透镜、浮窗果冻牵引弹性")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        LiquidGlassSwitch(isOn: settingBinding(\.glassInteractivePhysics), tint: .blue, compact: true)
+                    }
+
+                    LiquidGlassLivePreviewStage()
+                        .padding(.vertical, 4)
+                }
+                .listRowBackground(glassRowFill)
+
                 Section {
                     Picker("外观与显示", selection: settingBinding(\.appearanceMode)) {
                         ForEach(AppAppearanceMode.allCases) { mode in
@@ -807,6 +859,21 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.0 液态玻璃 2.0 光学与物理引擎全面升级") {
+                    Label("多层次光学液态玻璃引擎：在 iPadOS 26 原生实时折射之上，融入工作室双高光倒角、顶面反射柔光、棱镜微色散光边与深色黑曜石玻璃", systemImage: "sparkles.rectangle.stack.fill")
+                    Label("游走透镜分段器（Travelling Lens Tabs）：首页标签、橡皮模式与计时器均支持点击或按住手指横向拖动，高透光学透镜实时膨胀掠过文字", systemImage: "capsule.inset.filled")
+                    Label("折射膨胀滑块与开关（Lens Slider & Switch）：笔宽/透明度/橡皮滑块按住自动膨胀为高透折射透镜并随速度液态拉伸；开关划动时旋钮化作透明液滴折射轨道色", systemImage: "slider.horizontal.3")
+                    Label("触控内发光、果冻弹性牵引与滑动确认：全界面按钮引入按压内发光回弹、浮窗胶囊果冻拉伸、清理缓存滑动确认轨道与全新设置光学实验室", systemImage: "hand.point.up.left.and.text.fill")
+                }
+                .listRowBackground(glassRowFill)
+
+                Section("InkNote 3.9 全框体统一交互与真遮挡胶带") {
+                    Label("所有画布框体统一单击选中 / 双击编辑，48pt 缩放补偿抓手，彻底告别 Apple Pencil 误写干扰拖拽缩放", systemImage: "arrow.up.left.and.arrow.down.right")
+                    Label("独立顶层 100% 不透明背题遮挡胶带，真正完全盖住手写笔迹与文字", systemImage: "eye.slash.fill")
+                    Label("公式卡片同步放大卡片与公式、对比表格精准列宽与增删行列、几何形状自由缩放删除", systemImage: "tablecells.fill")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 3.6 Prodrafts 级画布对象与极简思维导图") {
                     Label("全新图片选中交互：四角蓝点拖拽缩放、右侧橙点自由旋转、顶部液态玻璃工具栏（AI识图/全屏预览/圆角裁剪/透明度相框/转导图/复制剪切删除）", systemImage: "photo.badge.checkmark")
                     Label("文本框与便利贴自由调节：左右蓝点调宽、右下绿点调宽高、顶部浮动字号/粗体下划线/颜色/便签底色条", systemImage: "text.viewfinder")
@@ -852,7 +919,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("3.9.0 (全框体统一交互 · 顶层真遮挡胶带 · 公式/表格/形状全面升级)").foregroundStyle(.secondary)
+                        Text("4.0.0 (Liquid Glass 2.0 光学折射 · 透镜滑块开关 · 游走标签与触控物理)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")
@@ -887,27 +954,75 @@ struct SettingsModalView: View {
     }
 }
 
-private extension View {
-    func settingsGlassSurface(colorScheme: ColorScheme, cornerRadius: CGFloat = 20) -> some View {
-        self
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.white.opacity(0.60))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(colorScheme == .dark ? 0.24 : 0.90),
-                                Color.white.opacity(colorScheme == .dark ? 0.05 : 0.25)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.9
+private struct LiquidGlassLivePreviewStage: View {
+    private enum PreviewTab: String, CaseIterable, Identifiable {
+        case optics = "折射"
+        case lens = "透镜"
+        case gel = "果冻"
+        var id: String { rawValue }
+    }
+
+    @State private var tab: PreviewTab = .optics
+    @State private var sliderVal: CGFloat = 0.62
+    @State private var switchOn: Bool = true
+
+    var body: some View {
+        ZStack {
+            // Vivid luminous mesh backdrop so clear glass optics & dispersion are unmistakably visible
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.18, green: 0.56, blue: 0.98),
+                            Color(red: 0.45, green: 0.34, blue: 0.94),
+                            Color(red: 0.96, green: 0.42, blue: 0.58)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
                     )
-            )
-            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.18 : 0.05), radius: 10, y: 4)
+                )
+                .overlay(alignment: .topTrailing) {
+                    Circle()
+                        .fill(Color.yellow.opacity(0.55))
+                        .frame(width: 110, height: 110)
+                        .blur(radius: 24)
+                        .offset(x: 16, y: -24)
+                }
+                .overlay(alignment: .bottomLeading) {
+                    Circle()
+                        .fill(Color.cyan.opacity(0.65))
+                        .frame(width: 120, height: 120)
+                        .blur(radius: 26)
+                        .offset(x: -20, y: 24)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+
+            VStack(spacing: 12) {
+                HStack {
+                    Text("实时光学体验区（拖拽滑块/切换标签感受折射）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                    Spacer()
+                    LiquidGlassSwitch(isOn: $switchOn, tint: .cyan, compact: true)
+                }
+
+                LiquidGlassTravellingTabs(
+                    items: PreviewTab.allCases,
+                    selection: $tab,
+                    title: \.rawValue,
+                    compact: true
+                )
+
+                LiquidGlassSlider(value: $sliderVal, in: 0...1, tint: .white, trackHeight: 11)
+            }
+            .padding(14)
+        }
+        .frame(height: 158)
+    }
+}
+
+private extension View {
+    func settingsGlassSurface(colorScheme: ColorScheme, cornerRadius: CGFloat = 22) -> some View {
+        self.liquidGlassCard(cornerRadius: cornerRadius, interactive: false)
     }
 }

@@ -27,6 +27,26 @@ enum InkMotion {
     /// Physical momentum spring — reserved strictly for flick & drag-release snapping.
     static let momentumSnap = Animation.spring(duration: 0.38, bounce: 0.16)
 
+    // MARK: - Bilal Liquid Glass Physics Springs (ported from bilalgursen/liquid-glass)
+
+    /// Rest <-> Pressed optical lens morph (`PRESS: omega 16, zeta 0.6`).
+    static let glassPress = Animation.interpolatingSpring(stiffness: 256, damping: 19.2)
+
+    /// Travelling segmented lens glide (`SPRINGS.slide: omega 14, zeta 0.75`).
+    static let glassSlide = Animation.interpolatingSpring(stiffness: 196, damping: 21.0)
+
+    /// Gel release rebound (`PULL.release: 0.50s, releaseBounce: 0.42`).
+    static let glassGelRelease = Animation.spring(duration: 0.46, bounce: 0.36)
+
+    /// Internal press-origin light rise (`LIGHT.rise: 0.24s, riseBounce: 0.20`).
+    static let glassLightRise = Animation.spring(duration: 0.24, bounce: 0.20)
+
+    /// Internal press-origin light fade (`LIGHT.fade: 0.42s`, zero bounce).
+    static let glassLightFade = Animation.easeOut(duration: 0.42)
+
+    /// Brief optical landing flash when a travelling lens or slide-to-confirm settles (`GLOW_BRIEF`).
+    static let glassBriefFlash = Animation.easeOut(duration: 0.26)
+
     /// Gently swaps spring/positional motion for a 180ms crossfade when Reduce Motion is enabled.
     static func adaptive(_ animation: Animation, reduceMotion: Bool) -> Animation {
         reduceMotion ? .easeOut(duration: 0.18) : animation
@@ -60,6 +80,37 @@ enum InkPhysics {
         let clampedDeltaX = max(-360, min(360, (predicted.x - current.x) * weight))
         let clampedDeltaY = max(-360, min(360, (predicted.y - current.y) * weight))
         return CGPoint(x: current.x + clampedDeltaX, y: current.y + clampedDeltaY)
+    }
+
+    /// Bilal `PULL` volume-preserving gel stretch along a drag vector.
+    /// Stretches along the pull axis (`stretch = 0.5 * |pull| / size`, capped at `maxStretch`)
+    /// and thins orthogonally by `1 / sqrt(1 + stretch)` so the liquid glass droplet conserves area.
+    static func gelStretch(
+        translation: CGSize,
+        controlSize: CGSize,
+        isSmall: Bool = true
+    ) -> (offset: CGSize, scaleX: CGFloat, scaleY: CGFloat) {
+        let longest = max(controlSize.width, controlSize.height, 36)
+        let reach = isSmall
+            ? (4.0 + 0.15 * longest)
+            : min(10.0, 3.0 + 0.04 * longest)
+        let ox = rubberBand(overshoot: translation.width, dimension: reach, constant: 0.55)
+        let oy = rubberBand(overshoot: translation.height, dimension: reach, constant: 0.55)
+
+        let maxStretch: CGFloat = isSmall ? 0.16 : 0.10
+        let sxRaw = min(maxStretch, 0.5 * abs(ox) / max(controlSize.width, 32))
+        let syRaw = min(maxStretch, 0.5 * abs(oy) / max(controlSize.height, 32))
+
+        // Conserve liquid area: stretch along active axis, thin orthogonally by sqrt
+        let scaleX = (1.0 + sxRaw) / sqrt(1.0 + syRaw)
+        let scaleY = (1.0 + syRaw) / sqrt(1.0 + sxRaw)
+        return (CGSize(width: ox, height: oy), scaleX, scaleY)
+    }
+
+    /// Velocity-driven squash & stretch for sliding lenses (`RangeSlider`: `stretchX = 1 + |s|`, `stretchY = 1 - 0.45 * |s|`).
+    static func lensVelocityStretch(velocityX: CGFloat, strength: CGFloat = 1.0) -> (scaleX: CGFloat, scaleY: CGFloat) {
+        let clamped = min(0.14, abs(velocityX) * 0.00014 * strength)
+        return (1.0 + clamped, 1.0 - clamped * 0.45)
     }
 }
 

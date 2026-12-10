@@ -250,7 +250,7 @@ struct FloatingCalculatorView: View {
                 .frame(width: 34, height: 34)
                 .background(Color.white.opacity(0.14), in: Circle())
         }
-        .buttonStyle(.tactile(0.92))
+        .buttonStyle(.liquidGlassPress(scale: 0.92))
     }
 
     private func keypadRow(_ keys: [String]) -> some View {
@@ -272,7 +272,7 @@ struct FloatingCalculatorView: View {
                     .frame(maxWidth: .infinity, minHeight: 50)
                     .background(backgroundColor(for: key), in: Capsule())
                 }
-                .buttonStyle(.tactile(0.93))
+                .buttonStyle(.liquidGlassPress(scale: 0.93))
             }
         }
     }

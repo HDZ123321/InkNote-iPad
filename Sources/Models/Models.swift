@@ -1041,6 +1041,21 @@ enum ToolbarCornerStyle: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum LiquidGlassQualityMode: String, Codable, CaseIterable, Identifiable {
+    case clearOptical = "高透折射"
+    case balanced = "标准液态"
+    case frostedSoft = "柔和磨砂"
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .clearOptical: return "高透光学折射，画布色彩直接穿透变形"
+        case .balanced: return "折射清晰度与文字可读性均衡（推荐）"
+        case .frostedSoft: return "更高磨砂柔焦，强光与密集笔记下更护眼"
+        }
+    }
+}
+
 enum UndoGestureMode: String, Codable, CaseIterable, Identifiable {
     case doubleTap = "双击"
     case off = "关闭"
@@ -1158,6 +1173,9 @@ struct AppSettings: Codable, Equatable {
     var showPenBox: Bool = true
     var penBoxStyle: PenBoxVisualStyle = .realistic
     var toolbarCornerStyle: ToolbarCornerStyle = .capsule
+    var liquidGlassStyle: LiquidGlassQualityMode = .balanced
+    var glassChromaticRim: Bool = true
+    var glassInteractivePhysics: Bool = true
 
     // 书写与工具
     var showNativePencilBar: Bool = false
@@ -1245,6 +1263,9 @@ struct AppSettings: Codable, Equatable {
         showPenBox = try c.decodeIfPresent(Bool.self, forKey: .showPenBox) ?? d.showPenBox
         penBoxStyle = try c.decodeIfPresent(PenBoxVisualStyle.self, forKey: .penBoxStyle) ?? d.penBoxStyle
         toolbarCornerStyle = try c.decodeIfPresent(ToolbarCornerStyle.self, forKey: .toolbarCornerStyle) ?? d.toolbarCornerStyle
+        liquidGlassStyle = try c.decodeIfPresent(LiquidGlassQualityMode.self, forKey: .liquidGlassStyle) ?? d.liquidGlassStyle
+        glassChromaticRim = try c.decodeIfPresent(Bool.self, forKey: .glassChromaticRim) ?? d.glassChromaticRim
+        glassInteractivePhysics = try c.decodeIfPresent(Bool.self, forKey: .glassInteractivePhysics) ?? d.glassInteractivePhysics
         showNativePencilBar = try c.decodeIfPresent(Bool.self, forKey: .showNativePencilBar) ?? d.showNativePencilBar
         perfectShapeEnabled = try c.decodeIfPresent(Bool.self, forKey: .perfectShapeEnabled) ?? d.perfectShapeEnabled
         handwritingBeautify = try c.decodeIfPresent(Bool.self, forKey: .handwritingBeautify) ?? d.handwritingBeautify
