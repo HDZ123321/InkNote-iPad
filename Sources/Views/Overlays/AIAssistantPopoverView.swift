@@ -5,6 +5,8 @@ struct AIAssistantPopoverView: View {
     @Binding var aiMode: AIAssistantMode
     @Binding var doubaoCustomPrompt: String
     @Binding var doubaoUseDesktopUA: Bool
+    var containerSize: CGSize = CGSize(width: 1194, height: 834)
+    let doubaoController: DoubaoWebController
     let canvasContextProvider: () async -> String
     var selectionBanner: String? = nil
     var onClearSelection: (() -> Void)? = nil
@@ -19,6 +21,7 @@ struct AIAssistantPopoverView: View {
     @State private var isLoading: Bool = false
     @State private var includeCanvasContext: Bool = true
     @State private var isExpanded: Bool = false
+    @State private var hasMountedDoubao: Bool = false
     @State private var errorMessage: String?
     @State private var activeFlashcards: [LearnFlashcard]? = nil
     @State private var panelOffset: CGSize = .zero
@@ -35,6 +38,40 @@ struct AIAssistantPopoverView: View {
             .filter { !settings.aiDisabledActions.contains($0.rawValue) }
     }
 
+    private var resolvedPanelSize: CGSize {
+        let screenW = max(360, containerSize.width)
+        let screenH = max(500, containerSize.height)
+        let isDoubao = (aiMode == .doubaoWeb)
+        if isDoubao {
+            if isExpanded {
+                let w = min(screenW - 24, max(420, min(920, screenW * 0.82)))
+                let h = max(440, screenH - 96)
+                return CGSize(width: w, height: h)
+            } else {
+                let w = min(screenW - 24, max(360, min(540, screenW * 0.46)))
+                let h = max(420, min(screenH - 110, 760))
+                return CGSize(width: w, height: h)
+            }
+        } else {
+            if isExpanded {
+                let w = min(screenW - 24, max(400, min(560, screenW * 0.56)))
+                let h = max(440, min(screenH - 96, 720))
+                return CGSize(width: w, height: h)
+            } else {
+                let w = min(screenW - 24, max(340, min(410, screenW * 0.36)))
+                let h = max(420, min(screenH - 116, 580))
+                return CGSize(width: w, height: h)
+            }
+        }
+    }
+
+    private var dragBounds: (minX: CGFloat, maxX: CGFloat, minY: CGFloat, maxY: CGFloat) {
+        let size = resolvedPanelSize
+        let leftRoom = max(24, containerSize.width - size.width - 36)
+        let bottomRoom = max(16, containerSize.height - size.height - 92)
+        return (-leftRoom, 16, -56, bottomRoom)
+    }
+
     private var panelDragGesture: some Gesture {
         DragGesture(minimumDistance: 3, coordinateSpace: .global)
             .updating($isDragGestureActive) { _, state, _ in
@@ -46,9 +83,10 @@ struct AIAssistantPopoverView: View {
                     isDraggingPanel = true
                 }
                 if let start = dragStartOffset {
+                    let b = dragBounds
                     panelOffset = CGSize(
-                        width: InkPhysics.rubberBandClamp(start.width + value.translation.width, min: -840, max: 60),
-                        height: InkPhysics.rubberBandClamp(start.height + value.translation.height, min: -80, max: 420)
+                        width: InkPhysics.rubberBandClamp(start.width + value.translation.width, min: b.minX - 40, max: b.maxX + 30),
+                        height: InkPhysics.rubberBandClamp(start.height + value.translation.height, min: b.minY - 24, max: b.maxY + 30)
                     )
                 }
             }
@@ -60,8 +98,9 @@ struct AIAssistantPopoverView: View {
     private func finishPanelDrag() {
         dragStartOffset = nil
         isDraggingPanel = false
-        let cx = min(max(panelOffset.width, -800), 30)
-        let cy = min(max(panelOffset.height, -60), 380)
+        let b = dragBounds
+        let cx = min(max(panelOffset.width, b.minX), b.maxX)
+        let cy = min(max(panelOffset.height, b.minY), b.maxY)
         if cx != panelOffset.width || cy != panelOffset.height {
             withAnimation(InkMotion.momentumSnap) {
                 panelOffset = CGSize(width: cx, height: cy)
@@ -71,24 +110,25 @@ struct AIAssistantPopoverView: View {
 
     var body: some View {
         let isDoubao = (aiMode == .doubaoWeb)
-        let panelWidth: CGFloat = isDoubao ? (isExpanded ? 560 : 440) : (isExpanded ? 480 : 380)
-        let panelHeight: CGFloat = isDoubao ? (isExpanded ? 700 : 610) : (isExpanded ? 640 : 548)
+        let size = resolvedPanelSize
+        let panelWidth = size.width
+        let panelHeight = size.height
 
         VStack(spacing: 0) {
-            // Top Draggable Grip Bar (isolated from TravellingTabs so switching mode never drags the panel!)
-            VStack(spacing: 6) {
+            // Compact Draggable Grip + Mode Switcher Bar (isolated from TravellingTabs so switching mode never drags the panel!)
+            VStack(spacing: 3) {
                 ZStack {
                     Color.clear
                     Capsule()
                         .fill(Color.primary.opacity(isDraggingPanel ? 0.35 : 0.18))
-                        .frame(width: 48, height: 4)
+                        .frame(width: 44, height: 4)
                 }
                 .frame(maxWidth: .infinity)
-                .frame(height: 18)
+                .frame(height: 12)
                 .contentShape(Rectangle())
                 .gesture(panelDragGesture)
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     if !isDoubao {
                         Button {
                             messages.removeAll()
@@ -109,13 +149,16 @@ struct AIAssistantPopoverView: View {
                         compact: true
                     )
                     .fixedSize(horizontal: true, vertical: true)
-                    .onChange(of: aiMode) { _, _ in
+                    .onChange(of: aiMode) { _, newMode in
+                        if newMode == .doubaoWeb {
+                            hasMountedDoubao = true
+                        }
                         onSettingsChanged()
                     }
 
                     // Draggable empty space between switcher and trailing buttons
                     Color.clear
-                        .frame(maxWidth: .infinity, minHeight: 28)
+                        .frame(maxWidth: .infinity, minHeight: 26)
                         .contentShape(Rectangle())
                         .gesture(panelDragGesture)
 
@@ -139,12 +182,17 @@ struct AIAssistantPopoverView: View {
                     }
 
                     Button {
-                        withAnimation(InkMotion.drawer) { isExpanded.toggle() }
+                        withAnimation(InkMotion.drawer) {
+                            isExpanded.toggle()
+                            // Re-clamp drag offset cleanly when toggling regular <-> widescreen so panel never clips off-screen
+                            panelOffset = .zero
+                        }
                     } label: {
                         Image(systemName: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                             .font(.subheadline.weight(.medium))
                     }
                     .buttonStyle(.tactile(0.92))
+                    .help(isExpanded ? "还原常规窗口" : "展开宽屏大视图")
 
                     Button(action: onClose) {
                         Image(systemName: "xmark")
@@ -153,8 +201,8 @@ struct AIAssistantPopoverView: View {
                     .buttonStyle(.tactile(0.92))
                 }
                 .foregroundStyle(.primary)
-                .padding(.horizontal, 14)
-                .padding(.bottom, 8)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 5)
             }
 
             // Quoted Smart Lasso Selection Banner (shared by BOTH API & Web Doubao modes!)
@@ -184,102 +232,124 @@ struct AIAssistantPopoverView: View {
                 .padding(.bottom, 6)
             }
 
-            if isDoubao {
-                DoubaoWebAssistantView(
-                    customPrompt: $doubaoCustomPrompt,
-                    useDesktopUA: $doubaoUseDesktopUA,
-                    canvasContextProvider: canvasContextProvider,
-                    selectionBanner: selectionBanner,
-                    onInsertTextToCanvas: onInsertTextToCanvas,
-                    onInsertMindMapToCanvas: onInsertMindMapToCanvas,
-                    onOpenFlashcards: { cards in
-                        activeFlashcards = cards
-                    },
-                    onSettingsChanged: onSettingsChanged
-                )
-            } else {
-                // API Mode body
-                if messages.isEmpty && !isLoading {
-                    welcomeQuickActionsView
-                } else {
-                    chatScrollView
+            // Keep Web Doubao & API Assistant mounted in ZStack so switching tabs NEVER destroys or reloads WKWebView!
+            ZStack {
+                if hasMountedDoubao || isDoubao {
+                    DoubaoWebAssistantView(
+                        controller: doubaoController,
+                        customPrompt: $doubaoCustomPrompt,
+                        useDesktopUA: $doubaoUseDesktopUA,
+                        isExpanded: isExpanded,
+                        canvasContextProvider: canvasContextProvider,
+                        selectionBanner: selectionBanner,
+                        onInsertTextToCanvas: onInsertTextToCanvas,
+                        onInsertMindMapToCanvas: onInsertMindMapToCanvas,
+                        onOpenFlashcards: { cards in
+                            activeFlashcards = cards
+                        },
+                        onSettingsChanged: onSettingsChanged
+                    )
+                    .opacity(isDoubao ? 1 : 0)
+                    .allowsHitTesting(isDoubao)
+                    .zIndex(isDoubao ? 1 : 0)
                 }
 
-                if let err = errorMessage {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text(err)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("去设置") {
-                            onOpenAISettings()
-                        }
-                        .font(.caption.bold())
+                VStack(spacing: 0) {
+                    // API Mode body
+                    if messages.isEmpty && !isLoading {
+                        welcomeQuickActionsView
+                    } else {
+                        chatScrollView
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
-                }
 
-                // Bottom input capsule
-                VStack(spacing: 8) {
-                    TextField("想知道什么，尽管问", text: $inputText, axis: .vertical)
-                        .font(.subheadline)
-                        .lineLimit(1...4)
-                        .padding(.horizontal, 4)
-
-                    HStack {
-                        Button {
-                            includeCanvasContext.toggle()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: includeCanvasContext ? "checkmark.circle.fill" : "plus.circle")
-                                Text(includeCanvasContext ? "已读取画布内容" : "附带画布")
-                                    .font(.caption2)
+                    if let err = errorMessage {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("去设置") {
+                                onOpenAISettings()
                             }
-                            .foregroundStyle(includeCanvasContext ? Color.accentColor : Color.secondary)
+                            .font(.caption.bold())
                         }
-                        .buttonStyle(.plain)
-
-                        Spacer()
-
-                        Button {
-                            let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !q.isEmpty, !isLoading else { return }
-                            inputText = ""
-                            sendPrompt(q, isMindMap: false)
-                        } label: {
-                            Image(systemName: "arrow.up")
-                                .font(.subheadline.bold())
-                                .foregroundStyle(.white)
-                                .frame(width: 30, height: 30)
-                                .background(
-                                    Circle().fill(
-                                        inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading
-                                        ? Color.gray.opacity(0.35)
-                                        : Color.accentColor
-                                    )
-                                )
-                        }
-                        .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
                     }
+
+                    // Bottom input capsule
+                    VStack(spacing: 8) {
+                        TextField("想知道什么，尽管问", text: $inputText, axis: .vertical)
+                            .font(.subheadline)
+                            .lineLimit(1...4)
+                            .padding(.horizontal, 4)
+
+                        HStack {
+                            Button {
+                                includeCanvasContext.toggle()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: includeCanvasContext ? "checkmark.circle.fill" : "plus.circle")
+                                    Text(includeCanvasContext ? "已读取画布内容" : "附带画布")
+                                        .font(.caption2)
+                                }
+                                .foregroundStyle(includeCanvasContext ? Color.accentColor : Color.secondary)
+                            }
+                            .buttonStyle(.plain)
+
+                            Spacer()
+
+                            Button {
+                                let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !q.isEmpty, !isLoading else { return }
+                                inputText = ""
+                                sendPrompt(q, isMindMap: false)
+                            } label: {
+                                Image(systemName: "arrow.up")
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.white)
+                                    .frame(width: 30, height: 30)
+                                    .background(
+                                        Circle().fill(
+                                            inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading
+                                            ? Color.gray.opacity(0.35)
+                                            : Color.accentColor
+                                        )
+                                    )
+                            }
+                            .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
+                        }
+                    }
+                    .padding(12)
+                    .liquidGlassCard(cornerRadius: 22, clear: true)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
                 }
-                .padding(12)
-                .liquidGlassCard(cornerRadius: 22, clear: true)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 16)
+                .opacity(isDoubao ? 0 : 1)
+                .allowsHitTesting(!isDoubao)
+                .zIndex(isDoubao ? 0 : 1)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(width: panelWidth, height: panelHeight)
-        .liquidGlassCard(cornerRadius: 30, interactive: false)
+        .liquidGlassCard(cornerRadius: 28, interactive: false)
         .compositingGroup()
         .offset(x: panelOffset.width, y: panelOffset.height)
         .transaction { txn in
             if isDraggingPanel { txn.animation = nil }
+        }
+        .onAppear {
+            if aiMode == .doubaoWeb {
+                hasMountedDoubao = true
+            }
+        }
+        .onChange(of: containerSize) { _, _ in
+            finishPanelDrag()
         }
         .onChange(of: isDragGestureActive) { _, active in
             if !active && isDraggingPanel {

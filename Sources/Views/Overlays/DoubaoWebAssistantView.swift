@@ -2,12 +2,16 @@ import SwiftUI
 import WebKit
 import UIKit
 
-// MARK: - Persistent Doubao WebView Controller (Cookie/LocalStorage QR Login + Resilient JS Bridge)
+// MARK: - Persistent Shared Doubao WebView Controller (Zero-Reload Across Mode Switches & Panel Hide/Show)
 
 @MainActor
 final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+    static let shared = DoubaoWebController()
     static let chatURL = URL(string: "https://www.doubao.com/chat/")!
-    private static let mobileUA = "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+
+    /// Standard iPhone Safari UA so narrow panel mode reliably triggers Doubao's single-column mobile layout with zero clipping.
+    private static let mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+    /// Standard macOS Safari UA for full widescreen desktop layout & QR code login modal.
     private static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
     let webView: WKWebView
@@ -15,26 +19,31 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     @Published var canGoForward = false
     @Published var isLoading = false
     @Published var estimatedProgress: Double = 0
-    @Published var isDesktopUA: Bool
+    @Published var isDesktopUA: Bool = false
+    @Published var pageZoom: Double = 1.0
 
+    private var hasLoadedInitialPage = false
+    private var hasManualZoomOverride = false
     private var progressObserver: NSKeyValueObservation?
     private var backObserver: NSKeyValueObservation?
     private var forwardObserver: NSKeyValueObservation?
     private var loadingObserver: NSKeyValueObservation?
 
-    init(useDesktopUA: Bool) {
-        self.isDesktopUA = useDesktopUA
+    override init() {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         config.defaultWebpagePreferences.allowsContentJavaScript = true
-        config.defaultWebpagePreferences.preferredContentMode = useDesktopUA ? .desktop : .mobile
+        config.defaultWebpagePreferences.preferredContentMode = .mobile
 
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.allowsBackForwardNavigationGestures = true
-        wv.customUserAgent = useDesktopUA ? Self.desktopUA : Self.mobileUA
+        wv.customUserAgent = Self.mobileUA
         wv.scrollView.keyboardDismissMode = .interactive
+        wv.scrollView.bounces = true
+        wv.scrollView.alwaysBounceVertical = true
+        wv.scrollView.isScrollEnabled = true
         wv.isOpaque = false
         wv.backgroundColor = .clear
         self.webView = wv
@@ -55,12 +64,66 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         loadingObserver = wv.observe(\.isLoading, options: [.new]) { [weak self] view, _ in
             Task { @MainActor in self?.isLoading = view.isLoading }
         }
+    }
 
-        wv.load(URLRequest(url: Self.chatURL))
+    /// Loads Doubao chat lazily on first open; subsequent panel re-opens or API/Doubao switches keep exact live DOM with ZERO reload!
+    func ensureLoaded(useDesktopUA: Bool, isExpanded: Bool) {
+        if !hasLoadedInitialPage {
+            hasLoadedInitialPage = true
+            isDesktopUA = useDesktopUA
+            webView.customUserAgent = useDesktopUA ? Self.desktopUA : Self.mobileUA
+            webView.configuration.defaultWebpagePreferences.preferredContentMode = useDesktopUA ? .desktop : .mobile
+            applyRecommendedZoom(isExpanded: isExpanded, force: true)
+            webView.load(URLRequest(url: Self.chatURL))
+        } else {
+            if isDesktopUA != useDesktopUA {
+                setDesktopUA(useDesktopUA, isExpanded: isExpanded)
+            } else {
+                applyRecommendedZoom(isExpanded: isExpanded, force: false)
+            }
+        }
+    }
+
+    func applyRecommendedZoom(isExpanded: Bool, force: Bool = false) {
+        guard force || !hasManualZoomOverride else { return }
+        let recommended: Double
+        if isDesktopUA {
+            recommended = isExpanded ? 0.95 : 0.78
+        } else {
+            recommended = 1.0
+        }
+        setPageZoom(recommended, isManual: false)
+    }
+
+    func zoomIn() {
+        setPageZoom(min(1.35, (pageZoom + 0.08).roundedToHundredths), isManual: true)
+    }
+
+    func zoomOut() {
+        setPageZoom(max(0.55, (pageZoom - 0.08).roundedToHundredths), isManual: true)
+    }
+
+    func resetZoom(isExpanded: Bool) {
+        hasManualZoomOverride = false
+        applyRecommendedZoom(isExpanded: isExpanded, force: true)
+    }
+
+    private func setPageZoom(_ value: Double, isManual: Bool) {
+        let clamped = max(0.55, min(1.35, value))
+        if isManual {
+            hasManualZoomOverride = true
+        }
+        if abs(pageZoom - clamped) > 0.005 {
+            pageZoom = clamped
+        }
+        if abs(Double(webView.pageZoom) - clamped) > 0.005 {
+            webView.pageZoom = CGFloat(clamped)
+        }
     }
 
     func reload() {
         if webView.url == nil {
+            hasLoadedInitialPage = true
             webView.load(URLRequest(url: Self.chatURL))
         } else {
             webView.reload()
@@ -68,6 +131,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     }
 
     func goHome() {
+        hasLoadedInitialPage = true
         webView.load(URLRequest(url: Self.chatURL))
     }
 
@@ -79,11 +143,13 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         if webView.canGoForward { webView.goForward() }
     }
 
-    func setDesktopUA(_ desktop: Bool) {
+    func setDesktopUA(_ desktop: Bool, isExpanded: Bool) {
         guard isDesktopUA != desktop else { return }
         isDesktopUA = desktop
+        hasManualZoomOverride = false
         webView.customUserAgent = desktop ? Self.desktopUA : Self.mobileUA
         webView.configuration.defaultWebpagePreferences.preferredContentMode = desktop ? .desktop : .mobile
+        applyRecommendedZoom(isExpanded: isExpanded, force: true)
         let target = webView.url ?? Self.chatURL
         webView.load(URLRequest(url: target))
     }
@@ -99,6 +165,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
             }
             store.removeData(ofTypes: allTypes, for: doubaoRecords) {
                 Task { @MainActor in
+                    self?.hasLoadedInitialPage = true
                     self?.webView.load(URLRequest(url: Self.chatURL))
                     completion()
                 }
@@ -224,7 +291,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         }
     }
 
-    // MARK: - WKUIDelegate (Handle QR Login / OAuth Popup Windows Inside Same WebView)
+    // MARK: - WKUIDelegate & WKNavigationDelegate (Per-Navigation ContentMode + QR/OAuth Popups)
 
     func webView(
         _ webView: WKWebView,
@@ -241,9 +308,18 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
-        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        preferences: WKWebpagePreferences,
+        decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
     ) {
-        decisionHandler(.allow)
+        preferences.preferredContentMode = isDesktopUA ? .desktop : .mobile
+        preferences.allowsContentJavaScript = true
+        decisionHandler(.allow, preferences)
+    }
+}
+
+private extension Double {
+    var roundedToHundredths: Double {
+        (self * 100.0).rounded() / 100.0
     }
 }
 
@@ -257,11 +333,13 @@ private struct DoubaoWebViewContainer: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
 
-// MARK: - Embedded Doubao Web Assistant Panel View
+// MARK: - Embedded Doubao Web Assistant Panel View (Compact Chrome, 82%+ Pure Web Viewport)
 
 struct DoubaoWebAssistantView: View {
+    @ObservedObject var controller: DoubaoWebController
     @Binding var customPrompt: String
     @Binding var useDesktopUA: Bool
+    let isExpanded: Bool
     let canvasContextProvider: () async -> String
     var selectionBanner: String? = nil
     let onInsertTextToCanvas: (String) -> Void
@@ -269,37 +347,15 @@ struct DoubaoWebAssistantView: View {
     let onOpenFlashcards: ([LearnFlashcard]) -> Void
     let onSettingsChanged: () -> Void
 
-    @StateObject private var controller: DoubaoWebController
     @State private var showPromptEditor = false
     @State private var statusBanner: String? = nil
     @State private var isReadingCanvas = false
     @State private var isConfirmingLogout = false
 
-    init(
-        customPrompt: Binding<String>,
-        useDesktopUA: Binding<Bool>,
-        canvasContextProvider: @escaping () async -> String,
-        selectionBanner: String? = nil,
-        onInsertTextToCanvas: @escaping (String) -> Void,
-        onInsertMindMapToCanvas: @escaping (String) -> Void,
-        onOpenFlashcards: @escaping ([LearnFlashcard]) -> Void,
-        onSettingsChanged: @escaping () -> Void
-    ) {
-        self._customPrompt = customPrompt
-        self._useDesktopUA = useDesktopUA
-        self.canvasContextProvider = canvasContextProvider
-        self.selectionBanner = selectionBanner
-        self.onInsertTextToCanvas = onInsertTextToCanvas
-        self.onInsertMindMapToCanvas = onInsertMindMapToCanvas
-        self.onOpenFlashcards = onOpenFlashcards
-        self.onSettingsChanged = onSettingsChanged
-        self._controller = StateObject(wrappedValue: DoubaoWebController(useDesktopUA: useDesktopUA.wrappedValue))
-    }
-
     var body: some View {
         VStack(spacing: 0) {
-            // Browser Toolbar (Back/Forward/Reload/UA/Prompt/Logout)
-            HStack(spacing: 8) {
+            // Compact Single-Row Browser & Control Bar (<= 34pt height)
+            HStack(spacing: 5) {
                 browserIconButton("chevron.left", enabled: controller.canGoBack, help: "后退") {
                     controller.goBack()
                 }
@@ -310,50 +366,104 @@ struct DoubaoWebAssistantView: View {
                     controller.reload()
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
 
+                // Compact Webpage Zoom Pill (A- / % / A+)
+                HStack(spacing: 2) {
+                    Button {
+                        controller.zoomOut()
+                    } label: {
+                        Text("A-")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .help("缩小网页比例")
+
+                    Button {
+                        controller.resetZoom(isExpanded: isExpanded)
+                        showStatus("网页缩放已恢复自动适配（\(Int((controller.pageZoom * 100).rounded()))%）")
+                    } label: {
+                        Text("\(Int((controller.pageZoom * 100).rounded()))%")
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 30)
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击重置自动缩放")
+
+                    Button {
+                        controller.zoomIn()
+                    } label: {
+                        Text("A+")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .help("放大网页比例")
+                }
+                .padding(.horizontal, 3)
+                .frame(height: 26)
+                .background(Color.primary.opacity(0.065), in: Capsule())
+
+                // Mobile (iPhone) vs Desktop (macOS) UA Switch
                 Button {
                     let next = !useDesktopUA
                     useDesktopUA = next
-                    controller.setDesktopUA(next)
+                    controller.setDesktopUA(next, isExpanded: isExpanded)
                     onSettingsChanged()
-                    showStatus(next ? "已切为桌面端排版（支持完整扫码）" : "已切为 iPad 移动端排版")
+                    showStatus(next ? "桌面版（\(Int((controller.pageZoom * 100).rounded()))%，适合宽屏与扫码）" : "移动版（iPhone 单列完整排版）")
                 } label: {
-                    Label(useDesktopUA ? "桌面版" : "移动版", systemImage: useDesktopUA ? "desktopcomputer" : "ipad")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Color.primary.opacity(0.07), in: Capsule())
+                    HStack(spacing: 3) {
+                        Image(systemName: useDesktopUA ? "desktopcomputer" : "iphone")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(useDesktopUA ? "桌面" : "移动")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 7)
+                    .frame(height: 26)
+                    .background(Color.primary.opacity(0.07), in: Capsule())
                 }
                 .buttonStyle(.liquidGlassPress(scale: 0.94))
+                .help("切换移动单列排版 / 桌面完整排版")
 
+                // Adaptation Prompt Toggle
                 Button {
                     withAnimation(InkMotion.popover) { showPromptEditor.toggle() }
                 } label: {
-                    Label("适配词", systemImage: "wand.and.stars")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(showPromptEditor ? Color.white : Color.accentColor)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(showPromptEditor ? Color.accentColor : Color.accentColor.opacity(0.14), in: Capsule())
+                    HStack(spacing: 3) {
+                        Image(systemName: "wand.and.stars")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("适配词")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(showPromptEditor ? Color.white : Color.accentColor)
+                    .padding(.horizontal, 7)
+                    .frame(height: 26)
+                    .background(showPromptEditor ? Color.accentColor : Color.accentColor.opacity(0.14), in: Capsule())
                 }
                 .buttonStyle(.liquidGlassPress(scale: 0.94))
 
+                // Clear Login & Re-Scan QR
                 Button {
                     isConfirmingLogout = true
                 } label: {
                     Image(systemName: "qrcode.viewfinder")
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.orange)
-                        .frame(width: 28, height: 26)
+                        .frame(width: 26, height: 26)
                         .background(Color.orange.opacity(0.12), in: Circle())
                 }
                 .buttonStyle(.liquidGlassPress(scale: 0.90))
                 .help("清除登录态并重新扫码登录")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 10)
+            .frame(height: 34)
 
             // Collapsible InkNote Adaptation Prompt Editor
             if showPromptEditor {
@@ -374,7 +484,7 @@ struct DoubaoWebAssistantView: View {
 
                     TextEditor(text: $customPrompt)
                         .font(.caption)
-                        .frame(height: 92)
+                        .frame(height: 84)
                         .scrollContentBackground(.hidden)
                         .padding(6)
                         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -385,12 +495,13 @@ struct DoubaoWebAssistantView: View {
                     HStack(spacing: 8) {
                         Button {
                             sendAdaptationPrompt()
+                            withAnimation(InkMotion.popover) { showPromptEditor = false }
                         } label: {
                             Label("一键填入豆包输入框", systemImage: "paperplane.fill")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 7)
+                                .padding(.vertical, 6)
                                 .background(Color.accentColor.gradient, in: Capsule())
                         }
                         .buttonStyle(.liquidGlassPress(scale: 0.96))
@@ -403,43 +514,17 @@ struct DoubaoWebAssistantView: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
+                                .padding(.vertical, 6)
                                 .background(Color.primary.opacity(0.08), in: Capsule())
                         }
                         .buttonStyle(.liquidGlassPress(scale: 0.95))
                     }
                 }
                 .padding(10)
-                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .padding(.horizontal, 12)
-                .padding(.bottom, 6)
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(.horizontal, 10)
+                .padding(.bottom, 5)
                 .transition(.inkMaterialize(anchor: .top))
-            }
-
-            // Canvas -> Doubao Quick Send Strip
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    bridgePill(title: "发适配词", icon: "sparkles", tint: .indigo) {
-                        sendAdaptationPrompt()
-                    }
-                    bridgePill(title: selectionBanner != nil ? "发套索选区" : "发画布内容", icon: "doc.text.viewfinder", tint: .blue) {
-                        sendCanvasContent(prefix: "以下是我在 InkNote 画布中的笔记内容，请结合它回答我：")
-                    }
-                    bridgePill(title: "讲解题目", icon: "lightbulb.fill", tint: .orange) {
-                        sendCanvasContent(prefix: "请帮我详细讲解以下画布题目（按「思路拆解 → 关键步骤 → 最终结论/易错点」输出，公式用标准 LaTeX）：")
-                    }
-                    bridgePill(title: "总结笔记", icon: "list.bullet.rectangle", tint: .teal) {
-                        sendCanvasContent(prefix: "请帮我提炼并总结以下画布笔记的核心要点（分条简洁输出，方便贴回画布）：")
-                    }
-                    bridgePill(title: "转导图", icon: "point.3.connected.trianglepath.dotted", tint: .green) {
-                        sendCanvasContent(prefix: "请将以下笔记整理成思维导图，严格只使用 `# 主题` / `## 分支` / `- 要点` 的纯 Markdown 层级结构：")
-                    }
-                    bridgePill(title: "出闪卡", icon: "rectangle.on.rectangle.angled", tint: .purple) {
-                        sendCanvasContent(prefix: "请基于以下笔记制作 5-8 张复习抽背闪卡，严格按 `Q: 问题` 换行 `A: 简洁答案` 的格式输出：")
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
             }
 
             // Loading progress hairline
@@ -448,19 +533,19 @@ struct DoubaoWebAssistantView: View {
                     .progressViewStyle(.linear)
                     .tint(Color.accentColor)
                     .frame(height: 2)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 10)
             }
 
-            // Persistent WKWebView (Doubao Chat)
+            // Persistent WKWebView (82%+ vertical viewport area!)
             ZStack(alignment: .bottom) {
                 DoubaoWebViewContainer(webView: controller.webView)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
                     )
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
 
                 if let banner = statusBanner {
                     Text(banner)
@@ -468,57 +553,162 @@ struct DoubaoWebAssistantView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.76), in: Capsule())
-                        .padding(.bottom, 12)
+                        .background(Color.black.opacity(0.78), in: Capsule())
+                        .padding(.bottom, 10)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // Doubao -> InkNote Canvas Bidirectional Action Bar
-            VStack(spacing: 6) {
-                HStack(spacing: 6) {
-                    bottomBridgeButton(title: "抓取回复→画布", icon: "arrow.down.doc.fill", tint: .accentColor, prominent: true) {
-                        grabReplyOrClipboard { text in
-                            onInsertTextToCanvas(text)
-                            showStatus("已将豆包回复插入画布文本框")
+            // Compact Single-Row Bidirectional Capsule Action Bar (~42pt total)
+            HStack(spacing: 6) {
+                // Canvas -> Doubao Quick Send Menu
+                Menu {
+                    Button {
+                        sendCanvasContent(prefix: "以下是我在 InkNote 画布中的笔记内容，请结合它回答我：")
+                    } label: {
+                        Label(selectionBanner != nil ? "发送套索选区" : "发送画布内容", systemImage: "doc.text.viewfinder")
+                    }
+                    Button {
+                        sendAdaptationPrompt()
+                    } label: {
+                        Label("发送 InkNote 适配提示词", systemImage: "sparkles")
+                    }
+                    Divider()
+                    Button {
+                        sendCanvasContent(prefix: "请帮我详细讲解以下画布题目（按「思路拆解 → 关键步骤 → 最终结论/易错点」输出，公式用标准 LaTeX）：")
+                    } label: {
+                        Label("讲解画布题目", systemImage: "lightbulb.fill")
+                    }
+                    Button {
+                        sendCanvasContent(prefix: "请帮我提炼并总结以下画布笔记的核心要点（分条简洁输出，方便贴回画布）：")
+                    } label: {
+                        Label("总结画布笔记", systemImage: "list.bullet.rectangle")
+                    }
+                    Button {
+                        sendCanvasContent(prefix: "请将以下笔记整理成思维导图，严格只使用 `# 主题` / `## 分支` / `- 要点` 的纯 Markdown 层级结构：")
+                    } label: {
+                        Label("指令：生成思维导图", systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+                    Button {
+                        sendCanvasContent(prefix: "请基于以下笔记制作 5-8 张复习抽背闪卡，严格按 `Q: 问题` 换行 `A: 简洁答案` 的格式输出：")
+                    } label: {
+                        Label("指令：生成复习闪卡", systemImage: "rectangle.on.rectangle.angled")
+                    }
+                } label: {
+                    compactCapsuleLabel(
+                        title: selectionBanner != nil ? "发选区" : "发画布",
+                        icon: isReadingCanvas ? "hourglass" : "arrow.up.doc.fill",
+                        tint: .indigo,
+                        prominent: false
+                    )
+                }
+                .tint(.indigo)
+
+                // Doubao -> Canvas Textbox
+                Button {
+                    grabReplyOrClipboard { text in
+                        onInsertTextToCanvas(text)
+                        showStatus("已将豆包回复插入画布文本框")
+                    }
+                } label: {
+                    compactCapsuleLabel(title: "抓取→画布", icon: "arrow.down.doc.fill", tint: .accentColor, prominent: true)
+                }
+                .buttonStyle(.liquidGlassPress(scale: 0.96))
+
+                // Doubao -> Mind Map
+                Button {
+                    grabReplyOrClipboard { text in
+                        onInsertMindMapToCanvas(text)
+                        showStatus("已按 Markdown 结构生成画布思维导图")
+                    }
+                } label: {
+                    compactCapsuleLabel(title: "转导图", icon: "point.3.connected.trianglepath.dotted", tint: .green, prominent: false)
+                }
+                .buttonStyle(.liquidGlassPress(scale: 0.96))
+
+                // Doubao -> Flashcards
+                Button {
+                    grabReplyOrClipboard { text in
+                        let cards = LearnFlashcard.parse(from: text)
+                        if !cards.isEmpty {
+                            onOpenFlashcards(cards)
+                            showStatus("已解析 \(cards.count) 张复习闪卡")
+                        } else {
+                            showStatus("未检测到 Q:/A: 格式，可在「发画布」中选择生成闪卡")
                         }
                     }
+                } label: {
+                    compactCapsuleLabel(title: "闪卡", icon: "rectangle.on.rectangle.angled", tint: .purple, prominent: false)
+                }
+                .buttonStyle(.liquidGlassPress(scale: 0.96))
 
-                    bottomBridgeButton(title: "剪贴板→画布", icon: "doc.on.clipboard", tint: .blue, prominent: false) {
+                // 100%-Reliable Clipboard Fallback Menu
+                Menu {
+                    Button {
                         if let clip = cleanedClipboardText() {
                             onInsertTextToCanvas(clip)
                             showStatus("已从剪贴板插入画布文本框")
                         } else {
                             showStatus("剪贴板为空，请先点豆包复制按钮")
                         }
+                    } label: {
+                        Label("剪贴板 → 画布文本框", systemImage: "doc.on.clipboard")
                     }
-                }
-
-                HStack(spacing: 6) {
-                    bottomBridgeButton(title: "一键转思维导图", icon: "point.3.connected.trianglepath.dotted", tint: .green, prominent: false) {
-                        grabReplyOrClipboard { text in
-                            onInsertMindMapToCanvas(text)
-                            showStatus("已按 Markdown 结构生成画布思维导图")
+                    Button {
+                        if let clip = cleanedClipboardText() {
+                            onInsertMindMapToCanvas(clip)
+                            showStatus("已从剪贴板生成思维导图")
+                        } else {
+                            showStatus("剪贴板为空，请先点豆包复制按钮")
                         }
+                    } label: {
+                        Label("剪贴板 → 思维导图", systemImage: "point.3.connected.trianglepath.dotted")
                     }
-
-                    bottomBridgeButton(title: "一键生成闪卡", icon: "rectangle.on.rectangle.angled", tint: .purple, prominent: false) {
-                        grabReplyOrClipboard { text in
-                            let cards = LearnFlashcard.parse(from: text)
+                    Button {
+                        if let clip = cleanedClipboardText() {
+                            let cards = LearnFlashcard.parse(from: clip)
                             if !cards.isEmpty {
                                 onOpenFlashcards(cards)
-                                showStatus("已解析 \(cards.count) 张复习闪卡")
+                                showStatus("已从剪贴板解析 \(cards.count) 张闪卡")
                             } else {
-                                showStatus("未检测到 Q:/A: 格式，请先点「出闪卡」让豆包生成")
+                                showStatus("剪贴板中未检测到 Q:/A: 格式")
                             }
+                        } else {
+                            showStatus("剪贴板为空")
                         }
+                    } label: {
+                        Label("剪贴板 → 复习闪卡", systemImage: "rectangle.on.rectangle.angled")
                     }
+                    Divider()
+                    Button {
+                        UIPasteboard.general.string = customPrompt
+                        showStatus("已复制 InkNote 适配提示词")
+                    } label: {
+                        Label("复制适配提示词", systemImage: "wand.and.stars")
+                    }
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 32, height: 32)
+                        .background(Color.primary.opacity(0.08), in: Circle())
                 }
+                .tint(.primary)
+                .help("剪贴板一键导入兜底菜单")
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 6)
-            .padding(.bottom, 12)
+            .padding(.horizontal, 10)
+            .padding(.top, 4)
+            .padding(.bottom, 8)
+        }
+        .onAppear {
+            controller.ensureLoaded(useDesktopUA: useDesktopUA, isExpanded: isExpanded)
+        }
+        .onChange(of: isExpanded) { _, expanded in
+            controller.applyRecommendedZoom(isExpanded: expanded, force: false)
+        }
+        .onChange(of: useDesktopUA) { _, desktop in
+            controller.setDesktopUA(desktop, isExpanded: isExpanded)
         }
         .confirmationDialog("清除豆包登录态并重新扫码？", isPresented: $isConfirmingLogout, titleVisibility: .visible) {
             Button("清除登录态并重新扫码", role: .destructive) {
@@ -582,7 +772,7 @@ struct DoubaoWebAssistantView: View {
             } else if let clip = cleanedClipboardText() {
                 onText(clip)
             } else {
-                showStatus("未抓到回复，请先点击豆包回复下方的复制按钮")
+                showStatus("未抓到回复，请先点豆包复制按钮再用右侧剪贴板导入")
             }
         }
     }
@@ -612,9 +802,9 @@ struct DoubaoWebAssistantView: View {
     private func browserIconButton(_ icon: String, enabled: Bool, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(enabled ? Color.primary : Color.secondary.opacity(0.4))
-                .frame(width: 28, height: 26)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(enabled ? Color.primary : Color.secondary.opacity(0.38))
+                .frame(width: 26, height: 26)
                 .background(Color.primary.opacity(0.06), in: Circle())
         }
         .buttonStyle(.liquidGlassPress(scale: 0.90))
@@ -622,46 +812,28 @@ struct DoubaoWebAssistantView: View {
         .help(help)
     }
 
-    private func bridgePill(title: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.caption2.bold())
-                Text(title)
-                    .font(.caption2.weight(.semibold))
-            }
-            .foregroundStyle(tint)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(tint.opacity(0.12), in: Capsule())
-            .overlay(Capsule().strokeBorder(tint.opacity(0.22), lineWidth: 0.7))
+    private func compactCapsuleLabel(title: String, icon: String, tint: Color, prominent: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .bold))
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
-        .buttonStyle(.liquidGlassPress(scale: 0.94))
-    }
-
-    private func bottomBridgeButton(title: String, icon: String, tint: Color, prominent: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.caption.bold())
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(prominent ? .white : tint)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .background(
-                prominent
-                ? AnyShapeStyle(tint.gradient)
-                : AnyShapeStyle(tint.opacity(0.12)),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(prominent ? Color.clear : tint.opacity(0.24), lineWidth: 0.8)
-            )
-        }
-        .buttonStyle(.liquidGlassPress(scale: 0.96, cornerRadius: 12))
+        .foregroundStyle(prominent ? .white : tint)
+        .frame(maxWidth: .infinity)
+        .frame(height: 32)
+        .padding(.horizontal, 6)
+        .background(
+            prominent
+            ? AnyShapeStyle(tint.gradient)
+            : AnyShapeStyle(tint.opacity(0.12)),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(prominent ? Color.clear : tint.opacity(0.24), lineWidth: 0.8)
+        )
     }
 }

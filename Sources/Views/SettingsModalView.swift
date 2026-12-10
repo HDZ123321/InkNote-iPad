@@ -913,6 +913,14 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.1.1 视口精准恢复 · 网页豆包大屏适配 · 手势级防误触") {
+                    Label("视口恢复彻底修复：首帧布局完成后精准恢复上次停留位置与缩放比例，退出/切后台同步落盘，异步 OCR 局部更新绝不覆盖视口", systemImage: "viewfinder.circle.fill")
+                    Label("网页版豆包体验重构：支持常规/宽屏自适应大视口、标准 iPhone 移动单列排版、A-/A+ 网页缩放、单行极简胶囊栏与零重载持久化状态", systemImage: "sparkles.tv.fill")
+                    Label("手势级第三方笔手掌防误触：在 PKDrawingGestureRecognizer 代理层拦截大面积手掌触控，同时完整保留双指缩放与平移", systemImage: "hand.raised.fingers.spread.fill")
+                    Label("竖向长画布导入保护：默认推荐竖向居中排布，选择横向排布时清晰提示并自动升级为无限画布防止裁切", systemImage: "rectangle.portrait.and.arrow.right")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.1 视口记忆 · 竖向居中 · 导入排版 · 第三方笔 · 网页豆包") {
                     Label("画布视口记忆：自动保存最后停留位置与缩放比例，退出重进或后台返回精准回到原位", systemImage: "viewfinder.circle.fill")
                     Label("竖向长画布居中与两侧桌面留白：任意缩放在屏幕中央优雅呈现，向下自动延展零跳动", systemImage: "rectangle.center.inset.filled")
@@ -982,7 +990,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("4.1.0 (视口记忆 · 竖向居中 · 导入排版 · 第三方笔适配 · 网页豆包)").foregroundStyle(.secondary)
+                        Text("4.1.1 (视口精准恢复 · 豆包大屏零重载 · 手势防误触)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")

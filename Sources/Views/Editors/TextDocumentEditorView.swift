@@ -13,6 +13,7 @@ struct TextDocumentEditorView: View {
     @State private var findQuery = ""
     @State private var replaceText = ""
     @State private var showAI = false
+    @State private var hasActivatedAI = false
     @State private var showAISettings = false
     @State private var isLoadingDocument = false
     @State private var shareFile: ShareableFile?
@@ -57,99 +58,112 @@ struct TextDocumentEditorView: View {
                 Divider()
             }
 
-            ZStack {
-                VStack(spacing: 0) {
-                    topBar
-                    Divider()
-
-                    if showFindReplace {
-                        findReplaceBar
+            GeometryReader { geo in
+                ZStack {
+                    VStack(spacing: 0) {
+                        topBar
                         Divider()
-                    }
 
-                    if !isPreviewMode {
-                        formattingBar
-                        Divider()
-                    }
+                        if showFindReplace {
+                            findReplaceBar
+                            Divider()
+                        }
 
-                    if isPreviewMode {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 14) {
-                                Text(title.isEmpty ? "未命名文稿" : title)
-                                    .font(.largeTitle.bold())
-                                    .tracking(-0.6)
-                                    .padding(.bottom, 6)
+                        if !isPreviewMode {
+                            formattingBar
+                            Divider()
+                        }
 
-                                ForEach(Array(markdown.components(separatedBy: "\n\n").enumerated()), id: \.offset) { _, block in
-                                    renderMarkdownBlock(block)
+                        if isPreviewMode {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 14) {
+                                    Text(title.isEmpty ? "未命名文稿" : title)
+                                        .font(.largeTitle.bold())
+                                        .tracking(-0.6)
+                                        .padding(.bottom, 6)
+
+                                    ForEach(Array(markdown.components(separatedBy: "\n\n").enumerated()), id: \.offset) { _, block in
+                                        renderMarkdownBlock(block)
+                                    }
                                 }
+                                .frame(maxWidth: 780, alignment: .leading)
+                                .padding(36)
+                                .frame(maxWidth: .infinity)
                             }
-                            .frame(maxWidth: 780, alignment: .leading)
-                            .padding(36)
+                        } else {
+                            VStack(alignment: .leading, spacing: 0) {
+                                TextField("输入文稿标题...", text: $title)
+                                    .font(.system(size: 30, weight: .bold))
+                                    .textFieldStyle(.plain)
+                                    .padding(.horizontal, 40)
+                                    .padding(.top, 26)
+                                    .padding(.bottom, 10)
+                                    .onChange(of: title) { _, _ in persistChanges() }
+
+                                TextEditor(text: $markdown)
+                                    .font(.system(size: 17))
+                                    .lineSpacing(7)
+                                    .padding(.horizontal, 36)
+                                    .onChange(of: markdown) { _, _ in persistChanges() }
+                            }
+                            .frame(maxWidth: 840)
                             .frame(maxWidth: .infinity)
                         }
-                    } else {
-                        VStack(alignment: .leading, spacing: 0) {
-                            TextField("输入文稿标题...", text: $title)
-                                .font(.system(size: 30, weight: .bold))
-                                .textFieldStyle(.plain)
-                                .padding(.horizontal, 40)
-                                .padding(.top, 26)
-                                .padding(.bottom, 10)
-                                .onChange(of: title) { _, _ in persistChanges() }
+                    }
+                    .background(Color(uiColor: .systemBackground))
 
-                            TextEditor(text: $markdown)
-                                .font(.system(size: 17))
-                                .lineSpacing(7)
-                                .padding(.horizontal, 36)
-                                .onChange(of: markdown) { _, _ in persistChanges() }
+                    if hasActivatedAI || showAI {
+                        VStack {
+                            HStack {
+                                Spacer()
+                                AIAssistantPopoverView(
+                                    settings: store.settings,
+                                    aiMode: Binding(
+                                        get: { store.settings.preferredAIMode },
+                                        set: { store.settings.preferredAIMode = $0 }
+                                    ),
+                                    doubaoCustomPrompt: Binding(
+                                        get: { store.settings.doubaoCustomPrompt },
+                                        set: { store.settings.doubaoCustomPrompt = $0 }
+                                    ),
+                                    doubaoUseDesktopUA: Binding(
+                                        get: { store.settings.doubaoUseDesktopUA },
+                                        set: { store.settings.doubaoUseDesktopUA = $0 }
+                                    ),
+                                    containerSize: geo.size,
+                                    doubaoController: .shared,
+                                    canvasContextProvider: { "文稿标题：\(title)\n\n\(markdown)" },
+                                    onInsertTextToCanvas: { reply in
+                                        markdown += "\n\n" + reply
+                                        persistChanges()
+                                    },
+                                    onInsertMindMapToCanvas: { md in
+                                        markdown += "\n\n## AI 思维导图大纲\n" + md
+                                        persistChanges()
+                                    },
+                                    onOpenAISettings: {
+                                        showAISettings = true
+                                    },
+                                    onSettingsChanged: {
+                                        store.saveSettings()
+                                    },
+                                    onClose: { withAnimation(.snappy) { showAI = false } }
+                                )
+                                .padding(.trailing, 16)
+                                .padding(.top, 56)
+                            }
+                            Spacer()
                         }
-                        .frame(maxWidth: 840)
-                        .frame(maxWidth: .infinity)
+                        .opacity(showAI ? 1 : 0)
+                        .scaleEffect(showAI ? 1.0 : 0.96, anchor: .topTrailing)
+                        .allowsHitTesting(showAI)
+                        .animation(InkMotion.popover, value: showAI)
                     }
                 }
-                .background(Color(uiColor: .systemBackground))
-
-                if showAI {
-                    VStack {
-                        HStack {
-                            Spacer()
-                            AIAssistantPopoverView(
-                                settings: store.settings,
-                                aiMode: Binding(
-                                    get: { store.settings.preferredAIMode },
-                                    set: { store.settings.preferredAIMode = $0 }
-                                ),
-                                doubaoCustomPrompt: Binding(
-                                    get: { store.settings.doubaoCustomPrompt },
-                                    set: { store.settings.doubaoCustomPrompt = $0 }
-                                ),
-                                doubaoUseDesktopUA: Binding(
-                                    get: { store.settings.doubaoUseDesktopUA },
-                                    set: { store.settings.doubaoUseDesktopUA = $0 }
-                                ),
-                                canvasContextProvider: { "文稿标题：\(title)\n\n\(markdown)" },
-                                onInsertTextToCanvas: { reply in
-                                    markdown += "\n\n" + reply
-                                    persistChanges()
-                                },
-                                onInsertMindMapToCanvas: { md in
-                                    markdown += "\n\n## AI 思维导图大纲\n" + md
-                                    persistChanges()
-                                },
-                                onOpenAISettings: {
-                                    showAISettings = true
-                                },
-                                onSettingsChanged: {
-                                    store.saveSettings()
-                                },
-                                onClose: { withAnimation(.snappy) { showAI = false } }
-                            )
-                            .padding(.trailing, 20)
-                            .padding(.top, 60)
-                        }
-                        Spacer()
-                    }
+            }
+            .onChange(of: showAI) { _, visible in
+                if visible && !hasActivatedAI {
+                    hasActivatedAI = true
                 }
             }
         }

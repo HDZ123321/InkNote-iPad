@@ -96,6 +96,7 @@ struct CanvasWorkspaceView: View {
     @State private var currentPPTSlideIndex = 0
     @State private var touchDotLocation: CGPoint? = nil
     @State private var showAIAssistant = false
+    @State private var hasActivatedAIAssistant = false
     @State private var showMindMapPopover = false
     @State private var showStickerPopover = false
     @State private var showTemplatePopover = false
@@ -222,7 +223,7 @@ struct CanvasWorkspaceView: View {
                     }
                 },
                 onCanvasExpanded: { updatedDraft, shiftedDrawing in
-                    store.updateDraft(updatedDraft, bumpDate: false)
+                    store.updateDraft(updatedDraft, bumpDate: false, preserveViewport: false)
                     if let shiftedDrawing {
                         drawing = shiftedDrawing
                         store.saveDrawing(shiftedDrawing, for: draftId)
@@ -694,8 +695,8 @@ struct CanvasWorkspaceView: View {
                 .transition(.inkMaterialize(anchor: .topTrailing, reduceMotion: reduceMotion))
             }
 
-            // Floating AI Assistant Popover (top-right: API Assistant + Web Doubao)
-            if showAIAssistant {
+            // Persistent Floating AI Assistant Popover (kept alive after first open -> ZERO WebView reload on hide/reopen!)
+            if hasActivatedAIAssistant || showAIAssistant {
                 VStack {
                     HStack {
                         Spacer()
@@ -713,6 +714,8 @@ struct CanvasWorkspaceView: View {
                                 get: { store.settings.doubaoUseDesktopUA },
                                 set: { store.settings.doubaoUseDesktopUA = $0 }
                             ),
+                            containerSize: geo.size,
+                            doubaoController: .shared,
                             canvasContextProvider: {
                                 await buildCanvasContextForAI()
                             },
@@ -738,16 +741,21 @@ struct CanvasWorkspaceView: View {
                                 withAnimation(.snappy) { showAIAssistant = false }
                             }
                         )
-                        .padding(.trailing, 24)
-                        .padding(.top, 84)
+                        .padding(.trailing, 16)
+                        .padding(.top, 76)
                     }
                     Spacer()
                 }
-                .transition(.inkMaterialize(anchor: .topTrailing, reduceMotion: reduceMotion))
+                .opacity(showAIAssistant ? 1 : 0)
+                .scaleEffect(showAIAssistant ? 1.0 : 0.96, anchor: .topTrailing)
+                .allowsHitTesting(showAIAssistant)
+                .animation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion), value: showAIAssistant)
+                .zIndex(26)
             }
 
             // Multi-Page PDF / Word Layout Direction Picker Overlay
             if let stagedImport = pendingCanvasImportFile {
+                let isVerticalCanvas = (currentDraft.sizePreset == .verticalInfinite || currentDraft.kind == .vertical)
                 Color.black.opacity(0.24)
                     .ignoresSafeArea()
                     .onTapGesture {
@@ -759,13 +767,16 @@ struct CanvasWorkspaceView: View {
                 ImportLayoutPickerView(
                     fileName: stagedImport.displayName,
                     fileExtension: stagedImport.fileExtension,
-                    initialDirection: store.settings.scanLayoutDirection,
+                    initialDirection: isVerticalCanvas ? .vertical : store.settings.scanLayoutDirection,
                     showPDFNotebookOption: false,
+                    isVerticalInfiniteCanvas: isVerticalCanvas,
                     onConfirm: { direction, setAsDefault, _ in
                         let targetCenter = pendingCanvasImportPoint ?? canvasController.currentViewportCenter()
                         pendingCanvasImportFile = nil
                         pendingCanvasImportPoint = nil
-                        store.settings.scanLayoutDirection = direction
+                        if !isVerticalCanvas || direction == .vertical {
+                            store.settings.scanLayoutDirection = direction
+                        }
                         if setAsDefault {
                             store.settings.askImportLayoutDirection = false
                         }
@@ -932,25 +943,34 @@ struct CanvasWorkspaceView: View {
                 store.activeViewportCenter = pt
             }
         }
+        .onChange(of: showAIAssistant) { _, visible in
+            if visible && !hasActivatedAIAssistant {
+                hasActivatedAIAssistant = true
+            }
+        }
         .onDisappear {
-            store.saveViewportState(
-                for: draftId,
-                center: canvasController.currentViewportCenter(),
-                zoomScale: canvasController.zoomScale,
-                immediate: true
-            )
+            if let vp = canvasController.validViewportState() {
+                store.saveViewportState(
+                    for: draftId,
+                    center: vp.center,
+                    zoomScale: vp.zoomScale,
+                    immediate: true
+                )
+            }
             store.activeViewportCenter = nil
-            store.flushPendingSaves(for: draftId, latestDrawing: drawing)
+            store.flushPendingSaves(for: draftId, latestDrawing: drawing, synchronous: true)
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .inactive || newPhase == .background {
-                store.saveViewportState(
-                    for: draftId,
-                    center: canvasController.currentViewportCenter(),
-                    zoomScale: canvasController.zoomScale,
-                    immediate: true
-                )
-                store.flushPendingSaves(for: draftId, latestDrawing: drawing)
+                if let vp = canvasController.validViewportState() {
+                    store.saveViewportState(
+                        for: draftId,
+                        center: vp.center,
+                        zoomScale: vp.zoomScale,
+                        immediate: true
+                    )
+                }
+                store.flushPendingSaves(for: draftId, latestDrawing: drawing, synchronous: true)
             }
         }
         .background {
@@ -3019,9 +3039,7 @@ struct CanvasWorkspaceView: View {
                 Task {
                     let text = await HandwritingOCRService.recognizeText(from: drawing, darkCanvas: currentDraft.canvasTheme.isDark)
                     await MainActor.run {
-                        var copy = currentDraft
-                        copy.recognizedText = text
-                        store.updateDraft(copy, bumpDate: false)
+                        store.updateRecognizedText(text, for: draftId)
                         ocrStatusText = text.isEmpty ? "未检测到可识别的手写文字。" : "识别完成！"
                     }
                 }
@@ -3081,24 +3099,25 @@ struct CanvasWorkspaceView: View {
         }
         audioService.stopPlayback()
         canvasController.hideNativeToolPicker()
-        store.saveViewportState(
-            for: draftId,
-            center: canvasController.currentViewportCenter(),
-            zoomScale: canvasController.zoomScale,
-            immediate: true
-        )
+        if let vp = canvasController.validViewportState() {
+            store.saveViewportState(
+                for: draftId,
+                center: vp.center,
+                zoomScale: vp.zoomScale,
+                immediate: true
+            )
+        }
         store.saveDrawing(drawing, for: draftId)
-        store.flushPendingSaves(for: draftId, latestDrawing: drawing)
+        store.flushPendingSaves(for: draftId, latestDrawing: drawing, synchronous: true)
         let shouldAutoOCR = (currentDraft.kind == .infinite) ? store.settings.ocrInfiniteEnabled : store.settings.ocrNotesEnabled
         if shouldAutoOCR && !drawing.strokes.isEmpty {
             let capturedDrawing = drawing
-            let draftSnapshot = currentDraft
+            let capturedDraftId = draftId
+            let isDark = currentDraft.canvasTheme.isDark
             Task {
-                let recognized = await HandwritingOCRService.recognizeText(from: capturedDrawing, darkCanvas: draftSnapshot.canvasTheme.isDark)
+                let recognized = await HandwritingOCRService.recognizeText(from: capturedDrawing, darkCanvas: isDark)
                 await MainActor.run {
-                    var updated = draftSnapshot
-                    updated.recognizedText = recognized
-                    store.updateDraft(updated, bumpDate: false)
+                    store.updateRecognizedText(recognized, for: capturedDraftId)
                 }
             }
         }

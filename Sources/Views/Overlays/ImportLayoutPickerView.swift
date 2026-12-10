@@ -7,6 +7,7 @@ struct ImportLayoutPickerView: View {
     let fileExtension: String
     let initialDirection: ScanLayoutDirection
     var showPDFNotebookOption: Bool = false
+    var isVerticalInfiniteCanvas: Bool = false
     let onConfirm: (_ direction: ScanLayoutDirection, _ setAsDefault: Bool, _ importPDFAsPagedNotebook: Bool) -> Void
     let onCancel: () -> Void
 
@@ -19,6 +20,7 @@ struct ImportLayoutPickerView: View {
         fileExtension: String,
         initialDirection: ScanLayoutDirection,
         showPDFNotebookOption: Bool = false,
+        isVerticalInfiniteCanvas: Bool = false,
         onConfirm: @escaping (_ direction: ScanLayoutDirection, _ setAsDefault: Bool, _ importPDFAsPagedNotebook: Bool) -> Void,
         onCancel: @escaping () -> Void
     ) {
@@ -26,9 +28,10 @@ struct ImportLayoutPickerView: View {
         self.fileExtension = fileExtension
         self.initialDirection = initialDirection
         self.showPDFNotebookOption = showPDFNotebookOption
+        self.isVerticalInfiniteCanvas = isVerticalInfiniteCanvas
         self.onConfirm = onConfirm
         self.onCancel = onCancel
-        self._selectedDirection = State(initialValue: initialDirection)
+        self._selectedDirection = State(initialValue: isVerticalInfiniteCanvas ? .vertical : initialDirection)
     }
 
     private var isPDF: Bool {
@@ -68,7 +71,7 @@ struct ImportLayoutPickerView: View {
             HStack(spacing: 12) {
                 layoutOptionCard(
                     direction: .vertical,
-                    title: "竖向排布",
+                    title: isVerticalInfiniteCanvas ? "竖向排布（推荐）" : "竖向排布",
                     subtitle: "从上到下依次排列，适合长文批注与阅读",
                     isSelected: !pdfAsPagedNotebook && selectedDirection == .vertical
                 ) {
@@ -81,7 +84,9 @@ struct ImportLayoutPickerView: View {
                 layoutOptionCard(
                     direction: .horizontal,
                     title: "横向排布",
-                    subtitle: "从左到右平铺展开，适合 PPT 与横向导图",
+                    subtitle: isVerticalInfiniteCanvas
+                        ? "自动升级为无限画布，横向平铺防裁切"
+                        : "从左到右平铺展开，适合 PPT 与横向导图",
                     isSelected: !pdfAsPagedNotebook && selectedDirection == .horizontal
                 ) {
                     withAnimation(InkMotion.glassPress) {
@@ -89,6 +94,26 @@ struct ImportLayoutPickerView: View {
                         selectedDirection = .horizontal
                     }
                 }
+            }
+
+            if isVerticalInfiniteCanvas && !pdfAsPagedNotebook && selectedDirection == .horizontal {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.orange)
+                    Text("当前为「竖向长画布」（固定宽度居中）。选择横向排布时，将自动把本画布升级为「无限画布」，避免破坏定宽纸张比例或裁切页面。")
+                        .font(.caption)
+                        .foregroundStyle(.primary.opacity(0.86))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.9)
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
 
             // Optional Paged PDF Notebook mode when importing from Home Gallery
@@ -162,7 +187,9 @@ struct ImportLayoutPickerView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.down.doc.fill")
                             .font(.subheadline.weight(.semibold))
-                        Text(pdfAsPagedNotebook ? "以分页模式导入" : "开始导入")
+                        Text(pdfAsPagedNotebook
+                             ? "以分页模式导入"
+                             : (isVerticalInfiniteCanvas && selectedDirection == .horizontal ? "升级为无限画布并导入" : "开始导入"))
                             .font(.subheadline.weight(.semibold))
                     }
                     .foregroundStyle(.white)

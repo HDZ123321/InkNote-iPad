@@ -101,6 +101,7 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         pk.isScrollEnabled = true
         pk.delegate = c
         pk.stylusMode = stylusMode
+        pk.installPalmRejectionProxyIfNeeded()
         pk.drawingPolicy = (stylusMode == .applePencilOnly) ? .pencilOnly : .anyInput
         c.isUpdatingFromModel = true
         pk.drawing = drawing
@@ -166,6 +167,7 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         }
 
         pk.stylusMode = stylusMode
+        pk.installPalmRejectionProxyIfNeeded()
         let isAppleOnly = (stylusMode == .applePencilOnly)
         pk.drawingPolicy = isAppleOnly ? .pencilOnly : .anyInput
         scroll.panGestureRecognizer.minimumNumberOfTouches = isAppleOnly ? 1 : 2

@@ -231,13 +231,34 @@ final class DraftStore: ObservableObject {
         return draft
     }
 
-    func updateDraft(_ updated: Draft, bumpDate: Bool = true) {
+    func updateDraft(_ updated: Draft, bumpDate: Bool = true, preserveViewport: Bool = true) {
         guard let idx = drafts.firstIndex(where: { $0.id == updated.id }) else { return }
         var copy = updated
+        if preserveViewport {
+            if let pending = pendingViewports[updated.id] {
+                copy.lastViewportCenterX = Double(pending.center.x)
+                copy.lastViewportCenterY = Double(pending.center.y)
+                copy.lastZoomScale = Double(pending.zoom)
+            } else if copy.lastViewportCenterX == nil, let existingX = drafts[idx].lastViewportCenterX {
+                copy.lastViewportCenterX = existingX
+                copy.lastViewportCenterY = drafts[idx].lastViewportCenterY
+                copy.lastZoomScale = drafts[idx].lastZoomScale
+            }
+        } else {
+            pendingViewports.removeValue(forKey: updated.id)
+        }
         if bumpDate {
             copy.updatedAt = Date()
         }
         drafts[idx] = copy
+        persistMetadata()
+    }
+
+    /// Partial update for asynchronous OCR recognized text so background OCR NEVER overwrites newer viewport state or canvas objects.
+    func updateRecognizedText(_ text: String, for draftId: UUID) {
+        guard let idx = drafts.firstIndex(where: { $0.id == draftId }) else { return }
+        guard drafts[idx].recognizedText != text else { return }
+        drafts[idx].recognizedText = text
         persistMetadata()
     }
 
@@ -460,7 +481,8 @@ final class DraftStore: ObservableObject {
     }
 
     /// Immediately flushes all debounced drawing/metadata/thumbnail/viewport writes (called on draft exit & app background).
-    func flushPendingSaves(for specificDraftId: UUID? = nil, latestDrawing: PKDrawing? = nil) {
+    /// Pass `synchronous: true` on workspace exit and backgrounding so metadata (including last viewport) is 100% written to disk before process termination.
+    func flushPendingSaves(for specificDraftId: UUID? = nil, latestDrawing: PKDrawing? = nil, synchronous: Bool = false) {
         if let id = specificDraftId {
             commitPendingViewport(for: id, persistImmediately: false)
         } else {
@@ -493,8 +515,13 @@ final class DraftStore: ObservableObject {
             if let drawing = pendingDrawingsToFlush.removeValue(forKey: id) {
                 let url = drawingURL(for: id)
                 let rawData = drawing.dataRepresentation()
-                ioQueue.async {
+                let writeBlock = {
                     try? rawData.write(to: url, options: .atomic)
+                }
+                if synchronous {
+                    ioQueue.sync(execute: writeBlock)
+                } else {
+                    ioQueue.async(execute: writeBlock)
                 }
                 if let current = draft(for: id) {
                     regenerateThumbnail(for: current, drawing: drawing)
@@ -508,7 +535,10 @@ final class DraftStore: ObservableObject {
             metadataSaveWorkItem?.cancel()
             metadataSaveWorkItem = nil
             hasPendingMetadataWrite = false
-            writeMetadataNow(async: true)
+            writeMetadataNow(async: !synchronous)
+        } else if synchronous {
+            // Drain any previously queued async metadata writes on ioQueue before returning
+            ioQueue.sync {}
         }
     }
 
@@ -845,7 +875,7 @@ final class DraftStore: ObservableObject {
         if file.isPDF {
             let pages = DocumentCanvasImportService.renderPDFPages(url: file.stagedURL, maxPages: 12)
             if !pages.isEmpty {
-                let count = appendRenderedPages(
+                let result = appendRenderedPages(
                     pages,
                     to: &target,
                     around: CGPoint(x: originX, y: originY),
@@ -854,14 +884,15 @@ final class DraftStore: ObservableObject {
                 updateDraft(target)
                 regenerateThumbnail(for: target, drawing: loadDrawing(for: target.id))
                 let dirLabel = resolvedDirection == .horizontal ? "横向" : "竖向"
-                return "已将 PDF「\(file.displayName)」共 \(count) 页以\(dirLabel)排布贴到当前画布，可直接用笔批注"
+                let upgradeNote = result.upgradedToInfinite ? "（已自动升级为无限画布）" : ""
+                return "已将 PDF「\(file.displayName)」共 \(result.count) 页以\(dirLabel)排布贴到当前画布\(upgradeNote)，可直接用笔批注"
             }
         }
 
         if file.isOfficeOrRichDoc {
             let rendered = await DocumentCanvasImportService.renderOfficeDocument(url: file.stagedURL, maxPages: 14)
             if !rendered.pages.isEmpty {
-                let count = appendRenderedPages(
+                let result = appendRenderedPages(
                     rendered.pages,
                     to: &target,
                     around: CGPoint(x: originX, y: originY),
@@ -874,7 +905,8 @@ final class DraftStore: ObservableObject {
                 updateDraft(target)
                 regenerateThumbnail(for: target, drawing: loadDrawing(for: target.id))
                 let dirLabel = resolvedDirection == .horizontal ? "横向" : "竖向"
-                return "已将文档「\(file.displayName).\(file.fileExtension)」解析为 \(count) 页（\(dirLabel)排布）贴到画布，可直接批注与 AI 提问"
+                let upgradeNote = result.upgradedToInfinite ? "（已自动升级为无限画布）" : ""
+                return "已将文档「\(file.displayName).\(file.fileExtension)」解析为 \(result.count) 页（\(dirLabel)排布\(upgradeNote)）贴到画布，可直接批注与 AI 提问"
             } else {
                 // Graceful fallback: embed interactive QuickLook-capable document card
                 return await pasteFileOntoCanvas(file, draftId: draftId, at: center, asInteractiveCard: true, layoutDirection: resolvedDirection)
@@ -885,17 +917,33 @@ final class DraftStore: ObservableObject {
         return await pasteFileOntoCanvas(file, draftId: draftId, at: center, asInteractiveCard: true, layoutDirection: resolvedDirection)
     }
 
+    @discardableResult
     private func appendRenderedPages(
         _ images: [UIImage],
         to draft: inout Draft,
         around center: CGPoint,
         layoutDirection: ScanLayoutDirection? = nil
-    ) -> Int {
+    ) -> (count: Int, upgradedToInfinite: Bool) {
         let direction = layoutDirection ?? settings.scanLayoutDirection
         let isHorizontal = (direction == .horizontal)
-        let pageW: Double = draft.sizePreset.isFixedPaper ? min(560.0, draft.canvasWidth * 0.72) : 520.0
+        let isVerticalCanvas = (draft.sizePreset == .verticalInfinite || draft.kind == .vertical)
+        let pageW: Double
+        if draft.sizePreset.isFixedPaper {
+            pageW = min(560.0, draft.canvasWidth * 0.72)
+        } else if isVerticalCanvas && !isHorizontal {
+            // Keep vertical multi-page imports centered cleanly inside fixed vertical paper width
+            pageW = min(760.0, max(440.0, draft.canvasWidth - 120.0))
+        } else {
+            pageW = 520.0
+        }
+
         let gap: Double = 28.0
-        var cursorX = max(40.0, Double(center.x) - pageW / 2)
+        var cursorX: Double
+        if isVerticalCanvas && !isHorizontal {
+            cursorX = max(40.0, (draft.canvasWidth - pageW) * 0.5)
+        } else {
+            cursorX = max(40.0, Double(center.x) - pageW / 2)
+        }
         var cursorY = max(40.0, Double(center.y) - 240.0)
         var maxRightX = cursorX
         var maxBottomY = cursorY
@@ -918,18 +966,33 @@ final class DraftStore: ObservableObject {
             added += 1
         }
 
-        // Safely expand canvas dimensions when imported pages extend beyond current bounds so pages are NEVER clipped
+        // Safely expand canvas dimensions when imported pages extend beyond current bounds so pages are NEVER clipped.
+        // If horizontal multi-page layout is chosen on a Vertical Infinite Canvas, upgrade to `.infinite` so fixed-width centering isn't distorted.
         let maxDimension: Double = 32_000
+        var upgradedToInfinite = false
         if !draft.sizePreset.isFixedPaper {
-            if maxRightX + 180 > draft.canvasWidth {
-                draft.canvasWidth = min(maxDimension, maxRightX + 360)
-            }
-            if maxBottomY + 180 > draft.canvasHeight {
-                draft.canvasHeight = min(maxDimension, maxBottomY + 420)
+            if isVerticalCanvas && isHorizontal && (added > 1 || maxRightX + 120 > draft.canvasWidth) {
+                draft.sizePreset = .infinite
+                draft.kind = .infinite
+                upgradedToInfinite = true
+                draft.canvasWidth = min(maxDimension, max(draft.canvasWidth, max(2400.0, maxRightX + 360.0)))
+                draft.canvasHeight = min(maxDimension, max(draft.canvasHeight, maxBottomY + 420.0))
+            } else if isVerticalCanvas && !isHorizontal {
+                // Only grow downward for vertical infinite canvas
+                if maxBottomY + 180 > draft.canvasHeight {
+                    draft.canvasHeight = min(maxDimension, maxBottomY + 420.0)
+                }
+            } else {
+                if maxRightX + 180 > draft.canvasWidth {
+                    draft.canvasWidth = min(maxDimension, maxRightX + 360.0)
+                }
+                if maxBottomY + 180 > draft.canvasHeight {
+                    draft.canvasHeight = min(maxDimension, maxBottomY + 420.0)
+                }
             }
         }
 
-        return added
+        return (added, upgradedToInfinite)
     }
 
     // MARK: - Cache Management

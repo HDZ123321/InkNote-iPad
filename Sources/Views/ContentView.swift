@@ -127,7 +127,9 @@ struct ContentView: View {
         .animation(InkMotion.adaptive(InkMotion.toast, reduceMotion: reduceMotion), value: incomingStatusToast)
         .onChange(of: store.pendingIncomingFile?.id) { _, newId in
             if newId != nil {
-                incomingLayoutDirection = store.settings.scanLayoutDirection
+                let targetCanvas = activeCanvasDraft ?? latestCanvasDraft
+                let targetIsVertical = (targetCanvas?.sizePreset == .verticalInfinite || targetCanvas?.kind == .vertical)
+                incomingLayoutDirection = targetIsVertical ? .vertical : store.settings.scanLayoutDirection
                 incomingRememberLayoutDefault = false
             }
         }
@@ -196,6 +198,19 @@ struct ContentView: View {
                                     title: { $0 == .vertical ? "竖向（上→下）" : "横向（左→右）" },
                                     compact: true
                                 )
+                            }
+
+                            if let target = (activeCanvasDraft ?? latestCanvasDraft),
+                               (target.sizePreset == .verticalInfinite || target.kind == .vertical),
+                               incomingLayoutDirection == .horizontal {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "info.circle.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                    Text("目标画布为竖向长画布，横向排布将自动升级为无限画布以防裁切")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
 
                             if store.settings.askImportLayoutDirection {
