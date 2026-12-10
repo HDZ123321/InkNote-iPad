@@ -3285,27 +3285,38 @@ struct CanvasWorkspaceView: View {
         return (lines.last ?? "", nil)
     }
 
+    @MainActor
     private func buildCanvasContextForAI() async -> String {
+        let draftTitle = currentDraft.displayTitle
         if let selected = lassoAIContextText, !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "用户通过套索重点圈选的手写内容：\n\(selected)\n\n（所属草稿：\(currentDraft.displayTitle)）"
+            return "用户通过套索重点圈选的手写内容：\n\(selected)\n\n（所属草稿：\(draftTitle)）"
         }
 
-        var parts: [String] = ["草稿标题：\(currentDraft.displayTitle)"]
+        let capturedDraftId = currentDraft.id
+        let capturedTexts = currentDraft.textItems
+            .map(\.text)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let capturedFormulas = currentDraft.formulaItems
+            .map(\.formula)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let capturedDrawing = drawing
+        let isDark = currentDraft.canvasTheme.isDark
 
-        let texts = currentDraft.textItems.map(\.text).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        if !texts.isEmpty {
-            parts.append("画布文本：\n" + texts.joined(separator: "\n---\n"))
+        var parts: [String] = ["草稿标题：\(draftTitle)"]
+
+        if !capturedTexts.isEmpty {
+            parts.append("画布文本：\n" + capturedTexts.joined(separator: "\n---\n"))
         }
 
-        if !drawing.strokes.isEmpty {
-            let recognized = await HandwritingOCRService.recognizeText(from: drawing, darkCanvas: currentDraft.canvasTheme.isDark)
+        if !capturedFormulas.isEmpty {
+            parts.append("画布公式：\n" + capturedFormulas.joined(separator: "\n"))
+        }
+
+        if !capturedDrawing.strokes.isEmpty {
+            let recognized = await HandwritingOCRService.recognizeText(from: capturedDrawing, darkCanvas: isDark)
             if !recognized.isEmpty {
                 parts.append("手写识别内容：\n" + recognized)
-                await MainActor.run {
-                    var copy = currentDraft
-                    copy.recognizedText = recognized
-                    store.updateDraft(copy, bumpDate: false)
-                }
+                store.updateRecognizedText(recognized, for: capturedDraftId)
             }
         }
 

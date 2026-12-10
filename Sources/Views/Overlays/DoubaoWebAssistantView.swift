@@ -176,6 +176,10 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     /// Attempts to inject prompt text directly into Doubao's active chat input box via resilient JS.
     /// Calls `completion(true)` if injected cleanly, or `completion(false)` if DOM is unavailable (caller falls back to clipboard).
     func injectPromptIntoInput(_ text: String, completion: @escaping (Bool) -> Void) {
+        guard webView.window != nil else {
+            completion(false)
+            return
+        }
         guard let encodedData = try? JSONSerialization.data(withJSONObject: [text]),
               let encodedArray = String(data: encodedData, encoding: .utf8) else {
             completion(false)
@@ -184,60 +188,68 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
 
         let js = """
         (function() {
-            const payload = (\(encodedArray))[0];
-            function isVisible(el) {
-                if (!el) return false;
-                const r = el.getBoundingClientRect();
-                return r.width > 30 && r.height > 16;
-            }
-            const selectors = [
-                'textarea[data-testid*="chat_input"]',
-                'textarea[placeholder*="发消息"]',
-                'textarea[placeholder*="问"]',
-                'textarea[placeholder*="输入"]',
-                'textarea',
-                '[contenteditable="true"][role="textbox"]',
-                '[contenteditable="true"]'
-            ];
-            let target = null;
-            for (const sel of selectors) {
-                const list = Array.from(document.querySelectorAll(sel)).filter(isVisible);
-                if (list.length > 0) {
-                    target = list[list.length - 1];
-                    break;
+            try {
+                const payload = (\(encodedArray))[0];
+                function isVisible(el) {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 30 && r.height > 16;
                 }
-            }
-            if (!target) return false;
-            target.focus();
-            if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
-                const proto = target.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                if (setter) setter.call(target, payload);
-                else target.value = payload;
-                target.dispatchEvent(new Event('input', { bubbles: true }));
-                target.dispatchEvent(new Event('change', { bubbles: true }));
-                return true;
-            }
-            if (target.isContentEditable) {
-                try {
-                    const sel = window.getSelection();
-                    const range = document.createRange();
-                    range.selectNodeContents(target);
-                    sel.removeAllRanges();
-                    sel.addRange(range);
-                    document.execCommand('insertText', false, payload);
-                } catch (e) {
-                    target.innerText = payload;
+                const selectors = [
+                    'textarea[data-testid*="chat_input"]',
+                    'textarea[placeholder*="发消息"]',
+                    'textarea[placeholder*="问"]',
+                    'textarea[placeholder*="输入"]',
+                    'textarea',
+                    '[contenteditable="true"][role="textbox"]',
+                    '[contenteditable="true"]'
+                ];
+                let target = null;
+                for (const sel of selectors) {
+                    const list = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+                    if (list.length > 0) {
+                        target = list[list.length - 1];
+                        break;
+                    }
                 }
-                target.dispatchEvent(new InputEvent('input', { bubbles: true, data: payload }));
-                return true;
+                if (!target) return false;
+                target.focus();
+                if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
+                    const proto = target.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                    if (setter) setter.call(target, payload);
+                    else target.value = payload;
+                    target.dispatchEvent(new Event('input', { bubbles: true }));
+                    target.dispatchEvent(new Event('change', { bubbles: true }));
+                    return true;
+                }
+                if (target.isContentEditable) {
+                    try {
+                        const sel = window.getSelection();
+                        const range = document.createRange();
+                        range.selectNodeContents(target);
+                        sel.removeAllRanges();
+                        sel.addRange(range);
+                        document.execCommand('insertText', false, payload);
+                    } catch (e) {
+                        target.innerText = payload;
+                    }
+                    try {
+                        target.dispatchEvent(new InputEvent('input', { bubbles: true, data: payload }));
+                    } catch (e) {
+                        target.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
+                    return true;
+                }
+                return false;
+            } catch (e) {
+                return false;
             }
-            return false;
         })();
         """
 
         webView.evaluateJavaScript(js) { result, _ in
-            let success = (result as? Bool) ?? false
+            let success = (result as? Bool) ?? ((result as? NSNumber)?.boolValue ?? false)
             Task { @MainActor in
                 completion(success)
             }
@@ -488,7 +500,7 @@ struct DoubaoWebAssistantView: View {
     @Binding var customPrompt: String
     @Binding var useDesktopUA: Bool
     let isExpanded: Bool
-    let canvasContextProvider: () async -> String
+    let canvasContextProvider: @MainActor () async -> String
     var selectionBanner: String? = nil
     let onInsertTextToCanvas: (String) -> Void
     let onInsertMindMapToCanvas: (String) -> Void
@@ -905,42 +917,47 @@ struct DoubaoWebAssistantView: View {
 
     // MARK: - Bridge Helpers
 
+    @MainActor
     private func sendAdaptationPrompt() {
         let text = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        controller.injectPromptIntoInput(text) { injected in
-            if injected {
-                showStatus("已填入 InkNote 适配提示词，点发送即可生效")
-            } else {
-                UIPasteboard.general.string = text
-                showStatus("已复制适配提示词，请在豆包输入框粘贴发送")
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            controller.injectPromptIntoInput(text) { injected in
+                if injected {
+                    showStatus("已填入 InkNote 适配提示词，点发送即可生效")
+                } else {
+                    UIPasteboard.general.string = text
+                    showStatus("已复制适配提示词，请在豆包输入框粘贴发送")
+                }
             }
         }
     }
 
+    @MainActor
     private func sendCanvasContent(prefix: String) {
         guard !isReadingCanvas else { return }
-        isReadingCanvas = true
-        Task {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !isReadingCanvas else { return }
+            isReadingCanvas = true
             let sourceText: String
             if let sel = selectionBanner?.trimmingCharacters(in: .whitespacesAndNewlines), !sel.isEmpty {
                 sourceText = sel
             } else {
                 sourceText = await canvasContextProvider()
             }
-            await MainActor.run {
-                isReadingCanvas = false
-                let trimmed = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
-                let composed = trimmed.isEmpty
-                    ? prefix
-                    : "\(prefix)\n\n---\n\(trimmed)"
-                controller.injectPromptIntoInput(composed) { injected in
-                    if injected {
-                        showStatus("已将画布内容填入豆包输入框")
-                    } else {
-                        UIPasteboard.general.string = composed
-                        showStatus("已复制画布内容与指令，请在豆包输入框粘贴")
-                    }
+            isReadingCanvas = false
+            let trimmed = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let composed = trimmed.isEmpty
+                ? prefix
+                : "\(prefix)\n\n---\n\(trimmed)"
+            controller.injectPromptIntoInput(composed) { injected in
+                if injected {
+                    showStatus("已将画布内容填入豆包输入框")
+                } else {
+                    UIPasteboard.general.string = composed
+                    showStatus("已复制画布内容与指令，请在豆包输入框粘贴")
                 }
             }
         }

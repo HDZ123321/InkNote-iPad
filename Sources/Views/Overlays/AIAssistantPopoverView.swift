@@ -37,7 +37,7 @@ struct AIAssistantPopoverView: View {
     @Binding var doubaoUseDesktopUA: Bool
     var containerSize: CGSize = CGSize(width: 1194, height: 834)
     let doubaoController: DoubaoWebController
-    let canvasContextProvider: () async -> String
+    let canvasContextProvider: @MainActor () async -> String
     var selectionBanner: String? = nil
     var onClearSelection: (() -> Void)? = nil
     let onInsertTextToCanvas: (String) -> Void

@@ -6,24 +6,41 @@ import Vision
 enum HandwritingOCRService {
     /// Recognizes handwritten text from a PKDrawing using on-device Apple Vision OCR.
     static func recognizeText(from drawing: PKDrawing, darkCanvas: Bool = false) async -> String {
-        guard !drawing.strokes.isEmpty, !drawing.bounds.isNull else { return "" }
+        guard !drawing.strokes.isEmpty,
+              !drawing.bounds.isNull,
+              !drawing.bounds.isEmpty,
+              !drawing.bounds.isInfinite,
+              drawing.bounds.width.isFinite,
+              drawing.bounds.height.isFinite else { return "" }
 
         let padding: CGFloat = 40
         let rect = drawing.bounds.insetBy(dx: -padding, dy: -padding)
-        guard rect.width > 4, rect.height > 4 else { return "" }
+        guard rect.width > 4, rect.height > 4, rect.width.isFinite, rect.height.isFinite else { return "" }
 
-        // Render high-contrast image on white background for optimal Vision OCR accuracy
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: min(rect.width * 2, 2400), height: min(rect.height * 2, 2400)))
-        let renderedImage = renderer.image { ctx in
-            let outRect = CGRect(origin: .zero, size: renderer.format.bounds.size)
-            UIColor.white.setFill()
-            ctx.fill(outRect)
+        let maxDim: CGFloat = 2048
+        let renderScale = max(0.1, min(2.0, maxDim / max(rect.width, rect.height)))
+        let pixelSize = CGSize(
+            width: max(1, min(maxDim, ceil(rect.width * renderScale))),
+            height: max(1, min(maxDim, ceil(rect.height * renderScale)))
+        )
 
-            var inkImage: UIImage?
-            UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                inkImage = drawing.image(from: rect, scale: 2.0)
+        // Render high-contrast image on white background on the main actor with clamped bitmap dimensions
+        let renderedImage: UIImage = await MainActor.run {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1.0
+            format.opaque = true
+            let renderer = UIGraphicsImageRenderer(size: pixelSize, format: format)
+            return renderer.image { ctx in
+                let outRect = CGRect(origin: .zero, size: pixelSize)
+                UIColor.white.setFill()
+                ctx.fill(outRect)
+
+                var inkImage: UIImage?
+                UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                    inkImage = drawing.image(from: rect, scale: renderScale)
+                }
+                inkImage?.draw(in: outRect)
             }
-            inkImage?.draw(in: outRect)
         }
 
         return await recognizeText(from: renderedImage)
@@ -35,11 +52,7 @@ enum HandwritingOCRService {
 
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let request = VNRecognizeTextRequest { req, _ in
-                    let observations = (req.results as? [VNRecognizedTextObservation]) ?? []
-                    let lines = observations.compactMap { $0.topCandidates(1).first?.string }
-                    continuation.resume(returning: lines.joined(separator: "\n"))
-                }
+                let request = VNRecognizeTextRequest()
                 request.recognitionLevel = .accurate
                 request.usesLanguageCorrection = true
                 request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
@@ -47,6 +60,9 @@ enum HandwritingOCRService {
                 let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
                 do {
                     try handler.perform([request])
+                    let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
+                    let lines = observations.compactMap { $0.topCandidates(1).first?.string }
+                    continuation.resume(returning: lines.joined(separator: "\n"))
                 } catch {
                     continuation.resume(returning: "")
                 }

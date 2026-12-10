@@ -913,6 +913,13 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.1.4 豆包「发画布」闪退彻底修复 · OCR 内存与线程安全加固") {
+                    Label("修复网页豆包点击「发画布」菜单指令闪退：手写 OCR 渲染移回主线程并严格限制位图尺寸（≤2048px），杜绝大画布显存越界与 OOM", systemImage: "checkmark.shield.fill")
+                    Label("修复 Vision OCR 异步回调潜在双重 resume 风险，并将画布上下文读取改为 @MainActor 快照与增量更新，不再打断当前视口", systemImage: "cpu.fill")
+                    Label("优化豆包菜单关闭与输入注入时序：等待菜单收起后再更新状态与聚焦网页输入框，增强 JS 注入容错与画布公式上下文支持", systemImage: "paperplane.fill")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.1.3 AI 面板稳定性 · KaTeX 公式精准提取与可读渲染") {
                     Label("修复切换 API 助手与网页豆包时的越界裁切：自动平滑校正悬浮窗位置，避免底部操作栏与输入框移出屏幕", systemImage: "rectangle.inset.filled")
                     Label("修复 API 助手「重新生成」丢失思维导图导入标记，并增加并发请求防重入保护避免连点重复发送", systemImage: "arrow.clockwise.circle.fill")
@@ -1006,7 +1013,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("4.1.3 (AI 面板防越界 · 防重入 · KaTeX 公式抓取与美化)").foregroundStyle(.secondary)
+                        Text("4.1.4 (豆包「发画布」防闪退 · OCR 线程与内存加固)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")
