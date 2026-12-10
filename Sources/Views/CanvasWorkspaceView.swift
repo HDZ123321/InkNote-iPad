@@ -148,6 +148,192 @@ struct CanvasWorkspaceView: View {
     }
 
     var body: some View {
+        workspaceRootZStack
+            .onAppear {
+                handleWorkspaceAppear()
+            }
+            .onChange(of: draftId) { _, _ in
+                diagnostics.setActiveContext("画布:\(currentDraft.displayTitle)")
+                DiagnosticsService.log(.feature, level: .info, source: "CanvasWorkspace", "切换画布「\(currentDraft.displayTitle)」")
+            }
+            .onChange(of: showAIAssistant) { _, visible in
+                if visible && !hasActivatedAIAssistant {
+                    hasActivatedAIAssistant = true
+                }
+                if visible {
+                    DiagnosticsService.log(.feature, level: .info, source: "CanvasWorkspace", "打开 AI 助手面板 (模式: \(store.settings.preferredAIMode.rawValue))")
+                }
+            }
+            .onChange(of: diagnostics.isPowerSavingActive) { _, active in
+                if active {
+                    showHandwritingToast("已启用冷静省电模式，降低光效与渲染负载")
+                }
+            }
+            .onDisappear {
+                handleWorkspaceDisappear()
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .inactive || newPhase == .background {
+                    flushViewportAndDrawingNow()
+                }
+            }
+            .background {
+                Color.clear
+                    .sheet(isPresented: $isShowingCanvasFileImporter) {
+                        NativeDocumentPickerSheet(
+                            onPicked: { url in
+                                isShowingCanvasFileImporter = false
+                                handlePickedCanvasFile(url)
+                            },
+                            onCancelled: {
+                                isShowingCanvasFileImporter = false
+                                pendingInsertCanvasPoint = nil
+                            }
+                        )
+                    }
+            }
+            .photosPicker(isPresented: $isShowingLongPressPhotoPicker, selection: $selectedPhotoItem, matching: .images)
+            .onChange(of: selectedPhotoItem) { _, newItem in
+                handleSelectedPhotoChange(newItem)
+            }
+            .sheet(isPresented: $showSettingsModal, onDismiss: {
+                settingsInitialSection = nil
+            }) {
+                SettingsModalView(initialSection: settingsInitialSection)
+                    .environmentObject(store)
+                    .presentationBackground(.clear)
+                    .presentationCornerRadius(34)
+            }
+            .sheet(item: $shareFile) { file in
+                ActivityShareSheet(url: file.url)
+            }
+            .confirmationDialog("确定清空本页所有手写笔迹吗？", isPresented: $isConfirmingClear, titleVisibility: .visible) {
+                Button("清空手写", role: .destructive) {
+                    canvasController.clearDrawing { empty in
+                        drawing = empty
+                        store.saveDrawing(empty, for: draftId)
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            }
+            .alert("重命名草稿", isPresented: $isRenamingDraft) {
+                TextField("草稿标题", text: $renameInput)
+                Button("取消", role: .cancel) {}
+                Button("保存") {
+                    store.renameDraft(draftId: draftId, newTitle: renameInput)
+                }
+            }
+            .alert("重命名 PPT 视图", isPresented: Binding(
+                get: { renamingBookmark != nil },
+                set: { if !$0 { renamingBookmark = nil } }
+            )) {
+                TextField("视图名称", text: $bookmarkRenameInput)
+                Button("取消", role: .cancel) {}
+                Button("保存") {
+                    if let target = renamingBookmark {
+                        let clean = bookmarkRenameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        var copy = currentDraft
+                        if let idx = copy.bookmarks.firstIndex(where: { $0.id == target.id }) {
+                            copy.bookmarks[idx].name = clean.isEmpty ? target.name : clean
+                            store.updateDraft(copy, bumpDate: false)
+                        }
+                    }
+                    renamingBookmark = nil
+                }
+            }
+            .alert("插入网页卡片", isPresented: $isPromptingWebURL) {
+                TextField("输入网址（如 https://zh.wikipedia.org）", text: $webURLInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("取消", role: .cancel) {
+                    pendingInsertCanvasPoint = nil
+                }
+                Button("插入画布") {
+                    let pt = pendingInsertCanvasPoint
+                    pendingInsertCanvasPoint = nil
+                    insertWebCardItem(urlString: webURLInput, at: pt)
+                }
+            }
+            .alert("提示", isPresented: Binding(
+                get: { alertMessage != nil },
+                set: { if !$0 { alertMessage = nil } }
+            )) {
+                Button("确定", role: .cancel) {}
+            } message: {
+                Text(alertMessage ?? "")
+            }
+            .statusBarHidden(!store.settings.showStatusBar)
+    }
+
+    private func handleWorkspaceAppear() {
+        drawing = store.loadDrawing(for: draftId)
+        drawingRevision += 1
+        syncActiveToolFromConfig(.pen)
+        if currentDraft.canvasTheme.isDark && selectedColorHex == "#1C1C1E" {
+            selectedColorHex = "#5AC8FA"
+        }
+        canvasController.onViewportCenterChanged = { pt in
+            store.activeViewportCenter = pt
+        }
+        diagnostics.setActiveContext("画布:\(currentDraft.displayTitle)")
+        DiagnosticsService.log(
+            .feature,
+            level: .info,
+            source: "CanvasWorkspace",
+            "打开画布「\(currentDraft.displayTitle)」(\(currentDraft.kind.rawValue), \(Int(currentDraft.canvasWidth))×\(Int(currentDraft.canvasHeight)), 笔画 \(drawing.strokes.count))"
+        )
+    }
+
+    private func handleWorkspaceDisappear() {
+        diagnostics.setActiveContext("首页")
+        flushViewportAndDrawingNow()
+        store.activeViewportCenter = nil
+    }
+
+    private func flushViewportAndDrawingNow() {
+        if let vp = canvasController.validViewportState() {
+            store.saveViewportState(
+                for: draftId,
+                center: vp.center,
+                zoomScale: vp.zoomScale,
+                immediate: true
+            )
+        }
+        store.flushPendingSaves(for: draftId, latestDrawing: drawing, synchronous: true)
+    }
+
+    private func handleSelectedPhotoChange(_ newItem: PhotosPickerItem?) {
+        guard let newItem else { return }
+        let targetCenter = pendingInsertCanvasPoint ?? canvasController.currentViewportCenter()
+        pendingInsertCanvasPoint = nil
+        Task {
+            if let data = try? await newItem.loadTransferable(type: Data.self),
+               let uiImage = UIImage(data: data),
+               let fileName = store.saveMediaImage(
+                   uiImage,
+                   compressed: currentDraft.kind == .infinite ? store.settings.compressImagesInfinite : store.settings.compressImagesNotes
+               ) {
+                await MainActor.run {
+                    let aspect = max(0.3, min(2.5, uiImage.size.height / max(1, uiImage.size.width)))
+                    var updated = currentDraft
+                    updated.imageItems.append(
+                        CanvasImageItem(
+                            fileName: fileName,
+                            x: Double(targetCenter.x - 180),
+                            y: Double(targetCenter.y - 120),
+                            width: 360,
+                            height: Double(360 * aspect)
+                        )
+                    )
+                    store.updateDraft(updated)
+                    activeTool = .select
+                }
+            }
+            await MainActor.run { selectedPhotoItem = nil }
+        }
+    }
+
+    private var workspaceRootZStack: some View {
         ZStack {
             // Fullscreen Zoomable Infinite / Standard Paper Canvas (shares exact fullscreen coordinates with SmartLasso)
             InfiniteCanvasView(
@@ -936,180 +1122,6 @@ struct CanvasWorkspaceView: View {
                 .zIndex(90)
             }
         } // end root ZStack
-        .onAppear {
-            drawing = store.loadDrawing(for: draftId)
-            drawingRevision += 1
-            syncActiveToolFromConfig(.pen)
-            if currentDraft.canvasTheme.isDark && selectedColorHex == "#1C1C1E" {
-                selectedColorHex = "#5AC8FA"
-            }
-            canvasController.onViewportCenterChanged = { pt in
-                store.activeViewportCenter = pt
-            }
-            diagnostics.setActiveContext("画布:\(currentDraft.displayTitle)")
-            DiagnosticsService.log(
-                .feature,
-                level: .info,
-                source: "CanvasWorkspace",
-                "打开画布「\(currentDraft.displayTitle)」(\(currentDraft.kind.rawValue), \(Int(currentDraft.canvasWidth))×\(Int(currentDraft.canvasHeight)), 笔画 \(drawing.strokes.count))"
-            )
-        }
-        .onChange(of: draftId) { _, _ in
-            diagnostics.setActiveContext("画布:\(currentDraft.displayTitle)")
-            DiagnosticsService.log(.feature, level: .info, source: "CanvasWorkspace", "切换画布「\(currentDraft.displayTitle)」")
-        }
-        .onChange(of: showAIAssistant) { _, visible in
-            if visible && !hasActivatedAIAssistant {
-                hasActivatedAIAssistant = true
-            }
-            if visible {
-                DiagnosticsService.log(.feature, level: .info, source: "CanvasWorkspace", "打开 AI 助手面板 (模式: \(store.settings.preferredAIMode.rawValue))")
-            }
-        }
-        .onChange(of: diagnostics.isPowerSavingActive) { _, active in
-            if active {
-                showHandwritingToast("已启用冷静省电模式，降低光效与渲染负载")
-            }
-        }
-        .onDisappear {
-            diagnostics.setActiveContext("首页")
-            if let vp = canvasController.validViewportState() {
-                store.saveViewportState(
-                    for: draftId,
-                    center: vp.center,
-                    zoomScale: vp.zoomScale,
-                    immediate: true
-                )
-            }
-            store.activeViewportCenter = nil
-            store.flushPendingSaves(for: draftId, latestDrawing: drawing, synchronous: true)
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .inactive || newPhase == .background {
-                if let vp = canvasController.validViewportState() {
-                    store.saveViewportState(
-                        for: draftId,
-                        center: vp.center,
-                        zoomScale: vp.zoomScale,
-                        immediate: true
-                    )
-                }
-                store.flushPendingSaves(for: draftId, latestDrawing: drawing, synchronous: true)
-            }
-        }
-        .background {
-            Color.clear
-                .sheet(isPresented: $isShowingCanvasFileImporter) {
-                    NativeDocumentPickerSheet(
-                        onPicked: { url in
-                            isShowingCanvasFileImporter = false
-                            handlePickedCanvasFile(url)
-                        },
-                        onCancelled: {
-                            isShowingCanvasFileImporter = false
-                            pendingInsertCanvasPoint = nil
-                        }
-                    )
-                }
-        }
-        .photosPicker(isPresented: $isShowingLongPressPhotoPicker, selection: $selectedPhotoItem, matching: .images)
-        .onChange(of: selectedPhotoItem) { _, newItem in
-            guard let newItem else { return }
-            let targetCenter = pendingInsertCanvasPoint ?? canvasController.currentViewportCenter()
-            pendingInsertCanvasPoint = nil
-            Task {
-                if let data = try? await newItem.loadTransferable(type: Data.self),
-                   let uiImage = UIImage(data: data),
-                   let fileName = store.saveMediaImage(
-                       uiImage,
-                       compressed: currentDraft.kind == .infinite ? store.settings.compressImagesInfinite : store.settings.compressImagesNotes
-                   ) {
-                    await MainActor.run {
-                        let aspect = max(0.3, min(2.5, uiImage.size.height / max(1, uiImage.size.width)))
-                        var updated = currentDraft
-                        updated.imageItems.append(
-                            CanvasImageItem(
-                                fileName: fileName,
-                                x: Double(targetCenter.x - 180),
-                                y: Double(targetCenter.y - 120),
-                                width: 360,
-                                height: 360 * aspect
-                            )
-                        )
-                        store.updateDraft(updated)
-                        activeTool = .select
-                    }
-                }
-                await MainActor.run { selectedPhotoItem = nil }
-            }
-        }
-        .sheet(isPresented: $showSettingsModal, onDismiss: {
-            settingsInitialSection = nil
-        }) {
-            SettingsModalView(initialSection: settingsInitialSection)
-                .environmentObject(store)
-                .presentationBackground(.clear)
-                .presentationCornerRadius(34)
-        }
-        .sheet(item: $shareFile) { file in
-            ActivityShareSheet(url: file.url)
-        }
-        .confirmationDialog("确定清空本页所有手写笔迹吗？", isPresented: $isConfirmingClear, titleVisibility: .visible) {
-            Button("清空手写", role: .destructive) {
-                canvasController.clearDrawing { empty in
-                    drawing = empty
-                    store.saveDrawing(empty, for: draftId)
-                }
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .alert("重命名草稿", isPresented: $isRenamingDraft) {
-            TextField("草稿标题", text: $renameInput)
-            Button("取消", role: .cancel) {}
-            Button("保存") {
-                store.renameDraft(draftId: draftId, newTitle: renameInput)
-            }
-        }
-        .alert("重命名 PPT 视图", isPresented: Binding(
-            get: { renamingBookmark != nil },
-            set: { if !$0 { renamingBookmark = nil } }
-        )) {
-            TextField("视图名称", text: $bookmarkRenameInput)
-            Button("取消", role: .cancel) {}
-            Button("保存") {
-                if let target = renamingBookmark {
-                    let clean = bookmarkRenameInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                    var copy = currentDraft
-                    if let idx = copy.bookmarks.firstIndex(where: { $0.id == target.id }) {
-                        copy.bookmarks[idx].name = clean.isEmpty ? target.name : clean
-                        store.updateDraft(copy, bumpDate: false)
-                    }
-                }
-                renamingBookmark = nil
-            }
-        }
-        .alert("插入网页卡片", isPresented: $isPromptingWebURL) {
-            TextField("输入网址（如 https://zh.wikipedia.org）", text: $webURLInput)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("取消", role: .cancel) {
-                pendingInsertCanvasPoint = nil
-            }
-            Button("插入画布") {
-                let pt = pendingInsertCanvasPoint
-                pendingInsertCanvasPoint = nil
-                insertWebCardItem(urlString: webURLInput, at: pt)
-            }
-        }
-        .alert("提示", isPresented: Binding(
-            get: { alertMessage != nil },
-            set: { if !$0 { alertMessage = nil } }
-        )) {
-            Button("确定", role: .cancel) {}
-        } message: {
-            Text(alertMessage ?? "")
-        }
-        .statusBarHidden(!store.settings.showStatusBar)
     }
 
     // MARK: - Fluid Long-Press-to-Drag & 4-Edge Magnetic Docking Navigation Bars

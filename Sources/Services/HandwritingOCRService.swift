@@ -69,7 +69,7 @@ enum HandwritingOCRService {
                 let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
                 do {
                     try handler.perform([request])
-                    let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
+                    let observations = request.results ?? []
                     let lines = observations.compactMap { $0.topCandidates(1).first?.string }
                     continuation.resume(returning: lines.joined(separator: "\n"))
                 } catch {
