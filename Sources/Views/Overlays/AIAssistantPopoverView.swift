@@ -83,7 +83,8 @@ struct AIAssistantPopoverView: View {
                         .fill(Color.primary.opacity(isDraggingPanel ? 0.35 : 0.18))
                         .frame(width: 48, height: 4)
                 }
-                .frame(maxWidth: .infinity, height: 18)
+                .frame(maxWidth: .infinity)
+                .frame(height: 18)
                 .contentShape(Rectangle())
                 .gesture(panelDragGesture)
 

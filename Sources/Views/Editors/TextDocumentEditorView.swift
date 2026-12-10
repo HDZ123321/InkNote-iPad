@@ -116,6 +116,18 @@ struct TextDocumentEditorView: View {
                             Spacer()
                             AIAssistantPopoverView(
                                 settings: store.settings,
+                                aiMode: Binding(
+                                    get: { store.settings.preferredAIMode },
+                                    set: { store.settings.preferredAIMode = $0 }
+                                ),
+                                doubaoCustomPrompt: Binding(
+                                    get: { store.settings.doubaoCustomPrompt },
+                                    set: { store.settings.doubaoCustomPrompt = $0 }
+                                ),
+                                doubaoUseDesktopUA: Binding(
+                                    get: { store.settings.doubaoUseDesktopUA },
+                                    set: { store.settings.doubaoUseDesktopUA = $0 }
+                                ),
                                 canvasContextProvider: { "文稿标题：\(title)\n\n\(markdown)" },
                                 onInsertTextToCanvas: { reply in
                                     markdown += "\n\n" + reply
@@ -127,6 +139,9 @@ struct TextDocumentEditorView: View {
                                 },
                                 onOpenAISettings: {
                                     showAISettings = true
+                                },
+                                onSettingsChanged: {
+                                    store.saveSettings()
                                 },
                                 onClose: { withAnimation(.snappy) { showAI = false } }
                             )
