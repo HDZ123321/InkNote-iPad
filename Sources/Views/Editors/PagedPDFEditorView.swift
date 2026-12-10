@@ -46,7 +46,7 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
     let activeTool: CanvasToolKind
     let strokeColor: UIColor
     let strokeWidth: CGFloat
-    let pencilOnly: Bool
+    let stylusMode: StylusInputMode
     let eraserMode: EraserBehaviorMode
     let eraserWidth: CGFloat
     let showNativeToolPicker: Bool
@@ -100,7 +100,8 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         pk.contentSize = pageSize
         pk.isScrollEnabled = true
         pk.delegate = c
-        pk.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput
+        pk.stylusMode = stylusMode
+        pk.drawingPolicy = (stylusMode == .applePencilOnly) ? .pencilOnly : .anyInput
         c.isUpdatingFromModel = true
         pk.drawing = drawing
         c.isUpdatingFromModel = false
@@ -164,9 +165,11 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
             }
         }
 
-        pk.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput
-        scroll.panGestureRecognizer.minimumNumberOfTouches = pencilOnly ? 1 : 2
-        pk.panGestureRecognizer.minimumNumberOfTouches = pencilOnly ? 1 : 2
+        pk.stylusMode = stylusMode
+        let isAppleOnly = (stylusMode == .applePencilOnly)
+        pk.drawingPolicy = isAppleOnly ? .pencilOnly : .anyInput
+        scroll.panGestureRecognizer.minimumNumberOfTouches = isAppleOnly ? 1 : 2
+        pk.panGestureRecognizer.minimumNumberOfTouches = isAppleOnly ? 1 : 2
 
         if c.lastNativePicker != showNativeToolPicker {
             c.lastNativePicker = showNativeToolPicker
@@ -384,7 +387,7 @@ struct PagedPDFEditorView: View {
                     activeTool: activeTool,
                     strokeColor: UIColor(hex: selectedColorHex),
                     strokeWidth: strokeWidth,
-                    pencilOnly: store.settings.pencilOnly,
+                    stylusMode: store.settings.stylusInputMode,
                     eraserMode: store.settings.eraserMode,
                     eraserWidth: CGFloat(store.settings.eraserWidth),
                     showNativeToolPicker: showNativePicker,

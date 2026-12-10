@@ -12,6 +12,8 @@ on:
 jobs:
   build-ipa:
     runs-on: macos-15
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository

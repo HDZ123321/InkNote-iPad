@@ -14,7 +14,7 @@ final class CanvasHitTestRegistry {
 // MARK: - Passive Stroke & Eraser Touch Observer (Zero Interference with PencilKit)
 
 final class PassiveEraserTrackerGesture: UIGestureRecognizer {
-    var pencilOnly: Bool = true
+    var stylusMode: StylusInputMode = .applePencilOnly
     weak var referenceView: UIView?
     var onBegan: ((CGPoint) -> Void)?
     var onMove: ((CGPoint) -> Void)?
@@ -27,11 +27,26 @@ final class PassiveEraserTrackerGesture: UIGestureRecognizer {
         delaysTouchesEnded = false
     }
 
-    private func validTouch(from touches: Set<UITouch>) -> UITouch? {
-        if pencilOnly {
-            return touches.first(where: { $0.type == .pencil })
+    private func validTouch(from touches: Set<UITouch>, event: UIEvent) -> UITouch? {
+        if let allCount = event.allTouches?.count, allCount >= 2 {
+            // Multi-touch is reserved for pan/zoom/undo; ignore for single-stroke tracking
+            return nil
         }
-        return touches.first
+        switch stylusMode {
+        case .applePencilOnly:
+            return touches.first(where: { $0.type == .pencil })
+        case .thirdPartyStylus:
+            if let pencil = touches.first(where: { $0.type == .pencil }) {
+                return pencil
+            }
+            return touches.first(where: { touch in
+                let radius = touch.majorRadius
+                let conservative = max(0, radius - touch.majorRadiusTolerance)
+                return radius < 23.0 && conservative < 18.5
+            })
+        case .fingerAndStylus:
+            return touches.first
+        }
     }
 
     private func canvasLocation(for touch: UITouch) -> CGPoint? {
@@ -45,28 +60,26 @@ final class PassiveEraserTrackerGesture: UIGestureRecognizer {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        if let touch = validTouch(from: touches), let pt = canvasLocation(for: touch) {
+        if let touch = validTouch(from: touches, event: event), let pt = canvasLocation(for: touch) {
             onBegan?(pt)
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        if let touch = validTouch(from: touches), let pt = canvasLocation(for: touch) {
+        if let touch = validTouch(from: touches, event: event), let pt = canvasLocation(for: touch) {
             onMove?(pt)
         }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        if validTouch(from: touches) != nil {
+        if validTouch(from: touches, event: event) != nil {
             onEnd?()
         }
         state = .failed
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-        if validTouch(from: touches) != nil {
-            onEnd?()
-        }
+        onEnd?()
         state = .failed
     }
 
@@ -76,6 +89,94 @@ final class PassiveEraserTrackerGesture: UIGestureRecognizer {
 
     override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
         false
+    }
+}
+
+// MARK: - Stylus-Aware PKCanvasView (Software Palm Rejection for Third-Party Active/Capacitive Styluses)
+
+final class StylusAwarePKCanvasView: PKCanvasView {
+    var stylusMode: StylusInputMode = .applePencilOnly
+    private var rejectedPalmTouchIds: Set<ObjectIdentifier> = []
+
+    private func isLikelyPalmTouch(_ touch: UITouch) -> Bool {
+        guard stylusMode == .thirdPartyStylus else { return false }
+        if touch.type == .pencil { return false }
+        let radius = touch.majorRadius
+        let tol = touch.majorRadiusTolerance
+        if radius >= 23.0 { return true }
+        if radius > 0 && (radius - tol) >= 18.5 { return true }
+        return false
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard stylusMode == .thirdPartyStylus else {
+            super.touchesBegan(touches, with: event)
+            return
+        }
+        var allowed: Set<UITouch> = []
+        for t in touches {
+            if isLikelyPalmTouch(t) {
+                rejectedPalmTouchIds.insert(ObjectIdentifier(t))
+            } else {
+                allowed.insert(t)
+            }
+        }
+        if !allowed.isEmpty {
+            super.touchesBegan(allowed, with: event)
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard stylusMode == .thirdPartyStylus else {
+            super.touchesMoved(touches, with: event)
+            return
+        }
+        var allowed: Set<UITouch> = []
+        for t in touches {
+            let id = ObjectIdentifier(t)
+            if rejectedPalmTouchIds.contains(id) { continue }
+            if isLikelyPalmTouch(t) {
+                rejectedPalmTouchIds.insert(id)
+                continue
+            }
+            allowed.insert(t)
+        }
+        if !allowed.isEmpty {
+            super.touchesMoved(allowed, with: event)
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard stylusMode == .thirdPartyStylus else {
+            super.touchesEnded(touches, with: event)
+            return
+        }
+        var allowed: Set<UITouch> = []
+        for t in touches {
+            let id = ObjectIdentifier(t)
+            if rejectedPalmTouchIds.remove(id) == nil {
+                allowed.insert(t)
+            }
+        }
+        if !allowed.isEmpty {
+            super.touchesEnded(allowed, with: event)
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for t in touches {
+            rejectedPalmTouchIds.remove(ObjectIdentifier(t))
+        }
+        super.touchesCancelled(touches, with: event)
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if stylusMode == .thirdPartyStylus,
+           gestureRecognizer === drawingGestureRecognizer,
+           gestureRecognizer.numberOfTouches >= 2 {
+            return false
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 }
 
@@ -143,8 +244,9 @@ final class PassThroughTapeOverlayView: UIView {
 
 final class InfiniteCanvasHostView: UIView {
     let scrollView = InfiniteScrollView()
-    let pkCanvas = PKCanvasView()
+    let pkCanvas = StylusAwarePKCanvasView()
     let tapeOverlay = PassThroughTapeOverlayView()
+    let hoverCursorLayer = CAShapeLayer()
     var onLayoutChanged: (() -> Void)?
     private var lastSize: CGSize = .zero
 
@@ -169,6 +271,13 @@ final class InfiniteCanvasHostView: UIView {
         tapeOverlay.frame = bounds
         tapeOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(tapeOverlay)
+
+        // Lightweight GPU Apple Pencil Hover nib indicator (0 SwiftUI re-renders)
+        hoverCursorLayer.fillColor = UIColor.clear.cgColor
+        hoverCursorLayer.strokeColor = UIColor.systemBlue.withAlphaComponent(0.7).cgColor
+        hoverCursorLayer.lineWidth = 1.4
+        hoverCursorLayer.isHidden = true
+        layer.addSublayer(hoverCursorLayer)
     }
 
     required init?(coder: NSCoder) {
@@ -642,7 +751,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
     let eraserMode: EraserBehaviorMode
     let eraserWidth: CGFloat
     let eraserAnimationEnabled: Bool
-    let pencilOnly: Bool
+    let stylusMode: StylusInputMode
     let isCanvasLocked: Bool
     let twoFingerUndo: Bool
     let controller: InfiniteCanvasController
@@ -652,6 +761,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
     let onRasterizeFileCard: (CanvasFileCardItem) -> Void
     let onUpdateDraft: (Draft) -> Void
     let onDrawingChanged: (PKDrawing) -> Void
+    let onViewportStateChanged: (_ center: CGPoint, _ zoomScale: CGFloat) -> Void
     let onDidEndStroke: () -> Void
     let onHandwritingFeedback: (String) -> Void
     let onPencilDoubleTap: () -> Void
@@ -663,8 +773,12 @@ struct InfiniteCanvasView: UIViewRepresentable {
     let onPreviewImage: (UIImage) -> Void
     let onConvertImageToMindMap: (CanvasImageItem) -> Void
 
+    private var usesCenteredPaperStage: Bool {
+        draft.sizePreset.isFixedPaper || draft.sizePreset == .verticalInfinite
+    }
+
     private var deskBackgroundColor: UIColor {
-        if draft.sizePreset.isFixedPaper {
+        if usesCenteredPaperStage {
             return draft.canvasTheme.isDark
                 ? UIColor(red: 0.025, green: 0.028, blue: 0.036, alpha: 1.0)
                 : UIColor(red: 0.89, green: 0.905, blue: 0.925, alpha: 1.0)
@@ -697,7 +811,13 @@ struct InfiniteCanvasView: UIViewRepresentable {
         scrollView.decelerationRate = .fast
         scrollView.onBoundsSizeChanged = { [weak coord, weak scrollView] in
             guard let coord, let sv = scrollView else { return }
-            coord.centerFixedPaperIfNeeded(in: sv)
+            coord.applyCanvasInsetsIfNeeded(in: sv, keepHorizontalCentered: true)
+            coord.syncPKCanvasFromScrollView()
+        }
+        hostView.onLayoutChanged = { [weak coord, weak scrollView] in
+            guard let coord, let sv = scrollView else { return }
+            coord.applyCanvasInsetsIfNeeded(in: sv, keepHorizontalCentered: true)
+            coord.syncPKCanvasFromScrollView()
         }
         scrollView.shouldBlockSingleFingerPan = { [weak coord] scrollLocalPt in
             coord?.shouldBlockSingleFingerPan(atScrollPoint: scrollLocalPt) ?? false
@@ -706,7 +826,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
         let canvasSize = CGSize(width: draft.canvasWidth, height: draft.canvasHeight)
         let container = UIView(frame: CGRect(origin: .zero, size: canvasSize))
         container.backgroundColor = .clear
-        if draft.sizePreset.isFixedPaper {
+        if usesCenteredPaperStage {
             container.layer.shadowColor = UIColor.black.cgColor
             container.layer.shadowOpacity = draft.canvasTheme.isDark ? 0.45 : 0.16
             container.layer.shadowRadius = 22
@@ -718,7 +838,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
         let bgView = CanvasBackgroundUIView(frame: container.bounds)
         bgView.theme = draft.canvasTheme
         bgView.paperStyle = draft.paperStyle
-        if draft.sizePreset.isFixedPaper {
+        if usesCenteredPaperStage {
             bgView.layer.cornerRadius = 6
             bgView.clipsToBounds = true
             bgView.layer.borderWidth = 1.0
@@ -753,7 +873,8 @@ struct InfiniteCanvasView: UIViewRepresentable {
         pkCanvas.contentSize = canvasSize
         pkCanvas.isScrollEnabled = !isCanvasLocked
         pkCanvas.delegate = coord
-        pkCanvas.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput
+        pkCanvas.stylusMode = stylusMode
+        pkCanvas.drawingPolicy = (stylusMode == .applePencilOnly) ? .pencilOnly : .anyInput
         pkCanvas.isUserInteractionEnabled = (activeTool != .select && activeTool != .laser && activeTool != .lasso)
         pkCanvas.decelerationRate = .fast
 
@@ -764,7 +885,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
 
         // Passive touch tracker on PKCanvasView (converts directly to unzoomed container canvas space!)
         let strokeTracker = PassiveEraserTrackerGesture()
-        strokeTracker.pencilOnly = pencilOnly
+        strokeTracker.stylusMode = stylusMode
         strokeTracker.referenceView = container
         strokeTracker.isEnabled = true
         strokeTracker.onBegan = { [weak coord] pt in
@@ -779,8 +900,13 @@ struct InfiniteCanvasView: UIViewRepresentable {
         pkCanvas.addGestureRecognizer(strokeTracker)
         coord.eraserTracker = strokeTracker
 
+        // Apple Pencil 2 / Pro Hover Feedback (pure CoreAnimation CAShapeLayer, 0 SwiftUI re-renders)
+        let hoverGesture = UIHoverGestureRecognizer(target: coord, action: #selector(Coordinator.handlePencilHover(_:)))
+        hostView.addGestureRecognizer(hoverGesture)
+        coord.pencilHoverGesture = hoverGesture
+
         // Finger + Apple Pencil Stationary Long-Press on Host View (works in BOTH Draw & Select modes!)
-        // When Apple Pencil is held still (<9pt movement for 0.48s), opens Canvas Menu cleanly without colliding with Hold-to-Snap Perfect Shapes!
+        // When Apple Pencil / Stylus is held still (<9pt movement for 0.48s), opens Canvas Menu cleanly without colliding with Hold-to-Snap Perfect Shapes!
         let longPress = UILongPressGestureRecognizer(target: coord, action: #selector(Coordinator.handleCanvasLongPress(_:)))
         longPress.minimumPressDuration = 0.48
         longPress.allowableMovement = 9
@@ -799,11 +925,13 @@ struct InfiniteCanvasView: UIViewRepresentable {
         pkCanvas.addInteraction(pencilInteraction)
         coord.pencilInteraction = pencilInteraction
 
-        // Two-finger tap to undo (attached to hostView so it works in BOTH Draw & Select modes!)
+        // Two-finger tap to undo (attached to hostView; zero-delay simultaneous recognition with pan/pinch!)
         let twoFingerTap = UITapGestureRecognizer(target: coord, action: #selector(Coordinator.handleTwoFingerTap))
         twoFingerTap.numberOfTouchesRequired = 2
         twoFingerTap.numberOfTapsRequired = 1
         twoFingerTap.cancelsTouchesInView = false
+        twoFingerTap.delaysTouchesBegan = false
+        twoFingerTap.delegate = coord
         hostView.addGestureRecognizer(twoFingerTap)
         coord.twoFingerTapGesture = twoFingerTap
 
@@ -828,10 +956,14 @@ struct InfiniteCanvasView: UIViewRepresentable {
             coord?.previousDrawing = synced
         }
         controller.onProgrammaticViewportChanged = { [weak coord] newScale in
-            coord?.refreshObjectsLayerSharpness(zoomScale: newScale)
+            guard let coord else { return }
+            coord.refreshObjectsLayerSharpness(zoomScale: newScale)
+            coord.notifyViewportStateChanged()
         }
         controller.onSyncTapeTransform = { [weak coord] in
-            coord?.syncTapeOverlayFromScrollView()
+            guard let coord, let sv = coord.scrollView else { return }
+            coord.applyCanvasInsetsIfNeeded(in: sv)
+            coord.syncTapeOverlayFromScrollView()
         }
 
         controller.applyTool(
@@ -849,10 +981,32 @@ struct InfiniteCanvasView: UIViewRepresentable {
             DispatchQueue.main.async { pkCanvas.becomeFirstResponder() }
         }
 
-        // Start centered near content region or fitted neatly for fixed paper specs
+        // Task 1 & Task 2: Restore saved viewport position & zoom if present; otherwise apply clean initial placement
         DispatchQueue.main.async {
-            if draft.sizePreset.isFixedPaper {
-                let bounds = scrollView.bounds.size
+            let bounds = scrollView.bounds.size
+            if let savedX = draft.lastViewportCenterX,
+               let savedY = draft.lastViewportCenterY,
+               let savedScale = draft.lastZoomScale,
+               savedX.isFinite, savedY.isFinite, savedScale.isFinite, savedScale >= 0.1,
+               bounds.width > 80 && bounds.height > 80 {
+                let restoredScale = max(scrollView.minimumZoomScale, min(scrollView.maximumZoomScale, CGFloat(savedScale)))
+                coord.isSyncingScroll = true
+                scrollView.setZoomScale(restoredScale, animated: false)
+                coord.applyCanvasInsetsIfNeeded(in: scrollView)
+                let rawX = CGFloat(savedX) * restoredScale - bounds.width * 0.5
+                let rawY = CGFloat(savedY) * restoredScale - bounds.height * 0.5
+                let minX = -scrollView.contentInset.left
+                let minY = -scrollView.contentInset.top
+                let maxX = max(minX, scrollView.contentSize.width - bounds.width + scrollView.contentInset.right)
+                let maxY = max(minY, scrollView.contentSize.height - bounds.height + scrollView.contentInset.bottom)
+                let clampedOffset = CGPoint(
+                    x: min(max(rawX, minX), maxX),
+                    y: min(max(rawY, minY), maxY)
+                )
+                scrollView.setContentOffset(clampedOffset, animated: false)
+                coord.syncPKCanvasFromScrollView()
+                coord.isSyncingScroll = false
+            } else if draft.sizePreset.isFixedPaper {
                 if bounds.width > 100 && bounds.height > 100 {
                     let fitScale = min(
                         (bounds.width - 90) / max(1, canvasSize.width),
@@ -861,13 +1015,22 @@ struct InfiniteCanvasView: UIViewRepresentable {
                     let clamped = max(scrollView.minimumZoomScale, min(1.0, fitScale))
                     coord.isSyncingScroll = true
                     scrollView.setZoomScale(clamped, animated: false)
-                    coord.centerFixedPaperIfNeeded(in: scrollView)
+                    coord.applyCanvasInsetsIfNeeded(in: scrollView)
+                    let startOffset = CGPoint(x: -scrollView.contentInset.left, y: -scrollView.contentInset.top)
+                    scrollView.setContentOffset(startOffset, animated: false)
                     coord.syncPKCanvasFromScrollView()
                     coord.isSyncingScroll = false
                 }
-            } else if draft.kind == .vertical {
+            } else if draft.sizePreset == .verticalInfinite || draft.kind == .vertical {
                 coord.isSyncingScroll = true
-                scrollView.setContentOffset(.zero, animated: false)
+                if bounds.width > 100 {
+                    let fitWidthScale = min(1.0, (bounds.width - 112) / max(1, canvasSize.width))
+                    let initialScale = max(scrollView.minimumZoomScale, fitWidthScale)
+                    scrollView.setZoomScale(initialScale, animated: false)
+                }
+                coord.applyCanvasInsetsIfNeeded(in: scrollView)
+                let startOffset = CGPoint(x: -scrollView.contentInset.left, y: -scrollView.contentInset.top)
+                scrollView.setContentOffset(startOffset, animated: false)
                 coord.syncPKCanvasFromScrollView()
                 coord.isSyncingScroll = false
             } else {
@@ -922,25 +1085,29 @@ struct InfiniteCanvasView: UIViewRepresentable {
             pkCanvas.zoomScale = 1.0
             pkCanvas.contentSize = targetSize
             pkCanvas.zoomScale = scale
+            coord.applyCanvasInsetsIfNeeded(in: scrollView)
             pkCanvas.contentInset = scrollView.contentInset
             pkCanvas.contentOffset = savedOffset
             coord.syncTapeOverlayFromScrollView()
             CATransaction.commit()
             coord.isSyncingScroll = false
-            coord.centerFixedPaperIfNeeded(in: scrollView)
+        } else {
+            coord.applyCanvasInsetsIfNeeded(in: scrollView)
         }
 
-        // Skip redundant SwiftUI objects-layer tree rebuilds when only unrelated workspace chrome changed!
+        // Skip redundant SwiftUI objects-layer tree rebuilds when actively writing mid-stroke or only unrelated chrome changed!
         let desiredInteractive = (activeTool == .select)
         let shouldRebuildObjects =
-            coord.lastObjectsDraft != draft ||
-            coord.lastObjectsInteractive != desiredInteractive ||
-            coord.lastObjectsRenderScale != coord.settledRenderZoomScale ||
-            abs(coord.lastObjectsLiveZoom - coord.liveCanvasZoomScale) > 0.02 ||
-            coord.lastObjectsFontRaw != settings.handwritingFont.rawValue ||
-            coord.lastObjectsRounded != settings.mediaRoundedCorners ||
-            coord.lastObjectsMindMapConnector != settings.mindMapConnectorStyle ||
-            coord.lastObjectsMindMapDensity != settings.mindMapDensity
+            !coord.isActivelyDrawing && (
+                coord.lastObjectsDraft != draft ||
+                coord.lastObjectsInteractive != desiredInteractive ||
+                coord.lastObjectsRenderScale != coord.settledRenderZoomScale ||
+                abs(coord.lastObjectsLiveZoom - coord.liveCanvasZoomScale) > 0.02 ||
+                coord.lastObjectsFontRaw != settings.handwritingFont.rawValue ||
+                coord.lastObjectsRounded != settings.mediaRoundedCorners ||
+                coord.lastObjectsMindMapConnector != settings.mindMapConnectorStyle ||
+                coord.lastObjectsMindMapDensity != settings.mindMapDensity
+            )
         if shouldRebuildObjects {
             coord.lastObjectsDraft = draft
             coord.lastObjectsInteractive = desiredInteractive
@@ -953,7 +1120,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             coord.objectsHost?.rootView = coord.makeObjectsLayerView(renderZoomScale: coord.settledRenderZoomScale)
             coord.tapeHost?.rootView = coord.makeTapeOverlayLayerView(renderZoomScale: coord.settledRenderZoomScale)
         }
-        coord.eraserTracker?.pencilOnly = pencilOnly
+        coord.eraserTracker?.stylusMode = stylusMode
         coord.eraserTracker?.isEnabled = (activeTool != .select && activeTool != .laser && activeTool != .lasso)
         coord.canvasLongPressGesture?.isEnabled = (!isCanvasLocked && activeTool != .laser && activeTool != .lasso)
 
@@ -986,8 +1153,9 @@ struct InfiniteCanvasView: UIViewRepresentable {
             }
         }
 
-        // Update PencilKit interaction & gesture coordination
-        let desiredPolicy: PKCanvasViewDrawingPolicy = pencilOnly ? .pencilOnly : .anyInput
+        // Update PencilKit interaction & gesture coordination (3-tier stylus modes)
+        pkCanvas.stylusMode = stylusMode
+        let desiredPolicy: PKCanvasViewDrawingPolicy = (stylusMode == .applePencilOnly) ? .pencilOnly : .anyInput
         if pkCanvas.drawingPolicy != desiredPolicy {
             pkCanvas.drawingPolicy = desiredPolicy
         }
@@ -997,6 +1165,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             pkCanvas.isUserInteractionEnabled = isDrawingMode
             if !isDrawingMode {
                 controller.hideNativeToolPicker()
+                hostView.hoverCursorLayer.isHidden = true
             }
             // Ensure lockstep viewport alignment on mode switch
             coord.isSyncingScroll = true
@@ -1030,8 +1199,9 @@ struct InfiniteCanvasView: UIViewRepresentable {
         if activeTool == .select {
             scrollView.panGestureRecognizer.minimumNumberOfTouches = 1
         } else {
-            scrollView.panGestureRecognizer.minimumNumberOfTouches = pencilOnly ? 1 : 2
-            pkCanvas.panGestureRecognizer.minimumNumberOfTouches = pencilOnly ? 1 : 2
+            let panTouches = (stylusMode == .applePencilOnly) ? 1 : 2
+            scrollView.panGestureRecognizer.minimumNumberOfTouches = panTouches
+            pkCanvas.panGestureRecognizer.minimumNumberOfTouches = panTouches
         }
 
         coord.twoFingerTapGesture?.isEnabled = twoFingerUndo
@@ -1056,16 +1226,18 @@ struct InfiniteCanvasView: UIViewRepresentable {
         var bgView: CanvasBackgroundUIView?
         var objectsHost: UIHostingController<CanvasObjectsLayerView>?
         var tapeHost: UIHostingController<CanvasTapeOverlayLayerView>?
-        weak var pkCanvas: PKCanvasView?
+        weak var pkCanvas: StylusAwarePKCanvasView?
         var twoFingerTapGesture: UITapGestureRecognizer?
         var canvasLongPressGesture: UILongPressGestureRecognizer?
         var eraserTracker: PassiveEraserTrackerGesture?
+        var pencilHoverGesture: UIHoverGestureRecognizer?
         var pencilInteraction: UIPencilInteraction?
 
         let scrollDelegateProxy = ScrollViewDelegateProxy()
         let hitTestRegistry = CanvasHitTestRegistry()
         var isExpandingCanvas = false
         var isSyncingScroll = false
+        var isActivelyDrawing = false
         var settledRenderZoomScale: CGFloat = 1.0
         var liveCanvasZoomScale: CGFloat = 1.0
         var suppressAccidentalLongPressDotUntil: Date = .distantPast
@@ -1137,10 +1309,14 @@ struct InfiniteCanvasView: UIViewRepresentable {
             let tapes = parent.draft.tapeItems
             guard !tapes.isEmpty else { return false }
             let isSelect = (parent.activeTool == .select)
-            if !isSelect && isPencil { return false }
+            if !isSelect {
+                if parent.stylusMode == .applePencilOnly && isPencil {
+                    return false
+                }
+            }
             let scale = max(0.2, scrollView?.zoomScale ?? 1.0)
-            let pad: CGFloat = isSelect ? max(38, 48 / scale) : 6
-            let topPad: CGFloat = isSelect ? max(92, 118 / scale) : 6
+            let pad: CGFloat = isSelect ? max(38, 48 / scale) : 4
+            let topPad: CGFloat = isSelect ? max(92, 118 / scale) : 4
             for tape in tapes {
                 let expanded = CGRect(
                     x: CGFloat(tape.x) - pad,
@@ -1155,11 +1331,62 @@ struct InfiniteCanvasView: UIViewRepresentable {
             return false
         }
 
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === canvasLongPressGesture {
+                if gestureRecognizer.numberOfTouches > 1 { return false }
+                if isActivelyDrawing && strokeTravelDistance > 16 { return false }
+            }
+            return true
+        }
+
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
             if gestureRecognizer === canvasLongPressGesture {
                 return true
             }
+            if gestureRecognizer === twoFingerTapGesture {
+                // Allow 2-finger pan/pinch to begin with ZERO delay; tap only triggers if fingers lift without moving
+                if otherGestureRecognizer is UIPanGestureRecognizer || otherGestureRecognizer is UIPinchGestureRecognizer {
+                    return true
+                }
+            }
             return false
+        }
+
+        @objc func handlePencilHover(_ gesture: UIHoverGestureRecognizer) {
+            guard let host = hostView, let sv = scrollView else { return }
+            let isDrawingMode = (parent.activeTool != .select && parent.activeTool != .laser && parent.activeTool != .lasso)
+            guard isDrawingMode && !parent.isCanvasLocked else {
+                host.hoverCursorLayer.isHidden = true
+                return
+            }
+            switch gesture.state {
+            case .began, .changed:
+                let pt = gesture.location(in: host)
+                let scale = max(0.2, sv.zoomScale)
+                let rawDiameter: CGFloat = (parent.activeTool == .eraser)
+                    ? max(14, parent.eraserWidth * scale)
+                    : max(7, min(38, parent.strokeWidth * scale * 1.45))
+                let r = rawDiameter * 0.5
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                host.hoverCursorLayer.isHidden = false
+                host.hoverCursorLayer.path = UIBezierPath(ovalIn: CGRect(x: pt.x - r, y: pt.y - r, width: rawDiameter, height: rawDiameter)).cgPath
+                if parent.activeTool == .eraser {
+                    host.hoverCursorLayer.strokeColor = UIColor.systemPink.withAlphaComponent(0.85).cgColor
+                    host.hoverCursorLayer.fillColor = UIColor.systemPink.withAlphaComponent(0.10).cgColor
+                    host.hoverCursorLayer.lineDashPattern = [4, 3]
+                } else {
+                    host.hoverCursorLayer.strokeColor = parent.strokeColor.withAlphaComponent(0.72).cgColor
+                    host.hoverCursorLayer.fillColor = parent.strokeColor.withAlphaComponent(0.12).cgColor
+                    host.hoverCursorLayer.lineDashPattern = nil
+                }
+                CATransaction.commit()
+            default:
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                host.hoverCursorLayer.isHidden = true
+                CATransaction.commit()
+            }
         }
 
         // MARK: - Smart Single-Finger Pan Arbitration (Prevents UIScrollView From Stealing Object/Handle Drags!)
@@ -1341,7 +1568,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             if abs(sv.zoomScale - pk.zoomScale) > 0.0005 {
                 sv.zoomScale = pk.zoomScale
             }
-            centerFixedPaperIfNeeded(in: sv)
+            applyCanvasInsetsIfNeeded(in: sv)
             if pk.contentInset != sv.contentInset {
                 pk.contentInset = sv.contentInset
             }
@@ -1352,27 +1579,62 @@ struct InfiniteCanvasView: UIViewRepresentable {
             CATransaction.commit()
         }
 
-        // MARK: - ScrollViewDelegateProxy Callbacks (Select Mode Pan/Zoom)
+        func notifyViewportStateChanged() {
+            guard let sv = scrollView else { return }
+            let scale = max(0.15, sv.zoomScale)
+            let center = parent.controller.currentViewportCenter()
+            DispatchQueue.main.async {
+                self.parent.controller.onViewportCenterChanged?(center)
+                self.parent.onViewportStateChanged(center, scale)
+            }
+        }
 
-        func centerFixedPaperIfNeeded(in scrollView: UIScrollView) {
-            guard parent.draft.sizePreset.isFixedPaper else { return }
+        // MARK: - Centered Paper & Vertical Canvas Insets (Task 2: Horizontal Centering + Desk Side Margins!)
+
+        func applyCanvasInsetsIfNeeded(in scrollView: UIScrollView, keepHorizontalCentered: Bool = false) {
+            let preset = parent.draft.sizePreset
             let boundsSize = scrollView.bounds.size
+            guard boundsSize.width > 50 && boundsSize.height > 50 else { return }
             let contentSize = scrollView.contentSize
-            let insetX = max(48, (boundsSize.width - contentSize.width) * 0.5)
-            let insetY = max(84, (boundsSize.height - contentSize.height) * 0.5)
-            let newInset = UIEdgeInsets(top: insetY, left: insetX, bottom: insetY, right: insetX)
+
+            let newInset: UIEdgeInsets
+            if preset.isFixedPaper {
+                let insetX = max(48, (boundsSize.width - contentSize.width) * 0.5)
+                let insetY = max(84, (boundsSize.height - contentSize.height) * 0.5)
+                newInset = UIEdgeInsets(top: insetY, left: insetX, bottom: insetY, right: insetX)
+            } else if preset == .verticalInfinite || parent.draft.kind == .vertical {
+                let sideMargin: CGFloat = 56
+                let insetX = max(sideMargin, (boundsSize.width - contentSize.width) * 0.5)
+                let topInset: CGFloat = 92
+                let bottomInset: CGFloat = 140
+                newInset = UIEdgeInsets(top: topInset, left: insetX, bottom: bottomInset, right: insetX)
+            } else {
+                newInset = .zero
+            }
+
             if scrollView.contentInset != newInset {
                 scrollView.contentInset = newInset
             }
             if let pk = pkCanvas, pk.contentInset != newInset {
                 pk.contentInset = newInset
             }
+
+            // When vertical/fixed paper is narrower than viewport, keep horizontal offset neatly centered on zoom/rotation
+            if (preset == .verticalInfinite || preset.isFixedPaper),
+               contentSize.width <= boundsSize.width,
+               (keepHorizontalCentered || scrollView.isZooming) {
+                let centeredX = -newInset.left
+                if abs(scrollView.contentOffset.x - centeredX) > 0.5 {
+                    scrollView.contentOffset.x = centeredX
+                    pkCanvas?.contentOffset.x = centeredX
+                }
+            }
         }
 
         func handleScrollViewDidZoom(_ sv: UIScrollView) {
             guard !isSyncingScroll else { return }
             isSyncingScroll = true
-            centerFixedPaperIfNeeded(in: sv)
+            applyCanvasInsetsIfNeeded(in: sv, keepHorizontalCentered: true)
             syncPKCanvasFromScrollView()
             isSyncingScroll = false
 
@@ -1385,7 +1647,12 @@ struct InfiniteCanvasView: UIViewRepresentable {
         }
 
         func handleScrollViewDidEndZooming(_ sv: UIScrollView, atScale scale: CGFloat) {
+            isSyncingScroll = true
+            applyCanvasInsetsIfNeeded(in: sv, keepHorizontalCentered: true)
+            syncPKCanvasFromScrollView()
+            isSyncingScroll = false
             refreshObjectsLayerSharpness(zoomScale: scale)
+            notifyViewportStateChanged()
         }
 
         func handleScrollViewDidScroll(_ sv: UIScrollView) {
@@ -1399,17 +1666,13 @@ struct InfiniteCanvasView: UIViewRepresentable {
         func handleScrollViewDidEndDragging(_ sv: UIScrollView, willDecelerate decelerate: Bool) {
             if !decelerate {
                 expandInfiniteCanvasIfNeeded(in: sv, allowOriginShift: true)
-                DispatchQueue.main.async {
-                    self.parent.controller.onViewportCenterChanged?(self.parent.controller.currentViewportCenter())
-                }
+                notifyViewportStateChanged()
             }
         }
 
         func handleScrollViewDidEndDecelerating(_ sv: UIScrollView) {
             expandInfiniteCanvasIfNeeded(in: sv, allowOriginShift: true)
-            DispatchQueue.main.async {
-                self.parent.controller.onViewportCenterChanged?(self.parent.controller.currentViewportCenter())
-            }
+            notifyViewportStateChanged()
         }
 
         // MARK: - PKCanvasView UIScrollViewDelegate Callbacks (Drawing Mode Native Pan/Zoom)
@@ -1418,6 +1681,10 @@ struct InfiniteCanvasView: UIViewRepresentable {
             guard scrollView === pkCanvas, !isSyncingScroll else { return }
             isSyncingScroll = true
             syncScrollViewFromPKCanvas()
+            if let sv = self.scrollView {
+                applyCanvasInsetsIfNeeded(in: sv, keepHorizontalCentered: true)
+                syncPKCanvasFromScrollView()
+            }
             isSyncingScroll = false
 
             let scale = scrollView.zoomScale
@@ -1430,7 +1697,14 @@ struct InfiniteCanvasView: UIViewRepresentable {
 
         func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
             guard scrollView === pkCanvas else { return }
+            if let sv = self.scrollView {
+                isSyncingScroll = true
+                applyCanvasInsetsIfNeeded(in: sv, keepHorizontalCentered: true)
+                syncPKCanvasFromScrollView()
+                isSyncingScroll = false
+            }
             refreshObjectsLayerSharpness(zoomScale: scale)
+            notifyViewportStateChanged()
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -1449,9 +1723,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 if let sv = self.scrollView {
                     expandInfiniteCanvasIfNeeded(in: sv, allowOriginShift: true)
                 }
-                DispatchQueue.main.async {
-                    self.parent.controller.onViewportCenterChanged?(self.parent.controller.currentViewportCenter())
-                }
+                notifyViewportStateChanged()
             }
         }
 
@@ -1460,9 +1732,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             if let sv = self.scrollView {
                 expandInfiniteCanvasIfNeeded(in: sv, allowOriginShift: true)
             }
-            DispatchQueue.main.async {
-                self.parent.controller.onViewportCenterChanged?(self.parent.controller.currentViewportCenter())
-            }
+            notifyViewportStateChanged()
         }
 
         // MARK: - Passive Touch Tracking (Animated Eraser + Hold-to-Snap Perfect Shapes)
@@ -1636,10 +1906,12 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 scrollView.contentOffset = targetOffset
             }
 
-            // Atomically grow PKCanvasView's unscaled backing bounds & preserve zoom/offset
+            // Atomically grow PKCanvasView's unscaled backing bounds & preserve zoom/insets/offset (zero horizontal jump on vertical canvas!)
             pkCanvas.zoomScale = 1.0
             pkCanvas.contentSize = newSize
             pkCanvas.zoomScale = scale
+            applyCanvasInsetsIfNeeded(in: scrollView)
+            pkCanvas.contentInset = scrollView.contentInset
             pkCanvas.contentOffset = (addLeft > 0 || addTop > 0) ? targetOffset : oldOffset
             syncTapeOverlayFromScrollView()
             CATransaction.commit()
@@ -1655,7 +1927,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             let committedDrawing = shiftedDrawing
             DispatchQueue.main.async {
                 self.parent.onCanvasExpanded(committedDraft, committedDrawing)
-                self.parent.controller.onViewportCenterChanged?(self.parent.controller.currentViewportCenter())
+                self.notifyViewportStateChanged()
             }
         }
 
@@ -1769,6 +2041,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 if let sv = self.scrollView {
                     self.expandInfiniteCanvasIfNeeded(in: sv, allowOriginShift: true)
                 }
+                self.notifyViewportStateChanged()
             }
         }
 
@@ -1810,13 +2083,21 @@ struct InfiniteCanvasView: UIViewRepresentable {
             return "\(Int(b.origin.x.rounded()))_\(Int(b.origin.y.rounded()))_\(Int(b.width.rounded()))_\(Int(b.height.rounded()))_\(stroke.path.count)"
         }
 
+        func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+            isActivelyDrawing = true
+        }
+
         func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+            isActivelyDrawing = false
             DispatchQueue.main.async {
                 self.parent.onDidEndStroke()
+                self.notifyViewportStateChanged()
             }
         }
 
         @objc func handleTwoFingerTap() {
+            if let sv = scrollView, sv.isDragging || sv.isZooming { return }
+            if let pk = pkCanvas, pk.isDragging || pk.isZooming { return }
             DispatchQueue.main.async {
                 self.parent.controller.undo()
             }

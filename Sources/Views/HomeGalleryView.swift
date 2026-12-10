@@ -23,6 +23,8 @@ struct HomeGalleryView: View {
     @State private var toastMessage: String?
     @State private var trashActionDraft: Draft? = nil
     @State private var isImportingDocument = false
+    @State private var pendingImportURL: URL? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let columns = [
         GridItem(.adaptive(minimum: 175, maximum: 220), spacing: 22)
@@ -344,6 +346,37 @@ struct HomeGalleryView: View {
                 .transition(.inkMaterialize(anchor: .bottom))
                 .zIndex(40)
             }
+
+            if let importURL = pendingImportURL {
+                Color.black.opacity(0.24)
+                    .ignoresSafeArea()
+                    .onTapGesture { pendingImportURL = nil }
+                    .zIndex(48)
+
+                ImportLayoutPickerView(
+                    fileName: importURL.deletingPathExtension().lastPathComponent,
+                    fileExtension: importURL.pathExtension.lowercased(),
+                    initialDirection: store.settings.scanLayoutDirection,
+                    showPDFNotebookOption: true,
+                    onConfirm: { direction, setAsDefault, asPagedPDF in
+                        pendingImportURL = nil
+                        if !asPagedPDF {
+                            store.settings.scanLayoutDirection = direction
+                            if setAsDefault {
+                                store.settings.askImportLayoutDirection = false
+                            }
+                            store.saveSettings()
+                        }
+                        executeImportFile(importURL, layoutDirection: direction, importPDFAsCanvas: !asPagedPDF)
+                    },
+                    onCancel: {
+                        pendingImportURL = nil
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.inkMaterialize(anchor: .center, reduceMotion: reduceMotion))
+                .zIndex(49)
+            }
         }
         .onChange(of: store.homeTab) { _, _ in
             isSelectMode = false
@@ -622,10 +655,30 @@ struct HomeGalleryView: View {
     }
 
     private func handlePickedImportFile(_ url: URL) {
+        let ext = url.pathExtension.lowercased()
+        let multiPageExts = ["pdf", "docx", "doc", "rtf", "rtfd", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm"]
+        if multiPageExts.contains(ext) && store.settings.askImportLayoutDirection {
+            withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
+                pendingImportURL = url
+            }
+            return
+        }
+        executeImportFile(
+            url,
+            layoutDirection: store.settings.scanLayoutDirection,
+            importPDFAsCanvas: ext == "pdf" ? false : true
+        )
+    }
+
+    private func executeImportFile(_ url: URL, layoutDirection: ScanLayoutDirection, importPDFAsCanvas: Bool) {
         isImportingDocument = true
         Task {
             do {
-                let imported = try await store.importFileAsync(from: url)
+                let imported = try await store.importFileAsync(
+                    from: url,
+                    layoutDirection: layoutDirection,
+                    importPDFAsCanvas: importPDFAsCanvas
+                )
                 await MainActor.run {
                     isImportingDocument = false
                     if let newId = imported.createdDraftId {

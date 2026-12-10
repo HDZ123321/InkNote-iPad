@@ -46,22 +46,30 @@ struct SettingsModalView: View {
                         .settingsGlassSurface(colorScheme: colorScheme, cornerRadius: 16)
                     }
 
-                    // Top Apple Pencil Toggle Card
-                    HStack(spacing: 14) {
-                        settingsIconBadge(icon: "applepencil.gen2", tint: .blue)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("只使用 Apple Pencil")
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(.primary)
-                            Text("开启后手指仅用于缩放和拖拽，避免手掌误触")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                    // Top 3-Tier Stylus & Palm-Rejection Mode Hero Card
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 12) {
+                            settingsIconBadge(icon: store.settings.stylusInputMode.systemImage, tint: .blue)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("手写笔输入与防误触模式")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text(store.settings.stylusInputMode.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        Spacer()
-                        LiquidGlassSwitch(isOn: settingBinding(\.pencilOnly), tint: .green)
+
+                        LiquidGlassTravellingTabs(
+                            items: StylusInputMode.allCases,
+                            selection: settingBinding(\.stylusInputMode),
+                            title: \.shortTitle,
+                            compact: false
+                        )
+                        .frame(maxWidth: .infinity)
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                    .padding(.vertical, 14)
                     .settingsGlassSurface(colorScheme: colorScheme)
 
                     // 使用体验
@@ -534,14 +542,16 @@ struct SettingsModalView: View {
         // 3. 手势与操作
         case .gestures:
             Form {
-                Section {
-                    HStack {
-                        Text(store.settings.pencilOnly ? "防误触已打开" : "防误触已关闭")
-                        Spacer()
-                        Text("书写时，不允许滑动或缩放画布")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                Section("手写笔与防误触") {
+                    Picker("输入模式", selection: settingBinding(\.stylusInputMode)) {
+                        ForEach(StylusInputMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
                     }
+
+                    Text(store.settings.stylusInputMode.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
 
                     Picker("画布撤销操作", selection: settingBinding(\.undoGesture)) {
                         ForEach(UndoGestureMode.allCases) { mode in
@@ -646,10 +656,22 @@ struct SettingsModalView: View {
                 .listRowBackground(glassRowFill)
 
                 Section("扫描文稿与导入贴图") {
-                    Picker("多页排布方向", selection: settingBinding(\.scanLayoutDirection)) {
+                    Picker("默认多页排布方向", selection: settingBinding(\.scanLayoutDirection)) {
                         ForEach(ScanLayoutDirection.allCases) { dir in
                             Text(dir.rawValue).tag(dir)
                         }
+                    }
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("导入 PDF / Word 时询问排布方向")
+                                .font(.body)
+                            Text("每次导入多页文档时弹出横向/竖向可视化排布选择器")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        LiquidGlassSwitch(isOn: settingBinding(\.askImportLayoutDirection), tint: .accentColor, compact: true)
                     }
                 }
                 .listRowBackground(glassRowFill)
@@ -703,8 +725,40 @@ struct SettingsModalView: View {
                 }
                 .listRowBackground(glassRowFill)
 
+                Section("网页版豆包（Doubao Web）") {
+                    Picker("悬浮 AI 助手默认模式", selection: settingBinding(\.preferredAIMode)) {
+                        ForEach(AIAssistantMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+
+                    Toggle("豆包默认使用桌面端排版（完整扫码视图）", isOn: settingBinding(\.doubaoUseDesktopUA))
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("InkNote 专属豆包适配提示词")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Button("恢复默认") {
+                                store.settings.doubaoCustomPrompt = AppSettings.defaultDoubaoAdaptationPrompt
+                                store.saveSettings()
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
+
+                        TextEditor(text: settingBinding(\.doubaoCustomPrompt))
+                            .font(.caption)
+                            .frame(minHeight: 110)
+                            .scrollContentBackground(.hidden)
+                            .padding(8)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .padding(.vertical, 4)
+                }
+                .listRowBackground(glassRowFill)
+
                 Section {
-                    Text("AI 助手支持任何 OpenAI 兼容接口（OpenAI / DeepSeek / Gemini / 本地 Ollama），你的 API Key 与笔记数据均保存在 iPad 本地，不会经过中转服务器。")
+                    Text("AI 助手支持 OpenAI 兼容 API 与内置网页版豆包（持久化扫码登录）。你的 API Key、豆包登录 Cookie 与笔记数据均仅保存在本地 iPad。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } header: {
@@ -859,6 +913,15 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.1 视口记忆 · 竖向居中 · 导入排版 · 第三方笔 · 网页豆包") {
+                    Label("画布视口记忆：自动保存最后停留位置与缩放比例，退出重进或后台返回精准回到原位", systemImage: "viewfinder.circle.fill")
+                    Label("竖向长画布居中与两侧桌面留白：任意缩放在屏幕中央优雅呈现，向下自动延展零跳动", systemImage: "rectangle.center.inset.filled")
+                    Label("PDF / Word 导入排布选择：支持可视化选择竖向或横向排布、设为默认不再询问，超宽自动扩界防裁切", systemImage: "square.grid.2x2.fill")
+                    Label("三档手写笔模式：Apple Pencil 专属（含悬停笔尖预览）、第三方触控笔软件防误触、自由手写，书写期间零重绘更跟手", systemImage: "applepencil.and.scribble")
+                    Label("内置网页版豆包 AI 助手：持久化扫码登录、InkNote 专属适配提示词一键填入、画布/套索一键提问与回复一键转文本框/思维导图/闪卡", systemImage: "sparkles.tv.fill")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.0 液态玻璃 2.0 光学与物理引擎全面升级") {
                     Label("多层次光学液态玻璃引擎：在 iPadOS 26 原生实时折射之上，融入工作室双高光倒角、顶面反射柔光、棱镜微色散光边与深色黑曜石玻璃", systemImage: "sparkles.rectangle.stack.fill")
                     Label("游走透镜分段器（Travelling Lens Tabs）：首页标签、橡皮模式与计时器均支持点击或按住手指横向拖动，高透光学透镜实时膨胀掠过文字", systemImage: "capsule.inset.filled")
@@ -919,7 +982,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("4.0.1 (Liquid Glass 2.0 · 布局与手势复位精修版)").foregroundStyle(.secondary)
+                        Text("4.1.0 (视口记忆 · 竖向居中 · 导入排版 · 第三方笔适配 · 网页豆包)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")

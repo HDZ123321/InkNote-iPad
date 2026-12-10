@@ -51,6 +51,7 @@ private struct CanvasLongPressContext: Equatable {
 struct CanvasWorkspaceView: View {
     @EnvironmentObject private var store: DraftStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @Namespace private var glassMorphNamespace
     let draftId: UUID
     let onBack: () -> Void
@@ -106,6 +107,8 @@ struct CanvasWorkspaceView: View {
     // Direct PDF / Word / Office file importer onto current canvas
     @State private var isShowingCanvasFileImporter = false
     @State private var isPastingFile = false
+    @State private var pendingCanvasImportFile: IncomingSharedFile? = nil
+    @State private var pendingCanvasImportPoint: CGPoint? = nil
 
     // Finger Long-Press Canvas Context Menu + Target Insertion Point
     @State private var canvasLongPressContext: CanvasLongPressContext? = nil
@@ -157,7 +160,7 @@ struct CanvasWorkspaceView: View {
                 eraserMode: store.settings.eraserMode,
                 eraserWidth: CGFloat(store.settings.eraserWidth),
                 eraserAnimationEnabled: store.settings.eraserAnimationEnabled,
-                pencilOnly: store.settings.pencilOnly,
+                stylusMode: store.settings.stylusInputMode,
                 isCanvasLocked: isCanvasLocked,
                 twoFingerUndo: store.settings.twoFingerUndo,
                 controller: canvasController,
@@ -172,6 +175,9 @@ struct CanvasWorkspaceView: View {
                 },
                 onDrawingChanged: { updatedDrawing in
                     store.saveDrawing(updatedDrawing, for: draftId)
+                },
+                onViewportStateChanged: { center, scale in
+                    store.saveViewportState(for: draftId, center: center, zoomScale: scale)
                 },
                 onDidEndStroke: {
                     if activeTool == .eraser && store.settings.eraserAutoDeselect {
@@ -688,13 +694,25 @@ struct CanvasWorkspaceView: View {
                 .transition(.inkMaterialize(anchor: .topTrailing, reduceMotion: reduceMotion))
             }
 
-            // Floating AI Assistant Popover (top-right)
+            // Floating AI Assistant Popover (top-right: API Assistant + Web Doubao)
             if showAIAssistant {
                 VStack {
                     HStack {
                         Spacer()
                         AIAssistantPopoverView(
                             settings: store.settings,
+                            aiMode: Binding(
+                                get: { store.settings.preferredAIMode },
+                                set: { store.settings.preferredAIMode = $0 }
+                            ),
+                            doubaoCustomPrompt: Binding(
+                                get: { store.settings.doubaoCustomPrompt },
+                                set: { store.settings.doubaoCustomPrompt = $0 }
+                            ),
+                            doubaoUseDesktopUA: Binding(
+                                get: { store.settings.doubaoUseDesktopUA },
+                                set: { store.settings.doubaoUseDesktopUA = $0 }
+                            ),
                             canvasContextProvider: {
                                 await buildCanvasContextForAI()
                             },
@@ -712,6 +730,9 @@ struct CanvasWorkspaceView: View {
                                 settingsInitialSection = .ai
                                 showSettingsModal = true
                             },
+                            onSettingsChanged: {
+                                store.saveSettings()
+                            },
                             onClose: {
                                 lassoAIContextText = nil
                                 withAnimation(.snappy) { showAIAssistant = false }
@@ -723,6 +744,41 @@ struct CanvasWorkspaceView: View {
                     Spacer()
                 }
                 .transition(.inkMaterialize(anchor: .topTrailing, reduceMotion: reduceMotion))
+            }
+
+            // Multi-Page PDF / Word Layout Direction Picker Overlay
+            if let stagedImport = pendingCanvasImportFile {
+                Color.black.opacity(0.24)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        pendingCanvasImportFile = nil
+                        pendingCanvasImportPoint = nil
+                    }
+                    .zIndex(54)
+
+                ImportLayoutPickerView(
+                    fileName: stagedImport.displayName,
+                    fileExtension: stagedImport.fileExtension,
+                    initialDirection: store.settings.scanLayoutDirection,
+                    showPDFNotebookOption: false,
+                    onConfirm: { direction, setAsDefault, _ in
+                        let targetCenter = pendingCanvasImportPoint ?? canvasController.currentViewportCenter()
+                        pendingCanvasImportFile = nil
+                        pendingCanvasImportPoint = nil
+                        store.settings.scanLayoutDirection = direction
+                        if setAsDefault {
+                            store.settings.askImportLayoutDirection = false
+                        }
+                        store.saveSettings()
+                        executePasteStagedFile(stagedImport, at: targetCenter, layoutDirection: direction)
+                    },
+                    onCancel: {
+                        pendingCanvasImportFile = nil
+                        pendingCanvasImportPoint = nil
+                    }
+                )
+                .transition(.inkMaterialize(anchor: .center, reduceMotion: reduceMotion))
+                .zIndex(55)
             }
 
             // Floating Mind Map Popover (top-right)
@@ -877,8 +933,25 @@ struct CanvasWorkspaceView: View {
             }
         }
         .onDisappear {
+            store.saveViewportState(
+                for: draftId,
+                center: canvasController.currentViewportCenter(),
+                zoomScale: canvasController.zoomScale,
+                immediate: true
+            )
             store.activeViewportCenter = nil
             store.flushPendingSaves(for: draftId, latestDrawing: drawing)
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .inactive || newPhase == .background {
+                store.saveViewportState(
+                    for: draftId,
+                    center: canvasController.currentViewportCenter(),
+                    zoomScale: canvasController.zoomScale,
+                    immediate: true
+                )
+                store.flushPendingSaves(for: draftId, latestDrawing: drawing)
+            }
         }
         .background {
             Color.clear
@@ -1968,6 +2041,23 @@ struct CanvasWorkspaceView: View {
 
                 Divider()
 
+                Menu {
+                    ForEach(StylusInputMode.allCases) { mode in
+                        Button {
+                            store.settings.stylusInputMode = mode
+                            store.saveSettings()
+                            showHandwritingToast("已切换：\(mode.rawValue)")
+                        } label: {
+                            Label(
+                                mode.rawValue,
+                                systemImage: store.settings.stylusInputMode == mode ? "checkmark" : mode.systemImage
+                            )
+                        }
+                    }
+                } label: {
+                    Label("手写笔模式：\(store.settings.stylusInputMode.shortTitle)", systemImage: store.settings.stylusInputMode.systemImage)
+                }
+
                 Button {
                     settingsInitialSection = nil
                     showSettingsModal = true
@@ -2867,11 +2957,30 @@ struct CanvasWorkspaceView: View {
             return
         }
         store.pendingIncomingFile = nil
-        isPastingFile = true
         let targetCenter = pendingInsertCanvasPoint ?? canvasController.currentViewportCenter()
         pendingInsertCanvasPoint = nil
+
+        if (staged.isPDF || staged.isOfficeOrRichDoc) && store.settings.askImportLayoutDirection {
+            pendingCanvasImportPoint = targetCenter
+            withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
+                pendingCanvasImportFile = staged
+            }
+            return
+        }
+
+        executePasteStagedFile(staged, at: targetCenter, layoutDirection: store.settings.scanLayoutDirection)
+    }
+
+    private func executePasteStagedFile(_ staged: IncomingSharedFile, at targetCenter: CGPoint, layoutDirection: ScanLayoutDirection) {
+        isPastingFile = true
         Task {
-            let msg = await store.pasteFileOntoCanvas(staged, draftId: draftId, at: targetCenter, asInteractiveCard: false)
+            let msg = await store.pasteFileOntoCanvas(
+                staged,
+                draftId: draftId,
+                at: targetCenter,
+                asInteractiveCard: false,
+                layoutDirection: layoutDirection
+            )
             await MainActor.run {
                 isPastingFile = false
                 showHandwritingToast(msg)
@@ -2972,7 +3081,14 @@ struct CanvasWorkspaceView: View {
         }
         audioService.stopPlayback()
         canvasController.hideNativeToolPicker()
+        store.saveViewportState(
+            for: draftId,
+            center: canvasController.currentViewportCenter(),
+            zoomScale: canvasController.zoomScale,
+            immediate: true
+        )
         store.saveDrawing(drawing, for: draftId)
+        store.flushPendingSaves(for: draftId, latestDrawing: drawing)
         let shouldAutoOCR = (currentDraft.kind == .infinite) ? store.settings.ocrInfiniteEnabled : store.settings.ocrNotesEnabled
         if shouldAutoOCR && !drawing.strokes.isEmpty {
             let capturedDrawing = drawing

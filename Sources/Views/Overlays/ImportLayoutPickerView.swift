@@ -1,0 +1,265 @@
+import SwiftUI
+
+/// Liquid Glass confirmation card shown when importing multi-page documents (PDF / Word / Office)
+/// so the user can choose Vertical (top-to-bottom) or Horizontal (left-to-right) canvas layout on the spot.
+struct ImportLayoutPickerView: View {
+    let fileName: String
+    let fileExtension: String
+    let initialDirection: ScanLayoutDirection
+    var showPDFNotebookOption: Bool = false
+    let onConfirm: (_ direction: ScanLayoutDirection, _ setAsDefault: Bool, _ importPDFAsPagedNotebook: Bool) -> Void
+    let onCancel: () -> Void
+
+    @State private var selectedDirection: ScanLayoutDirection
+    @State private var setAsDefault: Bool = false
+    @State private var pdfAsPagedNotebook: Bool = false
+
+    init(
+        fileName: String,
+        fileExtension: String,
+        initialDirection: ScanLayoutDirection,
+        showPDFNotebookOption: Bool = false,
+        onConfirm: @escaping (_ direction: ScanLayoutDirection, _ setAsDefault: Bool, _ importPDFAsPagedNotebook: Bool) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.fileName = fileName
+        self.fileExtension = fileExtension
+        self.initialDirection = initialDirection
+        self.showPDFNotebookOption = showPDFNotebookOption
+        self.onConfirm = onConfirm
+        self.onCancel = onCancel
+        self._selectedDirection = State(initialValue: initialDirection)
+    }
+
+    private var isPDF: Bool {
+        fileExtension.lowercased() == "pdf"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            // Header
+            HStack(spacing: 12) {
+                Image(systemName: isPDF ? "doc.richtext.fill" : "doc.text.fill")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .background((isPDF ? Color.red : Color.blue).gradient, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("选择多页文档排布方向")
+                        .font(.headline)
+                    Text("\(fileName).\(fileExtension)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button(action: onCancel) {
+                    Image(systemName: "xmark")
+                        .font(.caption.bold())
+                        .foregroundStyle(.primary)
+                        .frame(width: 30, height: 30)
+                        .liquidGlassCircle(interactive: false)
+                }
+                .buttonStyle(.liquidGlassPress(scale: 0.90))
+            }
+
+            // Visual Layout Direction Cards
+            HStack(spacing: 12) {
+                layoutOptionCard(
+                    direction: .vertical,
+                    title: "竖向排布",
+                    subtitle: "从上到下依次排列，适合长文批注与阅读",
+                    isSelected: !pdfAsPagedNotebook && selectedDirection == .vertical
+                ) {
+                    withAnimation(InkMotion.glassPress) {
+                        pdfAsPagedNotebook = false
+                        selectedDirection = .vertical
+                    }
+                }
+
+                layoutOptionCard(
+                    direction: .horizontal,
+                    title: "横向排布",
+                    subtitle: "从左到右平铺展开，适合 PPT 与横向导图",
+                    isSelected: !pdfAsPagedNotebook && selectedDirection == .horizontal
+                ) {
+                    withAnimation(InkMotion.glassPress) {
+                        pdfAsPagedNotebook = false
+                        selectedDirection = .horizontal
+                    }
+                }
+            }
+
+            // Optional Paged PDF Notebook mode when importing from Home Gallery
+            if showPDFNotebookOption && isPDF {
+                Button {
+                    withAnimation(InkMotion.glassPress) {
+                        pdfAsPagedNotebook.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: pdfAsPagedNotebook ? "checkmark.circle.fill" : "book.pages")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(pdfAsPagedNotebook ? Color.accentColor : .secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("改为导入为「分页 PDF 笔记本」")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Text("使用传统单页翻页模式，而非铺开在无限画布上")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(pdfAsPagedNotebook ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.05))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(pdfAsPagedNotebook ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Remember Preference Toggle
+            if !pdfAsPagedNotebook {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("设为默认，以后不再询问")
+                            .font(.subheadline.weight(.medium))
+                        Text("随时可在「设置 → 编辑与媒体」中重新开启询问")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    LiquidGlassSwitch(isOn: $setAsDefault, tint: .accentColor, compact: true)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+
+            // Bottom Buttons
+            HStack(spacing: 10) {
+                Button(action: onCancel) {
+                    Text("取消")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .liquidGlassPill(interactive: false)
+                }
+                .buttonStyle(.liquidGlassPress(scale: 0.96))
+
+                Button {
+                    onConfirm(selectedDirection, setAsDefault, pdfAsPagedNotebook)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down.doc.fill")
+                            .font(.subheadline.weight(.semibold))
+                        Text(pdfAsPagedNotebook ? "以分页模式导入" : "开始导入")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(Color.accentColor.gradient, in: Capsule())
+                }
+                .buttonStyle(.liquidGlassPress(scale: 0.96))
+            }
+        }
+        .padding(22)
+        .frame(width: 440)
+        .liquidGlassCard(cornerRadius: 30, interactive: false)
+    }
+
+    private func layoutOptionCard(
+        direction: ScanLayoutDirection,
+        title: String,
+        subtitle: String,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 10) {
+                // Visual Diagram
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(isSelected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.05))
+                        .frame(height: 76)
+
+                    if direction == .vertical {
+                        HStack(spacing: 10) {
+                            VStack(spacing: 4) {
+                                pageThumbRect(w: 36, h: 18, active: isSelected)
+                                pageThumbRect(w: 36, h: 18, active: isSelected)
+                                pageThumbRect(w: 36, h: 18, active: isSelected)
+                            }
+                            Image(systemName: "arrow.down")
+                                .font(.caption.bold())
+                                .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                        }
+                    } else {
+                        VStack(spacing: 6) {
+                            HStack(spacing: 5) {
+                                pageThumbRect(w: 24, h: 32, active: isSelected)
+                                pageThumbRect(w: 24, h: 32, active: isSelected)
+                                pageThumbRect(w: 24, h: 32, active: isSelected)
+                            }
+                            Image(systemName: "arrow.right")
+                                .font(.caption.bold())
+                                .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                        }
+                    }
+                }
+
+                VStack(spacing: 3) {
+                    HStack(spacing: 5) {
+                        if isSelected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption.bold())
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Text(title)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                    }
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.035))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(isSelected ? Color.accentColor : Color.primary.opacity(0.10), lineWidth: isSelected ? 2 : 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
+        .buttonStyle(.liquidGlassPress(scale: 0.96, cornerRadius: 18))
+    }
+
+    private func pageThumbRect(w: CGFloat, h: CGFloat, active: Bool) -> some View {
+        RoundedRectangle(cornerRadius: 4, style: .continuous)
+            .fill(active ? Color.white : Color.white.opacity(0.85))
+            .frame(width: w, height: h)
+            .overlay(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(active ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.18), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
+    }
+}

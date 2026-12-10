@@ -22,6 +22,8 @@ struct ContentView: View {
     @State private var isProcessingIncoming = false
     @State private var incomingStatusToast: String? = nil
     @State private var toastSwipeOffsetY: CGFloat = 0
+    @State private var incomingLayoutDirection: ScanLayoutDirection = .horizontal
+    @State private var incomingRememberLayoutDefault: Bool = false
 
     private var activeCanvasDraft: Draft? {
         guard let id = activeDraftId, let d = store.draft(for: id) else { return nil }
@@ -123,6 +125,12 @@ struct ContentView: View {
         }
         .animation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion), value: store.pendingIncomingFile?.id)
         .animation(InkMotion.adaptive(InkMotion.toast, reduceMotion: reduceMotion), value: incomingStatusToast)
+        .onChange(of: store.pendingIncomingFile?.id) { _, newId in
+            if newId != nil {
+                incomingLayoutDirection = store.settings.scanLayoutDirection
+                incomingRememberLayoutDefault = false
+            }
+        }
         .onChange(of: store.incomingErrorMessage) { _, err in
             if let err {
                 showToast(err)
@@ -174,6 +182,37 @@ struct ContentView: View {
                 .padding(.vertical, 18)
             } else {
                 VStack(spacing: 10) {
+                    // Multi-page layout direction picker (Vertical vs Horizontal) for PDF & Word/Office shares
+                    if file.isPDF || file.isOfficeOrRichDoc {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Label("多页画布排布方向", systemImage: "square.grid.2x2")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                LiquidGlassTravellingTabs(
+                                    items: [ScanLayoutDirection.vertical, ScanLayoutDirection.horizontal],
+                                    selection: $incomingLayoutDirection,
+                                    title: { $0 == .vertical ? "竖向（上→下）" : "横向（左→右）" },
+                                    compact: true
+                                )
+                            }
+
+                            if store.settings.askImportLayoutDirection {
+                                HStack(spacing: 8) {
+                                    Text("设为默认不再询问")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    LiquidGlassSwitch(isOn: $incomingRememberLayoutDefault, tint: .accentColor, compact: true)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+
                     if let currentCanvas = activeCanvasDraft {
                         incomingActionButton(
                             title: "贴到当前画布「\(currentCanvas.displayTitle)」",
@@ -292,9 +331,23 @@ struct ContentView: View {
 
     private func performPaste(file: IncomingSharedFile, into draftId: UUID, asCard: Bool) {
         isProcessingIncoming = true
+        let chosenDirection = incomingLayoutDirection
+        if file.isPDF || file.isOfficeOrRichDoc {
+            store.settings.scanLayoutDirection = chosenDirection
+            if incomingRememberLayoutDefault {
+                store.settings.askImportLayoutDirection = false
+            }
+            store.saveSettings()
+        }
         let pasteCenter: CGPoint? = (activeDraftId == draftId) ? store.activeViewportCenter : nil
         Task {
-            let msg = await store.pasteFileOntoCanvas(file, draftId: draftId, at: pasteCenter, asInteractiveCard: asCard)
+            let msg = await store.pasteFileOntoCanvas(
+                file,
+                draftId: draftId,
+                at: pasteCenter,
+                asInteractiveCard: asCard,
+                layoutDirection: chosenDirection
+            )
             await MainActor.run {
                 isProcessingIncoming = false
                 store.pendingIncomingFile = nil

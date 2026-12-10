@@ -27,7 +27,9 @@ final class DraftStore: ObservableObject {
     private var metadataSaveWorkItem: DispatchWorkItem?
     private var drawingSaveWorkItems: [UUID: DispatchWorkItem] = [:]
     private var thumbnailWorkItems: [UUID: DispatchWorkItem] = [:]
+    private var viewportSaveWorkItems: [UUID: DispatchWorkItem] = [:]
     private var pendingDrawingsToFlush: [UUID: PKDrawing] = [:]
+    private var pendingViewports: [UUID: (center: CGPoint, zoom: CGFloat)] = [:]
     private var hasPendingMetadataWrite = false
 
     private let mediaImageCache: NSCache<NSString, UIImage> = {
@@ -404,8 +406,69 @@ final class DraftStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: thumbWork)
     }
 
-    /// Immediately flushes all debounced drawing/metadata/thumbnail writes (called on draft exit & app background).
+    /// Records the user's latest viewport center & zoom scale with debounced metadata persistence (zero SwiftUI re-renders during writing/scrolling!).
+    func saveViewportState(for draftId: UUID, center: CGPoint, zoomScale: CGFloat, immediate: Bool = false) {
+        guard center.x.isFinite, center.y.isFinite, zoomScale.isFinite, zoomScale >= 0.1 else { return }
+        pendingViewports[draftId] = (center: center, zoom: zoomScale)
+        viewportSaveWorkItems[draftId]?.cancel()
+
+        if immediate {
+            commitPendingViewport(for: draftId, persistImmediately: false)
+            return
+        }
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.commitPendingViewport(for: draftId, persistImmediately: true)
+        }
+        viewportSaveWorkItems[draftId] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+    }
+
+    func latestViewportState(for draftId: UUID) -> (centerX: Double, centerY: Double, zoomScale: Double)? {
+        if let pending = pendingViewports[draftId] {
+            return (Double(pending.center.x), Double(pending.center.y), Double(pending.zoom))
+        }
+        if let d = draft(for: draftId),
+           let cx = d.lastViewportCenterX,
+           let cy = d.lastViewportCenterY,
+           let zs = d.lastZoomScale,
+           cx.isFinite, cy.isFinite, zs.isFinite, zs >= 0.1 {
+            return (cx, cy, zs)
+        }
+        return nil
+    }
+
+    private func commitPendingViewport(for draftId: UUID, persistImmediately: Bool) {
+        viewportSaveWorkItems.removeValue(forKey: draftId)
+        guard let pending = pendingViewports.removeValue(forKey: draftId) else { return }
+        guard let idx = drafts.firstIndex(where: { $0.id == draftId }) else { return }
+        let newX = Double(pending.center.x)
+        let newY = Double(pending.center.y)
+        let newZ = Double(pending.zoom)
+        let changed =
+            abs((drafts[idx].lastViewportCenterX ?? -1) - newX) > 0.5 ||
+            abs((drafts[idx].lastViewportCenterY ?? -1) - newY) > 0.5 ||
+            abs((drafts[idx].lastZoomScale ?? -1) - newZ) > 0.005
+        guard changed else { return }
+        drafts[idx].lastViewportCenterX = newX
+        drafts[idx].lastViewportCenterY = newY
+        drafts[idx].lastZoomScale = newZ
+        hasPendingMetadataWrite = true
+        if persistImmediately {
+            persistMetadata()
+        }
+    }
+
+    /// Immediately flushes all debounced drawing/metadata/thumbnail/viewport writes (called on draft exit & app background).
     func flushPendingSaves(for specificDraftId: UUID? = nil, latestDrawing: PKDrawing? = nil) {
+        if let id = specificDraftId {
+            commitPendingViewport(for: id, persistImmediately: false)
+        } else {
+            for id in Array(pendingViewports.keys) {
+                commitPendingViewport(for: id, persistImmediately: false)
+            }
+        }
+
         if let id = specificDraftId, let drawing = latestDrawing {
             pendingDrawingsToFlush[id] = drawing
             if let idx = drafts.firstIndex(where: { $0.id == id }) {
@@ -714,11 +777,13 @@ final class DraftStore: ObservableObject {
         _ file: IncomingSharedFile,
         draftId: UUID,
         at center: CGPoint? = nil,
-        asInteractiveCard: Bool = false
+        asInteractiveCard: Bool = false,
+        layoutDirection: ScanLayoutDirection? = nil
     ) async -> String {
         guard var target = draft(for: draftId) else { return "未找到目标画布" }
         let originX = Double(center?.x ?? CGFloat(target.canvasWidth / 2))
         let originY = Double(center?.y ?? CGFloat(target.canvasHeight / 2))
+        let resolvedDirection = layoutDirection ?? settings.scanLayoutDirection
 
         if asInteractiveCard && (file.isPDF || file.isOfficeOrRichDoc) {
             let cardW = min(640.0, max(420.0, target.canvasWidth * 0.52))
@@ -780,40 +845,60 @@ final class DraftStore: ObservableObject {
         if file.isPDF {
             let pages = DocumentCanvasImportService.renderPDFPages(url: file.stagedURL, maxPages: 12)
             if !pages.isEmpty {
-                let count = appendRenderedPages(pages, to: &target, around: CGPoint(x: originX, y: originY))
+                let count = appendRenderedPages(
+                    pages,
+                    to: &target,
+                    around: CGPoint(x: originX, y: originY),
+                    layoutDirection: resolvedDirection
+                )
                 updateDraft(target)
                 regenerateThumbnail(for: target, drawing: loadDrawing(for: target.id))
-                return "已将 PDF「\(file.displayName)」共 \(count) 页贴到当前画布，可直接用笔批注"
+                let dirLabel = resolvedDirection == .horizontal ? "横向" : "竖向"
+                return "已将 PDF「\(file.displayName)」共 \(count) 页以\(dirLabel)排布贴到当前画布，可直接用笔批注"
             }
         }
 
         if file.isOfficeOrRichDoc {
             let rendered = await DocumentCanvasImportService.renderOfficeDocument(url: file.stagedURL, maxPages: 14)
             if !rendered.pages.isEmpty {
-                let count = appendRenderedPages(rendered.pages, to: &target, around: CGPoint(x: originX, y: originY))
+                let count = appendRenderedPages(
+                    rendered.pages,
+                    to: &target,
+                    around: CGPoint(x: originX, y: originY),
+                    layoutDirection: resolvedDirection
+                )
                 if !rendered.extractedText.isEmpty {
                     let existing = target.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
                     target.recognizedText = existing.isEmpty ? rendered.extractedText : "\(existing)\n\n\(rendered.extractedText)"
                 }
                 updateDraft(target)
                 regenerateThumbnail(for: target, drawing: loadDrawing(for: target.id))
-                return "已将文档「\(file.displayName).\(file.fileExtension)」解析为 \(count) 页高清页面贴到画布，可直接批注与 AI 提问"
+                let dirLabel = resolvedDirection == .horizontal ? "横向" : "竖向"
+                return "已将文档「\(file.displayName).\(file.fileExtension)」解析为 \(count) 页（\(dirLabel)排布）贴到画布，可直接批注与 AI 提问"
             } else {
                 // Graceful fallback: embed interactive QuickLook-capable document card
-                return await pasteFileOntoCanvas(file, draftId: draftId, at: center, asInteractiveCard: true)
+                return await pasteFileOntoCanvas(file, draftId: draftId, at: center, asInteractiveCard: true, layoutDirection: resolvedDirection)
             }
         }
 
         // Generic fallback: interactive document card
-        return await pasteFileOntoCanvas(file, draftId: draftId, at: center, asInteractiveCard: true)
+        return await pasteFileOntoCanvas(file, draftId: draftId, at: center, asInteractiveCard: true, layoutDirection: resolvedDirection)
     }
 
-    private func appendRenderedPages(_ images: [UIImage], to draft: inout Draft, around center: CGPoint) -> Int {
-        let isHorizontal = (settings.scanLayoutDirection == .horizontal) && !draft.sizePreset.isFixedPaper
+    private func appendRenderedPages(
+        _ images: [UIImage],
+        to draft: inout Draft,
+        around center: CGPoint,
+        layoutDirection: ScanLayoutDirection? = nil
+    ) -> Int {
+        let direction = layoutDirection ?? settings.scanLayoutDirection
+        let isHorizontal = (direction == .horizontal)
         let pageW: Double = draft.sizePreset.isFixedPaper ? min(560.0, draft.canvasWidth * 0.72) : 520.0
         let gap: Double = 28.0
         var cursorX = max(40.0, Double(center.x) - pageW / 2)
         var cursorY = max(40.0, Double(center.y) - 240.0)
+        var maxRightX = cursorX
+        var maxBottomY = cursorY
         var added = 0
 
         for img in images {
@@ -823,6 +908,8 @@ final class DraftStore: ObservableObject {
             draft.imageItems.append(
                 CanvasImageItem(fileName: saved, x: cursorX, y: cursorY, width: pageW, height: pageH)
             )
+            maxRightX = max(maxRightX, cursorX + pageW)
+            maxBottomY = max(maxBottomY, cursorY + pageH)
             if isHorizontal {
                 cursorX += pageW + gap
             } else {
@@ -830,6 +917,18 @@ final class DraftStore: ObservableObject {
             }
             added += 1
         }
+
+        // Safely expand canvas dimensions when imported pages extend beyond current bounds so pages are NEVER clipped
+        let maxDimension: Double = 32_000
+        if !draft.sizePreset.isFixedPaper {
+            if maxRightX + 180 > draft.canvasWidth {
+                draft.canvasWidth = min(maxDimension, maxRightX + 360)
+            }
+            if maxBottomY + 180 > draft.canvasHeight {
+                draft.canvasHeight = min(maxDimension, maxBottomY + 420)
+            }
+        }
+
         return added
     }
 
@@ -882,10 +981,15 @@ final class DraftStore: ObservableObject {
         return url
     }
 
-    /// Async unified importer (used by Home Gallery "导入") that natively renders Word (.docx/.doc/.rtf) & Office docs into crisp annotatable pages!
-    func importFileAsync(from url: URL) async throws -> (message: String, createdDraftId: UUID?) {
+    /// Async unified importer (used by Home Gallery "导入") that natively renders PDF & Word (.docx/.doc/.rtf) / Office docs with explicit layout direction!
+    func importFileAsync(
+        from url: URL,
+        layoutDirection: ScanLayoutDirection? = nil,
+        importPDFAsCanvas: Bool = false
+    ) async throws -> (message: String, createdDraftId: UUID?) {
         let ext = url.pathExtension.lowercased()
-        if ["docx", "doc", "rtf", "rtfd", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm"].contains(ext) {
+        let isOffice = ["docx", "doc", "rtf", "rtfd", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm"].contains(ext)
+        if isOffice || (ext == "pdf" && importPDFAsCanvas) {
             guard let staged = stageIncomingSharedFile(url) else {
                 throw NSError(domain: "InkNote", code: 4, userInfo: [NSLocalizedDescriptionKey: incomingErrorMessage ?? "无法读取所选文档"])
             }
@@ -895,7 +999,8 @@ final class DraftStore: ObservableObject {
                 staged,
                 draftId: newDraft.id,
                 at: CGPoint(x: newDraft.canvasWidth * 0.5, y: newDraft.canvasHeight * 0.5),
-                asInteractiveCard: false
+                asInteractiveCard: false,
+                layoutDirection: layoutDirection
             )
             return (msg, newDraft.id)
         }

@@ -883,6 +883,11 @@ struct Draft: Identifiable, Codable, Hashable {
     // Rich Text Document fields
     var documentMarkdown: String = ""
 
+    // Last saved viewport state (Task 1: restore exact position & zoom on reopen)
+    var lastViewportCenterX: Double? = nil
+    var lastViewportCenterY: Double? = nil
+    var lastZoomScale: Double? = nil
+
     var recognizedText: String = ""
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
@@ -914,6 +919,12 @@ struct Draft: Identifiable, Codable, Hashable {
             bookmarks[i].offsetX += dx * s
             bookmarks[i].offsetY += dy * s
         }
+        if let vx = lastViewportCenterX {
+            lastViewportCenterX = vx + dx
+        }
+        if let vy = lastViewportCenterY {
+            lastViewportCenterY = vy + dy
+        }
     }
 
     init(
@@ -943,6 +954,9 @@ struct Draft: Identifiable, Codable, Hashable {
         pdfFileName: String? = nil,
         pages: [DraftPage] = [],
         documentMarkdown: String = "",
+        lastViewportCenterX: Double? = nil,
+        lastViewportCenterY: Double? = nil,
+        lastZoomScale: Double? = nil,
         recognizedText: String = "",
         createdAt: Date = Date(),
         updatedAt: Date = Date()
@@ -973,6 +987,9 @@ struct Draft: Identifiable, Codable, Hashable {
         self.pdfFileName = pdfFileName
         self.pages = pages
         self.documentMarkdown = documentMarkdown
+        self.lastViewportCenterX = lastViewportCenterX
+        self.lastViewportCenterY = lastViewportCenterY
+        self.lastZoomScale = lastZoomScale
         self.recognizedText = recognizedText
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -1006,6 +1023,9 @@ struct Draft: Identifiable, Codable, Hashable {
         pdfFileName = try c.decodeIfPresent(String.self, forKey: .pdfFileName)
         pages = try c.decodeIfPresent([DraftPage].self, forKey: .pages) ?? []
         documentMarkdown = try c.decodeIfPresent(String.self, forKey: .documentMarkdown) ?? ""
+        lastViewportCenterX = try c.decodeIfPresent(Double.self, forKey: .lastViewportCenterX)
+        lastViewportCenterY = try c.decodeIfPresent(Double.self, forKey: .lastViewportCenterY)
+        lastZoomScale = try c.decodeIfPresent(Double.self, forKey: .lastZoomScale)
         recognizedText = try c.decodeIfPresent(String.self, forKey: .recognizedText) ?? ""
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
@@ -1099,6 +1119,44 @@ enum ScanLayoutDirection: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Three-tier stylus input mode: native Apple Pencil, third-party capacitive/active stylus with software palm rejection, or free finger+pen writing.
+enum StylusInputMode: String, Codable, CaseIterable, Identifiable {
+    case applePencilOnly = "Apple Pencil 专属"
+    case thirdPartyStylus = "第三方触控笔防误触"
+    case fingerAndStylus = "自由手写"
+    var id: String { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .applePencilOnly: return "Apple Pencil"
+        case .thirdPartyStylus: return "第三方笔"
+        case .fingerAndStylus: return "自由手写"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .applePencilOnly: return "硬件级防误触，仅 Apple Pencil 落笔，单指即可自由平移画布"
+        case .thirdPartyStylus: return "兼容第三方主动/电容笔，软件过滤手掌误触，双指平移与缩放"
+        case .fingerAndStylus: return "手指与任意触控笔均可直接书写，双指平移与缩放"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .applePencilOnly: return "applepencil.gen2"
+        case .thirdPartyStylus: return "pencil.and.outline"
+        case .fingerAndStylus: return "hand.draw"
+        }
+    }
+}
+
+enum AIAssistantMode: String, Codable, CaseIterable, Identifiable {
+    case api = "API 助手"
+    case doubaoWeb = "网页豆包"
+    var id: String { rawValue }
+}
+
 enum AIReplyStyle: String, Codable, CaseIterable, Identifiable {
     case standard = "默认"
     case concise = "简洁重点"
@@ -1163,7 +1221,21 @@ enum MindMapDensity: String, Codable, CaseIterable, Identifiable {
 
 struct AppSettings: Codable, Equatable {
     // Core
-    var pencilOnly: Bool = true
+    var stylusInputMode: StylusInputMode = .applePencilOnly {
+        didSet {
+            let expected = (stylusInputMode == .applePencilOnly)
+            if pencilOnly != expected { pencilOnly = expected }
+        }
+    }
+    var pencilOnly: Bool = true {
+        didSet {
+            if pencilOnly && stylusInputMode != .applePencilOnly {
+                stylusInputMode = .applePencilOnly
+            } else if !pencilOnly && stylusInputMode == .applePencilOnly {
+                stylusInputMode = .fingerAndStylus
+            }
+        }
+    }
     var defaultCanvasTheme: CanvasTheme = .eyeCareGreen
     var defaultPaperStyle: PaperStyle = .blank
 
@@ -1214,6 +1286,7 @@ struct AppSettings: Codable, Equatable {
     var compressImagesNotes: Bool = true
     var gifPauseByDefault: Bool = true
     var scanLayoutDirection: ScanLayoutDirection = .horizontal
+    var askImportLayoutDirection: Bool = true
 
     // AI 设置
     var aiBaseURL: String = "https://api.openai.com/v1"
@@ -1223,6 +1296,18 @@ struct AppSettings: Codable, Equatable {
     var aiLassoReferenceMode: LassoReferenceMode = .selectionImage
     var aiOutlineMaxDepth: Int = 3
     var aiDisabledActions: [String] = []
+    var preferredAIMode: AIAssistantMode = .api
+    var doubaoCustomPrompt: String = AppSettings.defaultDoubaoAdaptationPrompt
+    var doubaoUseDesktopUA: Bool = false
+
+    static let defaultDoubaoAdaptationPrompt: String = """
+你现在运行在 iPad 笔记软件 InkNote 的悬浮助手中，请严格遵守以下输出规范，方便我一键导入画布、导图和闪卡：
+1. 直接输出干净、结构化的核心内容，省去多余寒暄与客套；
+2. 数学、物理、化学公式请使用标准 LaTeX（行内 `$...$`，独立公式 `$$...$$`）；
+3. 当我要求生成「思维导图」或「知识结构」时，请严格使用 `# 主题` / `## 分支` / `- 要点` 的纯 Markdown 层级列表；
+4. 当我要求生成「复习闪卡 / 抽背题」时，请严格按逐组 `Q: 问题` 换行 `A: 简洁答案` 的格式输出，便于 InkNote 自动解析；
+5. 题目讲解按「思路拆解 → 关键步骤 → 最终结论/易错点」分条清晰排版。
+"""
 
     // 思维导图和流程图
     var mindMapConnectorStyle: MindMapConnectorStyle = .curved
@@ -1255,7 +1340,15 @@ struct AppSettings: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppSettings()
-        pencilOnly = try c.decodeIfPresent(Bool.self, forKey: .pencilOnly) ?? d.pencilOnly
+        let decodedPencilOnly = try c.decodeIfPresent(Bool.self, forKey: .pencilOnly) ?? d.pencilOnly
+        let decodedStylusMode = try c.decodeIfPresent(StylusInputMode.self, forKey: .stylusInputMode)
+        if let mode = decodedStylusMode {
+            stylusInputMode = mode
+            pencilOnly = (mode == .applePencilOnly)
+        } else {
+            pencilOnly = decodedPencilOnly
+            stylusInputMode = decodedPencilOnly ? .applePencilOnly : .fingerAndStylus
+        }
         defaultCanvasTheme = try c.decodeIfPresent(CanvasTheme.self, forKey: .defaultCanvasTheme) ?? d.defaultCanvasTheme
         defaultPaperStyle = try c.decodeIfPresent(PaperStyle.self, forKey: .defaultPaperStyle) ?? d.defaultPaperStyle
         appearanceMode = try c.decodeIfPresent(AppAppearanceMode.self, forKey: .appearanceMode) ?? d.appearanceMode
@@ -1293,6 +1386,7 @@ struct AppSettings: Codable, Equatable {
         compressImagesNotes = try c.decodeIfPresent(Bool.self, forKey: .compressImagesNotes) ?? d.compressImagesNotes
         gifPauseByDefault = try c.decodeIfPresent(Bool.self, forKey: .gifPauseByDefault) ?? d.gifPauseByDefault
         scanLayoutDirection = try c.decodeIfPresent(ScanLayoutDirection.self, forKey: .scanLayoutDirection) ?? d.scanLayoutDirection
+        askImportLayoutDirection = try c.decodeIfPresent(Bool.self, forKey: .askImportLayoutDirection) ?? d.askImportLayoutDirection
         aiBaseURL = try c.decodeIfPresent(String.self, forKey: .aiBaseURL) ?? d.aiBaseURL
         aiAPIKey = try c.decodeIfPresent(String.self, forKey: .aiAPIKey) ?? d.aiAPIKey
         aiModel = try c.decodeIfPresent(String.self, forKey: .aiModel) ?? d.aiModel
@@ -1300,6 +1394,9 @@ struct AppSettings: Codable, Equatable {
         aiLassoReferenceMode = try c.decodeIfPresent(LassoReferenceMode.self, forKey: .aiLassoReferenceMode) ?? d.aiLassoReferenceMode
         aiOutlineMaxDepth = try c.decodeIfPresent(Int.self, forKey: .aiOutlineMaxDepth) ?? d.aiOutlineMaxDepth
         aiDisabledActions = try c.decodeIfPresent([String].self, forKey: .aiDisabledActions) ?? d.aiDisabledActions
+        preferredAIMode = try c.decodeIfPresent(AIAssistantMode.self, forKey: .preferredAIMode) ?? d.preferredAIMode
+        doubaoCustomPrompt = try c.decodeIfPresent(String.self, forKey: .doubaoCustomPrompt) ?? d.doubaoCustomPrompt
+        doubaoUseDesktopUA = try c.decodeIfPresent(Bool.self, forKey: .doubaoUseDesktopUA) ?? d.doubaoUseDesktopUA
         mindMapConnectorStyle = try c.decodeIfPresent(MindMapConnectorStyle.self, forKey: .mindMapConnectorStyle) ?? d.mindMapConnectorStyle
         mindMapNewNodeStyle = try c.decodeIfPresent(MindMapNewNodeStyle.self, forKey: .mindMapNewNodeStyle) ?? d.mindMapNewNodeStyle
         mindMapDensity = try c.decodeIfPresent(MindMapDensity.self, forKey: .mindMapDensity) ?? d.mindMapDensity
