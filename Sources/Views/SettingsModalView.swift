@@ -913,6 +913,14 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.1.3 AI 面板稳定性 · KaTeX 公式精准提取与可读渲染") {
+                    Label("修复切换 API 助手与网页豆包时的越界裁切：自动平滑校正悬浮窗位置，避免底部操作栏与输入框移出屏幕", systemImage: "rectangle.inset.filled")
+                    Label("修复 API 助手「重新生成」丢失思维导图导入标记，并增加并发请求防重入保护避免连点重复发送", systemImage: "arrow.clockwise.circle.fill")
+                    Label("升级网页豆包 KaTeX/MathJax 公式抓取：完整保留 LaTeX 定界符并消除 MathML 与视觉层文本重复", systemImage: "function")
+                    Label("修复单字符行内公式（如 $x$）跨定界符误匹配正文问题，新增常用 LaTeX 符号美化让公式卡片更易读", systemImage: "wand.and.sparkles")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.1.2 AI 面板大面积空白彻底修复 · 三档分屏 · 划选抓取与公式直插") {
                     Label("修复 AI 面板顶部大面积空白：约束标题拖拽区固定高度，网页豆包与 API 助手视口立即扩大近 3 倍", systemImage: "rectangle.expand.vertical")
                     Label("三档自适应窗口布局：支持「悬浮窗 / 右侧全高分屏 / 宽屏大视图」一键循环切换，双击顶部把手亦可快速切换", systemImage: "rectangle.righthalf.inset.filled")
@@ -998,7 +1006,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("4.1.2 (AI 顶部空白修复 · 三档分屏 · 划选抓取 · 公式卡片直插)").foregroundStyle(.secondary)
+                        Text("4.1.3 (AI 面板防越界 · 防重入 · KaTeX 公式抓取与美化)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")

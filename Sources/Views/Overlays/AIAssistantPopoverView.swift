@@ -200,6 +200,9 @@ struct AIAssistantPopoverView: View {
                         if newMode == .doubaoWeb {
                             hasMountedDoubao = true
                         }
+                        withAnimation(InkMotion.drawer) {
+                            finishPanelDrag()
+                        }
                         onSettingsChanged()
                     }
 
@@ -350,10 +353,11 @@ struct AIAssistantPopoverView: View {
                                 }
                                 if let lastUser = messages.last(where: { $0.isUser }) {
                                     apiQuickChip("重新生成", icon: "arrow.clockwise") {
+                                        let wasMindMap = (messages.last?.isUser == false) ? (messages.last?.canImportAsMindMap ?? false) : false
                                         if messages.last?.isUser == false {
                                             messages.removeLast()
                                         }
-                                        sendPrompt(lastUser.content, isMindMap: false, appendUserBubble: false)
+                                        sendPrompt(lastUser.content, isMindMap: wasMindMap, appendUserBubble: false)
                                     }
                                 }
                             }
@@ -659,6 +663,7 @@ struct AIAssistantPopoverView: View {
     }
 
     private func sendPrompt(_ prompt: String, isMindMap: Bool, appendUserBubble: Bool = true) {
+        guard !isLoading else { return }
         errorMessage = nil
         if appendUserBubble {
             messages.append(AIMessage(isUser: true, content: prompt))

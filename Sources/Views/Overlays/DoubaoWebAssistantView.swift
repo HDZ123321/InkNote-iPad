@@ -248,9 +248,39 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     func extractSelectionOrLatestReply(completion: @escaping (_ text: String?, _ fromSelection: Bool) -> Void) {
         let js = """
         (function() {
-            const selText = (window.getSelection ? (window.getSelection().toString() || '') : '').trim();
-            if (selText.length >= 2) {
-                return { text: selText.replace(/\\n{3,}/g, '\\n\\n'), fromSelection: true };
+            function extractCleanMathText(rootNode) {
+                const tmp = document.createElement('div');
+                tmp.style.cssText = 'position:fixed; left:-99999px; top:0; white-space:pre-wrap;';
+                tmp.appendChild(rootNode);
+                tmp.querySelectorAll('.katex-display').forEach(el => {
+                    const ann = el.querySelector('annotation[encoding="application/x-tex"]');
+                    const tex = ann && ann.textContent ? ann.textContent.trim() : '';
+                    if (tex) {
+                        el.replaceWith(document.createTextNode('$$' + tex + '$$'));
+                    }
+                });
+                tmp.querySelectorAll('.katex').forEach(el => {
+                    const ann = el.querySelector('annotation[encoding="application/x-tex"]');
+                    const tex = ann && ann.textContent ? ann.textContent.trim() : '';
+                    if (tex) {
+                        el.replaceWith(document.createTextNode('$' + tex + '$'));
+                    }
+                });
+                document.body.appendChild(tmp);
+                let text = '';
+                try {
+                    text = (tmp.innerText || tmp.textContent || '').trim();
+                } finally {
+                    tmp.remove();
+                }
+                return text.replace(/\\n{3,}/g, '\\n\\n');
+            }
+
+            const sel = window.getSelection ? window.getSelection() : null;
+            const selText = (sel ? (sel.toString() || '') : '').trim();
+            if (selText.length >= 2 && sel && sel.rangeCount > 0) {
+                const cleaned = extractCleanMathText(sel.getRangeAt(0).cloneContents());
+                return { text: cleaned || selText.replace(/\\n{3,}/g, '\\n\\n'), fromSelection: true };
             }
             const selectors = [
                 '[data-testid="receive_message"] [data-testid="message_text_content"]',
@@ -277,9 +307,8 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
             }
             if (candidates.length === 0) return { text: '', fromSelection: false };
             const last = candidates[candidates.length - 1];
-            let text = (last.innerText || '').trim();
-            text = text.replace(/\\n{3,}/g, '\\n\\n');
-            return { text: text, fromSelection: false };
+            const cleaned = extractCleanMathText(last.cloneNode(true));
+            return { text: cleaned, fromSelection: false };
         })();
         """
 
@@ -342,12 +371,14 @@ private struct DoubaoWebViewContainer: UIViewRepresentable {
 // MARK: - Lightweight Formula Extraction Helper (Shared by Web Doubao & API Assistant)
 
 enum AIFormulaExtractor {
+    private static let mathOperators = CharacterSet(charactersIn: "=\\^_+-*/∫∑√")
+
     static func extract(from text: String) -> String? {
         let patterns = [
             #"\$\$([\s\S]+?)\$\$"#,
             #"\\\[([\s\S]+?)\\\]"#,
-            #"\$([^\n\$]{2,180}?)\$"#,
-            #"\\\(([^\n]{2,180}?)\\\)"#
+            #"\$([^\n\$]+?)\$"#,
+            #"\\\(([^\n]+?)\\\)"#
         ]
         var found: [String] = []
         let nsText = text as NSString
@@ -358,8 +389,13 @@ enum AIFormulaExtractor {
             for match in regex.matches(in: text, options: [], range: fullRange) where match.numberOfRanges > 1 {
                 let raw = nsText.substring(with: match.range(at: 1))
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                if raw.count >= 2 && !found.contains(raw) {
-                    found.append(raw)
+                guard raw.count >= 2 && raw.count <= 180 else { continue }
+                if cjkCharacterCount(in: raw) > 4 && raw.rangeOfCharacter(from: mathOperators) == nil {
+                    continue
+                }
+                let pretty = prettifyLaTeX(raw)
+                if !pretty.isEmpty && !found.contains(pretty) {
+                    found.append(pretty)
                     if found.count >= 3 { break }
                 }
             }
@@ -378,10 +414,70 @@ enum AIFormulaExtractor {
                 line.count >= 3 && line.count <= 120 &&
                 (line.contains("=") || line.contains("∫") || line.contains("∑") || line.contains("√") || line.contains("\\frac"))
             }
+            .map { prettifyLaTeX($0) }
         if !mathLines.isEmpty {
             return mathLines.prefix(3).joined(separator: "\n")
         }
         return nil
+    }
+
+    static func prettifyLaTeX(_ raw: String) -> String {
+        var result = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Convert \frac{a}{b} -> (a)/(b) and \sqrt{...} -> √(...) iteratively for nested cases
+        for _ in 0..<5 {
+            let prev = result
+            result = replacingRegex(#"\\frac\{([^{}]+)\}\{([^{}]+)\}"#, in: result, with: "($1)/($2)")
+            result = replacingRegex(#"\\sqrt\{([^{}]+)\}"#, in: result, with: "√($1)")
+            if result == prev { break }
+        }
+
+        let symbolReplacements: [(String, String)] = [
+            (#"\\rightarrow(?![A-Za-z])"#, "→"),
+            (#"\\approx(?![A-Za-z])"#, "≈"),
+            (#"\\times(?![A-Za-z])"#, "×"),
+            (#"\\infty(?![A-Za-z])"#, "∞"),
+            (#"\\alpha(?![A-Za-z])"#, "α"),
+            (#"\\theta(?![A-Za-z])"#, "θ"),
+            (#"\\Delta(?![A-Za-z])"#, "Δ"),
+            (#"\\beta(?![A-Za-z])"#, "β"),
+            (#"\\div(?![A-Za-z])"#, "÷"),
+            (#"\\leq(?![A-Za-z])"#, "≤"),
+            (#"\\geq(?![A-Za-z])"#, "≥"),
+            (#"\\neq(?![A-Za-z])"#, "≠"),
+            (#"\\int(?![A-Za-z])"#, "∫"),
+            (#"\\sum(?![A-Za-z])"#, "∑"),
+            (#"\\pm(?![A-Za-z])"#, "±"),
+            (#"\\to(?![A-Za-z])"#, "→"),
+            (#"\\pi(?![A-Za-z])"#, "π")
+        ]
+        for (pattern, symbol) in symbolReplacements {
+            result = replacingRegex(pattern, in: result, with: symbol)
+        }
+
+        result = result.replacingOccurrences(of: "^{2}", with: "²")
+        result = result.replacingOccurrences(of: "^{3}", with: "³")
+        result = replacingRegex(#"\^2(?![0-9])"#, in: result, with: "²")
+        result = replacingRegex(#"\^3(?![0-9])"#, in: result, with: "³")
+
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func cjkCharacterCount(in text: String) -> Int {
+        var count = 0
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) || (0xF900...0xFAFF).contains(v) {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    private static func replacingRegex(_ pattern: String, in text: String, with template: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return text }
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
     }
 }
 
