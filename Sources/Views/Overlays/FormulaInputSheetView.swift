@@ -34,11 +34,122 @@ struct FormulaInputSheetView: View {
         ("中", 26),
         ("大", 32)
     ]
+    private struct FormulaSnippetHelper: Identifiable {
+        let id = UUID()
+        let label: String
+        let kind: Kind
+
+        enum Kind {
+            case wrapSqrt
+            case reciprocal
+            case square
+            case cube
+            case fraction
+            case integral
+            case summation
+            case limit
+        }
+    }
+
+    private let quickStructureHelpers: [FormulaSnippetHelper] = [
+        FormulaSnippetHelper(label: "√(...)", kind: .wrapSqrt),
+        FormulaSnippetHelper(label: "1/x", kind: .reciprocal),
+        FormulaSnippetHelper(label: "x²", kind: .square),
+        FormulaSnippetHelper(label: "x³", kind: .cube),
+        FormulaSnippetHelper(label: "a/b", kind: .fraction),
+        FormulaSnippetHelper(label: "∫", kind: .integral),
+        FormulaSnippetHelper(label: "∑", kind: .summation),
+        FormulaSnippetHelper(label: "lim", kind: .limit)
+    ]
+
     private let quickMathSymbols = [
         "∑", "∫", "√", "π", "α", "β", "θ", "Δ", "∞",
         "±", "×", "÷", "≤", "≥", "≠", "≈", "²", "³",
         "→", "^", "_", "(", ")", "/", "="
     ]
+
+    private func shouldInsertOpenRadicalPrefix(for input: String) -> Bool {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        guard let last = input.last else { return true }
+        return "+-×÷=/^(·, \n\t±≈≤≥≠".contains(last)
+    }
+
+    /// Auto-closes any unmatched `(` (e.g. `"√(20"` -> `"√(20)"`) on preview & insert
+    /// while leaving raw editing in the TextField completely free.
+    private func balanceUnmatchedParentheses(_ text: String) -> String {
+        var openCount = 0
+        for ch in text {
+            if ch == "(" {
+                openCount += 1
+            } else if ch == ")" && openCount > 0 {
+                openCount -= 1
+            }
+        }
+        guard openCount > 0 else { return text }
+        return text + String(repeating: ")", count: openCount)
+    }
+
+    private var hasUnmatchedOpenParenthesis: Bool {
+        var openCount = 0
+        for ch in formulaInput {
+            if ch == "(" { openCount += 1 }
+            else if ch == ")" && openCount > 0 { openCount -= 1 }
+        }
+        return openCount > 0
+    }
+
+    private func applyStructureHelper(_ kind: FormulaSnippetHelper.Kind) {
+        let trimmed = formulaInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch kind {
+        case .wrapSqrt:
+            if shouldInsertOpenRadicalPrefix(for: formulaInput) {
+                formulaInput += "√("
+            } else if !trimmed.contains("=") && !trimmed.hasPrefix("√(") && !trimmed.contains("\n") && trimmed.count <= 24 {
+                formulaInput = "√(\(trimmed))"
+            } else {
+                formulaInput += "√("
+            }
+        case .reciprocal:
+            if shouldInsertOpenRadicalPrefix(for: formulaInput) {
+                formulaInput += "1/("
+            } else if !trimmed.contains("=") && !trimmed.contains("\n") && trimmed.count <= 18 {
+                formulaInput = "1/(\(trimmed))"
+            } else {
+                formulaInput += "1/("
+            }
+        case .square:
+            formulaInput = trimmed.isEmpty ? "x²" : (formulaInput + "²")
+        case .cube:
+            formulaInput = trimmed.isEmpty ? "x³" : (formulaInput + "³")
+        case .fraction:
+            formulaInput += trimmed.isEmpty ? "(a)/(b)" : " / ("
+        case .integral:
+            formulaInput += trimmed.isEmpty ? "∫₀^∞ f(x) dx" : "∫ f(x) dx"
+        case .summation:
+            formulaInput += "∑(k=1..n) "
+        case .limit:
+            formulaInput += "lim(x→0) "
+        }
+        isInputFocused = true
+    }
+
+    private func appendQuickSymbol(_ sym: String) {
+        if sym == "√" {
+            let trimmed = formulaInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if shouldInsertOpenRadicalPrefix(for: formulaInput) {
+                formulaInput += "√("
+            } else if !trimmed.contains("=") && !trimmed.contains("\n") && !trimmed.hasPrefix("√") && trimmed.count <= 18 {
+                formulaInput = "√(\(trimmed))"
+            } else {
+                formulaInput += "√("
+            }
+            isInputFocused = true
+            return
+        }
+        formulaInput += sym
+        isInputFocused = true
+    }
 
     private var presetsForCategory: [FormulaPreset] {
         switch selectedCategory {
@@ -79,7 +190,8 @@ struct FormulaInputSheetView: View {
     private var previewText: String {
         let trimmed = formulaInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "∫₀^∞ e^(-x²) dx = √π / 2" }
-        return autoPrettifyLaTeX ? AIFormulaExtractor.prettifyLaTeX(trimmed) : trimmed
+        let balanced = balanceUnmatchedParentheses(trimmed)
+        return autoPrettifyLaTeX ? AIFormulaExtractor.prettifyLaTeX(balanced) : balanced
     }
 
     private var hasPrettifiableLaTeX: Bool {
@@ -105,6 +217,14 @@ struct FormulaInputSheetView: View {
                             Text("实时预览")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
+                            if hasUnmatchedOpenParenthesis {
+                                Text("插入自动补全 )")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Color(hex: selectedAccentHex))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color(hex: selectedAccentHex).opacity(0.12), in: Capsule())
+                            }
                             Spacer()
                             HStack(spacing: 8) {
                                 Text("自动美化 LaTeX")
@@ -180,12 +300,36 @@ struct FormulaInputSheetView: View {
                                     .strokeBorder(isInputFocused ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.12), lineWidth: 1.2)
                             )
 
+                        // Structured Math Helpers (√(...), 1/x, x², x³, a/b, ∫, ∑, lim)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(quickStructureHelpers) { helper in
+                                    Button {
+                                        applyStructureHelper(helper.kind)
+                                    } label: {
+                                        Text(helper.label)
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(Color(hex: selectedAccentHex))
+                                            .padding(.horizontal, 10)
+                                            .frame(minHeight: 30)
+                                            .background(Color(hex: selectedAccentHex).opacity(0.12), in: Capsule())
+                                            .overlay(
+                                                Capsule()
+                                                    .strokeBorder(Color(hex: selectedAccentHex).opacity(0.24), lineWidth: 0.8)
+                                            )
+                                    }
+                                    .buttonStyle(.liquidGlassPress(material: .tinted))
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+
                         // One-tap Math Symbol Strip
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
                                 ForEach(quickMathSymbols, id: \.self) { sym in
                                     Button {
-                                        formulaInput += sym
+                                        appendQuickSymbol(sym)
                                     } label: {
                                         Text(sym)
                                             .font(.callout.weight(.semibold))
@@ -194,7 +338,7 @@ struct FormulaInputSheetView: View {
                                             .padding(.horizontal, 6)
                                             .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.liquidGlassPress)
                                 }
                             }
                             .padding(.vertical, 2)
@@ -315,7 +459,8 @@ struct FormulaInputSheetView: View {
                     Button {
                         let raw = formulaInput.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !raw.isEmpty else { return }
-                        let output = autoPrettifyLaTeX ? AIFormulaExtractor.prettifyLaTeX(raw) : raw
+                        let balanced = balanceUnmatchedParentheses(raw)
+                        let output = autoPrettifyLaTeX ? AIFormulaExtractor.prettifyLaTeX(balanced) : balanced
                         onInsert(output, selectedAccentHex, selectedFontSize)
                     } label: {
                         Text("插入到画布")

@@ -36,8 +36,10 @@ struct AIAssistantPopoverView: View {
     @Binding var doubaoCustomPrompt: String
     @Binding var doubaoUseDesktopUA: Bool
     var containerSize: CGSize = CGSize(width: 1194, height: 834)
+    var isPanelVisible: Bool = true
     let doubaoController: DoubaoWebController
     let canvasContextProvider: @MainActor () async -> String
+    var fullCanvasContextProvider: (@MainActor () async -> String)? = nil
     var selectionBanner: String? = nil
     var onClearSelection: (() -> Void)? = nil
     let onInsertTextToCanvas: (String) -> Void
@@ -52,10 +54,13 @@ struct AIAssistantPopoverView: View {
     @State private var inputText: String = ""
     @State private var isLoading: Bool = false
     @State private var includeCanvasContext: Bool = true
+    @State private var useFullCanvasContext: Bool = false
     @State private var layoutMode: AIPanelLayoutMode = .floating
     @State private var hasMountedDoubao: Bool = false
     @State private var errorMessage: String?
     @State private var copiedMessageId: UUID? = nil
+    @State private var statusToastMessage: String? = nil
+    @State private var statusToastTask: Task<Void, Never>? = nil
     @State private var activeFlashcards: [LearnFlashcard]? = nil
     @State private var panelOffset: CGSize = CGSize(width: 0, height: 64)
     @State private var dragStartOffset: CGSize? = nil
@@ -184,8 +189,10 @@ struct AIAssistantPopoverView: View {
                         } label: {
                             Image(systemName: "clock.arrow.circlepath")
                                 .font(.subheadline.weight(.medium))
+                                .frame(width: 28, height: 28)
+                                .background(Color.primary.opacity(0.06), in: Circle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.liquidGlassPress)
                         .help("清空当前对话")
                     }
 
@@ -201,6 +208,7 @@ struct AIAssistantPopoverView: View {
                     .onChange(of: aiMode) { _, newMode in
                         if newMode == .doubaoWeb {
                             hasMountedDoubao = true
+                            clearStatusToast()
                         }
                         withAnimation(InkMotion.drawer) {
                             finishPanelDrag()
@@ -218,20 +226,38 @@ struct AIAssistantPopoverView: View {
                     Button(action: onOpenAISettings) {
                         Image(systemName: "ellipsis")
                             .font(.subheadline.weight(.semibold))
+                            .frame(width: 28, height: 28)
+                            .background(Color.primary.opacity(0.06), in: Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.liquidGlassPress)
                     .help("AI 接口与豆包提示词设置")
 
                     if !isDoubao {
                         Button {
-                            includeCanvasContext.toggle()
+                            if !includeCanvasContext {
+                                includeCanvasContext = true
+                                showStatusToast("已开启：\(activeContextModeLabel)")
+                            } else if fullCanvasContextProvider != nil {
+                                useFullCanvasContext.toggle()
+                                showStatusToast("已切换：\(activeContextModeLabel)")
+                            } else {
+                                includeCanvasContext = false
+                                showStatusToast("已关闭画布上下文")
+                            }
                         } label: {
-                            Image(systemName: "graduationcap")
+                            Image(systemName: !includeCanvasContext ? "graduationcap" : (useFullCanvasContext ? "doc.richtext" : (selectionBanner != nil ? "lasso" : "scope")))
                                 .font(.subheadline.weight(.medium))
-                                .foregroundStyle(includeCanvasContext ? Color.accentColor : Color.secondary)
+                                .foregroundStyle(includeCanvasContext ? (useFullCanvasContext ? Color.accentColor : Color.indigo) : Color.secondary)
+                                .frame(width: 28, height: 28)
+                                .background(
+                                    (includeCanvasContext
+                                     ? (useFullCanvasContext ? Color.accentColor.opacity(0.14) : Color.indigo.opacity(0.14))
+                                     : Color.primary.opacity(0.06)),
+                                    in: Circle()
+                                )
                         }
-                        .buttonStyle(.plain)
-                        .help(includeCanvasContext ? "已开启：自动附带画布手写与文字上下文" : "已关闭画布上下文")
+                        .buttonStyle(.liquidGlassPress(material: includeCanvasContext ? .tinted : .clear))
+                        .help(includeCanvasContext ? "当前：\(activeContextModeLabel)（点击切换）" : "已关闭画布上下文（点击开启）")
                     }
 
                     Button {
@@ -242,15 +268,19 @@ struct AIAssistantPopoverView: View {
                     } label: {
                         Image(systemName: layoutMode.systemImage)
                             .font(.subheadline.weight(.medium))
+                            .frame(width: 28, height: 28)
+                            .background(Color.primary.opacity(0.06), in: Circle())
                     }
-                    .buttonStyle(.tactile(0.92))
+                    .buttonStyle(.liquidGlassPress)
                     .help(layoutMode.nextHelpText)
 
                     Button(action: onClose) {
                         Image(systemName: "xmark")
                             .font(.subheadline.weight(.semibold))
+                            .frame(width: 28, height: 28)
+                            .background(Color.primary.opacity(0.06), in: Circle())
                     }
-                    .buttonStyle(.tactile(0.92))
+                    .buttonStyle(.liquidGlassPress)
                 }
                 .foregroundStyle(.primary)
                 .frame(height: 36)
@@ -294,7 +324,9 @@ struct AIAssistantPopoverView: View {
                         customPrompt: $doubaoCustomPrompt,
                         useDesktopUA: $doubaoUseDesktopUA,
                         isExpanded: layoutMode == .widescreen,
+                        isActive: isPanelVisible && isDoubao,
                         canvasContextProvider: canvasContextProvider,
+                        fullCanvasContextProvider: fullCanvasContextProvider,
                         selectionBanner: selectionBanner,
                         onInsertTextToCanvas: onInsertTextToCanvas,
                         onInsertMindMapToCanvas: onInsertMindMapToCanvas,
@@ -311,11 +343,29 @@ struct AIAssistantPopoverView: View {
 
                 VStack(spacing: 0) {
                     // API Mode body
-                    if messages.isEmpty && !isLoading {
-                        welcomeQuickActionsView
-                    } else {
-                        chatScrollView
+                    ZStack(alignment: .bottom) {
+                        if messages.isEmpty && !isLoading {
+                            welcomeQuickActionsView
+                        } else {
+                            chatScrollView
+                        }
+
+                        if let toast = statusToastMessage {
+                            Text(toast)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.black.opacity(0.78), in: Capsule())
+                                .padding(.horizontal, 14)
+                                .padding(.bottom, 8)
+                                .allowsHitTesting(false)
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     if let err = errorMessage {
                         HStack(spacing: 6) {
@@ -350,6 +400,9 @@ struct AIAssistantPopoverView: View {
                                 apiQuickChip("出闪卡", icon: "rectangle.on.rectangle.angled") {
                                     sendPrompt("请根据上述内容生成 5 张复习抽背闪卡，严格按 Q: 问题 换行 A: 答案 格式输出。", isMindMap: false)
                                 }
+                                apiQuickChip("输出公式", icon: "function") {
+                                    sendPrompt("请把上面的核心数学/物理/化学公式单独整理出来，使用标准 LaTeX（`$$...$$`）逐条列出。", isMindMap: false)
+                                }
                                 apiQuickChip("通俗举例", icon: "lightbulb") {
                                     sendPrompt("请用一个通俗易懂的例子再解释一遍关键概念。", isMindMap: false)
                                 }
@@ -376,20 +429,49 @@ struct AIAssistantPopoverView: View {
                             .lineLimit(1...4)
                             .padding(.horizontal, 4)
 
-                        HStack {
+                        HStack(spacing: 6) {
                             Button {
                                 includeCanvasContext.toggle()
+                                showStatusToast(includeCanvasContext ? "已开启：\(activeContextModeLabel)" : "已关闭画布上下文")
                             } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: includeCanvasContext ? "checkmark.circle.fill" : "plus.circle")
-                                    Text(includeCanvasContext ? "已读取画布内容" : "附带画布")
-                                        .font(.caption2)
+                                    Text(includeCanvasContext ? "已附带" : "附带画布")
+                                        .font(.caption2.weight(.semibold))
                                 }
                                 .foregroundStyle(includeCanvasContext ? Color.accentColor : Color.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background((includeCanvasContext ? Color.accentColor.opacity(0.11) : Color.primary.opacity(0.05)), in: Capsule())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.liquidGlassPress(material: includeCanvasContext ? .tinted : .clear))
 
-                            Spacer()
+                            if includeCanvasContext && fullCanvasContextProvider != nil {
+                                Button {
+                                    useFullCanvasContext.toggle()
+                                    showStatusToast("已切换：\(activeContextModeLabel)")
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: useFullCanvasContext ? "doc.richtext" : (selectionBanner != nil ? "lasso" : "scope"))
+                                            .font(.system(size: 10, weight: .bold))
+                                        Text(useFullCanvasContext ? "画布全文上下文" : (selectionBanner != nil ? "当前套索上下文" : "当前焦点/套索上下文"))
+                                            .font(.caption2.weight(.semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundStyle(useFullCanvasContext ? Color.accentColor : Color.indigo)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background((useFullCanvasContext ? Color.accentColor.opacity(0.12) : Color.indigo.opacity(0.12)), in: Capsule())
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder((useFullCanvasContext ? Color.accentColor : Color.indigo).opacity(0.24), lineWidth: 0.7)
+                                    )
+                                }
+                                .buttonStyle(.liquidGlassPress(material: .tinted))
+                                .help("点击一键切换「画布全文上下文」与「当前焦点/套索上下文」")
+                            }
+
+                            Spacer(minLength: 4)
 
                             Button {
                                 let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -409,6 +491,7 @@ struct AIAssistantPopoverView: View {
                                         )
                                     )
                             }
+                            .buttonStyle(.liquidGlassPress(material: .tinted))
                             .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
                         }
                     }
@@ -447,6 +530,14 @@ struct AIAssistantPopoverView: View {
         }
         .onChange(of: containerSize) { _, _ in
             finishPanelDrag()
+        }
+        .onChange(of: isPanelVisible) { _, visible in
+            if !visible {
+                clearStatusToast()
+            }
+        }
+        .onDisappear {
+            clearStatusToast()
         }
         .onChange(of: isDragGestureActive) { _, active in
             if !active && isDraggingPanel {
@@ -538,7 +629,7 @@ struct AIAssistantPopoverView: View {
             )
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
-        .buttonStyle(.tactile(0.96))
+        .buttonStyle(.liquidGlassPress(cornerRadius: 14, material: .tinted))
     }
 
     private var chatScrollView: some View {
@@ -559,64 +650,73 @@ struct AIAssistantPopoverView: View {
                                 .foregroundStyle(msg.isUser ? .white : .primary)
 
                             if !msg.isUser {
+                                let parsedCards = LearnFlashcard.parse(from: msg.content)
+                                let extractedFormula = AIFormulaExtractor.extract(from: msg.content)
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 6) {
-                                        Button {
+                                        if let onInsertFormulaToCanvas, let formula = extractedFormula {
+                                            messageActionPill(
+                                                title: "转公式卡片",
+                                                icon: "function",
+                                                tint: .indigo,
+                                                prominent: true
+                                            ) {
+                                                onInsertFormulaToCanvas(formula)
+                                                showStatusToast("已提取数学公式并转为画布公式卡片")
+                                            }
+                                        }
+
+                                        messageActionPill(
+                                            title: "插入画布",
+                                            icon: "plus.rectangle.on.rectangle",
+                                            tint: .accentColor,
+                                            prominent: false
+                                        ) {
                                             onInsertTextToCanvas(msg.content)
-                                        } label: {
-                                            Label("插入画布", systemImage: "plus.rectangle.on.rectangle")
-                                                .font(.caption2.weight(.medium))
+                                            showStatusToast("已插入画布文本框")
                                         }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
 
-                                        Button {
+                                        messageActionPill(
+                                            title: "转思维导图",
+                                            icon: "point.3.connected.trianglepath.dotted",
+                                            tint: .green,
+                                            prominent: msg.canImportAsMindMap
+                                        ) {
                                             onInsertMindMapToCanvas(msg.content)
-                                        } label: {
-                                            Label("生成导图", systemImage: "point.3.connected.trianglepath.dotted")
-                                                .font(.caption2.weight(.medium))
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
-
-                                        if let onInsertFormulaToCanvas,
-                                           let extractedFormula = AIFormulaExtractor.extract(from: msg.content) {
-                                            Button {
-                                                onInsertFormulaToCanvas(extractedFormula)
-                                            } label: {
-                                                Label("公式卡片", systemImage: "function")
-                                                    .font(.caption2.weight(.medium))
-                                            }
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.mini)
+                                            showStatusToast("已按 Markdown 结构转为画布思维导图")
                                         }
 
-                                        let parsedCards = LearnFlashcard.parse(from: msg.content)
-                                        if !parsedCards.isEmpty {
-                                            Button {
+                                        messageActionPill(
+                                            title: parsedCards.isEmpty ? "生成闪卡" : "打开闪卡练习(\(parsedCards.count))",
+                                            icon: "rectangle.on.rectangle.angled",
+                                            tint: .purple,
+                                            prominent: !parsedCards.isEmpty
+                                        ) {
+                                            if !parsedCards.isEmpty {
                                                 activeFlashcards = parsedCards
-                                            } label: {
-                                                Label("闪卡(\(parsedCards.count))", systemImage: "rectangle.on.rectangle.angled")
-                                                    .font(.caption2.weight(.medium))
+                                                showStatusToast("已打开 \(parsedCards.count) 张交互复习闪卡")
+                                            } else {
+                                                showStatusToast("正在基于本条回复生成复习闪卡...")
+                                                sendPrompt("请基于上面这条回复整理 5 张复习抽背闪卡，严格按逐组 `Q: 问题` 换行 `A: 简洁答案` 的格式输出。", isMindMap: false)
                                             }
-                                            .buttonStyle(.borderedProminent)
-                                            .controlSize(.mini)
                                         }
 
-                                        Button {
+                                        messageActionPill(
+                                            title: copiedMessageId == msg.id ? "已复制" : "复制",
+                                            icon: copiedMessageId == msg.id ? "checkmark" : "doc.on.doc",
+                                            tint: .secondary,
+                                            prominent: false
+                                        ) {
                                             UIPasteboard.general.string = msg.content
                                             copiedMessageId = msg.id
+                                            showStatusToast("已复制 AI 回复到剪贴板")
                                             Task { @MainActor in
                                                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                                                 if copiedMessageId == msg.id { copiedMessageId = nil }
                                             }
-                                        } label: {
-                                            Label(copiedMessageId == msg.id ? "已复制" : "复制", systemImage: copiedMessageId == msg.id ? "checkmark" : "doc.on.doc")
-                                                .font(.caption2.weight(.medium))
                                         }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
                                     }
+                                    .padding(.vertical, 2)
                                 }
                             }
                         }
@@ -628,7 +728,7 @@ struct AIAssistantPopoverView: View {
                         HStack(spacing: 8) {
                             ProgressView()
                                 .scaleEffect(0.85)
-                            Text("正在读取画布并思考...")
+                            Text(includeCanvasContext ? (useFullCanvasContext ? "正在读取画布全文并思考..." : "正在读取当前焦点/套索并思考...") : "正在思考...")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -657,6 +757,70 @@ struct AIAssistantPopoverView: View {
         }
     }
 
+    private func messageActionPill(
+        title: String,
+        icon: String,
+        tint: Color,
+        prominent: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .bold))
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(prominent ? Color.white : (tint == .secondary ? Color.primary : tint))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                prominent
+                ? AnyShapeStyle(tint.gradient)
+                : AnyShapeStyle(tint == .secondary ? Color.primary.opacity(0.075) : tint.opacity(0.12)),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        prominent ? Color.clear : (tint == .secondary ? Color.primary.opacity(0.10) : tint.opacity(0.24)),
+                        lineWidth: 0.75
+                    )
+            )
+        }
+        .buttonStyle(.liquidGlassPress(material: .tinted))
+    }
+
+    private var activeContextModeLabel: String {
+        if useFullCanvasContext && fullCanvasContextProvider != nil {
+            return "画布全文上下文"
+        }
+        return selectionBanner != nil ? "当前套索上下文" : "当前焦点/套索上下文"
+    }
+
+    private func clearStatusToast() {
+        statusToastTask?.cancel()
+        statusToastTask = nil
+        statusToastMessage = nil
+    }
+
+    private func showStatusToast(_ text: String) {
+        statusToastTask?.cancel()
+        withAnimation(InkMotion.toast) {
+            statusToastMessage = text
+        }
+        statusToastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            guard !Task.isCancelled else { return }
+            if statusToastMessage == text {
+                withAnimation(InkMotion.toast) {
+                    statusToastMessage = nil
+                }
+            }
+        }
+    }
+
     private func apiQuickChip(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
@@ -670,7 +834,7 @@ struct AIAssistantPopoverView: View {
             .padding(.vertical, 5)
             .background(Color.primary.opacity(0.065), in: Capsule())
         }
-        .buttonStyle(.liquidGlassPress)
+        .buttonStyle(.liquidGlassPress(material: .tinted))
     }
 
     private func sendPrompt(_ prompt: String, isMindMap: Bool, appendUserBubble: Bool = true) {
@@ -682,7 +846,14 @@ struct AIAssistantPopoverView: View {
         isLoading = true
 
         Task {
-            let context = includeCanvasContext ? await canvasContextProvider() : ""
+            let context: String
+            if !includeCanvasContext {
+                context = ""
+            } else if useFullCanvasContext, let fullProvider = fullCanvasContextProvider {
+                context = await fullProvider()
+            } else {
+                context = await canvasContextProvider()
+            }
             do {
                 let reply = try await AIService.sendChat(
                     history: Array(messages.dropLast()),

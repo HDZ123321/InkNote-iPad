@@ -958,6 +958,13 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.5.0 AI 与豆包深度适配 · 零卡顿回填 · 三轮精修") {
+                    Label("消除 1,789ms 主线程卡顿与小笔画 OCR 升级：剪贴板读取全面迁移至异步后台线程、思维导图 Markdown 解析后台异步构建（支持节点限幅与左右自动平衡），画布插入采用非动画事务批处理；单簇小笔画识别为 0 字时自动以 2.0x + 64pt 留白高清重试（关闭语言纠错防止误吞符号）", systemImage: "bolt.shield.fill")
+                    Label("数学公式面板与卡片全面精修：录入面板强化 √( 快捷结构助手与未闭合括号「插入自动补全 )」提示，支持一次联合提取最多 8 条去重公式（覆盖块级/行内 LaTeX 与数理化方程行），公式卡片按内容动态宽高自适应（340–540 × 120–210）并深度清洗 KaTeX / MathJax 排版指令", systemImage: "function")
+                    Label("网页豆包与 API 助手深度适配：全新多策略 DOM 抓取器（原生保留 KaTeX / 公式属性与多段落、标题、列表、代码、表格清晰分段）、新增豆包流式生成实时状态监测与回复完成自动提醒、可选「仅填入 / 自动发送」、上下文范围切换、发送后「回复后点此」一键回填（画布 / 导图 / 闪卡 / 公式），以及 API 助手全文/焦点上下文切换与快捷动作状态反馈", systemImage: "sparkles.rectangle.stack")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.4.0 全功能深度精修 · 倒计时/数学公式/无限画布OCR/全卡片零掉焦大升级") {
                     Label("秒表与专注倒计时全面重构：支持自由自定义倒计时时长与快捷预设，计时中自动切换顶部胶囊实时读秒与到时提醒，全面采用 60Hz 低功耗驱动并杜绝手势中断卡死", systemImage: "timer")
                     Label("数学公式卡片与 LaTeX 编辑器大升级：全新独立公式录入弹窗与画布内双击编辑，支持常用模板、符号快输与实时美化预览，彻底消除编辑时失焦与手势冲突", systemImage: "function")
@@ -1082,7 +1089,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("4.4.0 (全功能三轮精修 · 倒计时/公式/分块OCR/全卡片零掉焦)").foregroundStyle(.secondary)
+                        Text("4.5.0 (AI 与豆包深度适配 · 零卡顿回填 · 三轮精修)").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")

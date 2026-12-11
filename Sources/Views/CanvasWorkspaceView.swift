@@ -942,9 +942,13 @@ struct CanvasWorkspaceView: View {
                                 set: { store.settings.doubaoUseDesktopUA = $0 }
                             ),
                             containerSize: geo.size,
+                            isPanelVisible: showAIAssistant,
                             doubaoController: .shared,
                             canvasContextProvider: {
                                 await buildCanvasContextForAI()
+                            },
+                            fullCanvasContextProvider: {
+                                await buildCanvasContextForAI(ignoreLassoSelection: true)
                             },
                             selectionBanner: lassoAIContextText,
                             onClearSelection: {
@@ -3273,37 +3277,86 @@ struct CanvasWorkspaceView: View {
 
     private func insertTextItem(text: String, isSticky: Bool, stickyColorHex: String, at point: CGPoint? = nil) {
         let center = point ?? canvasController.currentViewportCenter()
+        let lines = text.components(separatedBy: .newlines)
+        let longestLine = lines.map(\.count).max() ?? text.count
+        let smartWidth: Double
+        if text.count > 160 || lines.count >= 4 || longestLine > 28 {
+            smartWidth = min(560.0, max(380.0, Double(longestLine) * 11.5 + 56.0))
+        } else {
+            smartWidth = 340.0
+        }
+        let approxCharsPerLine = max(16.0, (smartWidth - 40.0) / max(11.0, store.settings.defaultFontSize * 0.72))
+        let visualLines = lines.reduce(0) { acc, line in
+            acc + max(1, Int(ceil(Double(max(1, line.count)) / approxCharsPerLine)))
+        }
+        let smartHeight: Double? = (visualLines >= 3 || text.count > 60)
+            ? max(120.0, min(460.0, Double(visualLines) * (store.settings.defaultFontSize * 1.48) + 44.0))
+            : nil
+
         var copy = currentDraft
         copy.textItems.append(
             CanvasTextItem(
                 text: text,
-                x: Double(center.x - 150),
-                y: Double(center.y - 60),
-                width: 320,
+                x: Double(center.x - CGFloat(smartWidth * 0.5)),
+                y: Double(center.y - CGFloat((smartHeight ?? 120.0) * 0.45)),
+                width: smartWidth,
+                height: smartHeight,
                 fontSize: store.settings.defaultFontSize,
                 colorHex: isSticky ? "#1C1C1E" : copy.canvasTheme.defaultTextColorHex,
                 isSticky: isSticky,
                 stickyColorHex: stickyColorHex
             )
         )
-        store.updateDraft(copy)
-        activeTool = .select
+        var txn = Transaction()
+        txn.disablesAnimations = true
+        withTransaction(txn) {
+            activeTool = .select
+            store.updateDraft(copy)
+        }
     }
 
     private func insertDefaultMindMap(at point: CGPoint? = nil) {
         let center = point ?? canvasController.currentViewportCenter()
         var copy = currentDraft
         copy.mindMaps.append(MindMapCanvasItem.defaultMap(at: Double(center.x - 220), y: Double(center.y - 120)))
-        store.updateDraft(copy)
-        activeTool = .select
+        var txn = Transaction()
+        txn.disablesAnimations = true
+        withTransaction(txn) {
+            activeTool = .select
+            store.updateDraft(copy)
+        }
     }
 
     private func insertMindMapFromMarkdown(_ markdown: String, at point: CGPoint? = nil) {
         let center = point ?? canvasController.currentViewportCenter()
-        var copy = currentDraft
-        copy.mindMaps.append(MindMapCanvasItem.fromMarkdown(markdown, at: Double(center.x - 220), y: Double(center.y - 120)))
-        store.updateDraft(copy)
-        activeTool = .select
+        let targetX = Double(center.x - 220)
+        let targetY = Double(center.y - 120)
+        let targetDraftId = currentDraft.id
+
+        Task {
+            let start = CFAbsoluteTimeGetCurrent()
+            let builtMap = await Task.detached(priority: .userInitiated) {
+                MindMapCanvasItem.fromMarkdown(markdown, at: targetX, y: targetY)
+            }.value
+            await MainActor.run {
+                guard currentDraft.id == targetDraftId else { return }
+                var copy = currentDraft
+                copy.mindMaps.append(builtMap)
+                var txn = Transaction()
+                txn.disablesAnimations = true
+                withTransaction(txn) {
+                    activeTool = .select
+                    store.updateDraft(copy)
+                }
+                let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - start) * 1000.0).rounded())
+                DiagnosticsService.log(
+                    .feature,
+                    level: .info,
+                    source: "MindMap",
+                    "异步构建并插入思维导图 | 原文 \(markdown.count) 字 | 主分支 \(builtMap.root.children.count) 个 | 耗时 \(elapsedMs)ms"
+                )
+            }
+        }
     }
 
     private func insertTapeItem(at point: CGPoint? = nil) {
@@ -3408,8 +3461,12 @@ struct CanvasWorkspaceView: View {
         let resolved = cleaned.isEmpty ? "∫₀^∞ e^(-x²) dx = √π / 2" : AIFormulaExtractor.prettifyLaTeX(cleaned)
         let lines = resolved.components(separatedBy: .newlines)
         let maxChars = lines.map(\.count).max() ?? resolved.count
-        let estimatedW = max(320.0, min(580.0, Double(maxChars) * (fontSize * 0.62) + 84.0))
-        let estimatedH = max(116.0, min(380.0, Double(max(1, lines.count)) * (fontSize * 1.55) + 64.0))
+        let estimatedW = max(340.0, min(540.0, Double(maxChars) * (fontSize * 0.66) + 96.0))
+        let charsPerLine = max(14.0, (estimatedW - 44.0) / max(12.0, fontSize * 0.62))
+        let visualLines = lines.reduce(0) { acc, line in
+            acc + max(1, Int(ceil(Double(max(1, line.count)) / charsPerLine)))
+        }
+        let estimatedH = max(120.0, min(210.0, Double(max(1, visualLines)) * (fontSize * 1.62) + 72.0))
         var copy = currentDraft
         copy.formulaItems.append(
             CanvasFormulaItem(
@@ -3422,8 +3479,12 @@ struct CanvasWorkspaceView: View {
                 accentHex: accentHex
             )
         )
-        store.updateDraft(copy)
-        activeTool = .select
+        var txn = Transaction()
+        txn.disablesAnimations = true
+        withTransaction(txn) {
+            activeTool = .select
+            store.updateDraft(copy)
+        }
         DiagnosticsService.log(
             .feature,
             level: .info,
@@ -3473,9 +3534,11 @@ struct CanvasWorkspaceView: View {
     }
 
     @MainActor
-    private func buildCanvasContextForAI() async -> String {
+    private func buildCanvasContextForAI(ignoreLassoSelection: Bool = false) async -> String {
         let draftTitle = currentDraft.displayTitle
-        if let selected = lassoAIContextText, !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if !ignoreLassoSelection,
+           let selected = lassoAIContextText,
+           !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "用户通过套索重点圈选的手写内容：\n\(selected)\n\n（所属草稿：\(draftTitle)）"
         }
 
@@ -3486,6 +3549,10 @@ struct CanvasWorkspaceView: View {
         let capturedFormulas = currentDraft.formulaItems
             .map(\.formula)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let capturedMindMaps = currentDraft.mindMaps.map { map -> String in
+            let branches = map.root.children.prefix(8).map(\.title).filter { !$0.isEmpty }
+            return branches.isEmpty ? map.root.title : "\(map.root.title)：\(branches.joined(separator: " / "))"
+        }.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let capturedDrawing = drawing
         let isDark = currentDraft.canvasTheme.isDark
 
@@ -3497,6 +3564,10 @@ struct CanvasWorkspaceView: View {
 
         if !capturedFormulas.isEmpty {
             parts.append("画布公式：\n" + capturedFormulas.joined(separator: "\n"))
+        }
+
+        if !capturedMindMaps.isEmpty {
+            parts.append("画布思维导图：\n" + capturedMindMaps.joined(separator: "\n"))
         }
 
         if !capturedDrawing.strokes.isEmpty {

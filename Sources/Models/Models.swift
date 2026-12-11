@@ -701,10 +701,16 @@ struct MindMapCanvasItem: Identifiable, Codable, Hashable {
 
     static func fromMarkdown(_ text: String, at x: Double, y: Double) -> MindMapCanvasItem {
         let palette = ["#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#5AC8FA", "#007AFF"]
+        let maxNodes = 64
+        let maxTitleLength = 96
+
         let rawLines = text
             .components(separatedBy: .newlines)
             .map { $0.replacingOccurrences(of: "\t", with: "  ") }
-            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .filter { line in
+                let t = line.trimmingCharacters(in: .whitespaces)
+                return !t.isEmpty && !t.hasPrefix("```") && t != "---" && t != "***" && t != "___"
+            }
 
         guard !rawLines.isEmpty else { return defaultMap(at: x, y: y) }
 
@@ -713,26 +719,75 @@ struct MindMapCanvasItem: Identifiable, Codable, Hashable {
             let title: String
         }
 
+        // Preserve mathematical Unicode symbols (√, →, ⇒, ↔, ±, ×, ÷, ≤, ≥, ≠, ≈, ∫, ∑, π, Δ, ∞, ², ³, etc.)
+        // while removing only Markdown emphasis/code wrappers.
+        func cleanNodeTitle(_ raw: String) -> String {
+            var s = raw
+                .replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "__", with: "")
+                .replacingOccurrences(of: "`", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.hasPrefix("> ") {
+                s = String(s.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            }
+            if s.count > maxTitleLength {
+                s = String(s.prefix(maxTitleLength - 1)) + "…"
+            }
+            return s
+        }
+
+        func stripListMarker(_ trimmed: String) -> (text: String, isListItem: Bool) {
+            for prefix in ["- [ ] ", "- [x] ", "- [X] ", "- ", "* ", "+ ", "• ", "· "] {
+                if trimmed.hasPrefix(prefix) {
+                    return (String(trimmed.dropFirst(prefix.count)), true)
+                }
+            }
+            // Match ordered list markers like "1. ", "2) " without touching math expressions like "1.5"
+            var idx = trimmed.startIndex
+            var digitCount = 0
+            while idx < trimmed.endIndex, trimmed[idx].isASCII, trimmed[idx].isNumber {
+                idx = trimmed.index(after: idx)
+                digitCount += 1
+            }
+            if digitCount > 0 && digitCount <= 3 && idx < trimmed.endIndex {
+                let marker = trimmed[idx]
+                let nextIdx = trimmed.index(after: idx)
+                if marker == "、" && nextIdx < trimmed.endIndex {
+                    let rest = String(trimmed[nextIdx...]).trimmingCharacters(in: .whitespaces)
+                    if !rest.isEmpty {
+                        return (rest, true)
+                    }
+                }
+                if (marker == "." || marker == ")") && nextIdx < trimmed.endIndex && trimmed[nextIdx] == " " {
+                    return (String(trimmed[trimmed.index(after: nextIdx)...]), true)
+                }
+            }
+            return (trimmed, false)
+        }
+
         var parsed: [ParsedLine] = []
+        parsed.reserveCapacity(min(rawLines.count, maxNodes))
+        var lastHeadingLevel = 0
+
         for line in rawLines {
+            if parsed.count >= maxNodes { break }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("#") {
                 let hashes = trimmed.prefix(while: { $0 == "#" }).count
-                let title = trimmed.dropFirst(hashes).trimmingCharacters(in: .whitespaces)
+                let title = cleanNodeTitle(String(trimmed.dropFirst(hashes)))
                 if !title.isEmpty {
-                    parsed.append(ParsedLine(level: max(0, hashes - 1), title: title))
+                    let level = min(4, max(0, hashes - 1))
+                    lastHeadingLevel = level
+                    parsed.append(ParsedLine(level: level, title: title))
                 }
             } else {
                 let leadingSpaces = line.prefix(while: { $0 == " " }).count
-                var clean = trimmed
-                for prefix in ["- ", "* ", "+ ", "• "] {
-                    if clean.hasPrefix(prefix) {
-                        clean = String(clean.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-                        break
-                    }
-                }
+                let stripped = stripListMarker(trimmed)
+                let clean = cleanNodeTitle(stripped.text)
                 if !clean.isEmpty {
-                    let level = max(1, (leadingSpaces / 2) + 1)
+                    let indentLevel = leadingSpaces / 2
+                    let baseDepth = lastHeadingLevel + 1
+                    let level = min(4, max(1, baseDepth + indentLevel))
                     parsed.append(ParsedLine(level: level, title: clean))
                 }
             }
@@ -742,9 +797,15 @@ struct MindMapCanvasItem: Identifiable, Codable, Hashable {
 
         var rootTitle = "思维导图"
         var startIndex = 0
+        var depthShift = 0
         if parsed[0].level == 0 || parsed.count == 1 {
             rootTitle = parsed[0].title
             startIndex = 1
+        } else if parsed[0].level == 1 && parsed.dropFirst().allSatisfy({ $0.level >= 2 }) {
+            // Single-root indented bullet outline (e.g. exported via renderMarkdown)
+            rootTitle = parsed[0].title
+            startIndex = 1
+            depthShift = 1
         }
 
         var root = MindMapNode(title: rootTitle, colorHex: "#007AFF", children: [])
@@ -764,7 +825,14 @@ struct MindMapCanvasItem: Identifiable, Codable, Hashable {
 
         for idx in startIndex..<parsed.count {
             let item = parsed[idx]
-            insert(node: MindMapNode(title: item.title), atDepth: max(1, item.level), into: &root, currentDepth: 0)
+            insert(node: MindMapNode(title: item.title), atDepth: max(1, item.level - depthShift), into: &root, currentDepth: 0)
+        }
+
+        // Balance bidirectional layout when there are >= 4 primary branches so wide mind maps stay compact on canvas
+        if root.children.count >= 4 {
+            for idx in root.children.indices {
+                root.children[idx].side = (idx % 2 == 0) ? "right" : "left"
+            }
         }
 
         return MindMapCanvasItem(x: x, y: y, root: root)
@@ -815,24 +883,65 @@ struct LearnFlashcard: Identifiable, Hashable {
         var cards: [LearnFlashcard] = []
         var currentFront: String?
 
+        func normalizeCardLine(_ raw: String) -> String {
+            var line = raw
+                .replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "__", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("#") {
+                let hashes = line.prefix(while: { $0 == "#" }).count
+                line = String(line.dropFirst(hashes)).trimmingCharacters(in: .whitespaces)
+            }
+            for prefix in ["- ", "* ", "+ ", "• ", "· ", "> "] {
+                if line.hasPrefix(prefix) {
+                    line = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                    break
+                }
+            }
+            // Strip optional leading numbered list prefix such as "1. ", "1) ", or "1、"
+            var idx = line.startIndex
+            var digits = 0
+            while idx < line.endIndex, line[idx].isASCII, line[idx].isNumber {
+                idx = line.index(after: idx)
+                digits += 1
+            }
+            if digits > 0 && digits <= 3 && idx < line.endIndex {
+                let ch = line[idx]
+                let next = line.index(after: idx)
+                if ch == "、" && next < line.endIndex {
+                    line = String(line[next...]).trimmingCharacters(in: .whitespaces)
+                } else if (ch == "." || ch == ")") && next < line.endIndex && line[next] == " " {
+                    line = String(line[line.index(after: next)...]).trimmingCharacters(in: .whitespaces)
+                }
+            }
+            return line
+        }
+
+        func extractAfterLabel(_ line: String, prefixes: [String]) -> String? {
+            guard let colonIdx = line.firstIndex(where: { $0 == ":" || $0 == "：" }) else { return nil }
+            let rawLabel = String(line[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+            let labelNoDigits = rawLabel.filter { !($0.isASCII && $0.isNumber) && !$0.isWhitespace }.lowercased()
+            let lowerLine = line.lowercased()
+            let matched = prefixes.contains(where: { prefix in
+                labelNoDigits == prefix || lowerLine.hasPrefix(prefix + ":") || lowerLine.hasPrefix(prefix + "：")
+            })
+            guard matched else { return nil }
+            let body = String(line[line.index(after: colonIdx)...])
+                .replacingOccurrences(of: "**", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return body.isEmpty ? nil : body
+        }
+
         for raw in lines {
-            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let line = normalizeCardLine(raw)
             if line.isEmpty { continue }
 
-            let lower = line.lowercased()
-            if line.hasPrefix("Q:") || line.hasPrefix("Q：") || line.hasPrefix("问：") || line.hasPrefix("正面：") || lower.hasPrefix("front:") || line.contains("正面") && line.contains("：") {
-                if let idx = line.firstIndex(where: { $0 == ":" || $0 == "：" }) {
-                    currentFront = String(line[line.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
-                }
+            if let front = extractAfterLabel(line, prefixes: ["q", "question", "front", "问", "问题", "正面"]) {
+                currentFront = front
             } else if let front = currentFront,
-                      (line.hasPrefix("A:") || line.hasPrefix("A：") || line.hasPrefix("答：") || line.hasPrefix("背面：") || lower.hasPrefix("back:") || (line.contains("背面") && line.contains("："))) {
-                if let idx = line.firstIndex(where: { $0 == ":" || $0 == "：" }) {
-                    let back = String(line[line.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
-                    if !front.isEmpty && !back.isEmpty {
-                        cards.append(LearnFlashcard(front: front, back: back))
-                    }
-                    currentFront = nil
-                }
+                      let back = extractAfterLabel(line, prefixes: ["a", "answer", "back", "答", "答案", "背面"]) {
+                cards.append(LearnFlashcard(front: front, back: back))
+                currentFront = nil
             }
         }
         return cards

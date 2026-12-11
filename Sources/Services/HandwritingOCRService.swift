@@ -52,13 +52,39 @@ enum HandwritingOCRService {
 
         if singleShotScale >= 0.75 {
             let rendered = await renderDrawingChunk(drawing, rect: rect, maxDim: maxDim)
-            let recognized = await recognizeText(from: rendered.image)
+            var recognized = await recognizeText(from: rendered.image)
+            var didRetrySmallCluster = false
+            var finalScale = rendered.scale
+            var finalPixelSize = rendered.pixelSize
+
+            // Small/light/angled stroke cluster retry: upscale cleanly to 2.0x with 64pt white margin and disable language correction
+            let clusterWidth = rect.maxX - rect.minX
+            let clusterHeight = rect.maxY - rect.minY
+            if recognized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               drawing.strokes.count >= 1,
+               (drawing.bounds.width >= 10 || drawing.bounds.height >= 10),
+               clusterWidth < 900,
+               clusterHeight < 700 {
+                let retryRect = drawing.bounds.insetBy(dx: -64, dy: -64)
+                if retryRect.width > 4, retryRect.height > 4, retryRect.width.isFinite, retryRect.height.isFinite {
+                    didRetrySmallCluster = true
+                    let retryRendered = await renderDrawingChunk(drawing, rect: retryRect, maxDim: maxDim, forcedScale: 2.0)
+                    finalScale = retryRendered.scale
+                    finalPixelSize = retryRendered.pixelSize
+                    let retryText = await recognizeText(from: retryRendered.image, usesLanguageCorrection: false)
+                    if !retryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        recognized = retryText
+                    }
+                }
+            }
+
             let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startTime) * 1000.0).rounded())
+            let retryNote = didRetrySmallCluster ? " | 2.0x/+64pt 重试" : ""
             DiagnosticsService.log(
                 .perf,
                 level: elapsedMs > 1500 ? .warn : .info,
                 source: "HandwritingOCR",
-                "手写 OCR 完成 | 分块 1 | 缩放 \(String(format: "%.2fx", rendered.scale)) | 位图 \(Int(rendered.pixelSize.width))×\(Int(rendered.pixelSize.height))px | 笔画 \(drawing.strokes.count) | 识别 \(recognized.count) 字 | 耗时 \(elapsedMs)ms"
+                "手写 OCR 完成 | 分块 1 | 缩放 \(String(format: "%.2fx", finalScale)) | 位图 \(Int(finalPixelSize.width))×\(Int(finalPixelSize.height))px | 笔画 \(drawing.strokes.count) | 识别 \(recognized.count) 字\(retryNote) | 耗时 \(elapsedMs)ms"
             )
             return recognized
         }
@@ -133,9 +159,12 @@ enum HandwritingOCRService {
     private static func renderDrawingChunk(
         _ drawing: PKDrawing,
         rect: CGRect,
-        maxDim: CGFloat
+        maxDim: CGFloat,
+        forcedScale: CGFloat? = nil
     ) async -> (image: UIImage, scale: CGFloat, pixelSize: CGSize) {
-        let renderScale = max(0.25, min(2.0, maxDim / max(rect.width, rect.height)))
+        let maxFitScale = maxDim / max(rect.width, rect.height)
+        let targetScale = forcedScale ?? maxFitScale
+        let renderScale = max(0.25, min(2.0, min(targetScale, maxFitScale)))
         let pixelSize = CGSize(
             width: max(1, min(maxDim, ceil(rect.width * renderScale))),
             height: max(1, min(maxDim, ceil(rect.height * renderScale)))
@@ -162,14 +191,14 @@ enum HandwritingOCRService {
     }
 
     /// Recognizes text from any UIImage using on-device Apple Vision OCR.
-    static func recognizeText(from image: UIImage) async -> String {
+    static func recognizeText(from image: UIImage, usesLanguageCorrection: Bool = true) async -> String {
         guard let cgImage = image.cgImage else { return "" }
 
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let request = VNRecognizeTextRequest()
                 request.recognitionLevel = .accurate
-                request.usesLanguageCorrection = true
+                request.usesLanguageCorrection = usesLanguageCorrection
                 request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
 
                 let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])

@@ -702,8 +702,8 @@ private struct CanvasFormulaCard: View {
         ("矩阵/向量", "|v⃗| = √(x² + y² + z²)")
     ]
 
-    private var baseW: CGFloat { CGFloat(item.width ?? 340) }
-    private var baseH: CGFloat { CGFloat(item.height ?? 116) }
+    private var baseW: CGFloat { CGFloat(item.width ?? 360) }
+    private var baseH: CGFloat { CGFloat(item.height ?? 124) }
     private var effectiveW: CGFloat { max(180, min(1100, baseW + liveRectDelta.width)) }
     private var effectiveH: CGFloat { max(74, min(720, baseH + liveRectDelta.height)) }
     private var editModeW: CGFloat { max(effectiveW, 380) }

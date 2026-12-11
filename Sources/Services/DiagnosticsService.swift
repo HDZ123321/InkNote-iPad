@@ -1164,8 +1164,8 @@ final class DiagnosticsService: ObservableObject {
 
     private func makeReportSnapshot(settings: AppSettings, draftCount: Int) -> ReportExportSnapshot {
         refreshLiveTelemetry(writeSessionSnapshot: false)
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.4.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "28"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.5.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "29"
         return ReportExportSnapshot(
             version: version,
             build: build,

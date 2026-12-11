@@ -32,6 +32,7 @@ struct ProdraftsMindMapCard: View {
 
     @State private var selectedNodeId: UUID? = nil
     @State private var editingNodeId: UUID? = nil
+    @State private var focusRestoreToken: Int = 0
     @State private var moveOffset: CGSize = .zero
     @State private var isDraggingMap = false
     @State private var liveScaleDelta: CGFloat = 0
@@ -76,9 +77,20 @@ struct ProdraftsMindMapCard: View {
             GeometryReader { geo in
                 Color.clear
                     .onAppear {
-                        hitTestRegistry?.measuredRects[map.id] = geo.frame(in: .named("CanvasObjectsSpace"))
+                        let rect = geo.frame(in: .named("CanvasObjectsSpace"))
+                        if isValidMeasuredRect(rect) {
+                            hitTestRegistry?.measuredRects[map.id] = rect
+                        }
                     }
                     .onChange(of: geo.frame(in: .named("CanvasObjectsSpace"))) { _, newRect in
+                        guard isValidMeasuredRect(newRect) else { return }
+                        if let existing = hitTestRegistry?.measuredRects[map.id],
+                           abs(existing.minX - newRect.minX) < 0.5,
+                           abs(existing.minY - newRect.minY) < 0.5,
+                           abs(existing.width - newRect.width) < 0.5,
+                           abs(existing.height - newRect.height) < 0.5 {
+                            return
+                        }
                         hitTestRegistry?.measuredRects[map.id] = newRect
                     }
             }
@@ -114,6 +126,7 @@ struct ProdraftsMindMapCard: View {
                         withAnimation(InkMotion.popover) {
                             onSelectMap()
                             selectedNodeId = nil
+                            editingNodeId = nil
                             activeNodePanel = nil
                         }
                     }
@@ -473,6 +486,7 @@ struct ProdraftsMindMapCard: View {
             node: node,
             isNodeSelected: isNodeSelected,
             isEditingTitle: isNodeSelected && editingNodeId == node.id,
+            focusRestoreToken: focusRestoreToken,
             scaledFontSize: scaledFontSize,
             mapScale: effectiveScale,
             isBold: isBold,
@@ -495,6 +509,11 @@ struct ProdraftsMindMapCard: View {
             },
             onCommitTitle: { newTitle in
                 updateNode(id: node.id) { $0.title = newTitle }
+            },
+            onFinishEditing: {
+                if editingNodeId == node.id {
+                    editingNodeId = nil
+                }
             }
         )
         .anchorPreference(key: MindMapNodeBoundsKey.self, value: .bounds) { [node.id: $0] }
@@ -551,6 +570,12 @@ struct ProdraftsMindMapCard: View {
             }
 
             Menu {
+                Button {
+                    balanceBranchesLayout()
+                } label: {
+                    Label("美化排版（左右平衡）", systemImage: "rectangle.3.group")
+                }
+
                 Button {
                     var copy = map
                     copy.scale = 1.0
@@ -615,6 +640,7 @@ struct ProdraftsMindMapCard: View {
                 withAnimation(InkMotion.popover) {
                     activeNodePanel = (activeNodePanel == .color) ? nil : .color
                 }
+                preserveKeyboardFocusIfEditing(node.id)
             } label: {
                 Circle()
                     .fill(Color(hex: node.colorHex))
@@ -630,6 +656,7 @@ struct ProdraftsMindMapCard: View {
                 withAnimation(InkMotion.popover) {
                     activeNodePanel = (activeNodePanel == .fontSize) ? nil : .fontSize
                 }
+                preserveKeyboardFocusIfEditing(node.id)
             } label: {
                 Text("\(currentSize)")
                     .font(.system(size: 15, weight: .bold).monospacedDigit())
@@ -642,6 +669,7 @@ struct ProdraftsMindMapCard: View {
 
             Button {
                 updateNode(id: node.id) { $0.isBold = !isBold }
+                preserveKeyboardFocusIfEditing(node.id)
             } label: {
                 Text("B")
                     .font(.system(size: 15, weight: .heavy))
@@ -653,6 +681,7 @@ struct ProdraftsMindMapCard: View {
 
             Button {
                 updateNode(id: node.id) { $0.isUnderlined.toggle() }
+                preserveKeyboardFocusIfEditing(node.id)
             } label: {
                 Text("U")
                     .font(.system(size: 15, weight: .semibold))
@@ -667,6 +696,7 @@ struct ProdraftsMindMapCard: View {
                 withAnimation(InkMotion.popover) {
                     activeNodePanel = (activeNodePanel == .style) ? nil : .style
                 }
+                preserveKeyboardFocusIfEditing(node.id)
             }
             .help("切换节点背景样式")
 
@@ -675,6 +705,7 @@ struct ProdraftsMindMapCard: View {
             ProdraftsToolbarIconButton(icon: "viewfinder") {
                 withAnimation(InkMotion.popover) {
                     selectedNodeId = nil
+                    editingNodeId = nil
                     activeNodePanel = nil
                 }
             }
@@ -688,15 +719,17 @@ struct ProdraftsMindMapCard: View {
                     addChild(to: node.id, side: isRoot ? "right" : (isLeftSide ? "left" : "right"))
                 } else {
                     updateNode(id: node.id) { $0.isCollapsed.toggle() }
+                    preserveKeyboardFocusIfEditing(node.id)
                 }
             }
-            .help(node.children.isEmpty ? "添加子节点" : (node.isCollapsed ? "展开子节点" : "折叠子节点"))
+            .help(node.children.isEmpty ? "新增子分支" : (node.isCollapsed ? "展开子节点" : "折叠子节点"))
 
             Divider().frame(height: 18).padding(.horizontal, 4)
 
             ProdraftsToolbarIconButton(icon: "doc.on.doc") {
                 UIPasteboard.general.string = node.title
                 onToast("已复制「\(node.title)」")
+                preserveKeyboardFocusIfEditing(node.id)
             }
 
             ProdraftsToolbarIconButton(icon: "scissors") {
@@ -769,6 +802,7 @@ struct ProdraftsMindMapCard: View {
                 ForEach(nodeColors, id: \.self) { hex in
                     Button {
                         updateNode(id: node.id) { $0.colorHex = hex }
+                        preserveKeyboardFocusIfEditing(node.id)
                     } label: {
                         Circle()
                             .fill(Color(hex: hex))
@@ -788,6 +822,7 @@ struct ProdraftsMindMapCard: View {
             HStack(spacing: 10) {
                 Button {
                     updateNode(id: node.id) { $0.fontSize = max(12, currentSize - 2) }
+                    preserveKeyboardFocusIfEditing(node.id)
                 } label: {
                     Image(systemName: "minus")
                         .font(.caption.bold())
@@ -799,7 +834,10 @@ struct ProdraftsMindMapCard: View {
                 Slider(
                     value: Binding(
                         get: { currentSize },
-                        set: { val in updateNode(id: node.id) { $0.fontSize = val.rounded() } }
+                        set: { val in
+                            updateNode(id: node.id) { $0.fontSize = val.rounded() }
+                            preserveKeyboardFocusIfEditing(node.id)
+                        }
                     ),
                     in: 12...52,
                     step: 1
@@ -808,6 +846,7 @@ struct ProdraftsMindMapCard: View {
 
                 Button {
                     updateNode(id: node.id) { $0.fontSize = min(52, currentSize + 2) }
+                    preserveKeyboardFocusIfEditing(node.id)
                 } label: {
                     Image(systemName: "plus")
                         .font(.caption.bold())
@@ -830,6 +869,7 @@ struct ProdraftsMindMapCard: View {
                     let active = (node.fillStyle == styleId)
                     Button {
                         updateNode(id: node.id) { $0.fillStyle = styleId }
+                        preserveKeyboardFocusIfEditing(node.id)
                     } label: {
                         Text(label)
                             .font(.caption.weight(.semibold))
@@ -910,7 +950,31 @@ struct ProdraftsMindMapCard: View {
         return false
     }
 
+    private func isValidMeasuredRect(_ rect: CGRect) -> Bool {
+        !rect.isNull && !rect.isInfinite &&
+        rect.origin.x.isFinite && rect.origin.y.isFinite &&
+        rect.width.isFinite && rect.height.isFinite &&
+        rect.width > 1 && rect.height > 1
+    }
+
+    private func preserveKeyboardFocusIfEditing(_ nodeId: UUID) {
+        if editingNodeId == nodeId {
+            focusRestoreToken &+= 1
+        }
+    }
+
+    private func balanceBranchesLayout() {
+        var copy = map
+        copy.root.isCollapsed = false
+        for idx in copy.root.children.indices {
+            copy.root.children[idx].side = (idx % 2 == 0) ? "right" : "left"
+        }
+        onUpdateMap(copy)
+        onToast("已自动左右平衡导图排版")
+    }
+
     private func addChild(to parentId: UUID, side: String) {
+        let keepEditing = (editingNodeId != nil)
         let newChildColor: String = {
             if map.themeStyle == "colorful" {
                 return branchPalette[Int.random(in: 0..<branchPalette.count)]
@@ -929,10 +993,14 @@ struct ProdraftsMindMapCard: View {
         }
         withAnimation(InkMotion.popover) {
             selectedNodeId = newNode.id
+            if keepEditing {
+                editingNodeId = newNode.id
+            }
         }
     }
 
     private func addSibling(after targetId: UUID, initialTitle: String = "新想法") {
+        let keepEditing = (editingNodeId != nil)
         var copy = map
         var createdId: UUID? = nil
         insertSiblingRecursive(targetId: targetId, in: &copy.root, title: initialTitle, createdId: &createdId)
@@ -940,6 +1008,9 @@ struct ProdraftsMindMapCard: View {
         if let createdId {
             withAnimation(InkMotion.popover) {
                 selectedNodeId = createdId
+                if keepEditing {
+                    editingNodeId = createdId
+                }
             }
         }
     }
@@ -972,6 +1043,9 @@ struct ProdraftsMindMapCard: View {
         removeNodeRecursive(id: id, in: &copy.root)
         onUpdateMap(copy)
         selectedNodeId = nil
+        if editingNodeId == id {
+            editingNodeId = nil
+        }
         activeNodePanel = nil
     }
 
@@ -1005,6 +1079,7 @@ private struct ProdraftsMindMapNodeCell: View {
     let node: MindMapNode
     let isNodeSelected: Bool
     let isEditingTitle: Bool
+    let focusRestoreToken: Int
     let scaledFontSize: CGFloat
     let mapScale: CGFloat
     let isBold: Bool
@@ -1014,6 +1089,7 @@ private struct ProdraftsMindMapNodeCell: View {
     let onTapSelect: () -> Void
     let onDoubleTapEdit: () -> Void
     let onCommitTitle: (String) -> Void
+    let onFinishEditing: () -> Void
 
     @State private var editingText: String = ""
     @FocusState private var isFocused: Bool
@@ -1059,6 +1135,15 @@ private struct ProdraftsMindMapNodeCell: View {
                 isFocused = false
             }
         }
+        .onChange(of: focusRestoreToken) { _, _ in
+            guard isEditingTitle else { return }
+            commitIfNeeded()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                if isEditingTitle {
+                    isFocused = true
+                }
+            }
+        }
         .onDisappear {
             commitIfNeeded()
         }
@@ -1077,6 +1162,7 @@ private struct ProdraftsMindMapNodeCell: View {
                     .onSubmit {
                         commitIfNeeded()
                         isFocused = false
+                        onFinishEditing()
                     }
             } else {
                 Text(node.title.isEmpty ? "新想法" : node.title)

@@ -21,6 +21,9 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     @Published var estimatedProgress: Double = 0
     @Published var isDesktopUA: Bool = false
     @Published var pageZoom: Double = 1.0
+    @Published var isGeneratingReply: Bool = false
+    @Published var replyReadyCount: Int = 0
+    var isPanelActive: Bool = true
 
     private var hasLoadedInitialPage = false
     private var hasManualZoomOverride = false
@@ -28,6 +31,8 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     private var backObserver: NSKeyValueObservation?
     private var forwardObserver: NSKeyValueObservation?
     private var loadingObserver: NSKeyValueObservation?
+    private var replyWatchTask: Task<Void, Never>?
+    private var replyWatchGenerationID: UInt64 = 0
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -122,6 +127,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     }
 
     func reload() {
+        stopWatchingReplyCompletion()
         if webView.url == nil {
             hasLoadedInitialPage = true
             webView.load(URLRequest(url: Self.chatURL))
@@ -131,6 +137,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     }
 
     func goHome() {
+        stopWatchingReplyCompletion()
         hasLoadedInitialPage = true
         webView.load(URLRequest(url: Self.chatURL))
     }
@@ -145,6 +152,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
 
     func setDesktopUA(_ desktop: Bool, isExpanded: Bool) {
         guard isDesktopUA != desktop else { return }
+        stopWatchingReplyCompletion()
         isDesktopUA = desktop
         hasManualZoomOverride = false
         webView.customUserAgent = desktop ? Self.desktopUA : Self.mobileUA
@@ -156,6 +164,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
 
     /// Clears Doubao cookies/localStorage so the user can sign out cleanly and scan a fresh QR code.
     func clearLoginSessionAndReload(completion: @escaping () -> Void) {
+        stopWatchingReplyCompletion()
         let store = WKWebsiteDataStore.default()
         let allTypes = WKWebsiteDataStore.allWebsiteDataTypes()
         store.fetchDataRecords(ofTypes: allTypes) { [weak self] records in
@@ -173,16 +182,56 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         }
     }
 
-    /// Attempts to inject prompt text directly into Doubao's active chat input box via resilient JS.
-    /// Calls `completion(true)` if injected cleanly, or `completion(false)` if DOM is unavailable (caller falls back to clipboard).
-    func injectPromptIntoInput(_ text: String, completion: @escaping (Bool) -> Void) {
+    struct ScrapeResult {
+        let text: String?
+        let fromSelection: Bool
+        let reason: String
+        let matchedSelector: String?
+    }
+
+    private static func parseJSBool(_ result: Any?) -> Bool {
+        if let boolVal = result as? Bool { return boolVal }
+        if let numVal = result as? NSNumber { return numVal.boolValue }
+        if let strVal = result as? String {
+            let lower = strVal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lower == "true" || lower == "1"
+        }
+        return false
+    }
+
+    private struct SendButtonAttempt {
+        let clicked: Bool
+        let reason: String
+        let selector: String?
+    }
+
+    /// Attempts to inject prompt text directly into Doubao's active chat input box via resilient JS
+    /// (supporting textarea/input native value setters and contenteditable editors with execCommand + Range + ClipboardEvent fallbacks).
+    /// When `autoSend == true`, verifies text is present and clicks Doubao's visible, enabled send button after a short settle.
+    func injectPromptIntoInput(
+        _ text: String,
+        autoSend: Bool = false,
+        completion: @escaping (_ injected: Bool, _ sent: Bool) -> Void
+    ) {
         guard webView.window != nil else {
-            completion(false)
+            DiagnosticsService.log(
+                .feature,
+                level: .warn,
+                source: "DoubaoWeb",
+                "injectPromptIntoInput 跳过 | webView 不在窗口中 | injected=false | sent=false | autoSend=\(autoSend)"
+            )
+            completion(false, false)
             return
         }
         guard let encodedData = try? JSONSerialization.data(withJSONObject: [text]),
               let encodedArray = String(data: encodedData, encoding: .utf8) else {
-            completion(false)
+            DiagnosticsService.log(
+                .error,
+                level: .warn,
+                source: "DoubaoWeb",
+                "injectPromptIntoInput JSON 序列化失败 | injected=false | sent=false | autoSend=\(autoSend)"
+            )
+            completion(false, false)
             return
         }
 
@@ -192,16 +241,30 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                 const payload = (\(encodedArray))[0];
                 function isVisible(el) {
                     if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.05) return false;
                     const r = el.getBoundingClientRect();
                     return r.width > 30 && r.height > 16;
                 }
+                function readComposerText(el) {
+                    if (!el) return '';
+                    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+                        return (el.value || '').trim();
+                    }
+                    return (el.innerText || el.textContent || '').trim();
+                }
                 const selectors = [
                     'textarea[data-testid*="chat_input"]',
+                    'textarea[data-testid*="input"]',
                     'textarea[placeholder*="发消息"]',
                     'textarea[placeholder*="问"]',
                     'textarea[placeholder*="输入"]',
-                    'textarea',
+                    '[data-testid*="chat_input"] [contenteditable="true"]',
+                    '[class*="input-box"] [contenteditable="true"]',
+                    '[class*="composer"] [contenteditable="true"]',
                     '[contenteditable="true"][role="textbox"]',
+                    '.ProseMirror[contenteditable="true"]',
+                    'textarea',
                     '[contenteditable="true"]'
                 ];
                 let target = null;
@@ -214,16 +277,23 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                 }
                 if (!target) return false;
                 target.focus();
+
                 if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
                     const proto = target.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
                     const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
                     if (setter) setter.call(target, payload);
                     else target.value = payload;
-                    target.dispatchEvent(new Event('input', { bubbles: true }));
+                    try {
+                        target.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: payload }));
+                    } catch (e) {
+                        target.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
                     target.dispatchEvent(new Event('change', { bubbles: true }));
-                    return true;
+                    return readComposerText(target).length > 0;
                 }
+
                 if (target.isContentEditable) {
+                    // Strategy 1: Select all + execCommand('insertText')
                     try {
                         const sel = window.getSelection();
                         const range = document.createRange();
@@ -231,15 +301,47 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                         sel.removeAllRanges();
                         sel.addRange(range);
                         document.execCommand('insertText', false, payload);
-                    } catch (e) {
-                        target.innerText = payload;
+                    } catch (e) {}
+
+                    // Strategy 2: Range insertion fallback if execCommand did not populate text
+                    if (readComposerText(target).length === 0) {
+                        try {
+                            const sel = window.getSelection();
+                            const range = document.createRange();
+                            range.selectNodeContents(target);
+                            range.deleteContents();
+                            const textNode = document.createTextNode(payload);
+                            range.insertNode(textNode);
+                            range.setStartAfter(textNode);
+                            range.collapse(true);
+                            sel.removeAllRanges();
+                            sel.addRange(range);
+                        } catch (e) {
+                            target.innerText = payload;
+                        }
                     }
+
+                    // Strategy 3: Synthetic ClipboardEvent paste fallback for custom Slate/Lexical/ProseMirror editors
+                    if (readComposerText(target).length === 0 && typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
+                        try {
+                            const dt = new DataTransfer();
+                            dt.setData('text/plain', payload);
+                            const pasteEvt = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+                            target.dispatchEvent(pasteEvt);
+                        } catch (e) {}
+                    }
+
+                    if (readComposerText(target).length === 0) {
+                        target.textContent = payload;
+                    }
+
                     try {
-                        target.dispatchEvent(new InputEvent('input', { bubbles: true, data: payload }));
+                        target.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: payload }));
                     } catch (e) {
                         target.dispatchEvent(new Event('input', { bubbles: true }));
                     }
-                    return true;
+                    target.dispatchEvent(new Event('change', { bubbles: true }));
+                    return readComposerText(target).length > 0;
                 }
                 return false;
             } catch (e) {
@@ -248,91 +350,836 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         })();
         """
 
-        webView.evaluateJavaScript(js) { result, _ in
-            let success = (result as? Bool) ?? ((result as? NSNumber)?.boolValue ?? false)
+        webView.evaluateJavaScript(js) { [weak self] result, error in
+            let injected = Self.parseJSBool(result)
+            let errSummary = error?.localizedDescription
             Task { @MainActor in
-                completion(success)
+                guard injected, autoSend, let self else {
+                    DiagnosticsService.log(
+                        .feature,
+                        level: (error != nil || !injected) ? .warn : .info,
+                        source: "DoubaoWeb",
+                        "injectPromptIntoInput 完成 | injected=\(injected) | sent=false | autoSend=\(autoSend) | 字符数 \(text.count)\(errSummary.map { " | err=\($0)" } ?? "")"
+                    )
+                    completion(injected, false)
+                    return
+                }
+                // Short 150ms settle so React/Vue composer state enables the send button cleanly
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                self.clickDoubaoSendButton { firstAttempt in
+                    if firstAttempt.clicked {
+                        DiagnosticsService.log(
+                            .feature,
+                            level: .info,
+                            source: "DoubaoWeb",
+                            "injectPromptIntoInput 完成 | injected=true | sent=true | autoSend=true | 字符数 \(text.count) | selector=\(firstAttempt.selector ?? "unknown")"
+                        )
+                        completion(true, true)
+                        return
+                    }
+
+                    // If composer send button is momentarily still disabled after large paste, wait 180ms and re-check once
+                    if firstAttempt.reason == "send_button_disabled" {
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 180_000_000)
+                            self.clickDoubaoSendButton { secondAttempt in
+                                DiagnosticsService.log(
+                                    .feature,
+                                    level: secondAttempt.clicked ? .info : .warn,
+                                    source: "DoubaoWeb",
+                                    "injectPromptIntoInput 二次发送检查 | injected=true | sent=\(secondAttempt.clicked) | autoSend=true | reason=\(secondAttempt.reason) | selector=\(secondAttempt.selector ?? "none")"
+                                )
+                                completion(true, secondAttempt.clicked)
+                            }
+                        }
+                    } else {
+                        DiagnosticsService.log(
+                            .feature,
+                            level: .warn,
+                            source: "DoubaoWeb",
+                            "injectPromptIntoInput 完成（未触发发送）| injected=true | sent=false | autoSend=true | reason=\(firstAttempt.reason) | selector=\(firstAttempt.selector ?? "none")"
+                        )
+                        completion(true, false)
+                    }
+                }
             }
         }
     }
 
-    /// Scrapes user-highlighted selection first (if >= 2 chars), otherwise grabs the latest assistant reply from Doubao's DOM.
-    func extractSelectionOrLatestReply(completion: @escaping (_ text: String?, _ fromSelection: Bool) -> Void) {
+    private func clickDoubaoSendButton(completion: @escaping (SendButtonAttempt) -> Void) {
+        guard webView.window != nil else {
+            completion(SendButtonAttempt(clicked: false, reason: "webview_inactive", selector: nil))
+            return
+        }
         let js = """
         (function() {
-            function extractCleanMathText(rootNode) {
-                const tmp = document.createElement('div');
-                tmp.style.cssText = 'position:fixed; left:-99999px; top:0; white-space:pre-wrap;';
-                tmp.appendChild(rootNode);
-                tmp.querySelectorAll('.katex-display').forEach(el => {
-                    const ann = el.querySelector('annotation[encoding="application/x-tex"]');
-                    const tex = ann && ann.textContent ? ann.textContent.trim() : '';
-                    if (tex) {
-                        el.replaceWith(document.createTextNode('$$' + tex + '$$'));
-                    }
-                });
-                tmp.querySelectorAll('.katex').forEach(el => {
-                    const ann = el.querySelector('annotation[encoding="application/x-tex"]');
-                    const tex = ann && ann.textContent ? ann.textContent.trim() : '';
-                    if (tex) {
-                        el.replaceWith(document.createTextNode('$' + tex + '$'));
-                    }
-                });
-                document.body.appendChild(tmp);
-                let text = '';
-                try {
-                    text = (tmp.innerText || tmp.textContent || '').trim();
-                } finally {
-                    tmp.remove();
+            try {
+                function isVisible(el) {
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.15) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width >= 18 && r.height >= 18 && r.bottom > 0 && r.top < window.innerHeight + 20;
                 }
-                return text.replace(/\\n{3,}/g, '\\n\\n');
-            }
+                function isEnabled(el) {
+                    if (!el) return false;
+                    if (el.disabled) return false;
+                    if (el.getAttribute('disabled') !== null) return false;
+                    if ((el.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return false;
+                    if ((el.getAttribute('data-disabled') || '').toLowerCase() === 'true') return false;
+                    if (el.closest('[disabled], [aria-disabled="true"]')) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.pointerEvents === 'none') return false;
+                    if (parseFloat(style.opacity || '1') < 0.45) return false;
+                    const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                    if (cls.includes('disabled') || cls.includes('inactive')) return false;
+                    return true;
+                }
+                function isExcludedButton(el) {
+                    if (el.closest('nav, header, aside')) return true;
+                    const label = (
+                        (el.getAttribute('aria-label') || '') + ' ' +
+                        (el.getAttribute('title') || '') + ' ' +
+                        (el.innerText || '') + ' ' +
+                        (el.getAttribute('data-testid') || '') + ' ' +
+                        (typeof el.className === 'string' ? el.className : '')
+                    ).toLowerCase();
+                    const banned = [
+                        '停止', 'stop', '语音', 'voice', 'mic', '麦克风', '通话', 'call', 'phone',
+                        '上传', 'upload', '附件', 'attach', '文件', 'file', '图片', 'image', 'photo', '相机', 'camera',
+                        '清空', 'clear', '删除', 'delete', '深度思考', 'deep', 'think', '联网', 'search',
+                        '技能', 'skill', '新建', 'new-chat', 'new_chat', '登录', 'login', '关闭', 'close',
+                        '分享', 'share', '复制', 'copy', '切换', 'switch', '更多', 'more', '模型', 'model'
+                    ];
+                    for (const kw of banned) {
+                        if (label.includes(kw)) return true;
+                    }
+                    return false;
+                }
+                function looksLikeSendButton(el) {
+                    const meta = (
+                        (el.getAttribute('aria-label') || '') + ' ' +
+                        (el.getAttribute('title') || '') + ' ' +
+                        (el.innerText || '') + ' ' +
+                        (el.getAttribute('data-testid') || '') + ' ' +
+                        (typeof el.className === 'string' ? el.className : '')
+                    ).toLowerCase();
+                    return meta.includes('send') || meta.includes('发送') || meta.includes('submit') || meta.includes('arrow-up') || meta.includes('paper-plane');
+                }
 
-            const sel = window.getSelection ? window.getSelection() : null;
-            const selText = (sel ? (sel.toString() || '') : '').trim();
-            if (selText.length >= 2 && sel && sel.rangeCount > 0) {
-                const cleaned = extractCleanMathText(sel.getRangeAt(0).cloneContents());
-                return { text: cleaned || selText.replace(/\\n{3,}/g, '\\n\\n'), fromSelection: true };
-            }
-            const selectors = [
-                '[data-testid="receive_message"] [data-testid="message_text_content"]',
-                '[data-testid*="receive_message"] .flow-markdown-body',
-                '[data-testid*="receive_message"]',
-                '.flow-markdown-body',
-                '[class*="markdown-body"]',
-                '[class*="assistant"] [class*="markdown"]',
-                '[class*="message-content"]',
-                'article'
-            ];
-            let candidates = [];
-            for (const sel of selectors) {
-                const nodes = Array.from(document.querySelectorAll(sel));
-                const valid = nodes.filter(el => {
-                    if (!el || el.closest('textarea') || el.closest('[contenteditable="true"]')) return false;
-                    const txt = (el.innerText || '').trim();
-                    return txt.length >= 4;
-                });
-                if (valid.length > 0) {
-                    candidates = valid;
-                    break;
+                // Verify composer still has non-empty text before clicking send
+                const inputCandidates = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).filter(isVisible);
+                const activeInput = inputCandidates.length > 0 ? inputCandidates[inputCandidates.length - 1] : null;
+                const currentText = activeInput
+                    ? ((activeInput.tagName === 'TEXTAREA' || activeInput.tagName === 'INPUT') ? (activeInput.value || '') : (activeInput.innerText || activeInput.textContent || '')).trim()
+                    : '';
+                if (!currentText) return { clicked: false, reason: 'empty_composer', selector: '' };
+
+                const inputRect = activeInput ? activeInput.getBoundingClientRect() : null;
+                const sendSelectors = [
+                    'button[data-testid*="send"]',
+                    '[data-testid*="send_btn"]',
+                    '[data-testid*="send-btn"]',
+                    'button[aria-label*="发送"]',
+                    '[role="button"][aria-label*="发送"]',
+                    'button[title*="发送"]',
+                    'button[type="submit"]',
+                    'button[class*="send-btn"]',
+                    'button[class*="send-button"]',
+                    '[role="button"][class*="send"]'
+                ];
+
+                let sawDisabledSendBtn = false;
+                for (const sel of sendSelectors) {
+                    const matched = Array.from(document.querySelectorAll(sel)).filter(el => isVisible(el) && !isExcludedButton(el));
+                    if (matched.length === 0) continue;
+                    const enabled = matched.filter(el => isEnabled(el));
+                    if (enabled.length > 0) {
+                        const btn = enabled[enabled.length - 1];
+                        btn.click();
+                        return { clicked: true, reason: 'ok', selector: sel };
+                    }
+                    sawDisabledSendBtn = true;
                 }
+
+                if (sawDisabledSendBtn) {
+                    return { clicked: false, reason: 'send_button_disabled', selector: 'explicit_send_disabled' };
+                }
+
+                // Safe tight-composer fallback: never climb into page chrome or click unrelated buttons
+                if (activeInput && inputRect) {
+                    let container = activeInput.parentElement;
+                    for (let depth = 0; depth < 4 && container && container !== document.body && container.tagName !== 'MAIN'; depth++) {
+                        const cRect = container.getBoundingClientRect();
+                        if (cRect.height > 240) break;
+                        const btns = Array.from(container.querySelectorAll('button, [role="button"]'))
+                            .filter(el => {
+                                if (el === activeInput || activeInput.contains(el)) return false;
+                                if (!isVisible(el) || isExcludedButton(el)) return false;
+                                const r = el.getBoundingClientRect();
+                                const nearInputY = Math.abs(r.top - inputRect.bottom) <= 90 || Math.abs(r.bottom - inputRect.bottom) <= 90;
+                                const rightOfInputStart = r.right >= inputRect.left + inputRect.width * 0.45;
+                                return nearInputY && rightOfInputStart;
+                            });
+                        if (btns.length > 0) {
+                            const sorted = btns.sort((a, b) => a.getBoundingClientRect().right - b.getBoundingClientRect().right);
+                            const candidate = sorted[sorted.length - 1];
+                            if (!isEnabled(candidate)) {
+                                return { clicked: false, reason: 'send_button_disabled', selector: 'composer_trailing_disabled' };
+                            }
+                            if (looksLikeSendButton(candidate) || (cRect.height <= 160 && candidate.querySelector('svg'))) {
+                                candidate.click();
+                                return { clicked: true, reason: 'ok', selector: 'composer_trailing_fallback' };
+                            }
+                        }
+                        container = container.parentElement;
+                    }
+                }
+                return { clicked: false, reason: 'no_safe_send_button', selector: '' };
+            } catch (e) {
+                return { clicked: false, reason: 'js_error', selector: '' };
             }
-            if (candidates.length === 0) return { text: '', fromSelection: false };
-            const last = candidates[candidates.length - 1];
-            const cleaned = extractCleanMathText(last.cloneNode(true));
-            return { text: cleaned, fromSelection: false };
+        })();
+        """
+
+        webView.evaluateJavaScript(js) { result, error in
+            let attempt: SendButtonAttempt
+            if let dict = result as? [String: Any] {
+                let clicked = Self.parseJSBool(dict["clicked"])
+                let reason = (dict["reason"] as? String) ?? (clicked ? "ok" : "unknown")
+                let selector = (dict["selector"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                attempt = SendButtonAttempt(clicked: clicked, reason: reason, selector: selector)
+            } else {
+                let clicked = Self.parseJSBool(result)
+                attempt = SendButtonAttempt(
+                    clicked: clicked,
+                    reason: clicked ? "ok" : (error != nil ? "js_eval_error" : "unexpected_return"),
+                    selector: nil
+                )
+            }
+            Task { @MainActor in
+                completion(attempt)
+            }
+        }
+    }
+
+    /// Lightweight DOM probe checking whether Doubao is currently streaming/generating a reply
+    /// and computing a compact fingerprint (length + head/tail snippet) of the latest assistant reply.
+    func probeGenerationStatus(
+        completion: @escaping (_ isGenerating: Bool, _ textLength: Int, _ fingerprint: String) -> Void
+    ) {
+        guard isPanelActive, webView.window != nil else {
+            completion(false, 0, "")
+            return
+        }
+
+        let js = """
+        (function() {
+            try {
+                function isVisible(el, minW, minH) {
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.08) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width >= minW && r.height >= minH && r.bottom > 0 && r.top < window.innerHeight + 40;
+                }
+                function isComposerOrChrome(el) {
+                    if (!el) return true;
+                    if (el.closest('textarea, input, [contenteditable="true"], [class*="input-box"], [class*="composer"], [class*="chat-input"], nav, header, footer, aside')) {
+                        return true;
+                    }
+                    if (el.querySelector('textarea, [contenteditable="true"]')) {
+                        return true;
+                    }
+                    return false;
+                }
+                function isUserMessageNode(el) {
+                    if (!el) return false;
+                    let cur = el;
+                    for (let i = 0; i < 4 && cur; i++) {
+                        const tid = (cur.getAttribute && (cur.getAttribute('data-testid') || '') || '').toLowerCase();
+                        const role = (cur.getAttribute && (cur.getAttribute('data-role') || '') || '').toLowerCase();
+                        const cls = (typeof cur.className === 'string' ? cur.className : '').toLowerCase();
+                        if (role === 'user' || tid.includes('send_message') || tid.includes('send-message') || tid.includes('user_message') || cls.includes('user-message') || cls.includes('self-message') || cls.includes('human-message')) {
+                            return true;
+                        }
+                        if (role === 'assistant' || tid.includes('receive_message') || cls.includes('bot-message') || cls.includes('ai-message')) {
+                            return false;
+                        }
+                        cur = cur.parentElement;
+                    }
+                    return false;
+                }
+
+                let isGenerating = false;
+
+                // 1. Visible stop / abort generating button
+                const stopSelectors = [
+                    '[data-testid*="stop"]',
+                    '[data-testid*="abort"]',
+                    '[aria-label*="停止"]',
+                    '[title*="停止"]',
+                    '[aria-label*="终止"]',
+                    '[class*="stop-generating"]',
+                    '[class*="stop_generating"]',
+                    '[class*="stop-btn"]',
+                    'button[class*="stop"]'
+                ];
+                for (const sel of stopSelectors) {
+                    const list = Array.from(document.querySelectorAll(sel));
+                    if (list.some(el => {
+                        if (el.closest('nav, header, aside')) return false;
+                        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                        return isVisible(el, 10, 10);
+                    })) {
+                        isGenerating = true;
+                        break;
+                    }
+                }
+
+                // 2. Streaming cursor / typing / loading dots / aria-busy
+                if (!isGenerating) {
+                    const streamingSelectors = [
+                        '[class*="streaming"]',
+                        '[class*="typing"]',
+                        '[class*="loading-dots"]',
+                        '[class*="loading-dot"]',
+                        '[class*="generating"]',
+                        '[class*="cursor-blink"]',
+                        '[aria-busy="true"]'
+                    ];
+                    for (const sel of streamingSelectors) {
+                        const list = Array.from(document.querySelectorAll(sel));
+                        if (list.some(el => !el.closest('nav, header, aside') && isVisible(el, 2, 2))) {
+                            isGenerating = true;
+                            break;
+                        }
+                    }
+                }
+
+                // 3. Visible button text fallback for stop-generating controls near composer
+                if (!isGenerating) {
+                    const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
+                    if (buttons.some(el => {
+                        if (el.closest('nav, header, aside')) return false;
+                        if (!isVisible(el, 14, 14)) return false;
+                        const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).toLowerCase();
+                        return label.includes('停止生成') || label.includes('停止回答') || label.includes('stop generating');
+                    })) {
+                        isGenerating = true;
+                    }
+                }
+
+                // 4. Latest assistant reply lightweight fingerprint
+                const msgSelectors = [
+                    '[data-testid="receive_message"] [data-testid="message_text_content"]',
+                    '[data-testid*="receive_message"] .flow-markdown-body',
+                    '[data-testid*="receive_message"]',
+                    '[data-testid*="message"][data-role="assistant"]',
+                    '[class*="bot-message"]',
+                    '[class*="ai-message"]',
+                    '[class*="assistant"] [class*="markdown"]',
+                    '[class*="message-block"]',
+                    '[data-testid*="message"]',
+                    '.flow-markdown-body',
+                    '[class*="markdown-body"]',
+                    '[class*="markdown"]',
+                    'main [class*="content"]',
+                    'article'
+                ];
+                let latestNode = null;
+                for (const query of msgSelectors) {
+                    const nodes = Array.from(document.querySelectorAll(query)).filter(el => {
+                        if (!isVisible(el, 20, 8)) return false;
+                        if (isComposerOrChrome(el)) return false;
+                        if (isUserMessageNode(el)) return false;
+                        const txt = (el.innerText || el.textContent || '').trim();
+                        return txt.length >= 1;
+                    });
+                    if (nodes.length > 0) {
+                        latestNode = nodes[nodes.length - 1];
+                        break;
+                    }
+                }
+
+                let textLength = 0;
+                let fingerprint = '';
+                if (latestNode) {
+                    if (!isGenerating) {
+                        let cur = latestNode;
+                        for (let i = 0; i < 4 && cur; i++) {
+                            if (cur.getAttribute && cur.getAttribute('aria-busy') === 'true') {
+                                isGenerating = true;
+                                break;
+                            }
+                            cur = cur.parentElement;
+                        }
+                    }
+                    const compact = (latestNode.innerText || latestNode.textContent || '').replace(/\\s+/g, ' ').trim();
+                    textLength = compact.length;
+                    if (textLength > 0) {
+                        fingerprint = textLength + ':' + compact.slice(0, 24) + '|' + compact.slice(-24);
+                    }
+                }
+
+                return {
+                    isGenerating: !!isGenerating,
+                    textLength: textLength,
+                    fingerprint: fingerprint
+                };
+            } catch (e) {
+                return { isGenerating: false, textLength: 0, fingerprint: '' };
+            }
         })();
         """
 
         webView.evaluateJavaScript(js) { result, _ in
             let dict = result as? [String: Any]
+            let isGen = Self.parseJSBool(dict?["isGenerating"])
+            let textLen: Int
+            if let num = dict?["textLength"] as? NSNumber {
+                textLen = num.intValue
+            } else if let intVal = dict?["textLength"] as? Int {
+                textLen = intVal
+            } else {
+                textLen = 0
+            }
+            let fp = (dict?["fingerprint"] as? String) ?? ""
+            Task { @MainActor in
+                completion(isGen, max(0, textLen), fp)
+            }
+        }
+    }
+
+    func probeCurrentReplyFingerprint() async -> String {
+        await withCheckedContinuation { cont in
+            probeGenerationStatus { _, _, fingerprint in
+                cont.resume(returning: fingerprint)
+            }
+        }
+    }
+
+    private func probeGenerationStatusAsync() async -> (isGenerating: Bool, textLength: Int, fingerprint: String) {
+        await withCheckedContinuation { cont in
+            probeGenerationStatus { isGenerating, textLength, fingerprint in
+                cont.resume(returning: (isGenerating, textLength, fingerprint))
+            }
+        }
+    }
+
+    /// Polls Doubao every 1.1s (up to 45s max) to detect streaming generation and notify when reply completes.
+    func startWatchingReplyCompletion(
+        initialFingerprint: String?,
+        onCompleted: @escaping (_ replyLength: Int) -> Void
+    ) {
+        stopWatchingReplyCompletion()
+        guard isPanelActive, webView.window != nil else { return }
+
+        replyWatchGenerationID &+= 1
+        let watchID = replyWatchGenerationID
+
+        replyWatchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let deadline = Date().addingTimeInterval(45.0)
+            var baselineFingerprint: String? = initialFingerprint
+            var sawGenerating = false
+            var sawNewContent = false
+            var previousFingerprint = initialFingerprint ?? ""
+            var previousLength = 0
+            var stableNonGeneratingPolls = 0
+
+            while !Task.isCancelled && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 1_100_000_000)
+                guard !Task.isCancelled,
+                      self.replyWatchGenerationID == watchID,
+                      self.isPanelActive,
+                      self.webView.window != nil else {
+                    break
+                }
+
+                let status = await self.probeGenerationStatusAsync()
+                guard !Task.isCancelled,
+                      self.replyWatchGenerationID == watchID,
+                      self.isPanelActive,
+                      self.webView.window != nil else {
+                    break
+                }
+
+                if baselineFingerprint == nil {
+                    if status.isGenerating {
+                        baselineFingerprint = ""
+                    } else {
+                        baselineFingerprint = status.fingerprint
+                        previousFingerprint = status.fingerprint
+                        previousLength = status.textLength
+                        continue
+                    }
+                }
+
+                let baseFP = baselineFingerprint ?? ""
+                let hasChangedFromBaseline = !status.fingerprint.isEmpty && status.fingerprint != baseFP
+                let isGrowing = hasChangedFromBaseline &&
+                    (status.fingerprint != previousFingerprint || status.textLength > previousLength)
+
+                if hasChangedFromBaseline {
+                    sawNewContent = true
+                }
+
+                if status.isGenerating {
+                    sawGenerating = true
+                    stableNonGeneratingPolls = 0
+                    if !self.isGeneratingReply {
+                        self.isGeneratingReply = true
+                    }
+                    previousFingerprint = status.fingerprint
+                    previousLength = status.textLength
+                    continue
+                }
+
+                // Transition 1: isGenerating transitioned from true -> false
+                if sawGenerating {
+                    if status.textLength >= 4 && (hasChangedFromBaseline || baseFP.isEmpty || stableNonGeneratingPolls >= 1) {
+                        self.isGeneratingReply = false
+                        self.replyReadyCount += 1
+                        self.replyWatchTask = nil
+                        DiagnosticsService.log(
+                            .feature,
+                            level: .info,
+                            source: "DoubaoWeb",
+                            "检测到豆包流式生成完成 | \(status.textLength) 字 | readyCount=\(self.replyReadyCount)"
+                        )
+                        onCompleted(status.textLength)
+                        return
+                    }
+                    stableNonGeneratingPolls += 1
+                    previousFingerprint = status.fingerprint
+                    previousLength = status.textLength
+                    continue
+                }
+
+                // Transition 2: Reply text grew from baseline and stabilized across 2 consecutive non-generating polls
+                if sawNewContent && status.textLength >= 4 {
+                    if isGrowing {
+                        stableNonGeneratingPolls = 0
+                        if !self.isGeneratingReply {
+                            self.isGeneratingReply = true
+                        }
+                    } else if status.fingerprint == previousFingerprint {
+                        stableNonGeneratingPolls += 1
+                        if stableNonGeneratingPolls >= 1 {
+                            self.isGeneratingReply = false
+                            self.replyReadyCount += 1
+                            self.replyWatchTask = nil
+                            DiagnosticsService.log(
+                                .feature,
+                                level: .info,
+                                source: "DoubaoWeb",
+                                "检测到豆包回复内容稳定完成 | \(status.textLength) 字 | readyCount=\(self.replyReadyCount)"
+                            )
+                            onCompleted(status.textLength)
+                            return
+                        }
+                    }
+                }
+
+                previousFingerprint = status.fingerprint
+                previousLength = status.textLength
+            }
+
+            if self.replyWatchGenerationID == watchID {
+                self.isGeneratingReply = false
+                self.replyWatchTask = nil
+            }
+        }
+    }
+
+    func stopWatchingReplyCompletion() {
+        replyWatchGenerationID &+= 1
+        replyWatchTask?.cancel()
+        replyWatchTask = nil
+        if isGeneratingReply {
+            isGeneratingReply = false
+        }
+    }
+
+    /// Scrapes user-highlighted selection first (if >= 2 chars), otherwise grabs the latest assistant reply from Doubao's DOM.
+    /// Supports modern Doubao message selectors, KaTeX / MathJax / data-latex / data-formula extraction,
+    /// clean Markdown & multi-paragraph structure preservation, and diagnostic status reporting when no reply exists yet.
+    func extractSelectionOrLatestReply(completion: @escaping (ScrapeResult) -> Void) {
+        guard webView.window != nil else {
+            completion(ScrapeResult(text: nil, fromSelection: false, reason: "webview_inactive", matchedSelector: nil))
+            return
+        }
+
+        let js = """
+        (function() {
+            try {
+                function isVisible(el) {
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.05) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 20 && r.height > 8;
+                }
+
+                function isComposerOrChrome(el) {
+                    if (!el) return true;
+                    if (el.closest('textarea, input, [contenteditable="true"], [class*="input-box"], [class*="composer"], [class*="chat-input"], nav, header, footer, aside')) {
+                        return true;
+                    }
+                    if (el.querySelector('textarea, [contenteditable="true"]')) {
+                        return true;
+                    }
+                    return false;
+                }
+
+                function isUserMessageNode(el) {
+                    if (!el) return false;
+                    let cur = el;
+                    for (let i = 0; i < 4 && cur; i++) {
+                        const tid = (cur.getAttribute && (cur.getAttribute('data-testid') || '') || '').toLowerCase();
+                        const role = (cur.getAttribute && (cur.getAttribute('data-role') || '') || '').toLowerCase();
+                        const cls = (typeof cur.className === 'string' ? cur.className : '').toLowerCase();
+                        if (role === 'user' || tid.includes('send_message') || tid.includes('send-message') || tid.includes('user_message') || cls.includes('user-message') || cls.includes('self-message') || cls.includes('human-message')) {
+                            return true;
+                        }
+                        if (role === 'assistant' || tid.includes('receive_message') || cls.includes('bot-message') || cls.includes('ai-message')) {
+                            return false;
+                        }
+                        cur = cur.parentElement;
+                    }
+                    return false;
+                }
+
+                function extractCleanMathText(rootNode) {
+                    const tmp = document.createElement('div');
+                    tmp.style.cssText = 'position:fixed; left:-99999px; top:0; white-space:pre-wrap;';
+                    tmp.appendChild(rootNode);
+
+                    // Strip non-content UI controls inside message bubbles (copy/like/regenerate bars)
+                    tmp.querySelectorAll('button, [role="button"], [class*="action-bar"], [class*="message-action"], [class*="toolbar"], [class*="footer-action"], [class*="feedback"], style, script:not([type*="math/tex"])').forEach(el => {
+                        el.remove();
+                    });
+
+                    // 1. KaTeX display & inline math via <annotation encoding="application/x-tex">
+                    tmp.querySelectorAll('.katex-display').forEach(el => {
+                        const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
+                        const tex = ann && ann.textContent ? ann.textContent.trim() : '';
+                        if (tex) {
+                            el.replaceWith(document.createTextNode('\\n\\n$$' + tex + '$$\\n\\n'));
+                        }
+                    });
+                    tmp.querySelectorAll('.katex').forEach(el => {
+                        const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
+                        const tex = ann && ann.textContent ? ann.textContent.trim() : '';
+                        if (tex) {
+                            el.replaceWith(document.createTextNode('$' + tex + '$'));
+                        }
+                    });
+
+                    // 2. MathJax / data-latex / data-formula / data-tex / math/tex scripts
+                    tmp.querySelectorAll('mjx-container, [data-latex], [data-formula], [data-tex], script[type*="math/tex"]').forEach(el => {
+                        let tex = (el.getAttribute('data-latex') || el.getAttribute('data-formula') || el.getAttribute('data-tex') || '').trim();
+                        if (!tex) {
+                            const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
+                            if (ann && ann.textContent) tex = ann.textContent.trim();
+                        }
+                        if (!tex && el.tagName === 'SCRIPT') {
+                            tex = (el.textContent || '').trim();
+                        }
+                        if (tex) {
+                            const isDisplay = el.getAttribute('display') === 'true' || (el.getAttribute('type') || '').includes('mode=display') || (typeof el.className === 'string' && el.className.includes('display'));
+                            el.replaceWith(document.createTextNode(isDisplay ? ('\\n\\n$$' + tex + '$$\\n\\n') : ('$' + tex + '$')));
+                        }
+                    });
+
+                    // Remove residual decorative SVG icons
+                    tmp.querySelectorAll('svg').forEach(el => el.remove());
+
+                    // 3. Preserve explicit line breaks and horizontal dividers
+                    tmp.querySelectorAll('br').forEach(br => br.replaceWith(document.createTextNode('\\n')));
+                    tmp.querySelectorAll('hr').forEach(hr => hr.replaceWith(document.createTextNode('\\n\\n---\\n\\n')));
+
+                    // 4. Preserve Markdown headings, code blocks, tables, blockquotes, lists, and paragraphs with clean \\n\\n boundaries
+                    tmp.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach(h => {
+                        const level = parseInt(h.tagName.substring(1), 10) || 2;
+                        const content = (h.textContent || '').trim();
+                        if (content) {
+                            h.replaceWith(document.createTextNode('\\n\\n' + '#'.repeat(level) + ' ' + content + '\\n\\n'));
+                        }
+                    });
+
+                    tmp.querySelectorAll('pre').forEach(pre => {
+                        const codeEl = pre.querySelector('code');
+                        let lang = '';
+                        if (codeEl && typeof codeEl.className === 'string') {
+                            const m = codeEl.className.match(/language-([A-Za-z0-9_+#-]+)/);
+                            if (m && m[1]) lang = m[1];
+                        }
+                        const code = (codeEl ? (codeEl.textContent || '') : (pre.textContent || '')).trim();
+                        if (code) {
+                            pre.replaceWith(document.createTextNode('\\n\\n```' + lang + '\\n' + code + '\\n```\\n\\n'));
+                        }
+                    });
+
+                    tmp.querySelectorAll('table').forEach(tbl => {
+                        const rows = Array.from(tbl.querySelectorAll('tr')).map(tr => {
+                            const cells = Array.from(tr.querySelectorAll('th, td')).map(c => (c.textContent || '').replace(/\\s+/g, ' ').trim());
+                            return cells.length ? ('| ' + cells.join(' | ') + ' |') : '';
+                        }).filter(Boolean);
+                        if (rows.length) {
+                            tbl.replaceWith(document.createTextNode('\\n\\n' + rows.join('\\n') + '\\n\\n'));
+                        }
+                    });
+
+                    tmp.querySelectorAll('blockquote').forEach(bq => {
+                        const rawQuote = (bq.textContent || '').trim();
+                        if (rawQuote) {
+                            const quoted = rawQuote.split(/\\r?\\n/).map(line => '> ' + line.trim()).join('\\n');
+                            bq.replaceWith(document.createTextNode('\\n\\n' + quoted + '\\n\\n'));
+                        }
+                    });
+
+                    // Convert <li> innermost-first so nested lists keep parent items and proper indentation
+                    const listItems = Array.from(tmp.querySelectorAll('li')).reverse();
+                    listItems.forEach(li => {
+                        if (!li.isConnected) return;
+                        li.querySelectorAll('p').forEach(lp => lp.append(document.createTextNode('\\n')));
+                        const content = (li.textContent || '').trim();
+                        if (content) {
+                            let depth = 0;
+                            let p = li.parentElement;
+                            while (p && p !== tmp) {
+                                if (p.tagName === 'UL' || p.tagName === 'OL') depth++;
+                                p = p.parentElement;
+                            }
+                            const indent = '  '.repeat(Math.max(0, depth - 1));
+                            li.replaceWith(document.createTextNode('\\n' + indent + '- ' + content));
+                        }
+                    });
+
+                    // Wrap top-level lists with blank lines so lists stay separated from surrounding paragraphs
+                    Array.from(tmp.querySelectorAll('ul, ol')).forEach(list => {
+                        if (!list.isConnected) return;
+                        if (list.parentElement && list.parentElement.closest('ul, ol')) return;
+                        const content = (list.textContent || '').trim();
+                        if (content) {
+                            list.replaceWith(document.createTextNode('\\n\\n' + content + '\\n\\n'));
+                        }
+                    });
+
+                    // Guarantee distinct <p> / paragraph blocks stay separated by \\n\\n instead of merging
+                    Array.from(tmp.querySelectorAll('p, [class*="paragraph"]')).reverse().forEach(p => {
+                        if (!p.isConnected) return;
+                        if (p.querySelector('p, [class*="paragraph"], ul, ol, pre, table, blockquote, h1, h2, h3, h4, h5, h6')) return;
+                        const content = (p.textContent || '').trim();
+                        if (content) {
+                            p.replaceWith(document.createTextNode('\\n\\n' + content + '\\n\\n'));
+                        } else {
+                            p.remove();
+                        }
+                    });
+
+                    document.body.appendChild(tmp);
+                    let text = '';
+                    try {
+                        text = (tmp.innerText || tmp.textContent || '').trim();
+                    } finally {
+                        tmp.remove();
+                    }
+                    return text
+                        .replace(/\\r\\n?/g, '\\n')
+                        .replace(/[ \\t]+\\n/g, '\\n')
+                        .replace(/\\n[ \\t]+(?=\\n)/g, '\\n')
+                        .replace(/\\n{3,}/g, '\\n\\n')
+                        .trim();
+                }
+
+                // Priority 0: User highlighted selection
+                const sel = window.getSelection ? window.getSelection() : null;
+                const selText = (sel ? (sel.toString() || '') : '').trim();
+                if (selText.length >= 2 && sel && sel.rangeCount > 0) {
+                    const cleaned = extractCleanMathText(sel.getRangeAt(0).cloneContents());
+                    return {
+                        text: cleaned || selText.replace(/\\n{3,}/g, '\\n\\n'),
+                        fromSelection: true,
+                        reason: 'selection',
+                        selector: 'window.getSelection'
+                    };
+                }
+
+                // Priority 1: Multi-strategy modern Doubao assistant message selectors
+                const selectors = [
+                    '[data-testid="receive_message"] [data-testid="message_text_content"]',
+                    '[data-testid*="receive_message"] .flow-markdown-body',
+                    '[data-testid*="receive_message"]',
+                    '[data-testid*="message"][data-role="assistant"]',
+                    '[class*="bot-message"]',
+                    '[class*="ai-message"]',
+                    '[class*="assistant"] [class*="markdown"]',
+                    '[class*="message-block"]',
+                    '[data-testid*="message"]',
+                    '.flow-markdown-body',
+                    '[class*="markdown-body"]',
+                    '[class*="markdown"]',
+                    'main [class*="content"]',
+                    'article'
+                ];
+
+                let bestNode = null;
+                let matchedSelector = '';
+
+                for (const query of selectors) {
+                    const nodes = Array.from(document.querySelectorAll(query));
+                    const valid = nodes.filter(el => {
+                        if (!isVisible(el)) return false;
+                        if (isComposerOrChrome(el)) return false;
+                        if (isUserMessageNode(el)) return false;
+                        const txt = (el.innerText || el.textContent || '').trim();
+                        return txt.length >= 2;
+                    });
+                    if (valid.length > 0) {
+                        bestNode = valid[valid.length - 1];
+                        matchedSelector = query;
+                        break;
+                    }
+                }
+
+                if (bestNode) {
+                    const cleaned = extractCleanMathText(bestNode.cloneNode(true));
+                    if (cleaned.length >= 2) {
+                        return {
+                            text: cleaned,
+                            fromSelection: false,
+                            reason: 'ok',
+                            selector: matchedSelector
+                        };
+                    }
+                }
+
+                const isGenerating = !!document.querySelector('[data-testid*="stop"], [class*="generating"], [class*="typing"], [class*="loading-dot"]');
+                if (document.readyState !== 'complete' || isGenerating) {
+                    return { text: '', fromSelection: false, reason: 'still_loading', selector: '' };
+                }
+                return { text: '', fromSelection: false, reason: 'no_assistant_reply', selector: '' };
+            } catch (e) {
+                return { text: '', fromSelection: false, reason: 'js_error', selector: '' };
+            }
+        })();
+        """
+
+        webView.evaluateJavaScript(js) { result, error in
+            let dict = result as? [String: Any]
             let raw = (dict?["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let fromSel = (dict?["fromSelection"] as? Bool) ?? false
+            let fromSel = Self.parseJSBool(dict?["fromSelection"])
+            let reason = (dict?["reason"] as? String) ?? (error != nil ? "js_eval_error" : "no_assistant_reply")
+            let selector = dict?["selector"] as? String
             Task { @MainActor in
                 if let raw, !raw.isEmpty {
-                    completion(raw, fromSel)
+                    let formatted = AIFormulaExtractor.normalizeParagraphSpacing(raw)
+                    completion(ScrapeResult(text: formatted.isEmpty ? raw : formatted, fromSelection: fromSel, reason: reason, matchedSelector: selector))
                 } else {
-                    completion(nil, false)
+                    completion(ScrapeResult(text: nil, fromSelection: false, reason: reason, matchedSelector: selector))
                 }
             }
         }
@@ -404,78 +1251,520 @@ private struct DoubaoWebViewContainer: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
 
-// MARK: - Lightweight Formula Extraction Helper (Shared by Web Doubao & API Assistant)
+// MARK: - Lightweight Formula & Multi-Paragraph Extraction Helper (Shared by Web Doubao & API Assistant)
 
 enum AIFormulaExtractor {
-    private static let mathOperators = CharacterSet(charactersIn: "=\\^_+-*/∫∑√")
+    private static let mathOperators = CharacterSet(charactersIn: "=≈≠≤≥<>\\^_+-*/∫∑∏√±×÷→⇒↔⇌∂∇∞παβγθλΔσωφμ²³⁴⁵⁶⁷⁸⁹⁰₀₁₂₃₄₅₆₇₈₉")
+    private static let relationSymbols: [String] = ["=", "≈", "≠", "≤", "≥", "→", "⇌", "⇒", "↔", "∝"]
+    private static let strongMathTokens: [String] = [
+        "∫", "∑", "∏", "√", "\\frac", "\\dfrac", "\\tfrac", "\\sum", "\\int", "\\sqrt",
+        "\\rightarrow", "\\rightleftharpoons", "\\approx", "\\neq", "\\leq", "\\geq", "\\le", "\\ge", "\\ne"
+    ]
+    private static let proseStopWords: Set<String> = [
+        "the", "and", "that", "this", "with", "from", "where", "when", "which", "have", "will", "should", "would", "could", "because", "therefore", "however"
+    ]
 
-    static func extract(from text: String) -> String? {
-        let patterns = [
-            #"\$\$([\s\S]+?)\$\$"#,
-            #"\\\[([\s\S]+?)\\\]"#,
-            #"\$([^\n\$]+?)\$"#,
-            #"\\\(([^\n]+?)\\\)"#
-        ]
-        var found: [String] = []
-        let nsText = text as NSString
-        let fullRange = NSRange(location: 0, length: nsText.length)
+    /// Extracts ALL distinct math/physics/chemistry formulas from display math (`$$...$$`, `\[...\]`),
+    /// inline math (`$...$`, `\(...\)`), and standalone equation lines, deduplicated and capped cleanly at `maxItems`.
+    static func extractAll(from text: String, maxItems: Int = 8) -> [String] {
+        let limit = max(1, maxItems)
+        let normalizedInput = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
 
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { continue }
-            for match in regex.matches(in: text, options: [], range: fullRange) where match.numberOfRanges > 1 {
-                let raw = nsText.substring(with: match.range(at: 1))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                guard raw.count >= 2 && raw.count <= 180 else { continue }
-                if cjkCharacterCount(in: raw) > 4 && raw.rangeOfCharacter(from: mathOperators) == nil {
+        var results: [String] = []
+        var seenNormalized = Set<String>()
+
+        func appendFormula(_ rawCandidate: String) {
+            guard results.count < limit else { return }
+            let trimmed = rawCandidate
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "$"))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2 && trimmed.count <= 240 else { return }
+            let pretty = prettifyLaTeX(trimmed)
+            guard !pretty.isEmpty else { return }
+            let key = normalizedFormulaKey(pretty)
+            guard !key.isEmpty && !seenNormalized.contains(key) else { return }
+            seenNormalized.insert(key)
+            results.append(pretty)
+        }
+
+        func appendDisplayBlock(_ rawBlock: String) {
+            let trimmed = rawBlock.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let keepAsSingleBlock = trimmed.contains("\\begin{cases}")
+                || trimmed.contains("\\begin{matrix}")
+                || trimmed.contains("\\begin{pmatrix}")
+                || trimmed.contains("\\begin{bmatrix}")
+                || trimmed.contains("\\begin{vmatrix}")
+            if keepAsSingleBlock {
+                appendFormula(trimmed)
+                return
+            }
+
+            // Strip common multi-line alignment wrappers and split multi-equation blocks cleanly
+            var cleaned = replacingRegex(
+                #"\\(?:begin|end)\{(?:aligned|align\*?|equation\*?|gather\*?|split)\}"#,
+                in: trimmed,
+                with: ""
+            )
+            cleaned = cleaned.replacingOccurrences(of: "&", with: " ")
+            let pieces = replacingRegex(#"\\\\(?:\[[^\]]*\])?"#, in: cleaned, with: "\n")
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+
+            if pieces.count > 1 {
+                for piece in pieces where results.count < limit {
+                    guard !isLikelyProse(piece, allowInline: false) else { continue }
+                    appendFormula(piece)
+                }
+            } else {
+                guard !isLikelyProse(cleaned, allowInline: false) else { return }
+                appendFormula(cleaned)
+            }
+        }
+
+        let mutable = NSMutableString(string: normalizedInput)
+
+        // Pass 1: Display math ($$...$$ and \[...\]) in document order
+        let displayPattern = #"\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]"#
+        if let regex = try? NSRegularExpression(pattern: displayPattern, options: []) {
+            let fullRange = NSRange(location: 0, length: mutable.length)
+            let matches = regex.matches(in: mutable as String, options: [], range: fullRange)
+            var rangesToMask: [NSRange] = []
+            for match in matches {
+                rangesToMask.append(match.range)
+                guard results.count < limit else { continue }
+                let captured: String
+                if match.range(at: 1).location != NSNotFound {
+                    captured = mutable.substring(with: match.range(at: 1))
+                } else if match.range(at: 2).location != NSNotFound {
+                    captured = mutable.substring(with: match.range(at: 2))
+                } else {
                     continue
                 }
-                let pretty = prettifyLaTeX(raw)
-                if !pretty.isEmpty && !found.contains(pretty) {
-                    found.append(pretty)
-                    if found.count >= 3 { break }
+                appendDisplayBlock(captured)
+            }
+            maskRanges(rangesToMask, in: mutable)
+        }
+
+        // Pass 2: Inline math ($...$ and \(...\)) on remaining text
+        if results.count < limit {
+            let inlinePattern = #"(?<!\$)\$(?!\$)([^\n\$]+?)(?<!\$)\$(?!\$)|\\\(([^\n]+?)\\\)"#
+            if let regex = try? NSRegularExpression(pattern: inlinePattern, options: []) {
+                let fullRange = NSRange(location: 0, length: mutable.length)
+                let matches = regex.matches(in: mutable as String, options: [], range: fullRange)
+                var rangesToMask: [NSRange] = []
+                for match in matches {
+                    let captured: String
+                    if match.range(at: 1).location != NSNotFound {
+                        captured = mutable.substring(with: match.range(at: 1))
+                    } else if match.range(at: 2).location != NSNotFound {
+                        captured = mutable.substring(with: match.range(at: 2))
+                    } else {
+                        continue
+                    }
+                    let raw = captured.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard raw.count >= 2 && raw.count <= 220 else { continue }
+                    guard hasMathSignal(raw), !isLikelyProse(raw, allowInline: true) else { continue }
+                    rangesToMask.append(match.range)
+                    appendFormula(raw)
+                    if results.count >= limit { break }
+                }
+                maskRanges(rangesToMask, in: mutable)
+            }
+        }
+
+        // Pass 3: Standalone mathematical / physics / chemistry equation lines or formula blocks
+        if results.count < limit {
+            let remainingLines = (mutable as String).components(separatedBy: .newlines)
+            var inNonMathCodeFence = false
+
+            for rawLine in remainingLines {
+                guard results.count < limit else { break }
+                let trimmedLine = rawLine.trimmingCharacters(in: .whitespaces)
+                if trimmedLine.hasPrefix("```") {
+                    if inNonMathCodeFence {
+                        inNonMathCodeFence = false
+                    } else {
+                        let lang = String(trimmedLine.dropFirst(3)).trimmingCharacters(in: .whitespaces).lowercased()
+                        inNonMathCodeFence = !(lang == "math" || lang == "latex" || lang == "tex")
+                    }
+                    continue
+                }
+                if inNonMathCodeFence { continue }
+                guard !trimmedLine.isEmpty else { continue }
+                guard !trimmedLine.hasPrefix("#"), !trimmedLine.hasPrefix("|") else { continue }
+
+                if let candidate = extractStandaloneEquation(fromLine: trimmedLine) {
+                    appendFormula(candidate)
                 }
             }
-            if !found.isEmpty { break }
         }
 
-        if !found.isEmpty {
-            return found.joined(separator: "\n")
+        return results
+    }
+
+    static func extract(from text: String) -> String? {
+        let all = extractAll(from: text, maxItems: 6)
+        guard !all.isEmpty else { return nil }
+        return all.count > 1 ? all.joined(separator: "\n") : all.first
+    }
+
+    /// Splits a multi-paragraph AI reply into clean logical blocks (headings, paragraphs, bullet/numbered lists,
+    /// fenced code blocks, tables, blockquotes, and display math blocks) so distinct sections never merge into one wall of text.
+    static func extractParagraphsOrSections(from text: String) -> [String] {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return [] }
+
+        enum BlockKind {
+            case paragraph
+            case list
+            case table
+            case quote
         }
 
-        // Fallback: lines containing common math symbols or equations
-        let mathLines = text
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { line in
-                line.count >= 3 && line.count <= 120 &&
-                (line.contains("=") || line.contains("∫") || line.contains("∑") || line.contains("√") || line.contains("\\frac"))
+        let lines = normalized.components(separatedBy: .newlines)
+        var sections: [String] = []
+        var buffer: [String] = []
+        var bufferKind: BlockKind? = nil
+
+        var inCodeFence = false
+        var codeFenceLines: [String] = []
+
+        var inDisplayMath = false
+        var displayMathEndToken = "$$"
+        var displayMathLines: [String] = []
+
+        func flushBuffer() {
+            guard !buffer.isEmpty else { return }
+            let joined = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                sections.append(joined)
             }
-            .map { prettifyLaTeX($0) }
-        if !mathLines.isEmpty {
-            return mathLines.prefix(3).joined(separator: "\n")
+            buffer.removeAll()
+            bufferKind = nil
         }
-        return nil
+
+        for rawLine in lines {
+            let line = rawLine.replacingOccurrences(of: #"[ \t]+$"#, with: "", options: .regularExpression)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            // 1. Inside fenced code block
+            if inCodeFence {
+                codeFenceLines.append(line)
+                if trimmed.hasPrefix("```") {
+                    sections.append(codeFenceLines.joined(separator: "\n"))
+                    codeFenceLines.removeAll()
+                    inCodeFence = false
+                }
+                continue
+            }
+
+            // 2. Inside multi-line display math block
+            if inDisplayMath {
+                displayMathLines.append(line)
+                if trimmed.hasSuffix(displayMathEndToken) || trimmed == displayMathEndToken {
+                    sections.append(displayMathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
+                    displayMathLines.removeAll()
+                    inDisplayMath = false
+                }
+                continue
+            }
+
+            // 3. Blank line flushes current section
+            if trimmed.isEmpty {
+                flushBuffer()
+                continue
+            }
+
+            // 4. Start of fenced code block
+            if trimmed.hasPrefix("```") {
+                flushBuffer()
+                codeFenceLines = [line]
+                // Handle single-line fenced block like ```code``` if closing marker appears after opening
+                let afterOpen = trimmed.dropFirst(3)
+                if afterOpen.contains("```") {
+                    sections.append(trimmed)
+                    codeFenceLines.removeAll()
+                } else {
+                    inCodeFence = true
+                }
+                continue
+            }
+
+            // 5. Display math block ($$...$$ or \[...\])
+            if trimmed.hasPrefix("$$") || trimmed.hasPrefix("\\[") {
+                flushBuffer()
+                let isDollar = trimmed.hasPrefix("$$")
+                let endToken = isDollar ? "$$" : "\\]"
+                let afterOpen = trimmed.dropFirst(2)
+                if afterOpen.contains(endToken) {
+                    sections.append(trimmed)
+                } else {
+                    inDisplayMath = true
+                    displayMathEndToken = endToken
+                    displayMathLines = [line]
+                }
+                continue
+            }
+
+            // 6. Markdown heading or horizontal rule -> standalone section
+            if isMarkdownHeading(trimmed) || isHorizontalRule(trimmed) {
+                flushBuffer()
+                sections.append(trimmed)
+                continue
+            }
+
+            // 7. Table row
+            if trimmed.hasPrefix("|") && trimmed.filter({ $0 == "|" }).count >= 2 {
+                if bufferKind != .table { flushBuffer() }
+                bufferKind = .table
+                buffer.append(trimmed)
+                continue
+            }
+
+            // 8. Blockquote
+            if trimmed.hasPrefix(">") {
+                if bufferKind != .quote { flushBuffer() }
+                bufferKind = .quote
+                buffer.append(trimmed)
+                continue
+            }
+
+            // 9. Bullet / numbered list item (or indented list continuation)
+            if isListLine(trimmed) || (bufferKind == .list && (line.hasPrefix("  ") || line.hasPrefix("\t"))) {
+                if bufferKind != .list { flushBuffer() }
+                bufferKind = .list
+                buffer.append(line)
+                continue
+            }
+
+            // 10. Regular paragraph line
+            if bufferKind != .paragraph {
+                flushBuffer()
+            } else if let prev = buffer.last?.trimmingCharacters(in: .whitespaces),
+                      shouldSplitParagraph(previousLine: prev, nextLine: trimmed) {
+                flushBuffer()
+            }
+            bufferKind = .paragraph
+            buffer.append(trimmed)
+        }
+
+        if !codeFenceLines.isEmpty {
+            sections.append(codeFenceLines.joined(separator: "\n"))
+        }
+        if !displayMathLines.isEmpty {
+            sections.append(displayMathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        flushBuffer()
+
+        return sections
+    }
+
+    static func normalizeParagraphSpacing(_ text: String) -> String {
+        let sections = extractParagraphsOrSections(from: text)
+        guard !sections.isEmpty else {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
+    private static func maskRanges(_ ranges: [NSRange], in mutable: NSMutableString) {
+        for range in ranges.reversed() {
+            guard range.location != NSNotFound, range.location + range.length <= mutable.length else { continue }
+            let sub = mutable.substring(with: range)
+            var replacement = ""
+            replacement.reserveCapacity(sub.count)
+            for ch in sub {
+                replacement.append(ch == "\n" ? "\n" : " ")
+            }
+            mutable.replaceCharacters(in: range, with: replacement)
+        }
+    }
+
+    private static func hasMathSignal(_ raw: String) -> Bool {
+        if raw.contains("\\") && raw.range(of: #"\\[A-Za-z]+"#, options: .regularExpression) != nil {
+            return true
+        }
+        return raw.rangeOfCharacter(from: mathOperators) != nil
+    }
+
+    private static func isLikelyProse(_ raw: String, allowInline: Bool) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        let lower = trimmed.lowercased()
+        if lower.contains("http://") || lower.contains("https://") || lower.contains("www.") {
+            return true
+        }
+        let cjk = cjkCharacterCount(in: trimmed)
+        let hasStrongOrRel = strongMathTokens.contains(where: { trimmed.contains($0) })
+            || relationSymbols.contains(where: { trimmed.contains($0) })
+        if allowInline {
+            if cjk > 8 { return true }
+            if cjk > 3 && !hasStrongOrRel { return true }
+        } else {
+            if cjk > 14 { return true }
+            if cjk > 6 && !hasStrongOrRel { return true }
+        }
+        // Reject currency/prose fragments between dollar signs like "5 to 10 dollars"
+        if allowInline && trimmed.range(of: #"^\d+(?:[.,]\d+)?\s+[A-Za-z\u4e00-\u9fff]"#, options: .regularExpression) != nil && !hasStrongOrRel {
+            return true
+        }
+        let englishWords = lower.components(separatedBy: CharacterSet.letters.inverted).filter { $0.count >= 3 }
+        let stopHits = englishWords.filter { proseStopWords.contains($0) }.count
+        if stopHits >= 2 || (englishWords.count >= 6 && !hasStrongOrRel) {
+            return true
+        }
+        return false
+    }
+
+    private static func extractStandaloneEquation(fromLine rawLine: String) -> String? {
+        var line = rawLine
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .trimmingCharacters(in: .whitespaces)
+
+        // Strip common bullet or numbered list prefixes
+        for prefix in ["- ", "* ", "+ ", "• ", "· ", "> "] {
+            if line.hasPrefix(prefix) {
+                line = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        line = replacingRegex(#"^(?:\(\d{1,2}\)|\d{1,2}[.)、]|[①②③④⑤⑥⑦⑧⑨⑩])\s*"#, in: line, with: "")
+            .trimmingCharacters(in: .whitespaces)
+
+        guard line.count >= 3 && line.count <= 160 else { return nil }
+
+        // If prefixed with a short label like "牛顿第二定律：F = ma" or "Formula: E = mc^2", prefer RHS if it's an equation
+        if let colonRange = line.range(of: "：") ?? line.range(of: ": ") {
+            let lhs = String(line[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let rhs = String(line[colonRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+            if !lhs.isEmpty && lhs.count <= 24 && !relationSymbols.contains(where: { lhs.contains($0) }) && !rhs.isEmpty {
+                line = rhs
+            }
+        }
+
+        // Trim trailing sentence punctuation if it only closes an equation
+        if line.hasSuffix("。") || line.hasSuffix("；") || line.hasSuffix(";") {
+            line = String(line.dropLast()).trimmingCharacters(in: .whitespaces)
+        }
+        guard line.count >= 3 && line.count <= 140 else { return nil }
+        if line.hasSuffix("？") || line.hasSuffix("?") || line.hasSuffix("！") || line.hasSuffix("!") {
+            return nil
+        }
+
+        let lower = line.lowercased()
+        // Reject code, URLs, HTML attributes, and decorative separators
+        let bannedTokens = ["http://", "https://", "www.", "class=", "style=", "href=", "src=", "data-", "===", "!==", "=>", "const ", "let ", "var ", "func ", "return "]
+        if bannedTokens.contains(where: { lower.contains($0) }) {
+            return nil
+        }
+        if line.allSatisfy({ $0 == "=" || $0 == "-" || $0 == "_" || $0 == "*" || $0.isWhitespace }) {
+            return nil
+        }
+
+        let hasStrong = strongMathTokens.contains(where: { line.contains($0) })
+        let matchedRelation = relationSymbols.first(where: { line.contains($0) })
+        guard hasStrong || matchedRelation != nil else { return nil }
+
+        // Ensure relation symbols have real non-empty math operands on both sides
+        if !hasStrong, let rel = matchedRelation, let range = line.range(of: rel) {
+            let left = String(line[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let right = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+            guard !left.isEmpty, !right.isEmpty else { return nil }
+            let operandChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "()[]{}παβγθλΔσωφμρνητεκΩΣΠΘΦΨψ√∫∑±"))
+            guard left.rangeOfCharacter(from: operandChars) != nil,
+                  right.rangeOfCharacter(from: operandChars) != nil else { return nil }
+        }
+
+        // Reject prose-heavy sentences
+        let cjk = cjkCharacterCount(in: line)
+        let nonSpaceCount = max(1, line.filter { !$0.isWhitespace }.count)
+        let cjkRatio = Double(cjk) / Double(nonSpaceCount)
+        if cjk > 10 || (cjk > 5 && cjkRatio > 0.45 && !hasStrong) {
+            return nil
+        }
+        if isLikelyProse(line, allowInline: false) {
+            return nil
+        }
+
+        return line
+    }
+
+    private static func normalizedFormulaKey(_ formula: String) -> String {
+        formula
+            .trimmingCharacters(in: CharacterSet(charactersIn: " \t\n.,;。，；"))
+            .filter { !$0.isWhitespace }
+    }
+
+    private static func isMarkdownHeading(_ trimmed: String) -> Bool {
+        guard trimmed.hasPrefix("#") else { return false }
+        let hashes = trimmed.prefix(while: { $0 == "#" }).count
+        guard hashes >= 1 && hashes <= 6 else { return false }
+        let rest = trimmed.dropFirst(hashes)
+        return rest.first == " "
+    }
+
+    private static func isHorizontalRule(_ trimmed: String) -> Bool {
+        guard trimmed.count >= 3 else { return false }
+        let stripped = trimmed.filter { !$0.isWhitespace }
+        guard stripped.count >= 3 else { return false }
+        return stripped.allSatisfy({ $0 == "-" }) || stripped.allSatisfy({ $0 == "*" }) || stripped.allSatisfy({ $0 == "_" })
+    }
+
+    private static func isListLine(_ trimmed: String) -> Bool {
+        if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") || trimmed.hasPrefix("• ") || trimmed.hasPrefix("· ") {
+            return true
+        }
+        return trimmed.range(of: #"^(?:\d{1,3}[.)]\s+|（\d{1,2}）|\(\d{1,2}\)\s*)"#, options: .regularExpression) != nil
+    }
+
+    private static func shouldSplitParagraph(previousLine: String, nextLine: String) -> Bool {
+        let prevEndsSentence = previousLine.hasSuffix("。") || previousLine.hasSuffix("！") || previousLine.hasSuffix("？")
+            || previousLine.hasSuffix("：") || previousLine.hasSuffix(":") || previousLine.hasSuffix(".")
+        guard prevEndsSentence else { return false }
+        let sectionStartPattern = #"^(?:[一二三四五六七八九十]+[、.]|第[一二三四五六七八九十\d]+[步点条节]|步骤\s*\d+|\*\*[^*]{1,20}\*\*[：:]|(?:结论|总结|注意|提示|易错点|思路|推导|解析|答案)[：:])"#
+        return nextLine.range(of: sectionStartPattern, options: .regularExpression) != nil
     }
 
     static func prettifyLaTeX(_ raw: String) -> String {
         var result = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Convert \frac{a}{b} -> (a)/(b), \sqrt{...} -> √(...), \vec{x} -> x⃗ iteratively for nested cases
+        // Strip KaTeX/MathJax display, alignment & sizing directives that clutter plain-text formula cards
+        result = replacingRegex(#"\\(?:begin|end)\{(?:aligned|align\*?|equation\*?|gather\*?|split)\}"#, in: result, with: "")
+        result = replacingRegex(#"\\(?:displaystyle|textstyle|scriptstyle|limits)(?![A-Za-z])"#, in: result, with: "")
+        result = replacingRegex(#"\\(?:left|right)\s*(?=[\(\)\[\]\{\}\|\.])"#, in: result, with: "")
+        result = replacingRegex(#"\\(?:qquad|quad|[,;!:])"#, in: result, with: " ")
+
+        // Unwrap \text{...}, \mathrm{...}, \mathbf{...}, \operatorname{...} and convert \frac / \dfrac / \tfrac / \sqrt / \vec iteratively
         for _ in 0..<5 {
             let prev = result
-            result = replacingRegex(#"\\frac\{([^{}]+)\}\{([^{}]+)\}"#, in: result, with: "($1)/($2)")
+            result = replacingRegex(#"\\(?:text|mathrm|mathbf|operatorname|boldsymbol)\{([^{}]+)\}"#, in: result, with: "$1")
+            result = replacingRegex(#"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}"#, in: result, with: "($1)/($2)")
+            result = replacingRegex(#"\\sqrt\[([0-9A-Za-z]+)\]\{([^{}]+)\}"#, in: result, with: "$1√($2)")
             result = replacingRegex(#"\\sqrt\{([^{}]+)\}"#, in: result, with: "√($1)")
             result = replacingRegex(#"\\vec\{([^{}]+)\}"#, in: result, with: "$1⃗")
             if result == prev { break }
         }
 
         let symbolReplacements: [(String, String)] = [
+            (#"\\rightleftharpoons(?![A-Za-z])"#, "⇌"),
             (#"\\leftrightarrow(?![A-Za-z])"#, "↔"),
             (#"\\Rightarrow(?![A-Za-z])"#, "⇒"),
             (#"\\rightarrow(?![A-Za-z])"#, "→"),
             (#"\\leftarrow(?![A-Za-z])"#, "←"),
+            (#"\\varepsilon(?![A-Za-z])"#, "ε"),
+            (#"\\epsilon(?![A-Za-z])"#, "ε"),
             (#"\\partial(?![A-Za-z])"#, "∂"),
             (#"\\approx(?![A-Za-z])"#, "≈"),
+            (#"\\propto(?![A-Za-z])"#, "∝"),
             (#"\\lambda(?![A-Za-z])"#, "λ"),
             (#"\\forall(?![A-Za-z])"#, "∀"),
             (#"\\exists(?![A-Za-z])"#, "∃"),
@@ -483,10 +1772,14 @@ enum AIFormulaExtractor {
             (#"\\infty(?![A-Za-z])"#, "∞"),
             (#"\\alpha(?![A-Za-z])"#, "α"),
             (#"\\theta(?![A-Za-z])"#, "θ"),
+            (#"\\Theta(?![A-Za-z])"#, "Θ"),
             (#"\\Delta(?![A-Za-z])"#, "Δ"),
             (#"\\sigma(?![A-Za-z])"#, "σ"),
+            (#"\\Sigma(?![A-Za-z])"#, "Σ"),
             (#"\\omega(?![A-Za-z])"#, "ω"),
+            (#"\\Omega(?![A-Za-z])"#, "Ω"),
             (#"\\gamma(?![A-Za-z])"#, "γ"),
+            (#"\\kappa(?![A-Za-z])"#, "κ"),
             (#"\\nabla(?![A-Za-z])"#, "∇"),
             (#"\\equiv(?![A-Za-z])"#, "≡"),
             (#"\\cdot(?![A-Za-z])"#, "·"),
@@ -505,11 +1798,20 @@ enum AIFormulaExtractor {
             (#"\\tan(?![A-Za-z])"#, "tan"),
             (#"\\log(?![A-Za-z])"#, "log"),
             (#"\\phi(?![A-Za-z])"#, "φ"),
+            (#"\\Phi(?![A-Za-z])"#, "Φ"),
+            (#"\\psi(?![A-Za-z])"#, "ψ"),
+            (#"\\Psi(?![A-Za-z])"#, "Ψ"),
+            (#"\\rho(?![A-Za-z])"#, "ρ"),
+            (#"\\eta(?![A-Za-z])"#, "η"),
+            (#"\\tau(?![A-Za-z])"#, "τ"),
+            (#"\\sim(?![A-Za-z])"#, "~"),
             (#"\\pm(?![A-Za-z])"#, "±"),
             (#"\\mp(?![A-Za-z])"#, "∓"),
             (#"\\to(?![A-Za-z])"#, "→"),
             (#"\\pi(?![A-Za-z])"#, "π"),
+            (#"\\Pi(?![A-Za-z])"#, "Π"),
             (#"\\mu(?![A-Za-z])"#, "μ"),
+            (#"\\nu(?![A-Za-z])"#, "ν"),
             (#"\\le(?![A-Za-z])"#, "≤"),
             (#"\\ge(?![A-Za-z])"#, "≥"),
             (#"\\ne(?![A-Za-z])"#, "≠"),
@@ -521,20 +1823,28 @@ enum AIFormulaExtractor {
         }
 
         // Common subscripts and superscripts
-        result = result.replacingOccurrences(of: "_{0}", with: "₀")
-        result = result.replacingOccurrences(of: "_{1}", with: "₁")
-        result = result.replacingOccurrences(of: "_{2}", with: "₂")
-        result = replacingRegex(#"_0(?![0-9])"#, in: result, with: "₀")
-        result = replacingRegex(#"_1(?![0-9])"#, in: result, with: "₁")
-        result = replacingRegex(#"_2(?![0-9])"#, in: result, with: "₂")
+        let subscriptDigits: [(String, String)] = [
+            ("0", "₀"), ("1", "₁"), ("2", "₂"), ("3", "₃"), ("4", "₄"),
+            ("5", "₅"), ("6", "₆"), ("7", "₇"), ("8", "₈"), ("9", "₉")
+        ]
+        for (d, sub) in subscriptDigits {
+            result = result.replacingOccurrences(of: "_{\(d)}", with: sub)
+            result = replacingRegex("_\(d)(?![0-9])", in: result, with: sub)
+        }
+        result = result.replacingOccurrences(of: "_{n}", with: "ₙ")
         result = result.replacingOccurrences(of: "^{2}", with: "²")
         result = result.replacingOccurrences(of: "^{3}", with: "³")
+        result = result.replacingOccurrences(of: "^{4}", with: "⁴")
         result = result.replacingOccurrences(of: "^{-1}", with: "⁻¹")
+        result = result.replacingOccurrences(of: "^{n}", with: "ⁿ")
         result = result.replacingOccurrences(of: "^{∞}", with: "^∞")
         result = replacingRegex(#"\^2(?![0-9])"#, in: result, with: "²")
         result = replacingRegex(#"\^3(?![0-9])"#, in: result, with: "³")
         result = replacingRegex(#"\^\{([^{}]+)\}"#, in: result, with: "^($1)")
         result = replacingRegex(#"_\{([^{}]+)\}"#, in: result, with: "_$1")
+        // Clean stray spaces directly after radical sign (e.g. "√ 20" -> "√20") and collapse excess spaces
+        result = replacingRegex(#"√\s+([A-Za-z0-9\(])"#, in: result, with: "√$1")
+        result = replacingRegex(#"[ \t]{2,}"#, in: result, with: " ")
 
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -557,14 +1867,40 @@ enum AIFormulaExtractor {
     }
 }
 
-// MARK: - Embedded Doubao Web Assistant Panel View (Compact Chrome, 85%+ Pure Web Viewport)
+// MARK: - Embedded Doubao Web Assistant Panel View (Compact Chrome, Smart Workflows & Resilient Bridge)
+
+enum DoubaoContextScope: String, CaseIterable, Identifiable {
+    case auto = "自动上下文"
+    case lassoOnly = "仅套索选区"
+    case fullCanvas = "全文+公式"
+
+    var id: String { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .auto: return "自动上下文"
+        case .lassoOnly: return "仅套索选区"
+        case .fullCanvas: return "全文+公式"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .auto: return "sparkles.rectangle.stack"
+        case .lassoOnly: return "lasso"
+        case .fullCanvas: return "doc.richtext"
+        }
+    }
+}
 
 struct DoubaoWebAssistantView: View {
     @ObservedObject var controller: DoubaoWebController
     @Binding var customPrompt: String
     @Binding var useDesktopUA: Bool
     let isExpanded: Bool
+    var isActive: Bool = true
     let canvasContextProvider: @MainActor () async -> String
+    var fullCanvasContextProvider: (@MainActor () async -> String)? = nil
     var selectionBanner: String? = nil
     let onInsertTextToCanvas: (String) -> Void
     let onInsertMindMapToCanvas: (String) -> Void
@@ -572,10 +1908,70 @@ struct DoubaoWebAssistantView: View {
     let onOpenFlashcards: ([LearnFlashcard]) -> Void
     let onSettingsChanged: () -> Void
 
+    private enum DoubaoPendingBackfill {
+        case canvasText
+        case explain
+        case mindMap
+        case flashcards
+
+        var promptTitle: String {
+            switch self {
+            case .canvasText: return "回填到画布"
+            case .explain: return "讲解回填画布"
+            case .mindMap: return "一键转导图"
+            case .flashcards: return "打开闪卡练习"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .canvasText: return "arrow.down.doc.fill"
+            case .explain: return "lightbulb.fill"
+            case .mindMap: return "point.3.connected.trianglepath.dotted"
+            case .flashcards: return "rectangle.on.rectangle.angled"
+            }
+        }
+
+        var tint: Color {
+            switch self {
+            case .canvasText: return .accentColor
+            case .explain: return .orange
+            case .mindMap: return .green
+            case .flashcards: return .purple
+            }
+        }
+    }
+
+    private static let explainWorkflowPrompt = """
+    请作为专业数理化导师，结合以下 InkNote 画布内容进行结构化分步推导与讲解：
+    1. 使用清晰标题（`## 思路拆解`、`## 关键推导步骤`、`## 最终结论与易错点`）；
+    2. 所有数学/物理/化学公式严格使用标准 LaTeX（行内 `$...$`，独立公式 `$$...$$`）；
+    3. 语言精炼清晰，便于直接回填到笔记画布。
+    """
+
+    private static let mindMapWorkflowPrompt = """
+    请将以下 InkNote 笔记严格整理为思维导图大纲，仅输出纯 Markdown 层级结构：
+    - 第一行必须用 `# 核心主题`
+    - 一级分支用 `## 分支名`（3–6 个）
+    - 下级要点用 `- 要点` 与缩进 `  - 细节点`
+    - 禁止输出任何开场白、结束语、代码块围栏或多余解释，确保可直接一键生成多分支思维导图。
+    """
+
+    private static let flashcardsWorkflowPrompt = """
+    请基于以下 InkNote 笔记生成 5–8 张高价值复习抽背闪卡，严格只按如下格式逐组输出（不要输出多余开场白或编号前缀）：
+    Q: 清晰具体的问题
+    A: 简洁准确的答案（公式用 `$...$` 表示）
+    """
+
     @State private var showPromptEditor = false
     @State private var statusBanner: String? = nil
+    @State private var statusBannerTask: Task<Void, Never>? = nil
     @State private var isReadingCanvas = false
     @State private var isConfirmingLogout = false
+    @State private var autoSendEnabled = false
+    @State private var contextScope: DoubaoContextScope = .auto
+    @State private var pendingBackfill: DoubaoPendingBackfill? = nil
+    @State private var completedReplyLength: Int? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -588,9 +1984,13 @@ struct DoubaoWebAssistantView: View {
                     controller.goForward()
                 }
                 browserIconButton("arrow.clockwise", enabled: true, help: "刷新豆包页面") {
+                    completedReplyLength = nil
                     controller.reload()
                 }
                 browserIconButton("square.and.pencil", enabled: true, help: "开启新的豆包对话") {
+                    controller.stopWatchingReplyCompletion()
+                    completedReplyLength = nil
+                    pendingBackfill = nil
                     controller.goHome()
                     showStatus("已新建豆包对话")
                 }
@@ -726,7 +2126,7 @@ struct DoubaoWebAssistantView: View {
                             sendAdaptationPrompt()
                             withAnimation(InkMotion.popover) { showPromptEditor = false }
                         } label: {
-                            Label("一键填入豆包输入框", systemImage: "paperplane.fill")
+                            Label(autoSendEnabled ? "填入并自动发送适配词" : "一键填入豆包输入框", systemImage: "paperplane.fill")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity)
@@ -736,13 +2136,26 @@ struct DoubaoWebAssistantView: View {
                         .buttonStyle(.liquidGlassPress(material: .tinted))
 
                         Button {
+                            autoSendEnabled.toggle()
+                            showStatus(autoSendEnabled ? "已开启：填入豆包后自动发送" : "已切换：仅填入豆包输入框（安全模式）")
+                        } label: {
+                            Label(autoSendEnabled ? "自动发送" : "仅填入", systemImage: autoSendEnabled ? "bolt.fill" : "pencil.line")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(autoSendEnabled ? Color.orange : Color.primary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background((autoSendEnabled ? Color.orange.opacity(0.16) : Color.primary.opacity(0.08)), in: Capsule())
+                        }
+                        .buttonStyle(.liquidGlassPress)
+
+                        Button {
                             UIPasteboard.general.string = customPrompt
                             showStatus("已复制适配提示词到剪贴板")
                         } label: {
                             Label("复制", systemImage: "doc.on.doc")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.primary)
-                                .padding(.horizontal, 12)
+                                .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
                                 .background(Color.primary.opacity(0.08), in: Capsule())
                         }
@@ -765,6 +2178,28 @@ struct DoubaoWebAssistantView: View {
                     .padding(.horizontal, 10)
             }
 
+            // Live Doubao streaming/generation status indicator
+            if controller.isGeneratingReply {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.indigo)
+                    Text("豆包正在生成回复...")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.indigo)
+                    Spacer(minLength: 4)
+                    Text("完成后自动提醒")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3.5)
+                .background(Color.indigo.opacity(0.09), in: Capsule())
+                .padding(.horizontal, 10)
+                .padding(.bottom, 3)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
             // Persistent WKWebView (82%+ vertical viewport area!)
             ZStack(alignment: .bottom) {
                 DoubaoWebViewContainer(webView: controller.webView)
@@ -776,57 +2211,265 @@ struct DoubaoWebAssistantView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
 
-                if let banner = statusBanner {
-                    Text(banner)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.78), in: Capsule())
-                        .padding(.bottom, 10)
+                VStack(spacing: 6) {
+                    if let target = pendingBackfill {
+                        let isReady = completedReplyLength != nil
+                        HStack(spacing: 6) {
+                            Button {
+                                runPendingBackfill(target)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if controller.isGeneratingReply {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .tint(.white)
+                                    } else {
+                                        Image(systemName: isReady ? "checkmark.circle.fill" : target.icon)
+                                            .font(.system(size: 11, weight: .bold))
+                                    }
+                                    if let readyLen = completedReplyLength {
+                                        Text("豆包已回复（\(readyLen)字）· 点此一键\(target.promptTitle)")
+                                            .font(.caption.weight(.bold))
+                                            .lineLimit(1)
+                                    } else {
+                                        Text("回复后点此：\(target.promptTitle)")
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(target.tint.gradient, in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(Color.white.opacity(isReady ? 0.65 : 0.0), lineWidth: isReady ? 1.2 : 0)
+                                )
+                            }
+                            .buttonStyle(.liquidGlassPress(material: .tinted))
+
+                            if target == .explain, onInsertFormulaToCanvas != nil {
+                                Button {
+                                    extractFormulaFromReplyOrClipboard()
+                                    completedReplyLength = nil
+                                    pendingBackfill = nil
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "function")
+                                            .font(.system(size: 10.5, weight: .bold))
+                                        Text("提公式")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color.indigo.gradient, in: Capsule())
+                                }
+                                .buttonStyle(.liquidGlassPress(material: .tinted))
+                            }
+
+                            Button {
+                                withAnimation(InkMotion.toast) {
+                                    completedReplyLength = nil
+                                    pendingBackfill = nil
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .padding(4)
+                                    .background(Color.black.opacity(0.45), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .shadow(color: isReady ? target.tint.opacity(0.35) : .black.opacity(0.18), radius: isReady ? 10 : 8, y: 3)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    }
+
+                    if let banner = statusBanner {
+                        Text(banner)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.78), in: Capsule())
+                            .padding(.horizontal, 12)
+                            .allowsHitTesting(false)
+                            .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    }
                 }
+                .padding(.bottom, 10)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            // Compact Smart Context Scope + Auto-Send + One-Tap Workflow Strip (~30pt)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    // Context Scope Picker Menu (自动上下文 / 仅套索选区 / 全文+公式)
+                    Menu {
+                        ForEach(DoubaoContextScope.allCases) { scope in
+                            Button {
+                                contextScope = scope
+                                showStatus("上下文范围：\(scope.shortTitle)")
+                            } label: {
+                                Label(
+                                    scope.shortTitle,
+                                    systemImage: contextScope == scope ? "checkmark" : scope.systemImage
+                                )
+                            }
+                        }
+                        Divider()
+                        Button {
+                            autoSendEnabled = false
+                            showStatus("发送方式：仅填入输入框")
+                        } label: {
+                            Label("仅填入输入框", systemImage: autoSendEnabled ? "circle" : "checkmark.circle.fill")
+                        }
+                        Button {
+                            autoSendEnabled = true
+                            showStatus("发送方式：填入并自动发送")
+                        } label: {
+                            Label("填入并自动发送", systemImage: autoSendEnabled ? "checkmark.circle.fill" : "circle")
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: contextScope.systemImage)
+                                .font(.system(size: 10, weight: .bold))
+                            Text(contextScope.shortTitle)
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .bold))
+                        }
+                        .foregroundStyle(Color.indigo)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(Color.indigo.opacity(0.11), in: Capsule())
+                    }
+                    .tint(.indigo)
+
+                    // Quick Auto-Send Safety Toggle Pill
+                    Button {
+                        autoSendEnabled.toggle()
+                        showStatus(autoSendEnabled ? "已切换：填入并自动发送" : "已切换：仅填入输入框")
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: autoSendEnabled ? "paperplane.fill" : "square.and.pencil")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text(autoSendEnabled ? "自动发" : "仅填入")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(autoSendEnabled ? Color.white : Color.secondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(autoSendEnabled ? Color.orange : Color.primary.opacity(0.07), in: Capsule())
+                    }
+                    .buttonStyle(.liquidGlassPress(material: autoSendEnabled ? .tinted : .clear))
+
+                    // One-Tap Immediate Send Chip (injects + sends canvas with adaptation prompt in 1 tap!)
+                    Button {
+                        sendCanvasWithAdaptation(autoSendOverride: true)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: isReadingCanvas ? "hourglass" : "paperplane.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("一键发送")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
+                        .background(Color.accentColor.gradient, in: Capsule())
+                    }
+                    .buttonStyle(.liquidGlassPress(material: .tinted))
+                    .disabled(isReadingCanvas)
+
+                    workflowChip("发画布+适配", icon: "sparkles", tint: .accentColor) {
+                        sendCanvasWithAdaptation()
+                    }
+                    workflowChip("一键讲解", icon: "lightbulb.fill", tint: .orange) {
+                        sendCanvasContent(prefix: Self.explainWorkflowPrompt, backfillTarget: .explain)
+                    }
+                    workflowChip("一键生成导图", icon: "point.3.connected.trianglepath.dotted", tint: .green) {
+                        sendCanvasContent(prefix: Self.mindMapWorkflowPrompt, backfillTarget: .mindMap)
+                    }
+                    workflowChip("一键生成闪卡", icon: "rectangle.on.rectangle.angled", tint: .purple) {
+                        sendCanvasContent(prefix: Self.flashcardsWorkflowPrompt, backfillTarget: .flashcards)
+                    }
+                    if onInsertFormulaToCanvas != nil {
+                        workflowChip("提取公式", icon: "function", tint: .indigo) {
+                            extractFormulaFromReplyOrClipboard()
+                        }
+                    }
+                    workflowChip("抓取→画布", icon: "arrow.down.doc.fill", tint: .blue) {
+                        insertReplyOrClipboardToCanvas()
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3)
+            }
+            .frame(height: 30)
 
             // Compact Single-Row Bidirectional Capsule Action Bar (~42pt total)
             HStack(spacing: 6) {
                 // Canvas -> Doubao Quick Send Menu
                 Menu {
+                    Section("发送方式") {
+                        Button {
+                            autoSendEnabled = false
+                            showStatus("发送方式：仅填入输入框")
+                        } label: {
+                            Label("仅填入输入框", systemImage: autoSendEnabled ? "circle" : "checkmark.circle.fill")
+                        }
+                        Button {
+                            autoSendEnabled = true
+                            showStatus("发送方式：填入并自动发送")
+                        } label: {
+                            Label("填入并自动发送", systemImage: autoSendEnabled ? "checkmark.circle.fill" : "circle")
+                        }
+                    }
+                    Divider()
                     Button {
-                        sendCanvasContent(prefix: "以下是我在 InkNote 画布中的笔记内容，请结合它回答我：")
+                        sendCanvasWithAdaptation(autoSendOverride: true)
                     } label: {
-                        Label(selectionBanner != nil ? "发送套索选区" : "发送画布内容", systemImage: "doc.text.viewfinder")
+                        Label("一键发送画布并适配", systemImage: "paperplane.fill")
+                    }
+                    Button {
+                        sendCanvasContent(prefix: "以下是我在 InkNote 画布中的笔记内容，请结合它回答我：", backfillTarget: .canvasText)
+                    } label: {
+                        Label(contextScope == .lassoOnly || (contextScope == .auto && selectionBanner != nil) ? "发送套索选区" : "发送画布内容", systemImage: "doc.text.viewfinder")
                     }
                     Button {
                         sendAdaptationPrompt()
                     } label: {
-                        Label("发送 InkNote 适配提示词", systemImage: "sparkles")
+                        Label("仅发送 InkNote 适配提示词", systemImage: "sparkles")
                     }
                     Divider()
                     Button {
-                        sendCanvasContent(prefix: "请帮我详细讲解以下画布题目（按「思路拆解 → 关键步骤 → 最终结论/易错点」输出，公式用标准 LaTeX）：")
+                        sendCanvasContent(prefix: Self.explainWorkflowPrompt, backfillTarget: .explain)
                     } label: {
-                        Label("讲解画布题目", systemImage: "lightbulb.fill")
+                        Label("一键讲解当前画布（分步推导+LaTeX）", systemImage: "lightbulb.fill")
                     }
                     Button {
-                        sendCanvasContent(prefix: "请帮我提炼并总结以下画布笔记的核心要点（分条简洁输出，方便贴回画布）：")
+                        sendCanvasContent(prefix: "请帮我提炼并总结以下画布笔记的核心要点（分条简洁输出，方便贴回画布）：", backfillTarget: .canvasText)
                     } label: {
                         Label("总结画布笔记", systemImage: "list.bullet.rectangle")
                     }
                     Button {
-                        sendCanvasContent(prefix: "请将以下笔记整理成思维导图，严格只使用 `# 主题` / `## 分支` / `- 要点` 的纯 Markdown 层级结构：")
+                        sendCanvasContent(prefix: Self.mindMapWorkflowPrompt, backfillTarget: .mindMap)
                     } label: {
-                        Label("指令：生成思维导图", systemImage: "point.3.connected.trianglepath.dotted")
+                        Label("一键生成思维导图（纯 # / ## / -）", systemImage: "point.3.connected.trianglepath.dotted")
                     }
                     Button {
-                        sendCanvasContent(prefix: "请基于以下笔记制作 5-8 张复习抽背闪卡，严格按 `Q: 问题` 换行 `A: 简洁答案` 的格式输出：")
+                        sendCanvasContent(prefix: Self.flashcardsWorkflowPrompt, backfillTarget: .flashcards)
                     } label: {
-                        Label("指令：生成复习闪卡", systemImage: "rectangle.on.rectangle.angled")
+                        Label("一键生成复习闪卡（Q:/A:）", systemImage: "rectangle.on.rectangle.angled")
                     }
                 } label: {
                     compactCapsuleLabel(
-                        title: selectionBanner != nil ? "发选区" : "发画布",
+                        title: contextScope == .lassoOnly || (contextScope == .auto && selectionBanner != nil) ? "发选区" : "发画布",
                         icon: isReadingCanvas ? "hourglass" : "arrow.up.doc.fill",
                         tint: .indigo,
                         prominent: false
@@ -836,10 +2479,7 @@ struct DoubaoWebAssistantView: View {
 
                 // Doubao -> Canvas Textbox (grabs highlighted selection first, else latest reply, else clipboard)
                 Button {
-                    grabReplyOrClipboard { text, fromSelection in
-                        onInsertTextToCanvas(text)
-                        showStatus(fromSelection ? "已将网页划选内容插入画布" : "已将豆包回复插入画布文本框")
-                    }
+                    insertReplyOrClipboardToCanvas()
                 } label: {
                     compactCapsuleLabel(title: "抓取→画布", icon: "arrow.down.doc.fill", tint: .accentColor, prominent: true)
                 }
@@ -847,92 +2487,83 @@ struct DoubaoWebAssistantView: View {
 
                 // Doubao -> Mind Map
                 Button {
-                    grabReplyOrClipboard { text, _ in
-                        onInsertMindMapToCanvas(text)
-                        showStatus("已按 Markdown 结构生成画布思维导图")
-                    }
+                    insertMindMapFromReplyOrClipboard()
                 } label: {
-                    compactCapsuleLabel(title: "转导图", icon: "point.3.connected.trianglepath.dotted", tint: .green, prominent: false)
+                    compactCapsuleLabel(title: "转导图", icon: "point.3.connected.trianglepath.dotted", tint: .green, prominent: pendingBackfill == .mindMap)
                 }
                 .buttonStyle(.liquidGlassPress(material: .tinted))
 
                 // Doubao -> Flashcards
                 Button {
-                    grabReplyOrClipboard { text, _ in
-                        let cards = LearnFlashcard.parse(from: text)
-                        if !cards.isEmpty {
-                            onOpenFlashcards(cards)
-                            showStatus("已解析 \(cards.count) 张复习闪卡")
-                        } else {
-                            showStatus("未检测到 Q:/A: 格式，可在「发画布」中选择生成闪卡")
-                        }
-                    }
+                    openFlashcardsFromReplyOrClipboard()
                 } label: {
-                    compactCapsuleLabel(title: "闪卡", icon: "rectangle.on.rectangle.angled", tint: .purple, prominent: false)
+                    compactCapsuleLabel(title: "闪卡", icon: "rectangle.on.rectangle.angled", tint: .purple, prominent: pendingBackfill == .flashcards)
                 }
                 .buttonStyle(.liquidGlassPress(material: .tinted))
 
-                // Smart Formula & 100%-Reliable Clipboard Fallback Menu
+                // Smart Formula & 100%-Reliable Async Clipboard Fallback Menu
                 Menu {
-                    if let onInsertFormulaToCanvas {
+                    if onInsertFormulaToCanvas != nil {
                         Button {
-                            grabReplyOrClipboard { text, _ in
-                                if let formula = AIFormulaExtractor.extract(from: text) {
-                                    onInsertFormulaToCanvas(formula)
-                                    showStatus("已提取公式并插入画布公式卡片")
-                                } else {
-                                    showStatus("未检测到数学公式，可先让豆包输出 LaTeX 公式")
-                                }
-                            }
+                            extractFormulaFromReplyOrClipboard()
                         } label: {
                             Label("提取公式 → 画布公式卡片", systemImage: "function")
                         }
                         Divider()
                     }
                     Button {
-                        if let clip = cleanedClipboardText() {
-                            onInsertTextToCanvas(clip)
-                            showStatus("已从剪贴板插入画布文本框")
-                        } else {
-                            showStatus("剪贴板为空，请先点豆包复制按钮")
+                        Task { @MainActor in
+                            if let clip = await readClipboardTextAsync() {
+                                onInsertTextToCanvas(AIFormulaExtractor.normalizeParagraphSpacing(clip))
+                                showStatus("已从剪贴板插入画布文本框")
+                            } else {
+                                showStatus("剪贴板为空，请先点豆包复制按钮")
+                            }
                         }
                     } label: {
                         Label("剪贴板 → 画布文本框", systemImage: "doc.on.clipboard")
                     }
                     Button {
-                        if let clip = cleanedClipboardText() {
-                            onInsertMindMapToCanvas(clip)
-                            showStatus("已从剪贴板生成思维导图")
-                        } else {
-                            showStatus("剪贴板为空，请先点豆包复制按钮")
+                        Task { @MainActor in
+                            if let clip = await readClipboardTextAsync() {
+                                onInsertMindMapToCanvas(clip)
+                                showStatus("已从剪贴板生成思维导图")
+                            } else {
+                                showStatus("剪贴板为空，请先点豆包复制按钮")
+                            }
                         }
                     } label: {
                         Label("剪贴板 → 思维导图", systemImage: "point.3.connected.trianglepath.dotted")
                     }
                     if let onInsertFormulaToCanvas {
                         Button {
-                            if let clip = cleanedClipboardText() {
-                                let formula = AIFormulaExtractor.extract(from: clip) ?? clip
-                                onInsertFormulaToCanvas(formula)
-                                showStatus("已从剪贴板插入公式卡片")
-                            } else {
-                                showStatus("剪贴板为空")
+                            Task { @MainActor in
+                                if let clip = await readClipboardTextAsync() {
+                                    let formulas = AIFormulaExtractor.extractAll(from: clip, maxItems: 8)
+                                    let formula = formulas.isEmpty ? clip : formulas.joined(separator: "\n")
+                                    onInsertFormulaToCanvas(formula)
+                                    showStatus(formulas.count > 1 ? "已从剪贴板提取 \(formulas.count) 条公式卡片" : "已从剪贴板插入公式卡片")
+                                } else {
+                                    showStatus("剪贴板为空，请先点豆包复制按钮")
+                                }
                             }
                         } label: {
                             Label("剪贴板 → 公式卡片", systemImage: "x.squareroot")
                         }
                     }
                     Button {
-                        if let clip = cleanedClipboardText() {
-                            let cards = LearnFlashcard.parse(from: clip)
-                            if !cards.isEmpty {
-                                onOpenFlashcards(cards)
-                                showStatus("已从剪贴板解析 \(cards.count) 张闪卡")
+                        Task { @MainActor in
+                            if let clip = await readClipboardTextAsync() {
+                                let cards = LearnFlashcard.parse(from: clip)
+                                if !cards.isEmpty {
+                                    onOpenFlashcards(cards)
+                                    showStatus("已从剪贴板解析 \(cards.count) 张闪卡")
+                                } else {
+                                    showStatus("剪贴板中未检测到 Q:/A: 格式")
+                                }
                             } else {
-                                showStatus("剪贴板中未检测到 Q:/A: 格式")
+                                showStatus("剪贴板为空，请先点豆包复制按钮")
                             }
-                        } else {
-                            showStatus("剪贴板为空")
                         }
                     } label: {
                         Label("剪贴板 → 复习闪卡", systemImage: "rectangle.on.rectangle.angled")
@@ -955,11 +2586,32 @@ struct DoubaoWebAssistantView: View {
                 .help("公式提取与剪贴板一键导入菜单")
             }
             .padding(.horizontal, 10)
-            .padding(.top, 4)
+            .padding(.top, 2)
             .padding(.bottom, 8)
         }
         .onAppear {
+            controller.isPanelActive = isActive
             controller.ensureLoaded(useDesktopUA: useDesktopUA, isExpanded: isExpanded)
+        }
+        .onChange(of: isActive) { _, active in
+            controller.isPanelActive = active
+            if !active {
+                controller.stopWatchingReplyCompletion()
+                completedReplyLength = nil
+                pendingBackfill = nil
+                statusBannerTask?.cancel()
+                statusBannerTask = nil
+                statusBanner = nil
+            }
+        }
+        .onDisappear {
+            controller.isPanelActive = false
+            controller.stopWatchingReplyCompletion()
+            completedReplyLength = nil
+            pendingBackfill = nil
+            statusBannerTask?.cancel()
+            statusBannerTask = nil
+            statusBanner = nil
         }
         .onChange(of: isExpanded) { _, expanded in
             controller.applyRecommendedZoom(isExpanded: expanded, force: false)
@@ -969,6 +2621,9 @@ struct DoubaoWebAssistantView: View {
         }
         .confirmationDialog("清除豆包登录态并重新扫码？", isPresented: $isConfirmingLogout, titleVisibility: .visible) {
             Button("清除登录态并重新扫码", role: .destructive) {
+                controller.stopWatchingReplyCompletion()
+                completedReplyLength = nil
+                pendingBackfill = nil
                 controller.clearLoginSessionAndReload {
                     showStatus("已清除登录态，请重新扫码登录豆包")
                 }
@@ -982,13 +2637,50 @@ struct DoubaoWebAssistantView: View {
     // MARK: - Bridge Helpers
 
     @MainActor
+    private func resolveCanvasContextForCurrentScope() async -> String? {
+        switch contextScope {
+        case .lassoOnly:
+            if let sel = selectionBanner?.trimmingCharacters(in: .whitespacesAndNewlines), !sel.isEmpty {
+                return sel
+            }
+            showStatus("当前未圈选套索选区，请先用套索圈选或切回「自动上下文」")
+            return nil
+        case .fullCanvas:
+            if let fullProvider = fullCanvasContextProvider {
+                return await fullProvider()
+            }
+            return await canvasContextProvider()
+        case .auto:
+            if let sel = selectionBanner?.trimmingCharacters(in: .whitespacesAndNewlines), !sel.isEmpty {
+                return sel
+            }
+            return await canvasContextProvider()
+        }
+    }
+
+    @MainActor
     private func sendAdaptationPrompt() {
         let text = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        let shouldAutoSend = autoSendEnabled
+        controller.stopWatchingReplyCompletion()
+        completedReplyLength = nil
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 80_000_000)
-            controller.injectPromptIntoInput(text) { injected in
-                if injected {
+            let baselineFingerprint = await controller.probeCurrentReplyFingerprint()
+            controller.injectPromptIntoInput(text, autoSend: shouldAutoSend) { injected, sent in
+                DiagnosticsService.log(
+                    .feature,
+                    level: .info,
+                    source: "DoubaoWeb",
+                    "发送 InkNote 适配提示词 | autoSend=\(shouldAutoSend) | 结果: \(sent ? "已填入并自动发送" : (injected ? "JS 自动填入成功" : "回退剪贴板"))"
+                )
+                if injected || sent {
+                    startWatchingForReply(initialFingerprint: baselineFingerprint)
+                }
+                if sent {
+                    showStatus("已填入并自动发送 InkNote 适配提示词")
+                } else if injected {
                     showStatus("已填入 InkNote 适配提示词，点发送即可生效")
                 } else {
                     UIPasteboard.general.string = text
@@ -999,32 +2691,57 @@ struct DoubaoWebAssistantView: View {
     }
 
     @MainActor
-    private func sendCanvasContent(prefix: String) {
+    private func sendCanvasWithAdaptation(autoSendOverride: Bool? = nil) {
+        let adapt = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = adapt.isEmpty
+            ? "以下是我在 InkNote 画布中的笔记内容，请结合它回答我："
+            : "\(adapt)\n\n以下是我在 InkNote 画布中的当前笔记内容："
+        sendCanvasContent(prefix: prefix, autoSendOverride: autoSendOverride, backfillTarget: .canvasText)
+    }
+
+    @MainActor
+    private func sendCanvasContent(
+        prefix: String,
+        autoSendOverride: Bool? = nil,
+        backfillTarget: DoubaoPendingBackfill? = nil
+    ) {
         guard !isReadingCanvas else { return }
+        let shouldAutoSend = autoSendOverride ?? autoSendEnabled
+        controller.stopWatchingReplyCompletion()
+        completedReplyLength = nil
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 80_000_000)
+            try? await Task.sleep(nanoseconds: 60_000_000)
             guard !isReadingCanvas else { return }
             isReadingCanvas = true
-            let sourceText: String
-            if let sel = selectionBanner?.trimmingCharacters(in: .whitespacesAndNewlines), !sel.isEmpty {
-                sourceText = sel
-            } else {
-                sourceText = await canvasContextProvider()
+            guard let sourceText = await resolveCanvasContextForCurrentScope() else {
+                isReadingCanvas = false
+                return
             }
             isReadingCanvas = false
             let trimmed = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
             let composed = trimmed.isEmpty
                 ? prefix
                 : "\(prefix)\n\n---\n\(trimmed)"
-            controller.injectPromptIntoInput(composed) { injected in
+            let baselineFingerprint = await controller.probeCurrentReplyFingerprint()
+            controller.injectPromptIntoInput(composed, autoSend: shouldAutoSend) { injected, sent in
                 DiagnosticsService.log(
                     .feature,
                     level: .info,
                     source: "DoubaoWeb",
-                    "发送画布内容到豆包 | 原文 \(trimmed.count) 字 | 结果: \(injected ? "JS 自动填入成功" : "回退剪贴板复制")"
+                    "发送画布内容到豆包 | 范围: \(contextScope.shortTitle) | 原文 \(trimmed.count) 字 | autoSend=\(shouldAutoSend) | injected=\(injected) | sent=\(sent)"
                 )
-                if injected {
-                    showStatus("已将画布内容填入豆包输入框")
+                if let backfillTarget, injected || sent {
+                    withAnimation(InkMotion.toast) {
+                        pendingBackfill = backfillTarget
+                    }
+                }
+                if injected || sent {
+                    startWatchingForReply(initialFingerprint: baselineFingerprint)
+                }
+                if sent {
+                    showStatus("已将画布内容（\(contextScope.shortTitle)）自动发送给豆包")
+                } else if injected {
+                    showStatus(shouldAutoSend ? "已填入豆包输入框（请手动点发送）" : "已将画布内容填入豆包输入框")
                 } else {
                     UIPasteboard.general.string = composed
                     showStatus("已复制画布内容与指令，请在豆包输入框粘贴")
@@ -1033,33 +2750,156 @@ struct DoubaoWebAssistantView: View {
         }
     }
 
-    private func grabReplyOrClipboard(_ onText: @escaping (_ text: String, _ fromSelection: Bool) -> Void) {
-        controller.extractSelectionOrLatestReply { scraped, fromSelection in
-            if let scraped, !scraped.isEmpty {
-                DiagnosticsService.log(.feature, level: .info, source: "DoubaoWeb", "抓取豆包回复成功 | 来源: \(fromSelection ? "网页划选" : "最新回复") | \(scraped.count) 字")
-                onText(scraped, fromSelection)
-            } else if let clip = cleanedClipboardText() {
-                DiagnosticsService.log(.feature, level: .info, source: "DoubaoWeb", "网页未抓取到回复，回退使用剪贴板 (\(clip.count) 字)")
-                onText(clip, false)
+    @MainActor
+    private func startWatchingForReply(initialFingerprint: String?) {
+        guard controller.isPanelActive else { return }
+        controller.startWatchingReplyCompletion(initialFingerprint: initialFingerprint) { len in
+            guard controller.isPanelActive else { return }
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            withAnimation(InkMotion.toast) {
+                completedReplyLength = len
+            }
+            if pendingBackfill != nil {
+                showStatus("豆包回复已完成（\(len)字），点击下方「回复后点此」即可一键回填", duration: 3_800_000_000)
             } else {
-                DiagnosticsService.log(.error, level: .warn, source: "DoubaoWeb", "抓取豆包回复失败且剪贴板为空")
-                showStatus("未抓到回复，可划选网页文字或点豆包复制后用剪贴板导入")
+                showStatus("豆包回复已完成（\(len)字），可点「抓取→画布 / 转导图 / 闪卡」", duration: 3_800_000_000)
             }
         }
     }
 
-    private func cleanedClipboardText() -> String? {
-        guard let str = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+    @MainActor
+    private func runPendingBackfill(_ target: DoubaoPendingBackfill) {
+        switch target {
+        case .canvasText, .explain:
+            insertReplyOrClipboardToCanvas()
+        case .mindMap:
+            insertMindMapFromReplyOrClipboard()
+        case .flashcards:
+            openFlashcardsFromReplyOrClipboard()
+        }
+        withAnimation(InkMotion.toast) {
+            completedReplyLength = nil
+            pendingBackfill = nil
+        }
+    }
+
+    @MainActor
+    private func insertReplyOrClipboardToCanvas() {
+        grabReplyOrClipboard { text, fromSelection, fromClipboard in
+            let formatted = AIFormulaExtractor.normalizeParagraphSpacing(text)
+            onInsertTextToCanvas(formatted.isEmpty ? text : formatted)
+            if fromSelection {
+                showStatus("已将网页划选内容插入画布")
+            } else if fromClipboard {
+                showStatus("已从剪贴板插入画布文本框")
+            } else {
+                showStatus("已将豆包最新回复插入画布文本框")
+            }
+        }
+    }
+
+    @MainActor
+    private func insertMindMapFromReplyOrClipboard() {
+        grabReplyOrClipboard { text, _, fromClipboard in
+            onInsertMindMapToCanvas(text)
+            showStatus(fromClipboard ? "已从剪贴板生成画布思维导图" : "已按 Markdown 结构生成画布思维导图")
+        }
+    }
+
+    @MainActor
+    private func openFlashcardsFromReplyOrClipboard() {
+        grabReplyOrClipboard { text, _, fromClipboard in
+            let cards = LearnFlashcard.parse(from: text)
+            if !cards.isEmpty {
+                onOpenFlashcards(cards)
+                showStatus(fromClipboard ? "已从剪贴板解析 \(cards.count) 张闪卡" : "已解析 \(cards.count) 张复习闪卡")
+            } else {
+                showStatus("未检测到 Q:/A: 格式，可先点「一键生成闪卡」发送指令")
+            }
+        }
+    }
+
+    @MainActor
+    private func extractFormulaFromReplyOrClipboard() {
+        guard let onInsertFormulaToCanvas else { return }
+        grabReplyOrClipboard { text, _, fromClipboard in
+            let formulas = AIFormulaExtractor.extractAll(from: text, maxItems: 8)
+            if !formulas.isEmpty {
+                onInsertFormulaToCanvas(formulas.joined(separator: "\n"))
+                if formulas.count > 1 {
+                    showStatus(fromClipboard ? "已从剪贴板提取 \(formulas.count) 条公式并插入画布" : "已提取 \(formulas.count) 条公式并插入画布公式卡片")
+                } else {
+                    showStatus(fromClipboard ? "已从剪贴板提取公式并插入画布" : "已提取公式并插入画布公式卡片")
+                }
+            } else {
+                showStatus("未检测到数学公式，可先让豆包输出 LaTeX 公式")
+            }
+        }
+    }
+
+    private func grabReplyOrClipboard(
+        _ onText: @escaping (_ text: String, _ fromSelection: Bool, _ fromClipboard: Bool) -> Void
+    ) {
+        controller.extractSelectionOrLatestReply { result in
+            if let scraped = result.text, !scraped.isEmpty {
+                let selInfo = result.matchedSelector ?? "unknown"
+                DiagnosticsService.log(
+                    .feature,
+                    level: .info,
+                    source: "DoubaoWeb",
+                    "抓取豆包回复成功 | 来源: \(result.fromSelection ? "网页划选" : "最新回复") | 选择器: \(selInfo) | \(scraped.count) 字"
+                )
+                onText(scraped, result.fromSelection, false)
+                return
+            }
+
+            // Read UIPasteboard asynchronously off the main thread so Universal Clipboard / IPC never stalls MainThread!
+            Task { @MainActor in
+                if let clip = await readClipboardTextAsync() {
+                    DiagnosticsService.log(
+                        .feature,
+                        level: .info,
+                        source: "DoubaoWeb",
+                        "网页未抓取到回复（原因: \(result.reason)），回退使用剪贴板 (\(clip.count) 字)"
+                    )
+                    onText(clip, false, true)
+                } else {
+                    DiagnosticsService.log(
+                        .error,
+                        level: .warn,
+                        source: "DoubaoWeb",
+                        "抓取豆包回复失败（原因: \(result.reason)）且剪贴板为空"
+                    )
+                    switch result.reason {
+                    case "still_loading":
+                        showStatus("豆包尚未生成回复或仍在加载中，请稍候再抓取")
+                    case "no_assistant_reply":
+                        showStatus("豆包尚未生成回复（剪贴板为空），请先提问或点复制")
+                    default:
+                        showStatus("未抓到网页回复且剪贴板为空，可划选文字或点豆包复制")
+                    }
+                }
+            }
+        }
+    }
+
+    private func readClipboardTextAsync() async -> String? {
+        let raw: String? = await Task.detached(priority: .userInitiated) {
+            UIPasteboard.general.string
+        }.value
+        guard let str = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !str.isEmpty else { return nil }
         return str
     }
 
-    private func showStatus(_ text: String) {
+    private func showStatus(_ text: String, duration: UInt64 = 2_600_000_000) {
+        statusBannerTask?.cancel()
         withAnimation(InkMotion.toast) {
             statusBanner = text
         }
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 2_600_000_000)
+        statusBannerTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: duration)
+            guard !Task.isCancelled else { return }
             if statusBanner == text {
                 withAnimation(InkMotion.toast) {
                     statusBanner = nil
@@ -1081,6 +2921,27 @@ struct DoubaoWebAssistantView: View {
         .buttonStyle(.liquidGlassPress)
         .disabled(!enabled)
         .help(help)
+    }
+
+    private func workflowChip(_ title: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 9.5, weight: .bold))
+                Text(title)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .frame(height: 24)
+            .background(tint.opacity(0.11), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(tint.opacity(0.20), lineWidth: 0.7)
+            )
+        }
+        .buttonStyle(.liquidGlassPress(material: .tinted))
     }
 
     private func compactCapsuleLabel(title: String, icon: String, tint: Color, prominent: Bool) -> some View {
