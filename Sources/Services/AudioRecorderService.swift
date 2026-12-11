@@ -20,48 +20,69 @@ final class AudioRecorderService: NSObject, ObservableObject {
         stopPlayback(deactivateSession: false)
         lastError = nil
 
-        let session = AVAudioSession.sharedInstance()
-        session.requestRecordPermission { [weak self] granted in
-            Task { @MainActor in
-                guard let self else { return }
-                guard granted else {
-                    self.lastError = "未获得麦克风权限，请在 iPad「设置 → 隐私与安全性 → 麦克风」中允许 InkNote 访问。"
-                    DiagnosticsService.log(.feature, level: .warn, source: "AudioRecorder", "开始录音失败：未获得麦克风权限")
-                    self.deactivateAudioSessionIfIdle()
-                    return
-                }
-                do {
-                    #if compiler(>=6.2)
-                    let categoryOptions: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
-                    #else
-                    let categoryOptions: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetooth]
-                    #endif
-                    try session.setCategory(.playAndRecord, mode: .default, options: categoryOptions)
-                    try session.setActive(true)
-
-                    let settings: [String: Any] = [
-                        AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-                        AVSampleRateKey: 44100,
-                        AVNumberOfChannelsKey: 1,
-                        AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
-                    ]
-
-                    let rec = try AVAudioRecorder(url: targetURL, settings: settings)
-                    rec.prepareToRecord()
-                    rec.record()
-
-                    self.recorder = rec
-                    self.activeFileName = fileName
-                    self.recordingElapsed = 0
-                    self.isRecording = true
-                    self.startTickTimer()
-                    DiagnosticsService.log(.feature, level: .info, source: "AudioRecorder", "开始录音: \(fileName)")
-                } catch {
-                    self.lastError = "无法开始录音：\(error.localizedDescription)"
-                    DiagnosticsService.log(.error, level: .error, source: "AudioRecorder", "无法开始录音: \(error.localizedDescription)")
-                    self.deactivateAudioSessionIfIdle()
+        #if compiler(>=5.9)
+        if #available(iOS 17.0, *) {
+            AVAudioApplication.requestRecordPermission { [weak self] granted in
+                Task { @MainActor in
+                    self?.beginRecordingAfterPermission(
+                        granted: granted,
+                        targetURL: targetURL,
+                        fileName: fileName
+                    )
                 }
             }
+        }
+        #else
+        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+            Task { @MainActor in
+                self?.beginRecordingAfterPermission(
+                    granted: granted,
+                    targetURL: targetURL,
+                    fileName: fileName
+                )
+            }
+        }
+        #endif
+    }
+
+    private func beginRecordingAfterPermission(granted: Bool, targetURL: URL, fileName: String) {
+        guard granted else {
+            self.lastError = "未获得麦克风权限，请在 iPad「设置 → 隐私与安全性 → 麦克风」中允许 InkNote 访问。"
+            DiagnosticsService.log(.feature, level: .warn, source: "AudioRecorder", "开始录音失败：未获得麦克风权限")
+            self.deactivateAudioSessionIfIdle()
+            return
+        }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            #if compiler(>=6.2)
+            let categoryOptions: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
+            #else
+            let categoryOptions: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetooth]
+            #endif
+            try session.setCategory(.playAndRecord, mode: .default, options: categoryOptions)
+            try session.setActive(true)
+
+            let settings: [String: Any] = [
+                AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                AVSampleRateKey: 44100,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
+            ]
+
+            let rec = try AVAudioRecorder(url: targetURL, settings: settings)
+            rec.prepareToRecord()
+            rec.record()
+
+            self.recorder = rec
+            self.activeFileName = fileName
+            self.recordingElapsed = 0
+            self.isRecording = true
+            self.startTickTimer()
+            DiagnosticsService.log(.feature, level: .info, source: "AudioRecorder", "开始录音: \(fileName)")
+        } catch {
+            self.lastError = "无法开始录音：\(error.localizedDescription)"
+            DiagnosticsService.log(.error, level: .error, source: "AudioRecorder", "无法开始录音: \(error.localizedDescription)")
+            self.deactivateAudioSessionIfIdle()
         }
     }
 

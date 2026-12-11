@@ -155,368 +155,26 @@ struct AIAssistantPopoverView: View {
         }
     }
 
+    private var isDoubaoMode: Bool {
+        aiMode == .doubaoWeb
+    }
+
+    private var flashcardsSheetBinding: Binding<Bool> {
+        Binding(
+            get: { activeFlashcards != nil },
+            set: { if !$0 { activeFlashcards = nil } }
+        )
+    }
+
     var body: some View {
-        let isDoubao = (aiMode == .doubaoWeb)
-        let size = resolvedPanelSize
-        let panelWidth = size.width
-        let panelHeight = size.height
+        let size: CGSize = resolvedPanelSize
 
         VStack(spacing: 0) {
-            // Compact Draggable Grip + Mode Switcher Bar (strictly bounded height — ZERO greedy blank space!)
-            VStack(spacing: 2) {
-                ZStack {
-                    Color.clear
-                    Capsule()
-                        .fill(Color.primary.opacity(isDraggingPanel ? 0.35 : 0.18))
-                        .frame(width: 44, height: 4)
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 14)
-                .contentShape(Rectangle())
-                .gesture(panelDragGesture)
-                .onTapGesture(count: 2) {
-                    withAnimation(InkMotion.drawer) {
-                        layoutMode = layoutMode.next
-                        panelOffset = defaultOffsetForCurrentMode
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    if !isDoubao {
-                        Button {
-                            messages.removeAll()
-                            errorMessage = nil
-                        } label: {
-                            Image(systemName: "clock.arrow.circlepath")
-                                .font(.subheadline.weight(.medium))
-                                .frame(width: 28, height: 28)
-                                .background(Color.primary.opacity(0.06), in: Circle())
-                        }
-                        .buttonStyle(.liquidGlassPress)
-                        .help("清空当前对话")
-                    }
-
-                    // Mode Switcher Capsule: API 助手 | 网页豆包
-                    LiquidGlassTravellingTabs(
-                        items: AIAssistantMode.allCases,
-                        selection: $aiMode,
-                        title: \.rawValue,
-                        compact: true,
-                        embeddedInGlass: true
-                    )
-                    .fixedSize(horizontal: true, vertical: true)
-                    .onChange(of: aiMode) { _, newMode in
-                        if newMode == .doubaoWeb {
-                            hasMountedDoubao = true
-                            clearStatusToast()
-                        }
-                        withAnimation(InkMotion.drawer) {
-                            finishPanelDrag()
-                        }
-                        onSettingsChanged()
-                    }
-
-                    // Draggable empty space between switcher and trailing buttons (explicit fixed height so it NEVER expands vertically!)
-                    Color.clear
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 30)
-                        .contentShape(Rectangle())
-                        .gesture(panelDragGesture)
-
-                    Button(action: onOpenAISettings) {
-                        Image(systemName: "ellipsis")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(width: 28, height: 28)
-                            .background(Color.primary.opacity(0.06), in: Circle())
-                    }
-                    .buttonStyle(.liquidGlassPress)
-                    .help("AI 接口与豆包提示词设置")
-
-                    if !isDoubao {
-                        Button {
-                            if !includeCanvasContext {
-                                includeCanvasContext = true
-                                showStatusToast("已开启：\(activeContextModeLabel)")
-                            } else if fullCanvasContextProvider != nil {
-                                useFullCanvasContext.toggle()
-                                showStatusToast("已切换：\(activeContextModeLabel)")
-                            } else {
-                                includeCanvasContext = false
-                                showStatusToast("已关闭画布上下文")
-                            }
-                        } label: {
-                            Image(systemName: !includeCanvasContext ? "graduationcap" : (useFullCanvasContext ? "doc.richtext" : (selectionBanner != nil ? "lasso" : "scope")))
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(includeCanvasContext ? (useFullCanvasContext ? Color.accentColor : Color.indigo) : Color.secondary)
-                                .frame(width: 28, height: 28)
-                                .background(
-                                    (includeCanvasContext
-                                     ? (useFullCanvasContext ? Color.accentColor.opacity(0.14) : Color.indigo.opacity(0.14))
-                                     : Color.primary.opacity(0.06)),
-                                    in: Circle()
-                                )
-                        }
-                        .buttonStyle(.liquidGlassPress(material: includeCanvasContext ? .tinted : .clear))
-                        .help(includeCanvasContext ? "当前：\(activeContextModeLabel)（点击切换）" : "已关闭画布上下文（点击开启）")
-                    }
-
-                    Button {
-                        withAnimation(InkMotion.drawer) {
-                            layoutMode = layoutMode.next
-                            panelOffset = defaultOffsetForCurrentMode
-                        }
-                    } label: {
-                        Image(systemName: layoutMode.systemImage)
-                            .font(.subheadline.weight(.medium))
-                            .frame(width: 28, height: 28)
-                            .background(Color.primary.opacity(0.06), in: Circle())
-                    }
-                    .buttonStyle(.liquidGlassPress)
-                    .help(layoutMode.nextHelpText)
-
-                    Button(action: onClose) {
-                        Image(systemName: "xmark")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(width: 28, height: 28)
-                            .background(Color.primary.opacity(0.06), in: Circle())
-                    }
-                    .buttonStyle(.liquidGlassPress)
-                }
-                .foregroundStyle(.primary)
-                .frame(height: 36)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 4)
-            }
-            .fixedSize(horizontal: false, vertical: true)
-
-            // Quoted Smart Lasso Selection Banner (shared by BOTH API & Web Doubao modes!)
-            if let selectionText = selectionBanner, !selectionText.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "lasso")
-                        .font(.caption.bold())
-                        .foregroundStyle(Color.indigo)
-                    Text("已引用套索选区：\(selectionText)")
-                        .font(.caption)
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                    Spacer()
-                    if let onClearSelection {
-                        Button(action: onClearSelection) {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.indigo.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .padding(.horizontal, 14)
-                .padding(.bottom, 6)
-            }
-
-            // Keep Web Doubao & API Assistant mounted in ZStack so switching tabs NEVER destroys or reloads WKWebView!
-            ZStack {
-                if hasMountedDoubao || isDoubao {
-                    DoubaoWebAssistantView(
-                        controller: doubaoController,
-                        customPrompt: $doubaoCustomPrompt,
-                        useDesktopUA: $doubaoUseDesktopUA,
-                        isExpanded: layoutMode == .widescreen,
-                        isActive: isPanelVisible && isDoubao,
-                        canvasContextProvider: canvasContextProvider,
-                        fullCanvasContextProvider: fullCanvasContextProvider,
-                        selectionBanner: selectionBanner,
-                        onInsertTextToCanvas: onInsertTextToCanvas,
-                        onInsertMindMapToCanvas: onInsertMindMapToCanvas,
-                        onInsertFormulaToCanvas: onInsertFormulaToCanvas,
-                        onOpenFlashcards: { cards in
-                            activeFlashcards = cards
-                        },
-                        onSettingsChanged: onSettingsChanged
-                    )
-                    .opacity(isDoubao ? 1 : 0)
-                    .allowsHitTesting(isDoubao)
-                    .zIndex(isDoubao ? 1 : 0)
-                }
-
-                VStack(spacing: 0) {
-                    // API Mode body
-                    ZStack(alignment: .bottom) {
-                        if messages.isEmpty && !isLoading {
-                            welcomeQuickActionsView
-                        } else {
-                            chatScrollView
-                        }
-
-                        if let toast = statusToastMessage {
-                            Text(toast)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .multilineTextAlignment(.center)
-                                .lineLimit(2)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(Color.black.opacity(0.78), in: Capsule())
-                                .padding(.horizontal, 14)
-                                .padding(.bottom, 8)
-                                .allowsHitTesting(false)
-                                .transition(.opacity.combined(with: .move(edge: .bottom)))
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    if let err = errorMessage {
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text(err)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("去设置") {
-                                onOpenAISettings()
-                            }
-                            .font(.caption.bold())
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 8)
-                    }
-
-                    // Quick Follow-Up Chips when chatting in API Mode
-                    if !messages.isEmpty && !isLoading {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                apiQuickChip("总结要点", icon: "list.bullet.rectangle") {
-                                    sendPrompt("请用简洁要点总结上面的核心内容，方便贴入画布笔记。", isMindMap: false)
-                                }
-                                apiQuickChip("转导图", icon: "point.3.connected.trianglepath.dotted") {
-                                    sendPrompt("请将上述内容整理为纯 Markdown 思维导图（仅用 # / ## / - 层级）。", isMindMap: true)
-                                }
-                                apiQuickChip("出闪卡", icon: "rectangle.on.rectangle.angled") {
-                                    sendPrompt("请根据上述内容生成 5 张复习抽背闪卡，严格按 Q: 问题 换行 A: 答案 格式输出。", isMindMap: false)
-                                }
-                                apiQuickChip("输出公式", icon: "function") {
-                                    sendPrompt("请把上面的核心数学/物理/化学公式单独整理出来，使用标准 LaTeX（`$$...$$`）逐条列出。", isMindMap: false)
-                                }
-                                apiQuickChip("通俗举例", icon: "lightbulb") {
-                                    sendPrompt("请用一个通俗易懂的例子再解释一遍关键概念。", isMindMap: false)
-                                }
-                                if let lastUser = messages.last(where: { $0.isUser }) {
-                                    apiQuickChip("重新生成", icon: "arrow.clockwise") {
-                                        let wasMindMap = (messages.last?.isUser == false) ? (messages.last?.canImportAsMindMap ?? false) : false
-                                        if messages.last?.isUser == false {
-                                            messages.removeLast()
-                                        }
-                                        sendPrompt(lastUser.content, isMindMap: wasMindMap, appendUserBubble: false)
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 14)
-                        }
-                        .frame(height: 30)
-                        .padding(.bottom, 4)
-                    }
-
-                    // Bottom input capsule
-                    VStack(spacing: 8) {
-                        TextField("想知道什么，尽管问", text: $inputText, axis: .vertical)
-                            .font(.subheadline)
-                            .lineLimit(1...4)
-                            .padding(.horizontal, 4)
-
-                        HStack(spacing: 6) {
-                            Button {
-                                includeCanvasContext.toggle()
-                                showStatusToast(includeCanvasContext ? "已开启：\(activeContextModeLabel)" : "已关闭画布上下文")
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: includeCanvasContext ? "checkmark.circle.fill" : "plus.circle")
-                                    Text(includeCanvasContext ? "已附带" : "附带画布")
-                                        .font(.caption2.weight(.semibold))
-                                }
-                                .foregroundStyle(includeCanvasContext ? Color.accentColor : Color.secondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background((includeCanvasContext ? Color.accentColor.opacity(0.11) : Color.primary.opacity(0.05)), in: Capsule())
-                            }
-                            .buttonStyle(.liquidGlassPress(material: includeCanvasContext ? .tinted : .clear))
-
-                            if includeCanvasContext && fullCanvasContextProvider != nil {
-                                Button {
-                                    useFullCanvasContext.toggle()
-                                    showStatusToast("已切换：\(activeContextModeLabel)")
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: useFullCanvasContext ? "doc.richtext" : (selectionBanner != nil ? "lasso" : "scope"))
-                                            .font(.system(size: 10, weight: .bold))
-                                        Text(useFullCanvasContext ? "画布全文上下文" : (selectionBanner != nil ? "当前套索上下文" : "当前焦点/套索上下文"))
-                                            .font(.caption2.weight(.semibold))
-                                            .lineLimit(1)
-                                    }
-                                    .foregroundStyle(useFullCanvasContext ? Color.accentColor : Color.indigo)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background((useFullCanvasContext ? Color.accentColor.opacity(0.12) : Color.indigo.opacity(0.12)), in: Capsule())
-                                    .overlay(
-                                        Capsule()
-                                            .strokeBorder((useFullCanvasContext ? Color.accentColor : Color.indigo).opacity(0.24), lineWidth: 0.7)
-                                    )
-                                }
-                                .buttonStyle(.liquidGlassPress(material: .tinted))
-                                .help("点击一键切换「画布全文上下文」与「当前焦点/套索上下文」")
-                            }
-
-                            Spacer(minLength: 4)
-
-                            Button {
-                                let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard !q.isEmpty, !isLoading else { return }
-                                inputText = ""
-                                sendPrompt(q, isMindMap: false)
-                            } label: {
-                                Image(systemName: "arrow.up")
-                                    .font(.subheadline.bold())
-                                    .foregroundStyle(.white)
-                                    .frame(width: 30, height: 30)
-                                    .background(
-                                        Circle().fill(
-                                            inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading
-                                            ? Color.gray.opacity(0.35)
-                                            : Color.accentColor
-                                        )
-                                    )
-                            }
-                            .buttonStyle(.liquidGlassPress(material: .tinted))
-                            .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
-                        }
-                    }
-                    .padding(12)
-                    .background(
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.045))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .strokeBorder(
-                                colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
-                                lineWidth: 0.75
-                            )
-                    )
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 12)
-                }
-                .opacity(isDoubao ? 0 : 1)
-                .allowsHitTesting(!isDoubao)
-                .zIndex(isDoubao ? 0 : 1)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            panelHeaderBar
+            selectionBannerView
+            panelContentLayer
         }
-        .frame(width: panelWidth, height: panelHeight)
+        .frame(width: size.width, height: size.height)
         .liquidGlassCard(cornerRadius: 28, interactive: false)
         .offset(x: panelOffset.width, y: panelOffset.height)
         .transaction { txn in
@@ -544,12 +202,474 @@ struct AIAssistantPopoverView: View {
                 finishPanelDrag()
             }
         }
-        .sheet(isPresented: Binding(
-            get: { activeFlashcards != nil },
-            set: { if !$0 { activeFlashcards = nil } }
-        )) {
+        .sheet(isPresented: flashcardsSheetBinding) {
             LearnFlashcardsView(cards: activeFlashcards ?? [])
         }
+    }
+
+    private var panelHeaderBar: some View {
+        // Compact Draggable Grip + Mode Switcher Bar (strictly bounded height — ZERO greedy blank space!)
+        VStack(spacing: 2) {
+            panelDragGrip
+            panelHeaderToolbar
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var panelDragGrip: some View {
+        let gripOpacity: Double = isDraggingPanel ? 0.35 : 0.18
+        return ZStack {
+            Color.clear
+            Capsule()
+                .fill(Color.primary.opacity(gripOpacity))
+                .frame(width: 44, height: 4)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 14)
+        .contentShape(Rectangle())
+        .gesture(panelDragGesture)
+        .onTapGesture(count: 2) {
+            withAnimation(InkMotion.drawer) {
+                layoutMode = layoutMode.next
+                panelOffset = defaultOffsetForCurrentMode
+            }
+        }
+    }
+
+    private var panelHeaderToolbar: some View {
+        HStack(spacing: 8) {
+            if !isDoubaoMode {
+                clearConversationButton
+            }
+
+            modeSwitcherTabs
+
+            // Draggable empty space between switcher and trailing buttons (explicit fixed height so it NEVER expands vertically!)
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: 30)
+                .contentShape(Rectangle())
+                .gesture(panelDragGesture)
+
+            openAISettingsButton
+
+            if !isDoubaoMode {
+                headerContextScopeButton
+            }
+
+            layoutModeToggleButton
+            closePanelButton
+        }
+        .foregroundStyle(.primary)
+        .frame(height: 36)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 4)
+    }
+
+    private var clearConversationButton: some View {
+        Button {
+            messages.removeAll()
+            errorMessage = nil
+        } label: {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.subheadline.weight(.medium))
+                .frame(width: 28, height: 28)
+                .background(Color.primary.opacity(0.06), in: Circle())
+        }
+        .buttonStyle(.liquidGlassPress)
+        .help("清空当前对话")
+    }
+
+    private var modeSwitcherTabs: some View {
+        // Mode Switcher Capsule: API 助手 | 网页豆包
+        LiquidGlassTravellingTabs(
+            items: AIAssistantMode.allCases,
+            selection: $aiMode,
+            title: \.rawValue,
+            compact: true,
+            embeddedInGlass: true
+        )
+        .fixedSize(horizontal: true, vertical: true)
+        .onChange(of: aiMode) { _, newMode in
+            if newMode == .doubaoWeb {
+                hasMountedDoubao = true
+                clearStatusToast()
+            }
+            withAnimation(InkMotion.drawer) {
+                finishPanelDrag()
+            }
+            onSettingsChanged()
+        }
+    }
+
+    private var openAISettingsButton: some View {
+        Button(action: onOpenAISettings) {
+            Image(systemName: "ellipsis")
+                .font(.subheadline.weight(.semibold))
+                .frame(width: 28, height: 28)
+                .background(Color.primary.opacity(0.06), in: Circle())
+        }
+        .buttonStyle(.liquidGlassPress)
+        .help("AI 接口与豆包提示词设置")
+    }
+
+    private var headerContextScopeButton: some View {
+        let iconName: String
+        if !includeCanvasContext {
+            iconName = "graduationcap"
+        } else if useFullCanvasContext {
+            iconName = "doc.richtext"
+        } else if selectionBanner != nil {
+            iconName = "lasso"
+        } else {
+            iconName = "scope"
+        }
+        let iconColor: Color = includeCanvasContext
+            ? (useFullCanvasContext ? Color.accentColor : Color.indigo)
+            : Color.secondary
+        let bgColor: Color = includeCanvasContext
+            ? (useFullCanvasContext ? Color.accentColor.opacity(0.14) : Color.indigo.opacity(0.14))
+            : Color.primary.opacity(0.06)
+        let material: LiquidGlassMaterialMode = includeCanvasContext ? .tinted : .clear
+        let helpText: String = includeCanvasContext
+            ? "当前：\(activeContextModeLabel)（点击切换）"
+            : "已关闭画布上下文（点击开启）"
+
+        return Button {
+            if !includeCanvasContext {
+                includeCanvasContext = true
+                showStatusToast("已开启：\(activeContextModeLabel)")
+            } else if fullCanvasContextProvider != nil {
+                useFullCanvasContext.toggle()
+                showStatusToast("已切换：\(activeContextModeLabel)")
+            } else {
+                includeCanvasContext = false
+                showStatusToast("已关闭画布上下文")
+            }
+        } label: {
+            Image(systemName: iconName)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(iconColor)
+                .frame(width: 28, height: 28)
+                .background(bgColor, in: Circle())
+        }
+        .buttonStyle(.liquidGlassPress(material: material))
+        .help(helpText)
+    }
+
+    private var layoutModeToggleButton: some View {
+        Button {
+            withAnimation(InkMotion.drawer) {
+                layoutMode = layoutMode.next
+                panelOffset = defaultOffsetForCurrentMode
+            }
+        } label: {
+            Image(systemName: layoutMode.systemImage)
+                .font(.subheadline.weight(.medium))
+                .frame(width: 28, height: 28)
+                .background(Color.primary.opacity(0.06), in: Circle())
+        }
+        .buttonStyle(.liquidGlassPress)
+        .help(layoutMode.nextHelpText)
+    }
+
+    private var closePanelButton: some View {
+        Button(action: onClose) {
+            Image(systemName: "xmark")
+                .font(.subheadline.weight(.semibold))
+                .frame(width: 28, height: 28)
+                .background(Color.primary.opacity(0.06), in: Circle())
+        }
+        .buttonStyle(.liquidGlassPress)
+    }
+
+    @ViewBuilder
+    private var selectionBannerView: some View {
+        // Quoted Smart Lasso Selection Banner (shared by BOTH API & Web Doubao modes!)
+        if let selectionText = selectionBanner, !selectionText.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "lasso")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.indigo)
+                Text("已引用套索选区：\(selectionText)")
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                Spacer()
+                if let onClearSelection {
+                    Button(action: onClearSelection) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.indigo.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.horizontal, 14)
+            .padding(.bottom, 6)
+        }
+    }
+
+    private var panelContentLayer: some View {
+        // Keep Web Doubao & API Assistant mounted in ZStack so switching tabs NEVER destroys or reloads WKWebView!
+        ZStack {
+            doubaoLayerView
+            apiModeBodyView
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var doubaoLayerView: some View {
+        if hasMountedDoubao || isDoubaoMode {
+            DoubaoWebAssistantView(
+                controller: doubaoController,
+                customPrompt: $doubaoCustomPrompt,
+                useDesktopUA: $doubaoUseDesktopUA,
+                isExpanded: layoutMode == .widescreen,
+                isActive: isPanelVisible && isDoubaoMode,
+                canvasContextProvider: canvasContextProvider,
+                fullCanvasContextProvider: fullCanvasContextProvider,
+                selectionBanner: selectionBanner,
+                onInsertTextToCanvas: onInsertTextToCanvas,
+                onInsertMindMapToCanvas: onInsertMindMapToCanvas,
+                onInsertFormulaToCanvas: onInsertFormulaToCanvas,
+                onOpenFlashcards: { cards in
+                    activeFlashcards = cards
+                },
+                onSettingsChanged: onSettingsChanged
+            )
+            .opacity(isDoubaoMode ? 1 : 0)
+            .allowsHitTesting(isDoubaoMode)
+            .zIndex(isDoubaoMode ? 1 : 0)
+        }
+    }
+
+    private var apiModeBodyView: some View {
+        VStack(spacing: 0) {
+            apiMessagesStageView
+            apiErrorBannerView
+            apiFollowUpChipsView
+            apiBottomInputSection
+        }
+        .opacity(isDoubaoMode ? 0 : 1)
+        .allowsHitTesting(!isDoubaoMode)
+        .zIndex(isDoubaoMode ? 0 : 1)
+    }
+
+    private var apiMessagesStageView: some View {
+        ZStack(alignment: .bottom) {
+            if messages.isEmpty && !isLoading {
+                welcomeQuickActionsView
+            } else {
+                chatScrollView
+            }
+
+            if let toast = statusToastMessage {
+                Text(toast)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.78), in: Capsule())
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var apiErrorBannerView: some View {
+        if let err = errorMessage {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("去设置") {
+                    onOpenAISettings()
+                }
+                .font(.caption.bold())
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+        }
+    }
+
+    @ViewBuilder
+    private var apiFollowUpChipsView: some View {
+        // Quick Follow-Up Chips when chatting in API Mode
+        if !messages.isEmpty && !isLoading {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    apiQuickChip("总结要点", icon: "list.bullet.rectangle") {
+                        sendPrompt("请用简洁要点总结上面的核心内容，方便贴入画布笔记。", isMindMap: false)
+                    }
+                    apiQuickChip("转导图", icon: "point.3.connected.trianglepath.dotted") {
+                        sendPrompt("请将上述内容整理为纯 Markdown 思维导图（仅用 # / ## / - 层级）。", isMindMap: true)
+                    }
+                    apiQuickChip("出闪卡", icon: "rectangle.on.rectangle.angled") {
+                        sendPrompt("请根据上述内容生成 5 张复习抽背闪卡，严格按 Q: 问题 换行 A: 答案 格式输出。", isMindMap: false)
+                    }
+                    apiQuickChip("输出公式", icon: "function") {
+                        sendPrompt("请把上面的核心数学/物理/化学公式单独整理出来，使用标准 LaTeX（`$$...$$`）逐条列出。", isMindMap: false)
+                    }
+                    apiQuickChip("通俗举例", icon: "lightbulb") {
+                        sendPrompt("请用一个通俗易懂的例子再解释一遍关键概念。", isMindMap: false)
+                    }
+                    if let lastUser = messages.last(where: { $0.isUser }) {
+                        apiQuickChip("重新生成", icon: "arrow.clockwise") {
+                            let wasMindMap = (messages.last?.isUser == false) ? (messages.last?.canImportAsMindMap ?? false) : false
+                            if messages.last?.isUser == false {
+                                messages.removeLast()
+                            }
+                            sendPrompt(lastUser.content, isMindMap: wasMindMap, appendUserBubble: false)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+            .frame(height: 30)
+            .padding(.bottom, 4)
+        }
+    }
+
+    private var apiBottomInputSection: some View {
+        let containerFill: Color = colorScheme == .dark
+            ? Color.white.opacity(0.08)
+            : Color.black.opacity(0.045)
+        let borderStroke: Color = colorScheme == .dark
+            ? Color.white.opacity(0.14)
+            : Color.black.opacity(0.08)
+
+        return VStack(spacing: 8) {
+            TextField("想知道什么，尽管问", text: $inputText, axis: .vertical)
+                .font(.subheadline)
+                .lineLimit(1...4)
+                .padding(.horizontal, 4)
+
+            apiInputControlsRow
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(containerFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(borderStroke, lineWidth: 0.75)
+        )
+        .padding(.horizontal, 14)
+        .padding(.bottom, 12)
+    }
+
+    private var apiInputControlsRow: some View {
+        HStack(spacing: 6) {
+            apiIncludeContextButton
+
+            if includeCanvasContext && fullCanvasContextProvider != nil {
+                apiContextScopeToggleButton
+            }
+
+            Spacer(minLength: 4)
+
+            apiSendButton
+        }
+    }
+
+    private var apiIncludeContextButton: some View {
+        let iconName: String = includeCanvasContext ? "checkmark.circle.fill" : "plus.circle"
+        let labelText: String = includeCanvasContext ? "已附带" : "附带画布"
+        let tintColor: Color = includeCanvasContext ? Color.accentColor : Color.secondary
+        let bgColor: Color = includeCanvasContext
+            ? Color.accentColor.opacity(0.11)
+            : Color.primary.opacity(0.05)
+        let material: LiquidGlassMaterialMode = includeCanvasContext ? .tinted : .clear
+
+        return Button {
+            includeCanvasContext.toggle()
+            showStatusToast(includeCanvasContext ? "已开启：\(activeContextModeLabel)" : "已关闭画布上下文")
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: iconName)
+                Text(labelText)
+                    .font(.caption2.weight(.semibold))
+            }
+            .foregroundStyle(tintColor)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(bgColor, in: Capsule())
+        }
+        .buttonStyle(.liquidGlassPress(material: material))
+    }
+
+    private var apiContextScopeToggleButton: some View {
+        let iconName: String = useFullCanvasContext
+            ? "doc.richtext"
+            : (selectionBanner != nil ? "lasso" : "scope")
+        let labelText: String = useFullCanvasContext
+            ? "画布全文上下文"
+            : (selectionBanner != nil ? "当前套索上下文" : "当前焦点/套索上下文")
+        let tintColor: Color = useFullCanvasContext ? Color.accentColor : Color.indigo
+        let bgColor: Color = tintColor.opacity(0.12)
+        let borderColor: Color = tintColor.opacity(0.24)
+
+        return Button {
+            useFullCanvasContext.toggle()
+            showStatusToast("已切换：\(activeContextModeLabel)")
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: iconName)
+                    .font(.system(size: 10, weight: .bold))
+                Text(labelText)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(tintColor)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(bgColor, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(borderColor, lineWidth: 0.7)
+            )
+        }
+        .buttonStyle(.liquidGlassPress(material: .tinted))
+        .help("点击一键切换「画布全文上下文」与「当前焦点/套索上下文」")
+    }
+
+    private var apiSendButton: some View {
+        let trimmed: String = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isDisabled: Bool = trimmed.isEmpty || isLoading
+        let fillColor: Color = isDisabled ? Color.gray.opacity(0.35) : Color.accentColor
+
+        return Button {
+            let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !q.isEmpty, !isLoading else { return }
+            inputText = ""
+            sendPrompt(q, isMindMap: false)
+        } label: {
+            Image(systemName: "arrow.up")
+                .font(.subheadline.bold())
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 30)
+                .background(Circle().fill(fillColor))
+        }
+        .buttonStyle(.liquidGlassPress(material: .tinted))
+        .disabled(isDisabled)
     }
 
     private var welcomeQuickActionsView: some View {
@@ -637,103 +757,11 @@ struct AIAssistantPopoverView: View {
             ScrollView(.vertical, showsIndicators: true) {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(messages) { msg in
-                        VStack(alignment: msg.isUser ? .trailing : .leading, spacing: 6) {
-                            Text(msg.content)
-                                .font(.subheadline)
-                                .textSelection(.enabled)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .fill(msg.isUser ? Color.accentColor : Color(uiColor: .secondarySystemBackground))
-                                )
-                                .foregroundStyle(msg.isUser ? .white : .primary)
-
-                            if !msg.isUser {
-                                let parsedCards = LearnFlashcard.parse(from: msg.content)
-                                let extractedFormula = AIFormulaExtractor.extract(from: msg.content)
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 6) {
-                                        if let onInsertFormulaToCanvas, let formula = extractedFormula {
-                                            messageActionPill(
-                                                title: "转公式卡片",
-                                                icon: "function",
-                                                tint: .indigo,
-                                                prominent: true
-                                            ) {
-                                                onInsertFormulaToCanvas(formula)
-                                                showStatusToast("已提取数学公式并转为画布公式卡片")
-                                            }
-                                        }
-
-                                        messageActionPill(
-                                            title: "插入画布",
-                                            icon: "plus.rectangle.on.rectangle",
-                                            tint: .accentColor,
-                                            prominent: false
-                                        ) {
-                                            onInsertTextToCanvas(msg.content)
-                                            showStatusToast("已插入画布文本框")
-                                        }
-
-                                        messageActionPill(
-                                            title: "转思维导图",
-                                            icon: "point.3.connected.trianglepath.dotted",
-                                            tint: .green,
-                                            prominent: msg.canImportAsMindMap
-                                        ) {
-                                            onInsertMindMapToCanvas(msg.content)
-                                            showStatusToast("已按 Markdown 结构转为画布思维导图")
-                                        }
-
-                                        messageActionPill(
-                                            title: parsedCards.isEmpty ? "生成闪卡" : "打开闪卡练习(\(parsedCards.count))",
-                                            icon: "rectangle.on.rectangle.angled",
-                                            tint: .purple,
-                                            prominent: !parsedCards.isEmpty
-                                        ) {
-                                            if !parsedCards.isEmpty {
-                                                activeFlashcards = parsedCards
-                                                showStatusToast("已打开 \(parsedCards.count) 张交互复习闪卡")
-                                            } else {
-                                                showStatusToast("正在基于本条回复生成复习闪卡...")
-                                                sendPrompt("请基于上面这条回复整理 5 张复习抽背闪卡，严格按逐组 `Q: 问题` 换行 `A: 简洁答案` 的格式输出。", isMindMap: false)
-                                            }
-                                        }
-
-                                        messageActionPill(
-                                            title: copiedMessageId == msg.id ? "已复制" : "复制",
-                                            icon: copiedMessageId == msg.id ? "checkmark" : "doc.on.doc",
-                                            tint: .secondary,
-                                            prominent: false
-                                        ) {
-                                            UIPasteboard.general.string = msg.content
-                                            copiedMessageId = msg.id
-                                            showStatusToast("已复制 AI 回复到剪贴板")
-                                            Task { @MainActor in
-                                                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                                                if copiedMessageId == msg.id { copiedMessageId = nil }
-                                            }
-                                        }
-                                    }
-                                    .padding(.vertical, 2)
-                                }
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: msg.isUser ? .trailing : .leading)
-                        .id(msg.id)
+                        messageBubbleRow(msg)
                     }
 
                     if isLoading {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .scaleEffect(0.85)
-                            Text(includeCanvasContext ? (useFullCanvasContext ? "正在读取画布全文并思考..." : "正在读取当前焦点/套索并思考...") : "正在思考...")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 6)
-                        .id("loading-indicator")
+                        chatLoadingIndicatorView
                     }
                 }
                 .padding(.horizontal, 16)
@@ -754,6 +782,121 @@ struct AIAssistantPopoverView: View {
                     }
                 }
             }
+        }
+    }
+
+    private var chatLoadingIndicatorView: some View {
+        let statusText: String = includeCanvasContext
+            ? (useFullCanvasContext ? "正在读取画布全文并思考..." : "正在读取当前焦点/套索并思考...")
+            : "正在思考..."
+
+        return HStack(spacing: 8) {
+            ProgressView()
+                .scaleEffect(0.85)
+            Text(statusText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 6)
+        .id("loading-indicator")
+    }
+
+    private func messageBubbleRow(_ msg: AIMessage) -> some View {
+        let bubbleFill: Color = msg.isUser ? Color.accentColor : Color(uiColor: .secondarySystemBackground)
+        let textColor: Color = msg.isUser ? .white : .primary
+        let rowAlignment: HorizontalAlignment = msg.isUser ? .trailing : .leading
+        let frameAlignment: Alignment = msg.isUser ? .trailing : .leading
+
+        return VStack(alignment: rowAlignment, spacing: 6) {
+            Text(msg.content)
+                .font(.subheadline)
+                .textSelection(.enabled)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(bubbleFill)
+                )
+                .foregroundStyle(textColor)
+
+            if !msg.isUser {
+                assistantMessageActionsBar(for: msg)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: frameAlignment)
+        .id(msg.id)
+    }
+
+    private func assistantMessageActionsBar(for msg: AIMessage) -> some View {
+        let parsedCards: [LearnFlashcard] = LearnFlashcard.parse(from: msg.content)
+        let extractedFormula: String? = AIFormulaExtractor.extract(from: msg.content)
+        let isCopied: Bool = copiedMessageId == msg.id
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                if let onInsertFormulaToCanvas, let formula = extractedFormula {
+                    messageActionPill(
+                        title: "转公式卡片",
+                        icon: "function",
+                        tint: .indigo,
+                        prominent: true
+                    ) {
+                        onInsertFormulaToCanvas(formula)
+                        showStatusToast("已提取数学公式并转为画布公式卡片")
+                    }
+                }
+
+                messageActionPill(
+                    title: "插入画布",
+                    icon: "plus.rectangle.on.rectangle",
+                    tint: .accentColor,
+                    prominent: false
+                ) {
+                    onInsertTextToCanvas(msg.content)
+                    showStatusToast("已插入画布文本框")
+                }
+
+                messageActionPill(
+                    title: "转思维导图",
+                    icon: "point.3.connected.trianglepath.dotted",
+                    tint: .green,
+                    prominent: msg.canImportAsMindMap
+                ) {
+                    onInsertMindMapToCanvas(msg.content)
+                    showStatusToast("已按 Markdown 结构转为画布思维导图")
+                }
+
+                messageActionPill(
+                    title: parsedCards.isEmpty ? "生成闪卡" : "打开闪卡练习(\(parsedCards.count))",
+                    icon: "rectangle.on.rectangle.angled",
+                    tint: .purple,
+                    prominent: !parsedCards.isEmpty
+                ) {
+                    if !parsedCards.isEmpty {
+                        activeFlashcards = parsedCards
+                        showStatusToast("已打开 \(parsedCards.count) 张交互复习闪卡")
+                    } else {
+                        showStatusToast("正在基于本条回复生成复习闪卡...")
+                        sendPrompt("请基于上面这条回复整理 5 张复习抽背闪卡，严格按逐组 `Q: 问题` 换行 `A: 简洁答案` 的格式输出。", isMindMap: false)
+                    }
+                }
+
+                messageActionPill(
+                    title: isCopied ? "已复制" : "复制",
+                    icon: isCopied ? "checkmark" : "doc.on.doc",
+                    tint: .secondary,
+                    prominent: false
+                ) {
+                    UIPasteboard.general.string = msg.content
+                    copiedMessageId = msg.id
+                    showStatusToast("已复制 AI 回复到剪贴板")
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        if copiedMessageId == msg.id { copiedMessageId = nil }
+                    }
+                }
+            }
+            .padding(.vertical, 2)
         }
     }
 
