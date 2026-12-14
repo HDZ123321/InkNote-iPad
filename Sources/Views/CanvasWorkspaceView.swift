@@ -3102,7 +3102,9 @@ struct CanvasWorkspaceView: View {
             include(drawing.bounds)
         }
         for item in currentDraft.textItems {
-            include(CGRect(x: item.x, y: item.y, width: max(120, item.width), height: max(80, item.height ?? 140)))
+            let w: Double = max(120.0, item.width)
+            let h: Double = max(80.0, item.height ?? 140.0)
+            include(CGRect(x: item.x, y: item.y, width: w, height: h))
         }
         for item in currentDraft.imageItems {
             include(CGRect(x: item.x, y: item.y, width: item.width, height: item.height))
@@ -3119,19 +3121,27 @@ struct CanvasWorkspaceView: View {
         for item in currentDraft.tableItems {
             let cols = max(2, item.rows.map(\.count).max() ?? 3)
             let rows = max(2, item.rows.count)
-            include(CGRect(x: item.x, y: item.y, width: Double(cols) * item.columnWidth, height: Double(rows) * (item.rowHeight ?? 44) + 46))
+            let tblW: Double = Double(cols) * item.columnWidth
+            let tblH: Double = Double(rows) * (item.rowHeight ?? 44.0) + 46.0
+            include(CGRect(x: item.x, y: item.y, width: tblW, height: tblH))
         }
         for item in currentDraft.stickerItems {
-            include(CGRect(x: item.x - 60, y: item.y - 40, width: 120, height: 80))
+            let sx: Double = item.x - 60.0
+            let sy: Double = item.y - 40.0
+            include(CGRect(x: sx, y: sy, width: 120.0, height: 80.0))
         }
         for item in currentDraft.webCardItems {
             include(CGRect(x: item.x, y: item.y, width: item.width, height: item.height))
         }
         for item in currentDraft.formulaItems {
-            include(CGRect(x: item.x - item.width * 0.5, y: item.y - item.height * 0.5, width: item.width, height: item.height))
+            let fw: Double = item.width
+            let fh: Double = item.height
+            let fx: Double = item.x - fw * 0.5
+            let fy: Double = item.y - fh * 0.5
+            include(CGRect(x: fx, y: fy, width: fw, height: fh))
         }
         for map in currentDraft.mindMaps {
-            include(CGRect(x: map.x, y: map.y, width: 460, height: 260))
+            include(CGRect(x: map.x, y: map.y, width: 460.0, height: 260.0))
         }
         return unionRect?.insetBy(dx: -40, dy: -40)
     }
