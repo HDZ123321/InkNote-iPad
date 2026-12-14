@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 enum AIQuickAction: String, CaseIterable, Identifiable {
     case translate
@@ -9,6 +10,8 @@ enum AIQuickAction: String, CaseIterable, Identifiable {
     case quiz
     case flashcards
     case mindMap
+    case makeTable
+    case extractFormulas
 
     var id: String { rawValue }
 
@@ -22,6 +25,8 @@ enum AIQuickAction: String, CaseIterable, Identifiable {
         case .quiz: return "出几道选择题"
         case .flashcards: return "制作闪卡"
         case .mindMap: return "生成思维导图"
+        case .makeTable: return "生成对比表格"
+        case .extractFormulas: return "提炼公式卡片"
         }
     }
 
@@ -35,12 +40,14 @@ enum AIQuickAction: String, CaseIterable, Identifiable {
         case .quiz: return "list.bullet.rectangle"
         case .flashcards: return "rectangle.on.rectangle.angled"
         case .mindMap: return "point.3.connected.trianglepath.dotted"
+        case .makeTable: return "tablecells"
+        case .extractFormulas: return "x.squareroot"
         }
     }
 
     var isStudyTool: Bool {
         switch self {
-        case .dictation, .quiz, .flashcards, .mindMap: return true
+        case .dictation, .quiz, .flashcards, .mindMap, .makeTable, .extractFormulas: return true
         default: return false
         }
     }
@@ -52,9 +59,9 @@ enum AIQuickAction: String, CaseIterable, Identifiable {
         case .explainConcept:
             return "请用通俗易懂的方式，结合例子详细解释我画布笔记中的核心概念："
         case .summarize:
-            return "请帮我提炼并分点总结当前画布中的笔记要点："
+            return "请帮我提炼并分点总结当前画布中的笔记要点（适合直接贴回画布复习）："
         case .solveProblem:
-            return "请一步一步详细讲解我画布中的这道题目，给出思路、公式推导和最终答案："
+            return "请一步一步详细讲解我画布中的这道题目，按「思路拆解 → 关键推导步骤 → 最终结论与易错点」清晰排版，所有公式使用标准 LaTeX（`$...$` / `$$...$$`）："
         case .dictation:
             return "请根据我的笔记内容，生成 5 道适合背诵检查的填空/默写题，并在最后附上参考答案："
         case .quiz:
@@ -63,6 +70,10 @@ enum AIQuickAction: String, CaseIterable, Identifiable {
             return "请基于我的笔记生成 5–8 张高价值复习抽背闪卡，严格只按以下格式逐组输出（不要输出多余开场白或编号前缀）：\nQ: 清晰具体的问题\nA: 简洁准确的答案"
         case .mindMap:
             return "请将我的笔记整理成标准的 Markdown 层级思维导图大纲（仅使用 # 中心主题、## 一级分支 和 - / 缩进 - 表示层级，不要额外废话），以便我直接导入画布生成思维导图："
+        case .makeTable:
+            return "请将当前画布中的核心知识点整理为一个清晰的标准 Markdown 对比表格（使用 `| 维度 | 对象A | 对象B |` 格式，控制在 3–5 列、4–8 行，单元格精炼），以便我一键插入画布对比表格："
+        case .extractFormulas:
+            return "请提取并规范整理当前画布涉及的全部核心数学/物理/化学公式，每条公式用独立 LaTeX 块 `$$...$$` 输出并附一句简要物理/数学含义："
         }
     }
 }
@@ -73,6 +84,128 @@ struct AIMessage: Identifiable, Codable, Hashable {
     var content: String
     var createdAt: Date = Date()
     var canImportAsMindMap: Bool = false
+    var attachedImageHint: String? = nil
+    var reasoningSummary: String? = nil
+
+    init(
+        id: UUID = UUID(),
+        isUser: Bool,
+        content: String,
+        createdAt: Date = Date(),
+        canImportAsMindMap: Bool = false,
+        attachedImageHint: String? = nil,
+        reasoningSummary: String? = nil
+    ) {
+        self.id = id
+        self.isUser = isUser
+        self.content = content
+        self.createdAt = createdAt
+        self.canImportAsMindMap = canImportAsMindMap
+        self.attachedImageHint = attachedImageHint
+        self.reasoningSummary = reasoningSummary
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        isUser = try c.decodeIfPresent(Bool.self, forKey: .isUser) ?? false
+        content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        canImportAsMindMap = try c.decodeIfPresent(Bool.self, forKey: .canImportAsMindMap) ?? false
+        attachedImageHint = try c.decodeIfPresent(String.self, forKey: .attachedImageHint)
+        reasoningSummary = try c.decodeIfPresent(String.self, forKey: .reasoningSummary)
+    }
+}
+
+/// Extracts structured Markdown pipe tables (`| A | B |`) from AI replies for 1-tap `CanvasTableItem` insertion.
+enum AIMarkdownTableExtractor {
+    struct ParsedTable: Hashable {
+        let title: String
+        let rows: [[String]]
+    }
+
+    static func extract(from text: String) -> ParsedTable? {
+        let lines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+
+        var idx = 0
+        var lastHeading = ""
+        while idx < lines.count {
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") {
+                lastHeading = trimmed
+                    .drop(while: { $0 == "#" || $0 == " " })
+                    .trimmingCharacters(in: .whitespaces)
+                idx += 1
+                continue
+            }
+
+            if idx + 1 < lines.count,
+               isPipeRow(trimmed),
+               isSeparatorRow(lines[idx + 1].trimmingCharacters(in: .whitespaces)) {
+                let headerCells = parsePipeCells(trimmed)
+                if headerCells.count >= 2 && headerCells.count <= 8 {
+                    var parsedRows: [[String]] = [headerCells]
+                    var cursor = idx + 2
+                    while cursor < lines.count && parsedRows.count < 24 {
+                        let rowLine = lines[cursor].trimmingCharacters(in: .whitespaces)
+                        guard isPipeRow(rowLine), !isSeparatorRow(rowLine) else { break }
+                        var cells = parsePipeCells(rowLine)
+                        if cells.count < headerCells.count {
+                            cells.append(contentsOf: Array(repeating: "", count: headerCells.count - cells.count))
+                        } else if cells.count > headerCells.count {
+                            cells = Array(cells.prefix(headerCells.count))
+                        }
+                        if cells.contains(where: { !$0.isEmpty }) {
+                            parsedRows.append(cells)
+                        }
+                        cursor += 1
+                    }
+                    if parsedRows.count >= 2 {
+                        let title = lastHeading.isEmpty ? "AI 对比表格" : String(lastHeading.prefix(24))
+                        return ParsedTable(title: title, rows: parsedRows)
+                    }
+                }
+            }
+            idx += 1
+        }
+        return nil
+    }
+
+    private static func isPipeRow(_ line: String) -> Bool {
+        guard line.contains("|") else { return false }
+        let cells = parsePipeCells(line)
+        return cells.count >= 2
+    }
+
+    private static func isSeparatorRow(_ line: String) -> Bool {
+        guard line.contains("|") && line.contains("-") else { return false }
+        let cells = parsePipeCells(line)
+        guard cells.count >= 2 else { return false }
+        return cells.allSatisfy { cell in
+            let compact = cell.replacingOccurrences(of: " ", with: "")
+            guard compact.count >= 2 else { return false }
+            return compact.allSatisfy { $0 == "-" || $0 == ":" }
+        }
+    }
+
+    private static func parsePipeCells(_ line: String) -> [String] {
+        var working = line.trimmingCharacters(in: .whitespaces)
+        if working.hasPrefix("|") { working.removeFirst() }
+        if working.hasSuffix("|") { working.removeLast() }
+        return working
+            .components(separatedBy: "|")
+            .map { raw in
+                var clean = raw.trimmingCharacters(in: .whitespaces)
+                clean = clean.replacingOccurrences(of: "**", with: "")
+                clean = clean.replacingOccurrences(of: "__", with: "")
+                clean = clean.replacingOccurrences(of: "`", with: "")
+                clean = clean.replacingOccurrences(of: "<br>", with: "\n")
+                clean = clean.replacingOccurrences(of: "<br/>", with: "\n")
+                return clean
+            }
+    }
 }
 
 enum AIServiceError: LocalizedError {
@@ -95,10 +228,16 @@ enum AIServiceError: LocalizedError {
     }
 }
 
+struct AIStreamResult {
+    let answer: String
+    let reasoning: String?
+    let didFallbackFromVision: Bool
+}
+
 enum AIService {
     private static let maxCanvasContextChars = 16_000
 
-    private static func normalizedChatCompletionsURL(from rawBaseURL: String) -> URL? {
+    static func normalizedChatCompletionsURL(from rawBaseURL: String) -> URL? {
         let trimmed = rawBaseURL
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -124,9 +263,33 @@ enum AIService {
             || lower.hasPrefix("gpt-5")
             || lower.contains("deepseek-reasoner")
             || lower.contains("qwq")
+            || lower.contains("r1")
     }
 
-    private static func extractAssistantText(from json: [String: Any]) throws -> String? {
+    static func encodeImageAsJPEGDataURL(_ image: UIImage, maxDimension: CGFloat = 1280, quality: CGFloat = 0.78) -> String? {
+        let rawSize = image.size
+        guard rawSize.width > 4, rawSize.height > 4 else { return nil }
+        let maxSide = max(rawSize.width, rawSize.height)
+        let targetImage: UIImage
+        if maxSide > maxDimension {
+            let ratio = maxDimension / maxSide
+            let targetSize = CGSize(width: max(1, (rawSize.width * ratio).rounded()), height: max(1, (rawSize.height * ratio).rounded()))
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1.0
+            format.opaque = true
+            targetImage = UIGraphicsImageRenderer(size: targetSize, format: format).image { ctx in
+                UIColor.white.setFill()
+                ctx.fill(CGRect(origin: .zero, size: targetSize))
+                image.draw(in: CGRect(origin: .zero, size: targetSize))
+            }
+        } else {
+            targetImage = image
+        }
+        guard let data = targetImage.jpegData(compressionQuality: quality), !data.isEmpty else { return nil }
+        return "data:image/jpeg;base64,\(data.base64EncodedString())"
+    }
+
+    private static func extractAssistantContentAndReasoning(from json: [String: Any]) throws -> (answer: String, reasoning: String?)? {
         if let errObj = json["error"] as? [String: Any] {
             let msg = (errObj["message"] as? String)
                 ?? (errObj["msg"] as? String)
@@ -142,43 +305,50 @@ enum AIService {
             return nil
         }
 
+        let reasoning = (message["reasoning_content"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
         if let strContent = message["content"] as? String {
             let cleaned = strContent.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleaned.isEmpty { return cleaned }
+            if !cleaned.isEmpty {
+                return (cleaned, (reasoning?.isEmpty == false) ? reasoning : nil)
+            }
         } else if let parts = message["content"] as? [[String: Any]] {
             let joined = parts.compactMap { part -> String? in
                 if let text = part["text"] as? String { return text }
                 if let textObj = part["text"] as? [String: Any], let val = textObj["value"] as? String { return val }
                 return nil
             }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !joined.isEmpty { return joined }
+            if !joined.isEmpty {
+                return (joined, (reasoning?.isEmpty == false) ? reasoning : nil)
+            }
         }
 
-        if let reasoning = message["reasoning_content"] as? String {
-            let cleaned = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleaned.isEmpty { return cleaned }
+        if let reasoning, !reasoning.isEmpty {
+            return (reasoning, nil)
         }
         return nil
     }
 
-    static func sendChat(
+    private static func buildRequest(
         history: [AIMessage],
         userPrompt: String,
         canvasContext: String,
+        imageDataURL: String?,
+        stream: Bool,
         settings: AppSettings
-    ) async throws -> String {
+    ) throws -> URLRequest {
         let key = settings.aiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
             throw AIServiceError.missingAPIKey
         }
-
         guard let url = normalizedChatCompletionsURL(from: settings.aiBaseURL) else {
             throw AIServiceError.invalidURL
         }
 
         let maxDepth = max(2, min(6, settings.aiOutlineMaxDepth))
         var systemSections: [String] = [
-            "你是 InkNote iPad 无边草稿笔记应用中的内置学习与效率 AI 助手。风格要求：\(settings.aiReplyStyle.systemInstruction) 适合在 iPad 侧边悬浮窗口阅读。生成大纲或思维导图时，层级深度不超过 \(maxDepth) 级。"
+            "你是 InkNote iPad 无边草稿笔记应用中的内置学习与效率 AI 助手。风格要求：\(settings.aiReplyStyle.systemInstruction) 适合在 iPad 侧边悬浮/分屏窗口阅读。数学公式优先用标准 LaTeX（`$...$` / `$$...$$`），对比表格使用标准 Markdown 表格，思维导图大纲使用 `# / ## / -` 层级且不超过 \(maxDepth) 级。"
         ]
 
         let trimmedContext = canvasContext.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -189,7 +359,7 @@ enum AIService {
             } else {
                 safeContext = trimmedContext
             }
-            systemSections.append("以下是用户当前画布上的文字、思维导图与手写 OCR 识别内容，供你作为上下文参考：\n\(safeContext)")
+            systemSections.append("以下是用户当前画布/文档上的文字、公式、思维导图与手写 OCR 识别内容，供你作为上下文参考：\n\(safeContext)")
         }
 
         var payloadMessages: [[String: Any]] = [
@@ -206,17 +376,35 @@ enum AIService {
             ])
         }
 
-        payloadMessages.append([
-            "role": "user",
-            "content": userPrompt
-        ])
+        if let imageDataURL {
+            let multimodalContent: [[String: Any]] = [
+                ["type": "text", "text": userPrompt],
+                [
+                    "type": "image_url",
+                    "image_url": [
+                        "url": imageDataURL,
+                        "detail": "high"
+                    ]
+                ]
+            ]
+            payloadMessages.append([
+                "role": "user",
+                "content": multimodalContent
+            ])
+        } else {
+            payloadMessages.append([
+                "role": "user",
+                "content": userPrompt
+            ])
+        }
 
         let trimmedModel = settings.aiModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedModel = trimmedModel.isEmpty ? "gpt-4o-mini" : trimmedModel
 
         var body: [String: Any] = [
             "model": resolvedModel,
-            "messages": payloadMessages
+            "messages": payloadMessages,
+            "stream": stream
         ]
         if !isReasoningModel(resolvedModel) {
             body["temperature"] = 0.6
@@ -225,22 +413,279 @@ enum AIService {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if stream {
+            request.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
+        }
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.timeoutInterval = 120
+        return request
+    }
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            let errText = String(data: data, encoding: .utf8) ?? ""
+    private static func isVisionUnsupportedError(statusCode: Int, body: String) -> Bool {
+        guard statusCode == 400 || statusCode == 415 || statusCode == 422 else { return false }
+        let lower = body.lowercased()
+        return lower.contains("image")
+            || lower.contains("vision")
+            || lower.contains("multimodal")
+            || lower.contains("unknown variant")
+            || lower.contains("invalid_type")
+            || lower.contains("expected a string")
+    }
+
+    /// Streams an OpenAI-compatible chat completion with real-time token callbacks, multimodal vision attachment,
+    /// non-SSE JSON fallback, and automatic text-only retry when the configured model does not support Vision.
+    static func streamChat(
+        history: [AIMessage],
+        userPrompt: String,
+        canvasContext: String,
+        attachedImage: UIImage? = nil,
+        settings: AppSettings,
+        onPartial: @MainActor (String, String?) -> Void
+    ) async throws -> AIStreamResult {
+        let encodedImageURL: String? = (attachedImage != nil && settings.aiVisionEnabled)
+            ? encodeImageAsJPEGDataURL(attachedImage!)
+            : nil
+
+        do {
+            let result = try await executeChatRequest(
+                history: history,
+                userPrompt: userPrompt,
+                canvasContext: canvasContext,
+                imageDataURL: encodedImageURL,
+                stream: settings.aiStreamingEnabled,
+                settings: settings,
+                onPartial: onPartial
+            )
+            return AIStreamResult(answer: result.answer, reasoning: result.reasoning, didFallbackFromVision: false)
+        } catch let AIServiceError.httpError(code, body) where encodedImageURL != nil && isVisionUnsupportedError(statusCode: code, body: body) {
+            DiagnosticsService.log(.feature, level: .warn, source: "AI", "当前模型不支持图片视觉输入 (HTTP \(code))，已自动回退为纯文字上下文重试")
+            let fallbackResult = try await executeChatRequest(
+                history: history,
+                userPrompt: userPrompt,
+                canvasContext: canvasContext,
+                imageDataURL: nil,
+                stream: settings.aiStreamingEnabled,
+                settings: settings,
+                onPartial: onPartial
+            )
+            return AIStreamResult(answer: fallbackResult.answer, reasoning: fallbackResult.reasoning, didFallbackFromVision: true)
+        }
+    }
+
+    private static func executeChatRequest(
+        history: [AIMessage],
+        userPrompt: String,
+        canvasContext: String,
+        imageDataURL: String?,
+        stream: Bool,
+        settings: AppSettings,
+        onPartial: @MainActor (String, String?) -> Void
+    ) async throws -> (answer: String, reasoning: String?) {
+        let request = try buildRequest(
+            history: history,
+            userPrompt: userPrompt,
+            canvasContext: canvasContext,
+            imageDataURL: imageDataURL,
+            stream: stream,
+            settings: settings
+        )
+
+        if !stream {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let errText = String(data: data, encoding: .utf8) ?? ""
+                throw AIServiceError.httpError(http.statusCode, errText)
+            }
+            if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let parsed = try extractAssistantContentAndReasoning(from: json) {
+                await onPartial(parsed.answer, parsed.reasoning)
+                return parsed
+            }
+            throw AIServiceError.emptyResponse
+        }
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw AIServiceError.emptyResponse
+        }
+
+        if !(200...299).contains(http.statusCode) {
+            var errData = Data()
+            for try await b in bytes {
+                errData.append(b)
+                if errData.count >= 4096 { break }
+            }
+            let errText = String(data: errData, encoding: .utf8) ?? ""
             throw AIServiceError.httpError(http.statusCode, errText)
         }
 
-        if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let text = try extractAssistantText(from: json),
-           !text.isEmpty {
-            return text
+        let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        if contentType.contains("application/json") && !contentType.contains("event-stream") {
+            var jsonData = Data()
+            for try await b in bytes {
+                try Task.checkCancellation()
+                jsonData.append(b)
+            }
+            if let json = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+               let parsed = try extractAssistantContentAndReasoning(from: json) {
+                await onPartial(parsed.answer, parsed.reasoning)
+                return parsed
+            }
+            throw AIServiceError.emptyResponse
+        }
+
+        var accumulatedAnswer = ""
+        var accumulatedReasoning = ""
+        var rawFallbackLines: [String] = []
+        var lastEmitTime = CFAbsoluteTimeGetCurrent()
+
+        for try await rawLine in bytes.lines {
+            try Task.checkCancellation()
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+
+            let jsonPayload: String
+            if line.hasPrefix("data:") {
+                jsonPayload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("{") {
+                rawFallbackLines.append(line)
+                jsonPayload = line
+            } else {
+                continue
+            }
+
+            if jsonPayload == "[DONE]" { break }
+            guard let payloadData = jsonPayload.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else {
+                continue
+            }
+
+            if let errObj = obj["error"] as? [String: Any] {
+                let msg = (errObj["message"] as? String) ?? (errObj["msg"] as? String) ?? String(describing: errObj)
+                throw AIServiceError.httpError(200, msg)
+            } else if let errStr = obj["error"] as? String, !errStr.isEmpty {
+                throw AIServiceError.httpError(200, errStr)
+            }
+
+            guard let choices = obj["choices"] as? [[String: Any]], let first = choices.first else { continue }
+            var didAppend = false
+
+            if let delta = first["delta"] as? [String: Any] {
+                if let piece = delta["content"] as? String, !piece.isEmpty {
+                    accumulatedAnswer += piece
+                    didAppend = true
+                } else if let parts = delta["content"] as? [[String: Any]] {
+                    for part in parts {
+                        if let t = part["text"] as? String, !t.isEmpty {
+                            accumulatedAnswer += t
+                            didAppend = true
+                        }
+                    }
+                }
+                if let rPiece = delta["reasoning_content"] as? String, !rPiece.isEmpty {
+                    accumulatedReasoning += rPiece
+                    didAppend = true
+                }
+            } else if let msg = first["message"] as? [String: Any] {
+                if let full = msg["content"] as? String, !full.isEmpty {
+                    accumulatedAnswer = full
+                    didAppend = true
+                }
+                if let rFull = msg["reasoning_content"] as? String, !rFull.isEmpty {
+                    accumulatedReasoning = rFull
+                    didAppend = true
+                }
+            }
+
+            if didAppend {
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - lastEmitTime >= 0.035 {
+                    lastEmitTime = now
+                    let rOpt = accumulatedReasoning.isEmpty ? nil : accumulatedReasoning
+                    await onPartial(accumulatedAnswer, rOpt)
+                }
+            }
+        }
+
+        let finalAnswer = accumulatedAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalReasoning = accumulatedReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !finalAnswer.isEmpty {
+            let rOpt = finalReasoning.isEmpty ? nil : finalReasoning
+            await onPartial(finalAnswer, rOpt)
+            return (finalAnswer, rOpt)
+        }
+        if !finalReasoning.isEmpty {
+            await onPartial(finalReasoning, nil)
+            return (finalReasoning, nil)
+        }
+
+        // Last-resort parse if provider returned a single multiline JSON object despite text/plain headers
+        if !rawFallbackLines.isEmpty,
+           let joinedData = rawFallbackLines.joined(separator: "\n").data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: joinedData) as? [String: Any],
+           let parsed = try extractAssistantContentAndReasoning(from: json) {
+            await onPartial(parsed.answer, parsed.reasoning)
+            return parsed
         }
 
         throw AIServiceError.emptyResponse
+    }
+
+    static func sendChat(
+        history: [AIMessage],
+        userPrompt: String,
+        canvasContext: String,
+        settings: AppSettings
+    ) async throws -> String {
+        var nonStreamSettings = settings
+        nonStreamSettings.aiStreamingEnabled = false
+        let result = try await streamChat(
+            history: history,
+            userPrompt: userPrompt,
+            canvasContext: canvasContext,
+            attachedImage: nil,
+            settings: nonStreamSettings,
+            onPartial: { _, _ in }
+        )
+        return result.answer
+    }
+
+    /// Lightweight connectivity & auth verification for Settings -> AI 服务.
+    static func testConnection(settings: AppSettings) async -> (ok: Bool, latencyMs: Int, message: String) {
+        let start = CFAbsoluteTimeGetCurrent()
+        do {
+            var testSettings = settings
+            testSettings.aiStreamingEnabled = false
+            let request = try buildRequest(
+                history: [],
+                userPrompt: "Reply with OK only.",
+                canvasContext: "",
+                imageDataURL: nil,
+                stream: false,
+                settings: testSettings
+            )
+            var shortReq = request
+            shortReq.timeoutInterval = 25
+            let (data, response) = try await URLSession.shared.data(for: shortReq)
+            let elapsed = Int(((CFAbsoluteTimeGetCurrent() - start) * 1000.0).rounded())
+            guard let http = response as? HTTPURLResponse else {
+                return (false, elapsed, "未收到有效 HTTP 响应")
+            }
+            if !(200...299).contains(http.statusCode) {
+                let body = String(data: data, encoding: .utf8) ?? ""
+                return (false, elapsed, "HTTP \(http.statusCode)：\(String(body.prefix(140)))")
+            }
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let parsed = try extractAssistantContentAndReasoning(from: json),
+               !parsed.answer.isEmpty {
+                return (true, elapsed, "连接成功（\(elapsed) ms）· 模型 \(settings.aiModel)")
+            }
+            return (false, elapsed, "接口返回 200 但内容为空，请检查模型名称")
+        } catch {
+            let elapsed = Int(((CFAbsoluteTimeGetCurrent() - start) * 1000.0).rounded())
+            return (false, elapsed, error.localizedDescription)
+        }
     }
 }

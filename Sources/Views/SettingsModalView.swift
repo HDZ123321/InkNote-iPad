@@ -14,11 +14,14 @@ struct SettingsModalView: View {
     @State private var isRunningBatchOCR = false
     @State private var batchOCRStatus: String? = nil
     @State private var batchOCRTask: Task<Void, Never>? = nil
+    @State private var isTestingAI = false
+    @State private var aiTestResult: (ok: Bool, text: String)? = nil
+    @State private var aiTestTask: Task<Void, Never>? = nil
     @State private var navigationPath: [SettingsDestination] = []
 
     private var appVersionDisplayString: String {
-        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.6.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "30"
+        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.7.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "31"
         return "\(marketing) (Build \(build))"
     }
 
@@ -191,6 +194,8 @@ struct SettingsModalView: View {
             .onDisappear {
                 batchOCRTask?.cancel()
                 batchOCRTask = nil
+                aiTestTask?.cancel()
+                aiTestTask = nil
                 isRunningBatchOCR = false
             }
         }
@@ -740,10 +745,30 @@ struct SettingsModalView: View {
                             Text(style.rawValue).tag(style)
                         }
                     }
+
+                    Picker("默认窗口布局", selection: settingBinding(\.aiDefaultLayoutMode)) {
+                        ForEach(AIPanelLayoutMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+
+                    glassToggleRow(
+                        "流式实时输出（打字机效果）",
+                        subtitle: "边生成边显示，支持随时中断保留已生成内容",
+                        isOn: settingBinding(\.aiStreamingEnabled),
+                        tint: .accentColor
+                    )
+
+                    glassToggleRow(
+                        "多模态画布 / 套索识图",
+                        subtitle: "圈选题目或点「拍视野」时附带高清截图，模型不支持时自动回退 OCR",
+                        isOn: settingBinding(\.aiVisionEnabled),
+                        tint: .indigo
+                    )
                 } header: {
-                    Text("聊天偏好")
+                    Text("聊天与 iPad 分屏偏好")
                 } footer: {
-                    Text("仅影响普通聊天。简洁突出重点，深入展开分析；不会开启深度思考。")
+                    Text("开启「右侧分屏」时，AI 抽屉会自动避让画布工具栏并支持左边缘拖拽调宽。")
                 }
                 .listRowBackground(glassRowFill)
 
@@ -819,23 +844,75 @@ struct SettingsModalView: View {
                     TextField("模型名称", text: settingBinding(\.aiModel))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+
+                    Button {
+                        runAIConnectionTest()
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isTestingAI {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "bolt.horizontal.circle.fill")
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            Text(isTestingAI ? "正在测试接口连通性..." : "测试接口连接")
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(isTestingAI || store.settings.aiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if let res = aiTestResult {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: res.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(res.ok ? .green : .orange)
+                            Text(res.text)
+                                .font(.caption)
+                                .foregroundStyle(res.ok ? .primary : .secondary)
+                        }
+                    }
                 }
                 .listRowBackground(glassRowFill)
 
-                Section("快捷预设") {
-                    Button("OpenAI (gpt-4o-mini)") {
+                Section("快捷预设（支持视觉识图与深度推理）") {
+                    Button("OpenAI (gpt-4o-mini · 支持识图)") {
                         store.settings.aiBaseURL = "https://api.openai.com/v1"
                         store.settings.aiModel = "gpt-4o-mini"
                         store.saveSettings()
                     }
-                    Button("DeepSeek (deepseek-chat)") {
+                    Button("OpenAI 旗舰视觉 (gpt-4o)") {
+                        store.settings.aiBaseURL = "https://api.openai.com/v1"
+                        store.settings.aiModel = "gpt-4o"
+                        store.saveSettings()
+                    }
+                    Button("DeepSeek 对话 (deepseek-chat)") {
                         store.settings.aiBaseURL = "https://api.deepseek.com/v1"
                         store.settings.aiModel = "deepseek-chat"
                         store.saveSettings()
                     }
-                    Button("Gemini OpenAI 兼容 (gemini-2.5-flash)") {
+                    Button("DeepSeek 推理 (deepseek-reasoner · 思考过程)") {
+                        store.settings.aiBaseURL = "https://api.deepseek.com/v1"
+                        store.settings.aiModel = "deepseek-reasoner"
+                        store.saveSettings()
+                    }
+                    Button("Gemini OpenAI 兼容 (gemini-2.5-flash · 支持识图)") {
                         store.settings.aiBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai"
                         store.settings.aiModel = "gemini-2.5-flash"
+                        store.saveSettings()
+                    }
+                    Button("通义千问视觉 (qwen-vl-max)") {
+                        store.settings.aiBaseURL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+                        store.settings.aiModel = "qwen-vl-max"
+                        store.saveSettings()
+                    }
+                    Button("Kimi / Moonshot (moonshot-v1-8k)") {
+                        store.settings.aiBaseURL = "https://api.moonshot.cn/v1"
+                        store.settings.aiModel = "moonshot-v1-8k"
+                        store.saveSettings()
+                    }
+                    Button("火山豆包 Ark (doubao-1-5-pro-32k)") {
+                        store.settings.aiBaseURL = "https://ark.cn-beijing.volces.com/api/v3"
+                        store.settings.aiModel = "doubao-1-5-pro-32k"
                         store.saveSettings()
                     }
                 }
@@ -975,6 +1052,15 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.7.0 iPad 旗舰交互体验 · AI 多模态流式深度融合") {
+                    Label("AI 实时流式输出与推理过程折叠：全面支持 SSE 打字机流式生成、随时中断保留已生成文本，以及 DeepSeek-R1 等推理模型的「思考过程」折叠展示，并按草稿独立持久化保存历史对话", systemImage: "bolt.horizontal.circle.fill")
+                    Label("画布/套索/PDF 视觉识图直连 AI 与网页豆包：套索圈选题目或点击「拍视野 / 拍画布图」，自动合成高清无 UI 遮挡截屏（含底层 PDF + 手写笔迹），直发多模态 API 或自动注入豆包输入框（不支持识图模型自动回退 OCR）", systemImage: "camera.viewfinder")
+                    Label("富文本 Markdown + 一键转画布对比表格 / 便利贴 / 公式：AI 助手气泡原生渲染标题、列表、代码块与美化公式；自动识别 Markdown 表格，一键转为可编辑画布对比表格", systemImage: "tablecells.fill")
+                    Label("iPad 真右侧分屏避让与拖拽调宽：AI 切换「右侧分屏」时自动避让画布悬浮笔盒与右下角 PPT 视图按钮，支持拖拽抽屉左边缘实时调节分屏宽度", systemImage: "rectangle.righthalf.inset.filled")
+                    Label("iPad 书写与导航效率倍增：新增左下角缩放导航与「一键适配全画布内容」、专注全屏书写模式（Zen Mode）、宽屏笔盒常用色块 1 键直切、完整妙控键盘快捷键（⌘Z / ⌘K / ⌘F / ⌘0 / ⌘9 / ⌘1–7 / ⌘.），并为分页 PDF 编辑器补齐内置 AI 助手与接口连通测试", systemImage: "ipad.landscape")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.6.0 全量深度体检 · 稳定性/PDF 导出/豆包抓图/安全与流畅度大升级") {
                     Label("核心数据安全与持久化加固：AI API Key 迁移至 iOS Keychain 安全存储；全部数据模型补齐向前兼容解码；元数据自动备份防损坏恢复、原子级并发变更防竞态覆盖、媒体/文件引用计数防误删泄漏", systemImage: "lock.shield.fill")
                     Label("PDF 批注与导出引擎根因级重构：修复真机导出批注 PDF 线程崩溃与旋转/裁切页坐标错位，分页 PDF 编辑器切页零串笔迹、双队列独立加载主视图与缩略图、搜索精准映射插入空白页", systemImage: "doc.richtext.fill")
@@ -1169,6 +1255,19 @@ struct SettingsModalView: View {
             batchOCRStatus = summary
             statusBanner = summary
             DiagnosticsService.log(.feature, level: .info, source: "BatchOCR", summary)
+        }
+    }
+
+    private func runAIConnectionTest() {
+        aiTestTask?.cancel()
+        isTestingAI = true
+        aiTestResult = nil
+        let snapshot = store.settings
+        aiTestTask = Task { @MainActor in
+            let res = await AIService.testConnection(settings: snapshot)
+            guard !Task.isCancelled else { return }
+            isTestingAI = false
+            aiTestResult = (res.ok, res.message)
         }
     }
 }

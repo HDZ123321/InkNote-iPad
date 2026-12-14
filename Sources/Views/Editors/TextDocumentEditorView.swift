@@ -140,6 +140,19 @@ struct TextDocumentEditorView: View {
                                     ),
                                     containerSize: geo.size,
                                     isPanelVisible: showAI,
+                                    externalLayoutMode: Binding(
+                                        get: { store.settings.aiDefaultLayoutMode },
+                                        set: { store.settings.aiDefaultLayoutMode = $0 }
+                                    ),
+                                    externalSideDockWidth: Binding(
+                                        get: { store.settings.aiSideDockWidth },
+                                        set: { store.settings.aiSideDockWidth = $0 }
+                                    ),
+                                    draftSyncId: draftId,
+                                    persistedMessages: draft.aiChatHistory,
+                                    onMessagesChanged: { updated in
+                                        store.updateAIChatHistory(updated, for: draftId)
+                                    },
                                     doubaoController: .shared,
                                     canvasContextProvider: {
                                         let bodyPreview = markdown.count > 16_000
@@ -151,12 +164,34 @@ struct TextDocumentEditorView: View {
                                         markdown += "\n\n" + reply
                                         persistChangesNow()
                                     },
+                                    onInsertStickyToCanvas: { reply in
+                                        let quoted = reply
+                                            .components(separatedBy: .newlines)
+                                            .map { "> \($0)" }
+                                            .joined(separator: "\n")
+                                        markdown += "\n\n" + quoted
+                                        persistChangesNow()
+                                    },
                                     onInsertMindMapToCanvas: { md in
                                         markdown += "\n\n## AI 思维导图大纲\n" + md
                                         persistChangesNow()
                                     },
                                     onInsertFormulaToCanvas: { formula in
                                         markdown += "\n\n$$\n\(formula)\n$$\n"
+                                        persistChangesNow()
+                                    },
+                                    onInsertTableToCanvas: { tableTitle, rows in
+                                        guard !rows.isEmpty else { return }
+                                        let colCount = max(2, rows.map(\.count).max() ?? 2)
+                                        var lines: [String] = ["### \(tableTitle)"]
+                                        for (rIdx, row) in rows.enumerated() {
+                                            let padded = (0..<colCount).map { $0 < row.count ? row[$0] : "" }
+                                            lines.append("| " + padded.joined(separator: " | ") + " |")
+                                            if rIdx == 0 {
+                                                lines.append("| " + Array(repeating: "---", count: colCount).joined(separator: " | ") + " |")
+                                            }
+                                        }
+                                        markdown += "\n\n" + lines.joined(separator: "\n")
                                         persistChangesNow()
                                     },
                                     onOpenAISettings: {

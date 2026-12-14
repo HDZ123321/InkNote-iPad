@@ -327,6 +327,15 @@ final class DraftStore: ObservableObject {
         persistMetadata()
     }
 
+    /// Partial update for per-draft persisted AI conversation history (capped to the latest 30 turns to keep metadata lean).
+    func updateAIChatHistory(_ messages: [AIMessage], for draftId: UUID) {
+        guard let idx = drafts.firstIndex(where: { $0.id == draftId }) else { return }
+        let trimmed = Array(messages.suffix(30))
+        guard drafts[idx].aiChatHistory != trimmed else { return }
+        drafts[idx].aiChatHistory = trimmed
+        persistMetadata()
+    }
+
     func toggleFavorite(draftId: UUID) {
         guard let idx = drafts.firstIndex(where: { $0.id == draftId }) else { return }
         drafts[idx].isFavorite.toggle()

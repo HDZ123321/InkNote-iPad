@@ -458,6 +458,105 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         }
     }
 
+    /// Encodes a canvas/lasso snapshot as a JPEG `File` and attempts to attach it directly into Doubao's
+    /// web composer via `<input type="file">` / synthetic `paste` event, while ALWAYS copying to `UIPasteboard` as a 100% fallback.
+    func injectImageIntoInput(
+        _ image: UIImage,
+        promptText: String?,
+        autoSend: Bool = false,
+        completion: @escaping (_ imageAttached: Bool, _ promptInjected: Bool, _ sent: Bool) -> Void
+    ) {
+        UIPasteboard.general.image = image
+        guard webView.window != nil,
+              let dataURL = AIService.encodeImageAsJPEGDataURL(image, maxDimension: 1400, quality: 0.82),
+              let commaIdx = dataURL.firstIndex(of: ",") else {
+            completion(false, false, false)
+            return
+        }
+        let base64Body = String(dataURL[dataURL.index(after: commaIdx)...])
+        guard let b64Data = try? JSONSerialization.data(withJSONObject: [base64Body]),
+              let b64Array = String(data: b64Data, encoding: .utf8) else {
+            completion(false, false, false)
+            return
+        }
+
+        let js = """
+        (function() {
+            try {
+                var b64 = (\(b64Array))[0];
+                var bin = atob(b64);
+                var len = bin.length;
+                var bytes = new Uint8Array(len);
+                for (var i = 0; i < len; i++) { bytes[i] = bin.charCodeAt(i); }
+                var file = new File([bytes], 'inknote-canvas.jpg', { type: 'image/jpeg', lastModified: Date.now() });
+
+                function makeDT() {
+                    if (typeof DataTransfer === 'undefined') return null;
+                    var dt = new DataTransfer();
+                    dt.items.add(file);
+                    return dt;
+                }
+
+                // Strategy 1: direct <input type="file"> accepting images
+                var fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+                for (var k = 0; k < fileInputs.length; k++) {
+                    var inp = fileInputs[k];
+                    if (inp.disabled) continue;
+                    var acc = (inp.getAttribute('accept') || '').toLowerCase();
+                    if (!acc || acc.indexOf('image') !== -1 || acc.indexOf('*') !== -1 || acc.indexOf('.jpg') !== -1 || acc.indexOf('.png') !== -1) {
+                        var dt1 = makeDT();
+                        if (dt1) {
+                            try {
+                                inp.files = dt1.files;
+                                inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                inp.dispatchEvent(new Event('change', { bubbles: true }));
+                                return 'file_input';
+                            } catch (e1) {}
+                        }
+                    }
+                }
+
+                // Strategy 2: synthetic ClipboardEvent('paste') on active composer
+                var composer = document.querySelector('textarea:not([disabled]), [contenteditable="true"][role="textbox"], div[contenteditable="true"]');
+                if (composer) {
+                    composer.focus();
+                    var dt2 = makeDT();
+                    if (dt2) {
+                        try {
+                            var pasteEvt = new Event('paste', { bubbles: true, cancelable: true });
+                            Object.defineProperty(pasteEvt, 'clipboardData', { value: dt2, enumerable: true });
+                            composer.dispatchEvent(pasteEvt);
+                            return 'paste_event';
+                        } catch (e2) {}
+                    }
+                }
+                return 'clipboard_only';
+            } catch (err) {
+                return 'error:' + String(err);
+            }
+        })();
+        """
+
+        webView.evaluateJavaScript(js) { [weak self] result, _ in
+            let mode = (result as? String) ?? "clipboard_only"
+            let attached = (mode == "file_input" || mode == "paste_event")
+            guard let self else {
+                completion(attached, false, false)
+                return
+            }
+            let cleanPrompt = promptText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !cleanPrompt.isEmpty else {
+                completion(attached, false, false)
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
+                self.injectPromptIntoInput(cleanPrompt, autoSend: autoSend) { injected, sent in
+                    completion(attached, injected, sent)
+                }
+            }
+        }
+    }
+
     private func clickDoubaoSendButton(completion: @escaping (SendButtonAttempt) -> Void) {
         guard webView.window != nil else {
             completion(SendButtonAttempt(clicked: false, reason: "webview_inactive", selector: nil))
@@ -2171,10 +2270,14 @@ struct DoubaoWebAssistantView: View {
     var isActive: Bool = true
     let canvasContextProvider: @MainActor () async -> String
     var fullCanvasContextProvider: (@MainActor () async -> String)? = nil
+    var canvasSnapshotProvider: (@MainActor () async -> UIImage?)? = nil
+    var lassoSnapshotImage: UIImage? = nil
     var selectionBanner: String? = nil
     let onInsertTextToCanvas: (String) -> Void
+    var onInsertStickyToCanvas: ((String) -> Void)? = nil
     let onInsertMindMapToCanvas: (String) -> Void
     var onInsertFormulaToCanvas: ((String) -> Void)? = nil
+    var onInsertTableToCanvas: ((String, [[String]]) -> Void)? = nil
     let onOpenFlashcards: ([LearnFlashcard]) -> Void
     let onSettingsChanged: () -> Void
 
@@ -2183,6 +2286,7 @@ struct DoubaoWebAssistantView: View {
         case explain
         case mindMap
         case flashcards
+        case table
 
         var promptTitle: String {
             switch self {
@@ -2190,6 +2294,7 @@ struct DoubaoWebAssistantView: View {
             case .explain: return "讲解回填画布"
             case .mindMap: return "一键转导图"
             case .flashcards: return "打开闪卡练习"
+            case .table: return "一键转对比表格"
             }
         }
 
@@ -2199,6 +2304,7 @@ struct DoubaoWebAssistantView: View {
             case .explain: return "lightbulb.fill"
             case .mindMap: return "point.3.connected.trianglepath.dotted"
             case .flashcards: return "rectangle.on.rectangle.angled"
+            case .table: return "tablecells"
             }
         }
 
@@ -2208,9 +2314,14 @@ struct DoubaoWebAssistantView: View {
             case .explain: return .orange
             case .mindMap: return .green
             case .flashcards: return .purple
+            case .table: return .teal
             }
         }
     }
+
+    private static let tableWorkflowPrompt = """
+    请将以下 InkNote 笔记核心知识点整理为一个标准 Markdown 对比表格（严格使用 `| 维度 | 对象A | 对象B |` 管道表格语法，控制在 3–5 列、4–8 行，单元格精炼，不要输出多余开场白或代码块围栏），以便一键插入 InkNote 画布对比表格：
+    """
 
     private static let explainWorkflowPrompt = """
     请作为专业数理化导师，结合以下 InkNote 画布内容进行结构化分步推导与讲解：
@@ -2665,6 +2776,11 @@ struct DoubaoWebAssistantView: View {
                     .buttonStyle(.liquidGlassPress(material: .tinted))
                     .disabled(isReadingCanvas)
 
+                    if lassoSnapshotImage != nil || canvasSnapshotProvider != nil {
+                        workflowChip(lassoSnapshotImage != nil ? "发选区图" : "拍画布图", icon: "camera.viewfinder", tint: .pink) {
+                            sendCanvasSnapshotToDoubao()
+                        }
+                    }
                     workflowChip("发画布+适配", icon: "sparkles", tint: .accentColor) {
                         sendCanvasWithAdaptation()
                     }
@@ -2674,12 +2790,22 @@ struct DoubaoWebAssistantView: View {
                     workflowChip("一键生成导图", icon: "point.3.connected.trianglepath.dotted", tint: .green) {
                         sendCanvasContent(prefix: Self.mindMapWorkflowPrompt, backfillTarget: .mindMap)
                     }
+                    if onInsertTableToCanvas != nil {
+                        workflowChip("一键生成表格", icon: "tablecells", tint: .teal) {
+                            sendCanvasContent(prefix: Self.tableWorkflowPrompt, backfillTarget: .table)
+                        }
+                    }
                     workflowChip("一键生成闪卡", icon: "rectangle.on.rectangle.angled", tint: .purple) {
                         sendCanvasContent(prefix: Self.flashcardsWorkflowPrompt, backfillTarget: .flashcards)
                     }
                     if onInsertFormulaToCanvas != nil {
                         workflowChip("提取公式", icon: "function", tint: .indigo) {
                             extractFormulaFromReplyOrClipboard()
+                        }
+                    }
+                    if onInsertTableToCanvas != nil {
+                        workflowChip("转表格", icon: "tablecells.badge.ellipsis", tint: .teal) {
+                            insertTableFromReplyOrClipboard()
                         }
                     }
                     workflowChip("抓取→画布", icon: "arrow.down.doc.fill", tint: .blue) {
@@ -2710,6 +2836,13 @@ struct DoubaoWebAssistantView: View {
                         }
                     }
                     Divider()
+                    if lassoSnapshotImage != nil || canvasSnapshotProvider != nil {
+                        Button {
+                            sendCanvasSnapshotToDoubao()
+                        } label: {
+                            Label(lassoSnapshotImage != nil ? "拍选区截图发给豆包（识图解题）" : "拍当前画布视野发给豆包（识图解题）", systemImage: "camera.viewfinder")
+                        }
+                    }
                     Button {
                         sendCanvasWithAdaptation(autoSendOverride: true)
                     } label: {
@@ -2740,6 +2873,13 @@ struct DoubaoWebAssistantView: View {
                         sendCanvasContent(prefix: Self.mindMapWorkflowPrompt, backfillTarget: .mindMap)
                     } label: {
                         Label("一键生成思维导图（纯 # / ## / -）", systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+                    if onInsertTableToCanvas != nil {
+                        Button {
+                            sendCanvasContent(prefix: Self.tableWorkflowPrompt, backfillTarget: .table)
+                        } label: {
+                            Label("一键生成对比表格（Markdown 表格）", systemImage: "tablecells")
+                        }
                     }
                     Button {
                         sendCanvasContent(prefix: Self.flashcardsWorkflowPrompt, backfillTarget: .flashcards)
@@ -2788,6 +2928,22 @@ struct DoubaoWebAssistantView: View {
                         } label: {
                             Label("提取公式 → 画布公式卡片", systemImage: "function")
                         }
+                    }
+                    if onInsertTableToCanvas != nil {
+                        Button {
+                            insertTableFromReplyOrClipboard()
+                        } label: {
+                            Label("提取表格 → 画布对比表格", systemImage: "tablecells")
+                        }
+                    }
+                    if onInsertStickyToCanvas != nil {
+                        Button {
+                            insertStickyFromReplyOrClipboard()
+                        } label: {
+                            Label("最新回复 → 画布便利贴", systemImage: "note.text")
+                        }
+                    }
+                    if onInsertFormulaToCanvas != nil || onInsertTableToCanvas != nil || onInsertStickyToCanvas != nil {
                         Divider()
                     }
                     Button {
@@ -3074,6 +3230,95 @@ struct DoubaoWebAssistantView: View {
             insertMindMapFromReplyOrClipboard(completion: onDone)
         case .flashcards:
             openFlashcardsFromReplyOrClipboard(completion: onDone)
+        case .table:
+            insertTableFromReplyOrClipboard(completion: onDone)
+        }
+    }
+
+    @MainActor
+    private func sendCanvasSnapshotToDoubao() {
+        guard !isReadingCanvas else { return }
+        isReadingCanvas = true
+        let shouldAutoSend = autoSendEnabled
+        activeActionTask?.cancel()
+        controller.stopWatchingReplyCompletion()
+        completedReplyLength = nil
+        activeActionTask = Task { @MainActor in
+            defer { isReadingCanvas = false }
+            let image: UIImage?
+            let isLasso: Bool
+            if let lassoImg = lassoSnapshotImage {
+                image = lassoImg
+                isLasso = true
+            } else if let provider = canvasSnapshotProvider {
+                image = await provider()
+                isLasso = false
+            } else {
+                image = nil
+                isLasso = false
+            }
+            guard !Task.isCancelled, isActive else { return }
+            guard let image else {
+                showStatus("当前画布暂无可截取的图像内容")
+                return
+            }
+            let prompt = isLasso
+                ? "请识别并详细讲解我圈选的这张 InkNote 手写/题目截图，给出思路拆解、标准 LaTeX 公式推导和结论："
+                : "请结合这张 InkNote 当前画布视野截图，帮我分析/讲解其中的核心题目或笔记要点："
+            let baselineFingerprint = await controller.probeCurrentReplyFingerprint()
+            guard !Task.isCancelled, isActive else { return }
+            controller.injectImageIntoInput(image, promptText: prompt, autoSend: shouldAutoSend) { attached, injected, sent in
+                guard isActive else { return }
+                withAnimation(InkMotion.toast) {
+                    pendingBackfill = .explain
+                }
+                if attached || injected || sent {
+                    startWatchingForReply(initialFingerprint: baselineFingerprint)
+                }
+                if attached && sent {
+                    showStatus(isLasso ? "已将套索截图与提问发送给豆包" : "已将画布截图与提问发送给豆包")
+                } else if attached {
+                    showStatus("已将截图与提问填入豆包（同时已复制图片），点发送即可")
+                } else {
+                    showStatus("已将画布截图复制到剪贴板！在豆包输入框点击「粘贴」即可发图")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func insertTableFromReplyOrClipboard(completion: ((Bool) -> Void)? = nil) {
+        guard let onInsertTableToCanvas else {
+            completion?(false)
+            return
+        }
+        grabReplyOrClipboard(onEmpty: {
+            completion?(false)
+        }) { text, _, fromClipboard in
+            if let table = AIMarkdownTableExtractor.extract(from: text) {
+                onInsertTableToCanvas(table.title, table.rows)
+                showStatus(fromClipboard ? "已从剪贴板生成画布对比表格（\(table.rows.count)行）" : "已提取豆包表格并插入画布（\(table.rows.count)行）")
+                completion?(true)
+            } else {
+                showStatus("未检测到 Markdown 表格，可先点「一键生成表格」")
+                completion?(false)
+            }
+        }
+    }
+
+    @MainActor
+    private func insertStickyFromReplyOrClipboard(completion: ((Bool) -> Void)? = nil) {
+        guard let onInsertStickyToCanvas else {
+            completion?(false)
+            return
+        }
+        grabReplyOrClipboard(onEmpty: {
+            completion?(false)
+        }) { text, _, _ in
+            let formatted = AIFormulaExtractor.normalizeParagraphSpacing(text)
+            onInsertStickyToCanvas(formatted.isEmpty ? text : formatted)
+            showStatus("已贴为画布便利贴卡片")
+            completion?(true)
         }
     }
 

@@ -13,7 +13,7 @@ struct SmartLassoOverlayView: View {
     let onScaleStrokes: (Set<Int>, CGFloat, CGPoint) -> Void
     let onRecolorStrokes: (Set<Int>, String) -> Void
     let onConvertToText: (PKDrawing, CGRect, Set<Int>) -> Void
-    let onAskAI: (PKDrawing) -> Void
+    let onAskAI: (PKDrawing, CGRect) -> Void
     let onDuplicateStrokes: (Set<Int>) -> Void
     let onRasterizeToImage: (PKDrawing, CGRect) -> Void
     let onDeleteStrokes: (Set<Int>) -> Void
@@ -273,8 +273,8 @@ struct SmartLassoOverlayView: View {
             }
 
             lassoButton(icon: "sparkles", title: "问 AI", tint: .indigo) {
-                guard let sub = selectedSubDrawing() else { return }
-                onAskAI(sub)
+                guard let sub = selectedSubDrawing(), let bounds = selectedCanvasBounds else { return }
+                onAskAI(sub, bounds)
             }
 
             lassoButton(icon: "plus.square.on.square", title: "复制", tint: .orange) {

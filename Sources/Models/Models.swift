@@ -1389,6 +1389,7 @@ struct Draft: Identifiable, Codable, Hashable {
     var lastZoomScale: Double? = nil
 
     var recognizedText: String = ""
+    var aiChatHistory: [AIMessage] = []
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
 
@@ -1458,6 +1459,7 @@ struct Draft: Identifiable, Codable, Hashable {
         lastViewportCenterY: Double? = nil,
         lastZoomScale: Double? = nil,
         recognizedText: String = "",
+        aiChatHistory: [AIMessage] = [],
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -1491,6 +1493,7 @@ struct Draft: Identifiable, Codable, Hashable {
         self.lastViewportCenterY = lastViewportCenterY
         self.lastZoomScale = lastZoomScale
         self.recognizedText = recognizedText
+        self.aiChatHistory = aiChatHistory
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -1527,6 +1530,7 @@ struct Draft: Identifiable, Codable, Hashable {
         lastViewportCenterY = try c.decodeIfPresent(Double.self, forKey: .lastViewportCenterY)
         lastZoomScale = try c.decodeIfPresent(Double.self, forKey: .lastZoomScale)
         recognizedText = try c.decodeIfPresent(String.self, forKey: .recognizedText) ?? ""
+        aiChatHistory = try c.decodeIfPresent([AIMessage].self, forKey: .aiChatHistory) ?? []
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
@@ -1673,6 +1677,38 @@ enum AIAssistantMode: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum AIPanelLayoutMode: String, Codable, CaseIterable, Identifiable {
+    case floating = "悬浮窗"
+    case sideDock = "右侧分屏"
+    case widescreen = "宽屏大视图"
+
+    var id: String { rawValue }
+
+    var next: AIPanelLayoutMode {
+        switch self {
+        case .floating: return .sideDock
+        case .sideDock: return .widescreen
+        case .widescreen: return .floating
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .floating: return "rectangle.righthalf.inset.filled"
+        case .sideDock: return "arrow.up.left.and.arrow.down.right"
+        case .widescreen: return "rectangle.compress.vertical"
+        }
+    }
+
+    var nextHelpText: String {
+        switch self {
+        case .floating: return "切换为右侧分屏（边写笔记边用 AI，不遮挡工具栏）"
+        case .sideDock: return "展开宽屏大视图（适合桌面版与扫码）"
+        case .widescreen: return "还原常规悬浮窗"
+        }
+    }
+}
+
 enum AIReplyStyle: String, Codable, CaseIterable, Identifiable {
     case standard = "默认"
     case concise = "简洁重点"
@@ -1814,16 +1850,22 @@ struct AppSettings: Codable, Equatable {
     var aiOutlineMaxDepth: Int = 3
     var aiDisabledActions: [String] = []
     var preferredAIMode: AIAssistantMode = .api
+    var aiStreamingEnabled: Bool = true
+    var aiVisionEnabled: Bool = true
+    var aiDefaultLayoutMode: AIPanelLayoutMode = .floating
+    var aiSideDockWidth: Double = 420
+    var favoriteInkColors: [String] = ["#1C1C1E", "#007AFF", "#FF3B30", "#34C759"]
     var doubaoCustomPrompt: String = AppSettings.defaultDoubaoAdaptationPrompt
     var doubaoUseDesktopUA: Bool = false
 
     static let defaultDoubaoAdaptationPrompt: String = """
-你现在运行在 iPad 笔记软件 InkNote 的悬浮助手中，请严格遵守以下输出规范，方便我一键导入画布、导图和闪卡：
+你现在运行在 iPad 笔记软件 InkNote 的悬浮助手中，请严格遵守以下输出规范，方便我一键导入画布、导图、表格和闪卡：
 1. 直接输出干净、结构化的核心内容，省去多余寒暄与客套；
 2. 数学、物理、化学公式请使用标准 LaTeX（行内 `$...$`，独立公式 `$$...$$`）；
 3. 当我要求生成「思维导图」或「知识结构」时，请严格使用 `# 主题` / `## 分支` / `- 要点` 的纯 Markdown 层级列表；
 4. 当我要求生成「复习闪卡 / 抽背题」时，请严格按逐组 `Q: 问题` 换行 `A: 简洁答案` 的格式输出，便于 InkNote 自动解析；
-5. 题目讲解按「思路拆解 → 关键步骤 → 最终结论/易错点」分条清晰排版。
+5. 当我要求「对比 / 整理表格」时，请使用标准 Markdown 表格（`| 维度 | 对象A | 对象B |`），便于 InkNote 一键生成可编辑画布对比表格；
+6. 题目讲解按「思路拆解 → 关键步骤 → 最终结论/易错点」分条清晰排版。
 """
 
     // 思维导图和流程图
@@ -1919,6 +1961,11 @@ struct AppSettings: Codable, Equatable {
         aiOutlineMaxDepth = try c.decodeIfPresent(Int.self, forKey: .aiOutlineMaxDepth) ?? d.aiOutlineMaxDepth
         aiDisabledActions = try c.decodeIfPresent([String].self, forKey: .aiDisabledActions) ?? d.aiDisabledActions
         preferredAIMode = try c.decodeIfPresent(AIAssistantMode.self, forKey: .preferredAIMode) ?? d.preferredAIMode
+        aiStreamingEnabled = try c.decodeIfPresent(Bool.self, forKey: .aiStreamingEnabled) ?? d.aiStreamingEnabled
+        aiVisionEnabled = try c.decodeIfPresent(Bool.self, forKey: .aiVisionEnabled) ?? d.aiVisionEnabled
+        aiDefaultLayoutMode = try c.decodeIfPresent(AIPanelLayoutMode.self, forKey: .aiDefaultLayoutMode) ?? d.aiDefaultLayoutMode
+        aiSideDockWidth = try c.decodeIfPresent(Double.self, forKey: .aiSideDockWidth) ?? d.aiSideDockWidth
+        favoriteInkColors = try c.decodeIfPresent([String].self, forKey: .favoriteInkColors) ?? d.favoriteInkColors
         doubaoCustomPrompt = try c.decodeIfPresent(String.self, forKey: .doubaoCustomPrompt) ?? d.doubaoCustomPrompt
         doubaoUseDesktopUA = try c.decodeIfPresent(Bool.self, forKey: .doubaoUseDesktopUA) ?? d.doubaoUseDesktopUA
         mindMapConnectorStyle = try c.decodeIfPresent(MindMapConnectorStyle.self, forKey: .mindMapConnectorStyle) ?? d.mindMapConnectorStyle

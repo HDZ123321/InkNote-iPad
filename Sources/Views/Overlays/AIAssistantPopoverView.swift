@@ -1,34 +1,5 @@
 import SwiftUI
-
-enum AIPanelLayoutMode: String, CaseIterable {
-    case floating = "悬浮窗"
-    case sideDock = "右侧分屏"
-    case widescreen = "宽屏大视图"
-
-    var next: AIPanelLayoutMode {
-        switch self {
-        case .floating: return .sideDock
-        case .sideDock: return .widescreen
-        case .widescreen: return .floating
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .floating: return "rectangle.righthalf.inset.filled"
-        case .sideDock: return "arrow.up.left.and.arrow.down.right"
-        case .widescreen: return "rectangle.compress.vertical"
-        }
-    }
-
-    var nextHelpText: String {
-        switch self {
-        case .floating: return "切换为右侧分屏（边写笔记边用 AI）"
-        case .sideDock: return "展开宽屏大视图（适合桌面版与扫码）"
-        case .widescreen: return "还原常规悬浮窗"
-        }
-    }
-}
+import UIKit
 
 struct AIAssistantPopoverView: View {
     let settings: AppSettings
@@ -37,14 +8,23 @@ struct AIAssistantPopoverView: View {
     @Binding var doubaoUseDesktopUA: Bool
     var containerSize: CGSize = CGSize(width: 1194, height: 834)
     var isPanelVisible: Bool = true
+    var externalLayoutMode: Binding<AIPanelLayoutMode>? = nil
+    var externalSideDockWidth: Binding<Double>? = nil
+    var draftSyncId: UUID? = nil
+    var persistedMessages: [AIMessage] = []
+    var onMessagesChanged: (([AIMessage]) -> Void)? = nil
     let doubaoController: DoubaoWebController
     let canvasContextProvider: @MainActor () async -> String
     var fullCanvasContextProvider: (@MainActor () async -> String)? = nil
+    var canvasSnapshotProvider: (@MainActor () async -> UIImage?)? = nil
+    var lassoSnapshotImage: UIImage? = nil
     var selectionBanner: String? = nil
     var onClearSelection: (() -> Void)? = nil
     let onInsertTextToCanvas: (String) -> Void
+    var onInsertStickyToCanvas: ((String) -> Void)? = nil
     let onInsertMindMapToCanvas: (String) -> Void
     var onInsertFormulaToCanvas: ((String) -> Void)? = nil
+    var onInsertTableToCanvas: ((String, [[String]]) -> Void)? = nil
     let onOpenAISettings: () -> Void
     let onSettingsChanged: () -> Void
     let onClose: () -> Void
@@ -58,14 +38,27 @@ struct AIAssistantPopoverView: View {
     @State private var messages: [AIMessage] = []
     @State private var parsedFlashcardsCache: [UUID: [LearnFlashcard]] = [:]
     @State private var extractedFormulaCache: [UUID: String] = [:]
+    @State private var extractedFormulaCountCache: [UUID: Int] = [:]
+    @State private var extractedTableCache: [UUID: AIMarkdownTableExtractor.ParsedTable] = [:]
+    @State private var expandedReasoningIds: Set<UUID> = []
     @State private var inputText: String = ""
     @State private var isLoading: Bool = false
+    @State private var streamingMessageId: UUID? = nil
     @State private var activeRequestTask: Task<Void, Never>? = nil
     @State private var sessionEpoch: Int = 0
     @State private var includeCanvasContext: Bool = true
     @State private var useFullCanvasContext: Bool = false
-    @State private var layoutMode: AIPanelLayoutMode = .floating
+    @State private var manualAttachedImage: UIImage? = nil
+    @State private var manualAttachedImageHint: String? = nil
+    @State private var dismissAutoLassoImage: Bool = false
+    @State private var isCapturingSnapshot: Bool = false
+    @State private var localLayoutMode: AIPanelLayoutMode = .floating
+    @State private var localSideDockWidth: Double = 420
+    @State private var resizeStartWidth: Double? = nil
+    @State private var isResizingDock: Bool = false
+    @GestureState private var isResizeGestureActive: Bool = false
     @State private var hasMountedDoubao: Bool = false
+    @State private var hasHydratedHistory: Bool = false
     @State private var errorMessage: String?
     @State private var copiedMessageId: UUID? = nil
     @State private var statusToastMessage: String? = nil
@@ -76,12 +69,52 @@ struct AIAssistantPopoverView: View {
     @State private var isDraggingPanel: Bool = false
     @GestureState private var isDragGestureActive: Bool = false
 
+    private var activeLayoutMode: AIPanelLayoutMode {
+        externalLayoutMode?.wrappedValue ?? localLayoutMode
+    }
+
+    private func setLayoutMode(_ mode: AIPanelLayoutMode) {
+        if let binding = externalLayoutMode {
+            binding.wrappedValue = mode
+        } else {
+            localLayoutMode = mode
+        }
+    }
+
+    private var activeSideDockWidth: Double {
+        externalSideDockWidth?.wrappedValue ?? localSideDockWidth
+    }
+
+    private func setSideDockWidth(_ width: Double) {
+        let minW: Double = 330
+        let maxW: Double = max(360, min(680, Double(containerSize.width) * 0.56))
+        let clamped = min(max(width, minW), maxW)
+        if let binding = externalSideDockWidth {
+            binding.wrappedValue = clamped
+        } else {
+            localSideDockWidth = clamped
+        }
+    }
+
+    private var effectiveAttachedImage: (image: UIImage, hint: String, isManual: Bool)? {
+        if let manual = manualAttachedImage {
+            return (manual, manualAttachedImageHint ?? "当前画布视野截图", true)
+        }
+        if !dismissAutoLassoImage,
+           settings.aiVisionEnabled,
+           settings.aiLassoReferenceMode == .selectionImage,
+           let lassoImg = lassoSnapshotImage {
+            return (lassoImg, "套索选区截图", false)
+        }
+        return nil
+    }
+
     private var primaryActions: [AIQuickAction] {
         [AIQuickAction.translate, .explainConcept, .summarize, .solveProblem]
             .filter { !settings.aiDisabledActions.contains($0.rawValue) }
     }
     private var studyActions: [AIQuickAction] {
-        [AIQuickAction.dictation, .quiz, .flashcards, .mindMap]
+        [AIQuickAction.dictation, .quiz, .flashcards, .mindMap, .makeTable, .extractFormulas]
             .filter { !settings.aiDisabledActions.contains($0.rawValue) }
     }
 
@@ -89,22 +122,23 @@ struct AIAssistantPopoverView: View {
         let maxW = max(280, containerSize.width - 24)
         let maxH = max(260, containerSize.height - 28)
         let isDoubao = (aiMode == .doubaoWeb)
-        switch layoutMode {
+        switch activeLayoutMode {
         case .floating:
             if isDoubao {
                 let targetW = max(320, min(500, containerSize.width * 0.44))
                 let targetH = max(340, min(containerSize.height - 96, 720))
                 return CGSize(width: min(maxW, targetW), height: min(maxH, targetH))
             } else {
-                let targetW = max(310, min(420, containerSize.width * 0.37))
-                let targetH = max(340, min(containerSize.height - 104, 610))
+                let targetW = max(310, min(430, containerSize.width * 0.38))
+                let targetH = max(340, min(containerSize.height - 104, 630))
                 return CGSize(width: min(maxW, targetW), height: min(maxH, targetH))
             }
         case .sideDock:
-            let targetW = max(340, min(isDoubao ? 560 : 480, containerSize.width * 0.46))
+            let preferredW = CGFloat(activeSideDockWidth)
+            let targetW = max(330, min(min(680, containerSize.width * 0.56), preferredW))
             return CGSize(width: min(maxW, targetW), height: maxH)
         case .widescreen:
-            let targetW = max(380, min(isDoubao ? 940 : 660, containerSize.width * (isDoubao ? 0.84 : 0.62)))
+            let targetW = max(380, min(isDoubao ? 940 : 680, containerSize.width * (isDoubao ? 0.84 : 0.64)))
             return CGSize(width: min(maxW, targetW), height: maxH)
         }
     }
@@ -117,7 +151,7 @@ struct AIAssistantPopoverView: View {
     }
 
     private var defaultOffsetForCurrentMode: CGSize {
-        switch layoutMode {
+        switch activeLayoutMode {
         case .floating:
             let b = dragBounds
             return CGSize(width: 0, height: min(64, b.maxY))
@@ -132,6 +166,7 @@ struct AIAssistantPopoverView: View {
                 state = true
             }
             .onChanged { value in
+                guard activeLayoutMode == .floating else { return }
                 if dragStartOffset == nil {
                     dragStartOffset = panelOffset
                     isDraggingPanel = true
@@ -152,6 +187,12 @@ struct AIAssistantPopoverView: View {
     private func finishPanelDrag() {
         dragStartOffset = nil
         isDraggingPanel = false
+        if activeLayoutMode != .floating {
+            if panelOffset != .zero {
+                withAnimation(InkMotion.drawer) { panelOffset = .zero }
+            }
+            return
+        }
         let b = dragBounds
         let cx = min(max(panelOffset.width, b.minX), b.maxX)
         let cy = min(max(panelOffset.height, b.minY), b.maxY)
@@ -169,22 +210,56 @@ struct AIAssistantPopoverView: View {
     var body: some View {
         let size: CGSize = resolvedPanelSize
 
-        VStack(spacing: 0) {
-            panelHeaderBar
-            selectionBannerView
-            panelContentLayer
+        ZStack(alignment: .leading) {
+            VStack(spacing: 0) {
+                panelHeaderBar
+                selectionBannerView
+                panelContentLayer
+            }
+            .frame(width: size.width, height: size.height)
+            .liquidGlassCard(cornerRadius: activeLayoutMode == .sideDock ? 24 : 28, interactive: false)
+
+            // Interactive Left-Edge Resize Handle in Side-Dock Split Mode on iPad
+            if activeLayoutMode == .sideDock && containerSize.width >= 760 {
+                sideDockResizeHandle
+            }
         }
-        .frame(width: size.width, height: size.height)
-        .liquidGlassCard(cornerRadius: 28, interactive: false)
         .offset(x: panelOffset.width, y: panelOffset.height)
         .transaction { txn in
-            if isDraggingPanel { txn.animation = nil }
+            if isDraggingPanel || isResizingDock { txn.animation = nil }
         }
         .onAppear {
+            if externalLayoutMode == nil {
+                localLayoutMode = settings.aiDefaultLayoutMode
+            }
+            if externalSideDockWidth == nil {
+                localSideDockWidth = settings.aiSideDockWidth
+            }
             if aiMode == .doubaoWeb {
                 hasMountedDoubao = true
             }
+            if !hasHydratedHistory {
+                hydrateHistory(from: persistedMessages)
+                hasHydratedHistory = true
+            }
             panelOffset = defaultOffsetForCurrentMode
+        }
+        .onChange(of: draftSyncId) { _, _ in
+            cancelActiveRequest()
+            manualAttachedImage = nil
+            manualAttachedImageHint = nil
+            dismissAutoLassoImage = false
+            hydrateHistory(from: persistedMessages)
+        }
+        .onChange(of: lassoSnapshotImage != nil) { _, hasLassoImg in
+            if hasLassoImg {
+                dismissAutoLassoImage = false
+            }
+        }
+        .onChange(of: activeLayoutMode) { _, _ in
+            withAnimation(InkMotion.drawer) {
+                panelOffset = defaultOffsetForCurrentMode
+            }
         }
         .onChange(of: containerSize) { _, _ in
             finishPanelDrag()
@@ -203,13 +278,53 @@ struct AIAssistantPopoverView: View {
                 finishPanelDrag()
             }
         }
+        .onChange(of: isResizeGestureActive) { _, active in
+            if !active && isResizingDock {
+                resizeStartWidth = nil
+                isResizingDock = false
+                onSettingsChanged()
+            }
+        }
         .sheet(item: $activeFlashcardDeck) { deck in
             LearnFlashcardsView(cards: deck.cards)
         }
     }
 
+    private var sideDockResizeHandle: some View {
+        ZStack {
+            Color.clear
+                .frame(width: 20, height: 110)
+            Capsule()
+                .fill(isResizingDock ? Color.accentColor : Color.primary.opacity(0.24))
+                .frame(width: isResizingDock ? 5 : 4, height: isResizingDock ? 56 : 42)
+        }
+        .contentShape(Rectangle())
+        .offset(x: -7)
+        .gesture(
+            DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .updating($isResizeGestureActive) { _, state, _ in
+                    state = true
+                }
+                .onChanged { val in
+                    if resizeStartWidth == nil {
+                        resizeStartWidth = activeSideDockWidth
+                        isResizingDock = true
+                    }
+                    if let startW = resizeStartWidth {
+                        // Panel is anchored on the right, so dragging left (negative width) increases panel width.
+                        setSideDockWidth(startW - Double(val.translation.width))
+                    }
+                }
+                .onEnded { _ in
+                    resizeStartWidth = nil
+                    isResizingDock = false
+                    onSettingsChanged()
+                }
+        )
+        .help("左右拖动调节分屏宽度")
+    }
+
     private var panelHeaderBar: some View {
-        // Compact Draggable Grip + Mode Switcher Bar (strictly bounded height — ZERO greedy blank space!)
         VStack(spacing: 2) {
             panelDragGrip
             panelHeaderToolbar
@@ -218,7 +333,7 @@ struct AIAssistantPopoverView: View {
     }
 
     private var panelDragGrip: some View {
-        let gripOpacity: Double = isDraggingPanel ? 0.35 : 0.18
+        let gripOpacity: Double = isDraggingPanel ? 0.38 : 0.18
         return ZStack {
             Color.clear
             Capsule()
@@ -231,8 +346,9 @@ struct AIAssistantPopoverView: View {
         .gesture(panelDragGesture)
         .onTapGesture(count: 2) {
             withAnimation(InkMotion.drawer) {
-                layoutMode = layoutMode.next
+                setLayoutMode(activeLayoutMode.next)
                 panelOffset = defaultOffsetForCurrentMode
+                onSettingsChanged()
             }
         }
     }
@@ -245,7 +361,6 @@ struct AIAssistantPopoverView: View {
 
             modeSwitcherTabs
 
-            // Draggable empty space between switcher and trailing buttons (explicit fixed height so it NEVER expands vertically!)
             Color.clear
                 .frame(maxWidth: .infinity)
                 .frame(height: 30)
@@ -273,7 +388,12 @@ struct AIAssistantPopoverView: View {
             messages.removeAll()
             parsedFlashcardsCache.removeAll()
             extractedFormulaCache.removeAll()
+            extractedFormulaCountCache.removeAll()
+            extractedTableCache.removeAll()
+            expandedReasoningIds.removeAll()
             errorMessage = nil
+            onMessagesChanged?([])
+            showStatusToast("已清空当前草稿对话")
         } label: {
             Image(systemName: "clock.arrow.circlepath")
                 .font(.subheadline.weight(.medium))
@@ -285,7 +405,6 @@ struct AIAssistantPopoverView: View {
     }
 
     private var modeSwitcherTabs: some View {
-        // Mode Switcher Capsule: API 助手 | 网页豆包
         LiquidGlassTravellingTabs(
             items: AIAssistantMode.allCases,
             selection: $aiMode,
@@ -340,7 +459,6 @@ struct AIAssistantPopoverView: View {
             : "已关闭画布上下文（点击开启）"
 
         return Button {
-            // 3-state cycle: focused/lasso -> full canvas (if available) -> off -> focused/lasso
             if !includeCanvasContext {
                 includeCanvasContext = true
                 useFullCanvasContext = false
@@ -367,17 +485,24 @@ struct AIAssistantPopoverView: View {
     private var layoutModeToggleButton: some View {
         Button {
             withAnimation(InkMotion.drawer) {
-                layoutMode = layoutMode.next
+                let next = activeLayoutMode.next
+                setLayoutMode(next)
                 panelOffset = defaultOffsetForCurrentMode
+                onSettingsChanged()
+                showStatusToast("已切换布局：\(next.rawValue)")
             }
         } label: {
-            Image(systemName: layoutMode.systemImage)
+            Image(systemName: activeLayoutMode.systemImage)
                 .font(.subheadline.weight(.medium))
+                .foregroundStyle(activeLayoutMode == .sideDock ? Color.accentColor : Color.primary)
                 .frame(width: 28, height: 28)
-                .background(Color.primary.opacity(0.06), in: Circle())
+                .background(
+                    (activeLayoutMode == .sideDock ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06)),
+                    in: Circle()
+                )
         }
         .buttonStyle(.liquidGlassPress)
-        .help(layoutMode.nextHelpText)
+        .help(activeLayoutMode.nextHelpText)
     }
 
     private var closePanelButton: some View {
@@ -392,12 +517,23 @@ struct AIAssistantPopoverView: View {
 
     @ViewBuilder
     private var selectionBannerView: some View {
-        // Quoted Smart Lasso Selection Banner (shared by BOTH API & Web Doubao modes!)
         if let selectionText = selectionBanner, !selectionText.isEmpty {
             HStack(spacing: 8) {
-                Image(systemName: "lasso")
-                    .font(.caption.bold())
-                    .foregroundStyle(Color.indigo)
+                if let img = lassoSnapshotImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 30, height: 30)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Color.indigo.opacity(0.35), lineWidth: 0.8)
+                        )
+                } else {
+                    Image(systemName: "lasso")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color.indigo)
+                }
                 Text("已引用套索选区：\(selectionText)")
                     .font(.caption)
                     .foregroundStyle(.primary)
@@ -413,7 +549,7 @@ struct AIAssistantPopoverView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.vertical, 7)
             .background(Color.indigo.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .padding(.horizontal, 14)
             .padding(.bottom, 6)
@@ -421,7 +557,6 @@ struct AIAssistantPopoverView: View {
     }
 
     private var panelContentLayer: some View {
-        // Keep Web Doubao & API Assistant mounted in ZStack so switching tabs NEVER destroys or reloads WKWebView!
         ZStack {
             doubaoLayerView
             apiModeBodyView
@@ -436,14 +571,18 @@ struct AIAssistantPopoverView: View {
                 controller: doubaoController,
                 customPrompt: $doubaoCustomPrompt,
                 useDesktopUA: $doubaoUseDesktopUA,
-                isExpanded: layoutMode == .widescreen,
+                isExpanded: activeLayoutMode == .widescreen,
                 isActive: isPanelVisible && isDoubaoMode,
                 canvasContextProvider: canvasContextProvider,
                 fullCanvasContextProvider: fullCanvasContextProvider,
+                canvasSnapshotProvider: canvasSnapshotProvider,
+                lassoSnapshotImage: lassoSnapshotImage,
                 selectionBanner: selectionBanner,
                 onInsertTextToCanvas: onInsertTextToCanvas,
+                onInsertStickyToCanvas: onInsertStickyToCanvas,
                 onInsertMindMapToCanvas: onInsertMindMapToCanvas,
                 onInsertFormulaToCanvas: onInsertFormulaToCanvas,
+                onInsertTableToCanvas: onInsertTableToCanvas,
                 onOpenFlashcards: { cards in
                     guard !cards.isEmpty else { return }
                     activeFlashcardDeck = FlashcardDeckPresentation(cards: cards)
@@ -503,6 +642,7 @@ struct AIAssistantPopoverView: View {
                 Text(err)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(3)
                 Spacer()
                 Button("去设置") {
                     onOpenAISettings()
@@ -519,7 +659,6 @@ struct AIAssistantPopoverView: View {
 
     @ViewBuilder
     private var apiFollowUpChipsView: some View {
-        // Quick Follow-Up Chips when chatting in API Mode
         if !messages.isEmpty && !isLoading {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -528,6 +667,11 @@ struct AIAssistantPopoverView: View {
                     }
                     apiQuickChip("转导图", icon: "point.3.connected.trianglepath.dotted") {
                         sendPrompt("请将上述内容整理为纯 Markdown 思维导图（仅用 # / ## / - 层级）。", isMindMap: true)
+                    }
+                    if onInsertTableToCanvas != nil {
+                        apiQuickChip("转表格", icon: "tablecells") {
+                            sendPrompt("请把上述核心内容整理为一个标准 Markdown 对比表格（`| 维度 | ... |`，3–5 列），方便一键生成画布表格。", isMindMap: false)
+                        }
                     }
                     apiQuickChip("出闪卡", icon: "rectangle.on.rectangle.angled") {
                         sendPrompt("请根据上述内容生成 5 张复习抽背闪卡，严格按 Q: 问题 换行 A: 答案 格式输出。", isMindMap: false)
@@ -564,7 +708,52 @@ struct AIAssistantPopoverView: View {
             : Color.black.opacity(0.08)
 
         return VStack(spacing: 8) {
-            TextField("想知道什么，尽管问", text: $inputText, axis: .vertical)
+            if let attachment = effectiveAttachedImage {
+                HStack(spacing: 8) {
+                    Image(uiImage: attachment.image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 42, height: 32)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 0.9)
+                        )
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(attachment.hint)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text("发送时将以多模态识图传给 AI")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Button {
+                        withAnimation(.snappy) {
+                            if attachment.isManual {
+                                manualAttachedImage = nil
+                                manualAttachedImageHint = nil
+                            } else {
+                                dismissAutoLassoImage = true
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            TextField("想知道什么，尽管问（⌘↵ 发送）", text: $inputText, axis: .vertical)
                 .font(.subheadline)
                 .lineLimit(1...4)
                 .padding(.horizontal, 4)
@@ -592,10 +781,44 @@ struct AIAssistantPopoverView: View {
                 apiContextScopeToggleButton
             }
 
+            if canvasSnapshotProvider != nil && settings.aiVisionEnabled {
+                apiAttachSnapshotButton
+            }
+
             Spacer(minLength: 4)
 
-            apiSendButton
+            apiSendOrStopButton
         }
+    }
+
+    private var apiAttachSnapshotButton: some View {
+        let hasAttachment = effectiveAttachedImage != nil
+        return Button {
+            captureViewportSnapshotForAPI()
+        } label: {
+            HStack(spacing: 4) {
+                if isCapturingSnapshot {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "camera.viewfinder")
+                        .font(.system(size: 10.5, weight: .bold))
+                }
+                Text(hasAttachment ? "重拍视野" : "拍视野")
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(hasAttachment ? Color.pink : Color.primary.opacity(0.8))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                hasAttachment ? Color.pink.opacity(0.13) : Color.primary.opacity(0.06),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.liquidGlassPress(material: hasAttachment ? .tinted : .clear))
+        .disabled(isCapturingSnapshot || isLoading)
+        .help("截取当前画布视野图片，发送给多模态 AI 识图解题")
     }
 
     private var apiIncludeContextButton: some View {
@@ -629,8 +852,8 @@ struct AIAssistantPopoverView: View {
             ? "doc.richtext"
             : (selectionBanner != nil ? "lasso" : "scope")
         let labelText: String = useFullCanvasContext
-            ? "画布全文上下文"
-            : (selectionBanner != nil ? "当前套索上下文" : "当前焦点/套索上下文")
+            ? "全文"
+            : (selectionBanner != nil ? "套索" : "焦点")
         let tintColor: Color = useFullCanvasContext ? Color.accentColor : Color.indigo
         let bgColor: Color = tintColor.opacity(0.12)
         let borderColor: Color = tintColor.opacity(0.24)
@@ -656,35 +879,53 @@ struct AIAssistantPopoverView: View {
             )
         }
         .buttonStyle(.liquidGlassPress(material: .tinted))
-        .help("点击一键切换「画布全文上下文」与「当前焦点/套索上下文」")
+        .help("点击切换「画布全文上下文」与「当前焦点/套索上下文」")
     }
 
-    private var apiSendButton: some View {
-        let trimmed: String = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isDisabled: Bool = trimmed.isEmpty || isLoading
-        let fillColor: Color = isDisabled ? Color.gray.opacity(0.35) : Color.accentColor
+    private var apiSendOrStopButton: some View {
+        Group {
+            if isLoading {
+                Button {
+                    stopActiveGenerationKeepingPartial()
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.caption.bold())
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(Circle().fill(Color.red.gradient))
+                }
+                .buttonStyle(.liquidGlassPress(material: .tinted))
+                .help("停止生成")
+            } else {
+                let trimmed: String = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let canSendWithImageOnly = effectiveAttachedImage != nil
+                let isDisabled: Bool = trimmed.isEmpty && !canSendWithImageOnly
+                let fillColor: Color = isDisabled ? Color.gray.opacity(0.35) : Color.accentColor
 
-        return Button {
-            let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !q.isEmpty, !isLoading else { return }
-            inputText = ""
-            sendPrompt(q, isMindMap: false)
-        } label: {
-            Image(systemName: "arrow.up")
-                .font(.subheadline.bold())
-                .foregroundStyle(.white)
-                .frame(width: 30, height: 30)
-                .background(Circle().fill(fillColor))
+                Button {
+                    let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let resolvedPrompt = q.isEmpty ? "请识别并详细讲解这张画布截图中的核心内容或题目，给出清晰步骤与公式推导。" : q
+                    inputText = ""
+                    sendPrompt(resolvedPrompt, isMindMap: false)
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(Circle().fill(fillColor))
+                }
+                .buttonStyle(.liquidGlassPress(material: .tinted))
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(isDisabled)
+            }
         }
-        .buttonStyle(.liquidGlassPress(material: .tinted))
-        .disabled(isDisabled)
     }
 
     private var welcomeQuickActionsView: some View {
         ScrollView(.vertical, showsIndicators: true) {
-            VStack(spacing: 16) {
+            VStack(spacing: 14) {
                 Image(systemName: "sparkle")
-                    .font(.system(size: 38, weight: .light))
+                    .font(.system(size: 36, weight: .light))
                     .foregroundStyle(
                         LinearGradient(
                             colors: [Color(hex: "#5856D6"), Color(hex: "#007AFF")],
@@ -692,22 +933,22 @@ struct AIAssistantPopoverView: View {
                             endPoint: .bottomTrailing
                         )
                     )
-                    .padding(.top, 10)
+                    .padding(.top, 8)
 
                 Text("想让 InkNote AI 做点什么？")
                     .font(.headline)
 
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 9) {
                     ForEach(primaryActions) { action in
                         quickActionButton(action)
                     }
                 }
 
-                Text("or")
-                    .font(.caption)
+                Text("画布学习工具")
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.tertiary)
 
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 9) {
                     ForEach(studyActions) { action in
                         quickActionButton(action)
                     }
@@ -716,16 +957,16 @@ struct AIAssistantPopoverView: View {
                 Button(action: onOpenAISettings) {
                     HStack(spacing: 6) {
                         Image(systemName: "graduationcap.fill")
-                        Text(settings.aiAPIKey.isEmpty ? "配置你的 AI 接口（支持 OpenAI / DeepSeek / Gemini）" : "当前模型：\(settings.aiModel)")
+                        Text(settings.aiAPIKey.isEmpty ? "配置你的 AI 接口（支持 OpenAI / DeepSeek / Gemini）" : "当前模型：\(settings.aiModel)\(settings.aiStreamingEnabled ? " · 流式" : "")")
                             .font(.caption.weight(.medium))
                     }
                     .foregroundStyle(Color.accentColor)
                 }
                 .buttonStyle(.plain)
-                .padding(.top, 4)
+                .padding(.top, 2)
             }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 14)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -737,7 +978,7 @@ struct AIAssistantPopoverView: View {
             HStack(spacing: 8) {
                 Image(systemName: action.systemImage)
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(action.isStudyTool ? Color.indigo : .secondary)
                     .frame(width: 20)
                 Text(action.title)
                     .font(.subheadline.weight(.medium))
@@ -746,7 +987,7 @@ struct AIAssistantPopoverView: View {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 11)
+            .padding(.vertical, 10)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(Color.primary.opacity(0.06))
@@ -768,26 +1009,26 @@ struct AIAssistantPopoverView: View {
                         messageBubbleRow(msg)
                     }
 
-                    if isLoading {
+                    if isLoading && streamingMessageId == nil {
                         chatLoadingIndicatorView
                     }
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id("chat-bottom-anchor")
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 15)
                 .padding(.vertical, 8)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onChange(of: messages.count) { _, _ in
-                if let lastId = messages.last?.id {
-                    withAnimation(.easeOut(duration: 0.22)) {
-                        proxy.scrollTo(lastId, anchor: .bottom)
-                    }
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
                 }
             }
-            .onChange(of: isLoading) { _, loading in
-                if loading {
-                    withAnimation(.easeOut(duration: 0.22)) {
-                        proxy.scrollTo("loading-indicator", anchor: .bottom)
-                    }
+            .onChange(of: messages.last?.content.count ?? 0) { _, _ in
+                if isLoading {
+                    proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
                 }
             }
         }
@@ -810,24 +1051,105 @@ struct AIAssistantPopoverView: View {
     }
 
     private func messageBubbleRow(_ msg: AIMessage) -> some View {
-        let bubbleFill: Color = msg.isUser ? Color.accentColor : Color(uiColor: .secondarySystemBackground)
-        let textColor: Color = msg.isUser ? .white : .primary
+        let isCurrentlyStreaming = (streamingMessageId == msg.id && isLoading)
+        let bubbleFill: Color = msg.isUser
+            ? Color.accentColor
+            : (colorScheme == .dark ? Color.white.opacity(0.08) : Color(uiColor: .secondarySystemBackground))
         let rowAlignment: HorizontalAlignment = msg.isUser ? .trailing : .leading
         let frameAlignment: Alignment = msg.isUser ? .trailing : .leading
 
         return VStack(alignment: rowAlignment, spacing: 6) {
-            Text(msg.content)
-                .font(.subheadline)
-                .textSelection(.enabled)
+            if msg.isUser {
+                VStack(alignment: .trailing, spacing: 4) {
+                    if let imgHint = msg.attachedImageHint, !imgHint.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "photo.fill")
+                                .font(.system(size: 10))
+                            Text(imgHint)
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.18), in: Capsule())
+                    }
+                    Text(msg.content)
+                        .font(.subheadline)
+                        .textSelection(.enabled)
+                        .foregroundStyle(.white)
+                }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
                         .fill(bubbleFill)
                 )
-                .foregroundStyle(textColor)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    // Collapsible Reasoning Process Pill (for DeepSeek-R1 / QwQ / reasoning models)
+                    if let reasoning = msg.reasoningSummary, !reasoning.isEmpty {
+                        let expanded = expandedReasoningIds.contains(msg.id)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Button {
+                                withAnimation(.snappy) {
+                                    if expanded {
+                                        expandedReasoningIds.remove(msg.id)
+                                    } else {
+                                        expandedReasoningIds.insert(msg.id)
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "brain.head.profile")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text(isCurrentlyStreaming && msg.content.isEmpty ? "深度思考中..." : "思考过程（\(reasoning.count)字）")
+                                        .font(.caption2.weight(.semibold))
+                                    Spacer(minLength: 4)
+                                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                }
+                                .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
 
-            if !msg.isUser {
+                            if expanded {
+                                Text(reasoning)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .padding(.top, 2)
+                            }
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+
+                    if msg.content.isEmpty && isCurrentlyStreaming {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("正在生成回复...")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        AIMarkdownMessageBody(rawText: msg.content, isStreaming: isCurrentlyStreaming)
+                    }
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .fill(bubbleFill)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.7)
+                )
+            }
+
+            if !msg.isUser && !isCurrentlyStreaming && !msg.content.isEmpty {
                 assistantMessageActionsBar(for: msg)
             }
         }
@@ -838,13 +1160,27 @@ struct AIAssistantPopoverView: View {
     private func assistantMessageActionsBar(for msg: AIMessage) -> some View {
         let parsedCards: [LearnFlashcard] = parsedFlashcardsCache[msg.id] ?? []
         let extractedFormula: String? = extractedFormulaCache[msg.id]
+        let formulaCount: Int = extractedFormulaCountCache[msg.id] ?? 1
+        let extractedTable: AIMarkdownTableExtractor.ParsedTable? = extractedTableCache[msg.id]
         let isCopied: Bool = copiedMessageId == msg.id
 
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                if let onInsertTableToCanvas, let table = extractedTable {
+                    messageActionPill(
+                        title: "转对比表格(\(table.rows.count)行)",
+                        icon: "tablecells",
+                        tint: .teal,
+                        prominent: true
+                    ) {
+                        onInsertTableToCanvas(table.title, table.rows)
+                        showStatusToast("已将 AI 表格转为可编辑画布对比表格")
+                    }
+                }
+
                 if let onInsertFormulaToCanvas, let formula = extractedFormula {
                     messageActionPill(
-                        title: "转公式卡片",
+                        title: formulaCount > 1 ? "转公式卡片(\(formulaCount))" : "转公式卡片",
                         icon: "function",
                         tint: .indigo,
                         prominent: true
@@ -864,6 +1200,18 @@ struct AIAssistantPopoverView: View {
                     showStatusToast("已插入画布文本框")
                 }
 
+                if let onInsertStickyToCanvas {
+                    messageActionPill(
+                        title: "便利贴",
+                        icon: "note.text",
+                        tint: .orange,
+                        prominent: false
+                    ) {
+                        onInsertStickyToCanvas(msg.content)
+                        showStatusToast("已插入画布便利贴卡片")
+                    }
+                }
+
                 messageActionPill(
                     title: "转思维导图",
                     icon: "point.3.connected.trianglepath.dotted",
@@ -875,7 +1223,7 @@ struct AIAssistantPopoverView: View {
                 }
 
                 messageActionPill(
-                    title: parsedCards.isEmpty ? "生成闪卡" : "打开闪卡练习(\(parsedCards.count))",
+                    title: parsedCards.isEmpty ? "生成闪卡" : "闪卡练习(\(parsedCards.count))",
                     icon: "rectangle.on.rectangle.angled",
                     tint: .purple,
                     prominent: !parsedCards.isEmpty
@@ -950,6 +1298,47 @@ struct AIAssistantPopoverView: View {
         return selectionBanner != nil ? "当前套索上下文" : "当前焦点/套索上下文"
     }
 
+    private func hydrateHistory(from saved: [AIMessage]) {
+        messages = saved
+        parsedFlashcardsCache.removeAll()
+        extractedFormulaCache.removeAll()
+        extractedFormulaCountCache.removeAll()
+        extractedTableCache.removeAll()
+        for msg in saved where !msg.isUser && !msg.content.isEmpty {
+            indexAssistantArtifacts(for: msg)
+        }
+    }
+
+    private func indexAssistantArtifacts(for msg: AIMessage) {
+        parsedFlashcardsCache[msg.id] = LearnFlashcard.parse(from: msg.content)
+        let formulas = AIFormulaExtractor.extractAll(from: msg.content, maxItems: 8)
+        if !formulas.isEmpty {
+            extractedFormulaCache[msg.id] = formulas.joined(separator: "\n")
+            extractedFormulaCountCache[msg.id] = formulas.count
+        }
+        if let table = AIMarkdownTableExtractor.extract(from: msg.content) {
+            extractedTableCache[msg.id] = table
+        }
+    }
+
+    @MainActor
+    private func captureViewportSnapshotForAPI() {
+        guard let provider = canvasSnapshotProvider, !isCapturingSnapshot else { return }
+        isCapturingSnapshot = true
+        Task { @MainActor in
+            defer { isCapturingSnapshot = false }
+            if let img = await provider() {
+                withAnimation(.snappy) {
+                    manualAttachedImage = img
+                    manualAttachedImageHint = "当前画布视野截图"
+                }
+                showStatusToast("已截取当前视野，直接输入问题即可识图提问")
+            } else {
+                showStatusToast("当前画面暂无可截取内容")
+            }
+        }
+    }
+
     private func clearStatusToast() {
         statusToastTask?.cancel()
         statusToastTask = nil
@@ -992,16 +1381,54 @@ struct AIAssistantPopoverView: View {
         sessionEpoch &+= 1
         activeRequestTask?.cancel()
         activeRequestTask = nil
+        streamingMessageId = nil
         isLoading = false
+    }
+
+    private func stopActiveGenerationKeepingPartial() {
+        let activeId = streamingMessageId
+        cancelActiveRequest()
+        if let activeId, let idx = messages.firstIndex(where: { $0.id == activeId }) {
+            let content = messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if content.isEmpty {
+                messages.remove(at: idx)
+            } else {
+                indexAssistantArtifacts(for: messages[idx])
+                onMessagesChanged?(messages)
+            }
+        }
+        showStatusToast("已停止生成")
     }
 
     private func sendPrompt(_ prompt: String, isMindMap: Bool, appendUserBubble: Bool = true) {
         guard !isLoading else { return }
         errorMessage = nil
-        if appendUserBubble {
-            messages.append(AIMessage(isUser: true, content: prompt))
+
+        let attachment = effectiveAttachedImage
+        let attachedImage = attachment?.image
+        let attachedHint = attachment?.hint
+        if attachment?.isManual == true {
+            manualAttachedImage = nil
+            manualAttachedImageHint = nil
         }
-        let historySnapshot = Array(messages.dropLast())
+
+        let historySnapshot = messages
+        if appendUserBubble {
+            messages.append(
+                AIMessage(
+                    isUser: true,
+                    content: prompt,
+                    attachedImageHint: attachedHint
+                )
+            )
+            onMessagesChanged?(messages)
+        }
+
+        let assistantPlaceholder = AIMessage(isUser: false, content: "", canImportAsMindMap: isMindMap)
+        let placeholderId = assistantPlaceholder.id
+        messages.append(assistantPlaceholder)
+        streamingMessageId = placeholderId
+
         let capturedEpoch = sessionEpoch
         let shouldIncludeContext = includeCanvasContext
         let shouldUseFullContext = useFullCanvasContext
@@ -1013,6 +1440,7 @@ struct AIAssistantPopoverView: View {
             defer {
                 if capturedEpoch == sessionEpoch {
                     isLoading = false
+                    streamingMessageId = nil
                     activeRequestTask = nil
                 }
             }
@@ -1025,27 +1453,258 @@ struct AIAssistantPopoverView: View {
                 context = await canvasContextProvider()
             }
             guard !Task.isCancelled, capturedEpoch == sessionEpoch else { return }
+
             do {
-                let reply = try await AIService.sendChat(
+                let result = try await AIService.streamChat(
                     history: historySnapshot,
                     userPrompt: prompt,
                     canvasContext: context,
-                    settings: capturedSettings
+                    attachedImage: attachedImage,
+                    settings: capturedSettings,
+                    onPartial: { partialAnswer, partialReasoning in
+                        guard capturedEpoch == sessionEpoch else { return }
+                        if let idx = messages.firstIndex(where: { $0.id == placeholderId }) {
+                            messages[idx].content = partialAnswer
+                            if let partialReasoning, !partialReasoning.isEmpty {
+                                messages[idx].reasoningSummary = partialReasoning
+                            }
+                        }
+                    }
                 )
                 guard !Task.isCancelled, capturedEpoch == sessionEpoch else { return }
-                let assistantMsg = AIMessage(isUser: false, content: reply, canImportAsMindMap: isMindMap)
-                parsedFlashcardsCache[assistantMsg.id] = LearnFlashcard.parse(from: reply)
-                if let formula = AIFormulaExtractor.extract(from: reply) {
-                    extractedFormulaCache[assistantMsg.id] = formula
+                if let idx = messages.firstIndex(where: { $0.id == placeholderId }) {
+                    messages[idx].content = result.answer
+                    messages[idx].reasoningSummary = result.reasoning
+                    indexAssistantArtifacts(for: messages[idx])
+                    onMessagesChanged?(messages)
                 }
-                messages.append(assistantMsg)
+                if result.didFallbackFromVision {
+                    showStatusToast("当前模型不支持识图，已自动改用文字上下文回答")
+                }
             } catch is CancellationError {
                 return
             } catch {
                 if let urlErr = error as? URLError, urlErr.code == .cancelled { return }
                 guard !Task.isCancelled, capturedEpoch == sessionEpoch else { return }
+                if let idx = messages.firstIndex(where: { $0.id == placeholderId }),
+                   messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    messages.remove(at: idx)
+                }
                 errorMessage = error.localizedDescription
             }
         }
+    }
+}
+
+// MARK: - Rich Markdown & Prettified Formula Message Renderer (Zero-Jank Lightweight SwiftUI Blocks)
+
+private struct AIMarkdownMessageBody: View {
+    let rawText: String
+    let isStreaming: Bool
+
+    private enum Block {
+        case heading(level: Int, text: String)
+        case code(language: String, code: String)
+        case formula(String)
+        case bullet(String)
+        case paragraph(String)
+    }
+
+    var body: some View {
+        let blocks = parseBlocks(rawText)
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .heading(let level, let text):
+                    inlineMarkdownText(text)
+                        .font(level <= 2 ? .subheadline.weight(.bold) : .subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.top, 2)
+
+                case .code(let lang, let code):
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !lang.isEmpty {
+                            Text(lang)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            Text(code)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                case .formula(let latex):
+                    Text(AIFormulaExtractor.prettifyLaTeX(latex))
+                        .font(.system(size: 15, weight: .medium, design: .serif))
+                        .foregroundStyle(Color.indigo)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                case .bullet(let text):
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("•")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(Color.accentColor)
+                        inlineMarkdownText(text)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                case .paragraph(let text):
+                    inlineMarkdownText(text)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if isStreaming {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 6, height: 6)
+                    Text("生成中")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .textSelection(.enabled)
+    }
+
+    private func inlineMarkdownText(_ source: String) -> Text {
+        let normalized = prettifyInlineLaTeX(source)
+        if let attr = try? AttributedString(
+            markdown: normalized,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attr)
+        }
+        return Text(normalized)
+    }
+
+    private static let inlineMathRegex = try? NSRegularExpression(pattern: #"(?<!\$)\$([^$\n]{1,120})\$(?!\$)"#)
+
+    private func prettifyInlineLaTeX(_ input: String) -> String {
+        guard input.contains("$") || input.contains("\\(") else { return input }
+        var out = input
+        if let regex = Self.inlineMathRegex {
+            let ns = out as NSString
+            let matches = regex.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() where m.numberOfRanges >= 2 {
+                let inner = ns.substring(with: m.range(at: 1))
+                let pretty = AIFormulaExtractor.prettifyLaTeX(inner)
+                if let swiftRange = Range(m.range, in: out) {
+                    out.replaceSubrange(swiftRange, with: "`\(pretty)`")
+                }
+            }
+        }
+        return out
+    }
+
+    private func parseBlocks(_ input: String) -> [Block] {
+        let lines = input.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var blocks: [Block] = []
+        var paraBuffer: [String] = []
+        var inCode = false
+        var codeLang = ""
+        var codeLines: [String] = []
+        var inMathBlock = false
+        var mathLines: [String] = []
+
+        func flushPara() {
+            guard !paraBuffer.isEmpty else { return }
+            blocks.append(.paragraph(paraBuffer.joined(separator: "\n")))
+            paraBuffer.removeAll()
+        }
+
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+
+            if inCode {
+                if trimmed.hasPrefix("```") {
+                    blocks.append(.code(language: codeLang, code: codeLines.joined(separator: "\n")))
+                    codeLines.removeAll()
+                    codeLang = ""
+                    inCode = false
+                } else {
+                    codeLines.append(rawLine)
+                }
+                continue
+            }
+
+            if inMathBlock {
+                if trimmed == "$$" || trimmed == "\\]" {
+                    let body = mathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !body.isEmpty { blocks.append(.formula(body)) }
+                    mathLines.removeAll()
+                    inMathBlock = false
+                } else {
+                    mathLines.append(rawLine)
+                }
+                continue
+            }
+
+            if trimmed.hasPrefix("```") {
+                flushPara()
+                inCode = true
+                codeLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                continue
+            }
+
+            if trimmed == "$$" || trimmed == "\\[" {
+                flushPara()
+                inMathBlock = true
+                continue
+            }
+
+            if trimmed.hasPrefix("$$") && trimmed.hasSuffix("$$") && trimmed.count > 4 {
+                flushPara()
+                let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
+                if !inner.isEmpty { blocks.append(.formula(inner)) }
+                continue
+            }
+
+            if trimmed.isEmpty {
+                flushPara()
+                continue
+            }
+
+            if trimmed.hasPrefix("### ") {
+                flushPara()
+                blocks.append(.heading(level: 3, text: String(trimmed.dropFirst(4))))
+            } else if trimmed.hasPrefix("## ") {
+                flushPara()
+                blocks.append(.heading(level: 2, text: String(trimmed.dropFirst(3))))
+            } else if trimmed.hasPrefix("# ") {
+                flushPara()
+                blocks.append(.heading(level: 1, text: String(trimmed.dropFirst(2))))
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                flushPara()
+                blocks.append(.bullet(String(trimmed.dropFirst(2))))
+            } else {
+                paraBuffer.append(rawLine)
+            }
+        }
+
+        if inCode && !codeLines.isEmpty {
+            blocks.append(.code(language: codeLang, code: codeLines.joined(separator: "\n")))
+        }
+        if inMathBlock && !mathLines.isEmpty {
+            blocks.append(.formula(mathLines.joined(separator: "\n")))
+        }
+        flushPara()
+        return blocks
     }
 }

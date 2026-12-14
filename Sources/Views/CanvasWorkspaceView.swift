@@ -92,6 +92,9 @@ struct CanvasWorkspaceView: View {
     @State private var handwritingFeedbackToast: String? = nil
     @State private var toastDismissTask: Task<Void, Never>? = nil
     @State private var lassoAIContextText: String? = nil
+    @State private var lassoAISnapshotImage: UIImage? = nil
+    @State private var isZenMode: Bool = false
+    @State private var showZoomPopover: Bool = false
 
     // Floating overlays
     @State private var showCalculator = false
@@ -160,6 +163,7 @@ struct CanvasWorkspaceView: View {
 
     private var workspaceWithLifecycle: some View {
         workspaceRootZStack
+            .background(iPadKeyboardShortcutsLayer)
             .onAppear {
                 handleWorkspaceAppear()
             }
@@ -417,6 +421,8 @@ struct CanvasWorkspaceView: View {
         pendingCanvasImportPoint = nil
         isPastingFile = false
         lassoAIContextText = nil
+        lassoAISnapshotImage = nil
+        showZoomPopover = false
         currentPPTSlideIndex = 0
         isPPTMode = false
 
@@ -648,8 +654,8 @@ struct CanvasWorkspaceView: View {
                     onConvertToText: { subDrawing, bounds, indices in
                         convertLassoToText(subDrawing: subDrawing, bounds: bounds, indices: indices)
                     },
-                    onAskAI: { subDrawing in
-                        sendLassoSelectionToAI(subDrawing: subDrawing)
+                    onAskAI: { subDrawing, bounds in
+                        sendLassoSelectionToAI(subDrawing: subDrawing, bounds: bounds)
                     },
                     onDuplicateStrokes: { indices in
                         applyLassoDuplicate(indices: indices)
@@ -674,6 +680,11 @@ struct CanvasWorkspaceView: View {
 
             // Safe-Area Aware UI Chrome, Draggable Toolbars & Floating Popovers
             GeometryReader { geo in
+                let aiDockReservedW = activeAISideDockReservedWidth(for: geo.size)
+                let chromeSize = CGSize(
+                    width: max(320, geo.size.width - aiDockReservedW),
+                    height: geo.size.height
+                )
                 ZStack {
                     // Presentation Touch Dot indicator
                     if store.settings.presentationTouchDots {
@@ -769,81 +780,130 @@ struct CanvasWorkspaceView: View {
                         .zIndex(38)
                     }
 
-                    // Bottom Floating Corner Pills + Optional PPT Presenter Bar
+                    // Bottom Floating Corner Pills + Optional PPT Presenter Bar (or subtle Zen restore pill)
                     VStack {
                         Spacer()
-                        LiquidGlassContainer(spacing: 16) {
-                            HStack(alignment: .bottom) {
-                                if store.settings.showZoomBadge {
-                                    zoomAndLockPill
-                                } else if isCanvasLocked {
-                                    // Always provide a visible unlock escape hatch when canvas is locked
-                                    Button {
-                                        withAnimation(.snappy) { isCanvasLocked = false }
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "lock.fill")
-                                                .foregroundStyle(.orange)
-                                            Text("已锁定 · 点击解锁")
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(.primary)
-                                        }
-                                        .padding(.horizontal, 12)
-                                        .frame(height: 36)
-                                        .liquidGlassPill(interactive: true)
+                        if isZenMode {
+                            HStack {
+                                Button {
+                                    withAnimation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion)) {
+                                        isZenMode = false
                                     }
-                                    .buttonStyle(.plain)
+                                    triggerLightHaptic()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                            .font(.caption.bold())
+                                        Text("退出专注")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .foregroundStyle(.primary.opacity(0.85))
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 34)
+                                    .liquidGlassPill(interactive: true)
                                 }
+                                .buttonStyle(.plain)
                                 Spacer()
-                                if isPPTMode && store.settings.enablePPTView {
-                                    PPTPresentationOverlayView(
-                                        slides: currentDraft.bookmarks,
-                                        currentSlideIndex: $currentPPTSlideIndex,
-                                        isLaserActive: activeTool == .laser,
-                                        onGoToSlide: { idx in
-                                            if idx >= 0 && idx < currentDraft.bookmarks.count {
-                                                canvasController.zoomTo(bookmark: currentDraft.bookmarks[idx])
+                            }
+                            .padding(.leading, 20)
+                            .padding(.trailing, 20 + aiDockReservedW)
+                            .padding(.bottom, 18)
+                        } else {
+                            LiquidGlassContainer(spacing: 16) {
+                                HStack(alignment: .bottom) {
+                                    if store.settings.showZoomBadge {
+                                        zoomAndLockPill
+                                    } else if isCanvasLocked {
+                                        Button {
+                                            withAnimation(.snappy) { isCanvasLocked = false }
+                                        } label: {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "lock.fill")
+                                                    .foregroundStyle(.orange)
+                                                Text("已锁定 · 点击解锁")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.primary)
                                             }
-                                        },
-                                        onCaptureSlide: {
-                                            let bm = canvasController.currentBookmark(name: "视图 \(currentDraft.bookmarks.count + 1)")
-                                            store.mutateDraft(id: draftId, bumpDate: false) { copy in
-                                                copy.bookmarks.append(bm)
-                                            }
-                                            currentPPTSlideIndex = max(0, currentDraft.bookmarks.count - 1)
-                                        },
-                                        onToggleLaser: {
-                                            selectTool(activeTool == .laser ? previousPenTool : .laser)
-                                        },
-                                        onExit: {
-                                            withAnimation(.snappy) { isPPTMode = false }
-                                            if activeTool == .laser { selectTool(previousPenTool) }
+                                            .padding(.horizontal, 12)
+                                            .frame(height: 36)
+                                            .liquidGlassPill(interactive: true)
                                         }
-                                    )
-                                }
-                                Spacer()
-                                if store.settings.enablePPTView {
-                                    bookmarksCornerButton
+                                        .buttonStyle(.plain)
+                                    }
+                                    Spacer()
+                                    if isPPTMode && store.settings.enablePPTView {
+                                        PPTPresentationOverlayView(
+                                            slides: currentDraft.bookmarks,
+                                            currentSlideIndex: $currentPPTSlideIndex,
+                                            isLaserActive: activeTool == .laser,
+                                            onGoToSlide: { idx in
+                                                if idx >= 0 && idx < currentDraft.bookmarks.count {
+                                                    canvasController.zoomTo(bookmark: currentDraft.bookmarks[idx])
+                                                }
+                                            },
+                                            onCaptureSlide: {
+                                                let bm = canvasController.currentBookmark(name: "视图 \(currentDraft.bookmarks.count + 1)")
+                                                store.mutateDraft(id: draftId, bumpDate: false) { copy in
+                                                    copy.bookmarks.append(bm)
+                                                }
+                                                currentPPTSlideIndex = max(0, currentDraft.bookmarks.count - 1)
+                                            },
+                                            onToggleLaser: {
+                                                selectTool(activeTool == .laser ? previousPenTool : .laser)
+                                            },
+                                            onExit: {
+                                                withAnimation(.snappy) { isPPTMode = false }
+                                                if activeTool == .laser { selectTool(previousPenTool) }
+                                            }
+                                        )
+                                    }
+                                    Spacer()
+                                    if store.settings.enablePPTView {
+                                        bookmarksCornerButton
+                                    }
                                 }
                             }
+                            .padding(.leading, 20)
+                            .padding(.trailing, 20 + aiDockReservedW)
+                            .padding(.bottom, 18)
                         }
-                        .padding(.horizontal, 20)
-                        .padding(.bottom, 18)
                     }
                     .zIndex(isPPTMode ? 24 : 15)
 
+                    // Quick Zoom & Canvas Navigation Popover (above bottom-left Zoom pill)
+                    if showZoomPopover && !isZenMode {
+                        ZStack {
+                            Color.black.opacity(0.001)
+                                .ignoresSafeArea()
+                                .onTapGesture {
+                                    withAnimation(.snappy) { showZoomPopover = false }
+                                }
+                            VStack {
+                                Spacer()
+                                HStack {
+                                    zoomQuickPopoverCard
+                                        .padding(.leading, 20)
+                                        .padding(.bottom, 64)
+                                    Spacer()
+                                }
+                            }
+                        }
+                        .transition(.inkMaterialize(anchor: .bottomLeading, reduceMotion: reduceMotion))
+                        .zIndex(29)
+                    }
+
                     // Magnetic Edge Docking Ghost Preview (shows vertical preview on Left/Right, horizontal on Top/Bottom)
-                    if let previewEdge = (isDraggingLeftBar ? leftHoverEdge : (isDraggingRightBar ? rightHoverEdge : nil)) {
-                        dockEdgeGhostPreview(for: previewEdge, in: geo.size)
+                    if !isZenMode, let previewEdge = (isDraggingLeftBar ? leftHoverEdge : (isDraggingRightBar ? rightHoverEdge : nil)) {
+                        dockEdgeGhostPreview(for: previewEdge, in: chromeSize)
                             .allowsHitTesting(false)
                             .transition(.scale(scale: 0.92).combined(with: .opacity))
                             .zIndex(19)
                     }
 
-                    // Floating Left Pen Navigation Bar (Two-Phase Physics: 1:1 Direct Track -> Momentum Snap on Release)
-                    if store.settings.showPenBox {
-                        let leftPos = resolvedLeftBarCenter(in: geo.size)
-                        leftFloatingNavigationView(in: geo.size)
+                    // Floating Left Pen Navigation Bar (Two-Phase Physics + Side-Dock Split-Aware!)
+                    if !isZenMode && store.settings.showPenBox {
+                        let leftPos = resolvedLeftBarCenter(in: chromeSize)
+                        leftFloatingNavigationView(in: chromeSize)
                             .position(x: leftPos.x, y: leftPos.y)
                             .animation(
                                 isDraggingLeftBar ? nil : InkMotion.adaptive(InkMotion.momentumSnap, reduceMotion: reduceMotion),
@@ -852,15 +912,17 @@ struct CanvasWorkspaceView: View {
                             .zIndex(isDraggingLeftBar ? 28 : 20)
                     }
 
-                    // Floating Right Action Navigation Bar (Two-Phase Physics: 1:1 Direct Track -> Momentum Snap on Release)
-                    let rightPos = resolvedRightBarCenter(in: geo.size)
-                    rightFloatingNavigationView(in: geo.size)
-                        .position(x: rightPos.x, y: rightPos.y)
-                        .animation(
-                            isDraggingRightBar ? nil : InkMotion.adaptive(InkMotion.momentumSnap, reduceMotion: reduceMotion),
-                            value: rightPos
-                        )
-                        .zIndex(isDraggingRightBar ? 28 : 21)
+                    // Floating Right Action Navigation Bar (Two-Phase Physics + Side-Dock Split-Aware!)
+                    if !isZenMode {
+                        let rightPos = resolvedRightBarCenter(in: chromeSize)
+                        rightFloatingNavigationView(in: chromeSize)
+                            .position(x: rightPos.x, y: rightPos.y)
+                            .animation(
+                                isDraggingRightBar ? nil : InkMotion.adaptive(InkMotion.momentumSnap, reduceMotion: reduceMotion),
+                                value: rightPos
+                            )
+                            .zIndex(isDraggingRightBar ? 28 : 21)
+                    }
 
                     // Bottom-Right Floating Liquid Glass PPT Views Drawer (origin-aware + swipe-down-to-dismiss!)
                     if showBookmarksPopover && store.settings.enablePPTView {
@@ -902,7 +964,7 @@ struct CanvasWorkspaceView: View {
                                                     }
                                                 }
                                         )
-                                        .padding(.trailing, 20)
+                                        .padding(.trailing, 20 + aiDockReservedW)
                                         .padding(.bottom, 76)
                                 }
                             }
@@ -943,7 +1005,7 @@ struct CanvasWorkspaceView: View {
 
                     // Long-Press Pen & Eraser Color/Thickness/Animation Inspector Floating Card (smart 4-edge placement)
                     if let inspected = inspectingTool {
-                        let cardPos = resolvedPenInspectorCenter(in: geo.size)
+                        let cardPos = resolvedPenInspectorCenter(in: chromeSize)
 
                         ZStack {
                             Color.black.opacity(0.001)
@@ -1126,6 +1188,19 @@ struct CanvasWorkspaceView: View {
                             ),
                             containerSize: geo.size,
                             isPanelVisible: showAIAssistant,
+                            externalLayoutMode: Binding(
+                                get: { store.settings.aiDefaultLayoutMode },
+                                set: { store.settings.aiDefaultLayoutMode = $0 }
+                            ),
+                            externalSideDockWidth: Binding(
+                                get: { store.settings.aiSideDockWidth },
+                                set: { store.settings.aiSideDockWidth = $0 }
+                            ),
+                            draftSyncId: draftId,
+                            persistedMessages: currentDraft.aiChatHistory,
+                            onMessagesChanged: { updated in
+                                store.updateAIChatHistory(updated, for: draftId)
+                            },
                             doubaoController: .shared,
                             canvasContextProvider: {
                                 await buildCanvasContextForAI()
@@ -1133,18 +1208,29 @@ struct CanvasWorkspaceView: View {
                             fullCanvasContextProvider: {
                                 await buildCanvasContextForAI(ignoreLassoSelection: true)
                             },
+                            canvasSnapshotProvider: {
+                                canvasController.captureVisibleViewportImage()
+                            },
+                            lassoSnapshotImage: lassoAISnapshotImage,
                             selectionBanner: lassoAIContextText,
                             onClearSelection: {
                                 lassoAIContextText = nil
+                                lassoAISnapshotImage = nil
                             },
                             onInsertTextToCanvas: { text in
                                 insertTextItem(text: text, isSticky: true, stickyColorHex: "#FFFFFF")
+                            },
+                            onInsertStickyToCanvas: { text in
+                                insertTextItem(text: text, isSticky: true, stickyColorHex: "#FFF3B0")
                             },
                             onInsertMindMapToCanvas: { md in
                                 insertMindMapFromMarkdown(md)
                             },
                             onInsertFormulaToCanvas: { formula in
                                 insertFormulaItem(formula: formula)
+                            },
+                            onInsertTableToCanvas: { title, rows in
+                                insertTableItem(title: title, rows: rows)
                             },
                             onOpenAISettings: {
                                 settingsInitialSection = .ai
@@ -1155,6 +1241,7 @@ struct CanvasWorkspaceView: View {
                             },
                             onClose: {
                                 lassoAIContextText = nil
+                                lassoAISnapshotImage = nil
                                 withAnimation(.snappy) { showAIAssistant = false }
                             }
                         )
@@ -1967,6 +2054,47 @@ struct CanvasWorkspaceView: View {
                 Divider().frame(height: 22).padding(.horizontal, 1)
             }
 
+            // Quick 1-Tap Favorite Ink Color Dots on Wide iPad Screens (saves 2 taps per color switch!)
+            if !isVertical && containerSize.width >= 1080 {
+                let isHighlighterActive = (activeTool == .highlighter)
+                let quickColors: [String] = isHighlighterActive
+                    ? ["#FFCC00", "#FF9500", "#34C759", "#5AC8FA"]
+                    : (store.settings.favoriteInkColors.isEmpty
+                        ? ["#1C1C1E", "#007AFF", "#FF3B30", "#34C759"]
+                        : Array(store.settings.favoriteInkColors.prefix(4)))
+
+                HStack(spacing: 5) {
+                    ForEach(quickColors, id: \.self) { hex in
+                        let isSelectedColor = (selectedColorHex.uppercased() == hex.uppercased())
+                        Button {
+                            let target: CanvasToolKind = [.pen, .fountainPen, .pencil, .highlighter].contains(activeTool)
+                                ? activeTool
+                                : previousPenTool
+                            updateToolConfig(for: target) { $0.colorHex = hex }
+                            selectedColorHex = hex
+                            selectTool(target)
+                            triggerLightHaptic()
+                        } label: {
+                            Circle()
+                                .fill(Color(hex: hex))
+                                .frame(width: isSelectedColor ? 20 : 17, height: isSelectedColor ? 20 : 17)
+                                .overlay(
+                                    Circle()
+                                        .stroke(
+                                            isSelectedColor ? Color.accentColor : Color.primary.opacity(0.22),
+                                            lineWidth: isSelectedColor ? 2.2 : 1.0
+                                        )
+                                )
+                                .frame(width: 26, height: btnSide)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("一键切换常用笔色")
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+
             // Active Color Swatch Button
             Button {
                 let target: CanvasToolKind = [.pen, .fountainPen, .pencil, .highlighter].contains(activeTool) ? activeTool : previousPenTool
@@ -2742,13 +2870,14 @@ struct CanvasWorkspaceView: View {
             showHandwritingToast("无法读取图片内容")
             return
         }
-        showHandwritingToast("正在识别图片文字发给 AI...")
+        lassoAISnapshotImage = img
+        showHandwritingToast("已截取图片，正在识别内容发给 AI...")
         let targetDraftId = draftId
         trackWorkspaceTask {
             let text = await HandwritingOCRService.recognizeText(from: img)
             guard !Task.isCancelled, draftId == targetDraftId else { return }
             let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            lassoAIContextText = clean.isEmpty ? "（已选中画布中的一张图片，请协助分析或整理要点）" : clean
+            lassoAIContextText = clean.isEmpty ? "（已选中画布中的一张图片，请协助识图分析或整理要点）" : clean
             withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
                 closeAllTopPopovers()
                 showAIAssistant = true
@@ -2777,15 +2906,21 @@ struct CanvasWorkspaceView: View {
         }
     }
 
-    private func sendLassoSelectionToAI(subDrawing: PKDrawing) {
-        showHandwritingToast("正在提取套索内容发送给 AI...")
+    private func sendLassoSelectionToAI(subDrawing: PKDrawing, bounds: CGRect) {
+        let compositeImg = canvasController.captureCanvasRegionImage(
+            bounds,
+            fallbackDrawing: subDrawing,
+            backgroundColor: currentDraft.canvasTheme.uiColor
+        )
+        lassoAISnapshotImage = compositeImg
+        showHandwritingToast(compositeImg != nil ? "已截取套索选区画面与笔迹，正在发送给 AI..." : "正在提取套索内容发送给 AI...")
         let targetDraftId = draftId
         let isDark = currentDraft.canvasTheme.isDark
         trackWorkspaceTask {
             let text = await HandwritingOCRService.recognizeText(from: subDrawing, darkCanvas: isDark)
             guard !Task.isCancelled, draftId == targetDraftId else { return }
             let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            lassoAIContextText = clean.isEmpty ? "（已圈选一处手写/图形内容）" : clean
+            lassoAIContextText = clean.isEmpty ? "（已圈选一处手写/图形内容，请结合选区截图分析讲解）" : clean
             withAnimation(.snappy) {
                 closeAllTopPopovers()
                 showAIAssistant = true
@@ -2829,17 +2964,31 @@ struct CanvasWorkspaceView: View {
             }
 
             Button {
-                canvasController.resetZoom()
+                withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
+                    showZoomPopover.toggle()
+                }
             } label: {
-                Text("\(Int((canvasController.zoomScale * 100).rounded()))%")
-                    .font(.subheadline.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 32)
-                    .contentShape(Capsule())
+                HStack(spacing: 4) {
+                    Text("\(Int((canvasController.zoomScale * 100).rounded()))%")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                    Image(systemName: showZoomPopover ? "chevron.down" : "chevron.up")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .contentShape(Capsule())
             }
             .buttonStyle(.liquidGlassGroupItem)
-            .help("点击重置缩放为 100%")
+            .simultaneousGesture(
+                TapGesture(count: 2).onEnded {
+                    showZoomPopover = false
+                    canvasController.resetZoom()
+                    triggerLightHaptic()
+                }
+            )
+            .help("单击打开缩放与内容导航（双击快速回到 100%）")
 
             LiquidGlassButtonGroupSeparator(length: 18)
 
@@ -2856,6 +3005,197 @@ struct CanvasWorkspaceView: View {
             .help(isCanvasLocked ? "已锁定画布缩放与拖动" : "点击锁定画布")
         }
         .liquidGlassGelPull(isSmall: false)
+    }
+
+    private var zoomQuickPopoverCard: some View {
+        let presets: [CGFloat] = [0.5, 0.75, 1.0, 1.5, 2.0]
+        let currentPct = Int((canvasController.zoomScale * 100).rounded())
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                ForEach(presets, id: \.self) { scale in
+                    let pct = Int((scale * 100).rounded())
+                    let isCurrent = abs(currentPct - pct) <= 3
+                    Button {
+                        canvasController.setZoomScale(scale, animated: true)
+                        withAnimation(.snappy) { showZoomPopover = false }
+                        triggerLightHaptic()
+                    } label: {
+                        Text("\(pct)%")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(isCurrent ? Color.white : Color.primary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(
+                                isCurrent ? AnyShapeStyle(Color.accentColor.gradient) : AnyShapeStyle(Color.primary.opacity(0.07)),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Divider().opacity(0.35)
+
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.snappy) { showZoomPopover = false }
+                    fitAllCanvasContent()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "viewfinder")
+                            .font(.caption.bold())
+                        Text("适配全部内容")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    withAnimation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion)) {
+                        showZoomPopover = false
+                        isZenMode.toggle()
+                    }
+                    triggerLightHaptic()
+                    showHandwritingToast(isZenMode ? "已进入专注书写模式（⌘. 可随时退出）" : "已恢复工具栏")
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkles.rectangle.stack")
+                            .font(.caption.bold())
+                        Text("专注全屏")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(.indigo)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(Color.indigo.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(12)
+        .frame(width: 300)
+        .liquidGlassCard(cornerRadius: 22, interactive: false)
+    }
+
+    private func activeAISideDockReservedWidth(for fullSize: CGSize) -> CGFloat {
+        guard showAIAssistant,
+              store.settings.aiDefaultLayoutMode == .sideDock,
+              fullSize.width >= 760 else { return 0 }
+        let preferred = CGFloat(store.settings.aiSideDockWidth)
+        let clamped = max(330, min(min(680, fullSize.width * 0.56), preferred))
+        return clamped + 20
+    }
+
+    private func computeAllCanvasContentBounds() -> CGRect? {
+        var unionRect: CGRect? = nil
+        func include(_ rect: CGRect) {
+            guard !rect.isNull, !rect.isEmpty, rect.width.isFinite, rect.height.isFinite else { return }
+            unionRect = unionRect.map { $0.union(rect) } ?? rect
+        }
+
+        if !drawing.strokes.isEmpty {
+            include(drawing.bounds)
+        }
+        for item in currentDraft.textItems {
+            include(CGRect(x: item.x, y: item.y, width: max(120, item.width), height: max(80, item.height ?? 140)))
+        }
+        for item in currentDraft.imageItems {
+            include(CGRect(x: item.x, y: item.y, width: item.width, height: item.height))
+        }
+        for item in currentDraft.fileCardItems {
+            include(CGRect(x: item.x, y: item.y, width: item.width, height: item.height))
+        }
+        for item in currentDraft.tapeItems {
+            include(CGRect(x: item.x, y: item.y, width: item.width, height: item.height))
+        }
+        for item in currentDraft.shapeItems {
+            include(CGRect(x: item.x, y: item.y, width: item.width, height: item.height))
+        }
+        for item in currentDraft.tableItems {
+            let cols = max(2, item.rows.map(\.count).max() ?? 3)
+            let rows = max(2, item.rows.count)
+            include(CGRect(x: item.x, y: item.y, width: Double(cols) * item.columnWidth, height: Double(rows) * (item.rowHeight ?? 44) + 46))
+        }
+        for item in currentDraft.stickerItems {
+            include(CGRect(x: item.x - 60, y: item.y - 40, width: 120, height: 80))
+        }
+        for item in currentDraft.webCardItems {
+            include(CGRect(x: item.x, y: item.y, width: item.width, height: item.height))
+        }
+        for item in currentDraft.formulaItems {
+            include(CGRect(x: item.x - item.width * 0.5, y: item.y - item.height * 0.5, width: item.width, height: item.height))
+        }
+        for map in currentDraft.mindMaps {
+            include(CGRect(x: map.x, y: map.y, width: 460, height: 260))
+        }
+        return unionRect?.insetBy(dx: -40, dy: -40)
+    }
+
+    private func fitAllCanvasContent() {
+        if let bounds = computeAllCanvasContentBounds() {
+            canvasController.fitCanvasRect(bounds, animated: true)
+            triggerLightHaptic()
+            showHandwritingToast("已定位并适配全部画布内容")
+        } else {
+            canvasController.resetZoom()
+            showHandwritingToast("画布尚无内容，已重置缩放为 100%")
+        }
+    }
+
+    /// Invisible native iPad hardware keyboard command layer (Magic Keyboard / Smart Keyboard Folio).
+    private var iPadKeyboardShortcutsLayer: some View {
+        ZStack {
+            Button("") { canvasController.undo(); showHandwritingToast("已撤销") }
+                .keyboardShortcut("z", modifiers: .command)
+            Button("") { canvasController.redo(); showHandwritingToast("已重做") }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+            Button("") {
+                withAnimation(.snappy) {
+                    let target = !showAIAssistant
+                    closeAllTopPopovers()
+                    showAIAssistant = target
+                }
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            Button("") {
+                withAnimation(.snappy) {
+                    let target = !showSearchPopover
+                    closeAllTopPopovers()
+                    showSearchPopover = target
+                }
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            Button("") { canvasController.resetZoom(); showHandwritingToast("已重置缩放 100%") }
+                .keyboardShortcut("0", modifiers: .command)
+            Button("") { fitAllCanvasContent() }
+                .keyboardShortcut("9", modifiers: .command)
+            Button("") { canvasController.zoomIn() }
+                .keyboardShortcut("=", modifiers: .command)
+            Button("") { canvasController.zoomOut() }
+                .keyboardShortcut("-", modifiers: .command)
+            Button("") {
+                withAnimation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion)) {
+                    isZenMode.toggle()
+                }
+            }
+            .keyboardShortcut(".", modifiers: .command)
+            Button("") { selectTool(.select) }.keyboardShortcut("1", modifiers: .command)
+            Button("") { selectTool(.pen) }.keyboardShortcut("2", modifiers: .command)
+            Button("") { selectTool(.fountainPen) }.keyboardShortcut("3", modifiers: .command)
+            Button("") { selectTool(.pencil) }.keyboardShortcut("4", modifiers: .command)
+            Button("") { selectTool(.highlighter) }.keyboardShortcut("5", modifiers: .command)
+            Button("") { selectTool(.eraser) }.keyboardShortcut("6", modifiers: .command)
+            Button("") { selectTool(.lasso) }.keyboardShortcut("7", modifiers: .command)
+        }
+        .opacity(0.001)
+        .frame(width: 0, height: 0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private var bookmarksCornerButton: some View {
@@ -3664,13 +4004,31 @@ struct CanvasWorkspaceView: View {
         activeTool = .select
     }
 
-    private func insertTableItem(at point: CGPoint? = nil) {
+    private func insertTableItem(
+        title: String? = nil,
+        rows: [[String]]? = nil,
+        at point: CGPoint? = nil
+    ) {
         let center = point ?? canvasController.currentViewportCenter()
+        let resolvedTitle = (title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? title!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : "对比表格"
+        let resolvedRows = (rows?.count ?? 0) >= 2 ? rows! : [
+            ["项目", "要点", "备注"],
+            ["概念 A", "", ""],
+            ["概念 B", "", ""]
+        ]
+        let colCount = max(2, resolvedRows.map(\.count).max() ?? 3)
+        let smartColW: Double = colCount >= 5 ? 128 : (colCount == 4 ? 142 : 156)
+        let totalW = Double(colCount) * smartColW
         store.mutateDraft(id: draftId) { copy in
             copy.tableItems.append(
                 CanvasTableItem(
-                    x: Double(center.x - 210),
-                    y: Double(center.y - 80)
+                    x: Double(center.x) - totalW * 0.5,
+                    y: Double(center.y) - 90,
+                    title: resolvedTitle,
+                    rows: resolvedRows,
+                    columnWidth: smartColW
                 )
             )
         }
@@ -3820,6 +4178,11 @@ struct CanvasWorkspaceView: View {
             let branches = map.root.children.prefix(8).map(\.title).filter { !$0.isEmpty }
             return branches.isEmpty ? map.root.title : "\(map.root.title)：\(branches.joined(separator: " / "))"
         }.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let capturedTables = currentDraft.tableItems.compactMap { tbl -> String? in
+            guard !tbl.rows.isEmpty else { return nil }
+            let renderedRows = tbl.rows.prefix(12).map { "| " + $0.joined(separator: " | ") + " |" }
+            return "表格「\(tbl.title)」：\n" + renderedRows.joined(separator: "\n")
+        }
         let capturedDrawing = drawing
         let isDark = currentDraft.canvasTheme.isDark
 
@@ -3835,6 +4198,10 @@ struct CanvasWorkspaceView: View {
 
         if !capturedMindMaps.isEmpty {
             parts.append("画布思维导图：\n" + capturedMindMaps.joined(separator: "\n"))
+        }
+
+        if !capturedTables.isEmpty {
+            parts.append("画布表格：\n" + capturedTables.joined(separator: "\n\n"))
         }
 
         if !capturedDrawing.strokes.isEmpty {

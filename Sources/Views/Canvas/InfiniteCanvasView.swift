@@ -776,16 +776,49 @@ final class InfiniteCanvasController: ObservableObject {
     }
 
     func resetZoom() {
+        setZoomScale(1.0, animated: true)
+    }
+
+    func zoomIn() {
         guard let sv = scrollView else { return }
+        let next = min(sv.maximumZoomScale, sv.zoomScale * 1.25)
+        setZoomScale(next, animated: true)
+    }
+
+    func zoomOut() {
+        guard let sv = scrollView else { return }
+        let next = max(sv.minimumZoomScale, sv.zoomScale / 1.25)
+        setZoomScale(next, animated: true)
+    }
+
+    /// Smoothly animates zoom to an exact scale while preserving the current canvas center point.
+    func setZoomScale(_ targetScale: CGFloat, animated: Bool = true) {
+        guard let sv = scrollView else { return }
+        let clampedScale = max(sv.minimumZoomScale, min(sv.maximumZoomScale, targetScale))
+        let anchorCenter = validViewportCenter(requireReady: false)
         onSetSyncingScroll?(true)
-        UIView.animate(withDuration: 0.34, delay: 0, usingSpringWithDamping: 0.88, initialSpringVelocity: 0.2, options: [.beginFromCurrentState, .allowUserInteraction]) {
-            sv.zoomScale = 1.0
+
+        let applyChanges: () -> Void = {
+            sv.zoomScale = clampedScale
+            if let anchorCenter, sv.bounds.width > 40, sv.bounds.height > 40 {
+                let rawX = anchorCenter.x * clampedScale - sv.bounds.width * 0.5
+                let rawY = anchorCenter.y * clampedScale - sv.bounds.height * 0.5
+                let minX = -sv.contentInset.left
+                let minY = -sv.contentInset.top
+                let maxX = max(minX, sv.contentSize.width - sv.bounds.width + sv.contentInset.right)
+                let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.contentInset.bottom)
+                sv.contentOffset = CGPoint(x: min(max(rawX, minX), maxX), y: min(max(rawY, minY), maxY))
+            }
             self.onSyncTapeTransform?()
-            self.canvasView?.zoomScale = 1.0
-            self.canvasView?.contentInset = sv.contentInset
-            self.canvasView?.contentOffset = sv.contentOffset
+            if let pk = self.canvasView {
+                pk.zoomScale = clampedScale
+                pk.contentInset = sv.contentInset
+                pk.contentOffset = sv.contentOffset
+            }
             sv.layoutIfNeeded()
-        } completion: { _ in
+        }
+
+        let finish: () -> Void = {
             self.onSetSyncingScroll?(false)
             self.zoomScale = sv.zoomScale
             self.onSyncTapeTransform?()
@@ -793,6 +826,132 @@ final class InfiniteCanvasController: ObservableObject {
             if let center = self.validViewportCenter(requireReady: true) {
                 self.onViewportCenterChanged?(center)
             }
+        }
+
+        if animated {
+            UIView.animate(
+                withDuration: 0.34,
+                delay: 0,
+                usingSpringWithDamping: 0.88,
+                initialSpringVelocity: 0.2,
+                options: [.beginFromCurrentState, .allowUserInteraction],
+                animations: applyChanges,
+                completion: { _ in finish() }
+            )
+        } else {
+            applyChanges()
+            finish()
+        }
+    }
+
+    /// Smoothly frames an arbitrary canvas content bounding rectangle inside the visible iPad viewport.
+    func fitCanvasRect(_ contentRect: CGRect, animated: Bool = true) {
+        guard let sv = scrollView, sv.bounds.width > 80, sv.bounds.height > 80,
+              !contentRect.isEmpty, contentRect.width.isFinite, contentRect.height.isFinite else { return }
+        let usableW = max(120, sv.bounds.width - 112)
+        let usableH = max(120, sv.bounds.height - 190)
+        let rawScale = min(usableW / max(1, contentRect.width), usableH / max(1, contentRect.height))
+        let clampedScale = max(sv.minimumZoomScale, min(min(1.5, sv.maximumZoomScale), rawScale))
+        let targetBookmark = DraftBookmark(
+            name: "fit",
+            pinX: Double(contentRect.midX),
+            pinY: Double(contentRect.midY),
+            colorHex: "#007AFF",
+            offsetX: 0,
+            offsetY: 0,
+            zoomScale: Double(clampedScale)
+        )
+        if animated {
+            zoomTo(bookmark: targetBookmark)
+        } else {
+            onSetSyncingScroll?(true)
+            sv.zoomScale = clampedScale
+            let targetX = contentRect.midX * clampedScale - sv.bounds.width * 0.5
+            let targetY = contentRect.midY * clampedScale - sv.bounds.height * 0.5
+            let minX = -sv.contentInset.left
+            let minY = -sv.contentInset.top
+            let maxX = max(minX, sv.contentSize.width - sv.bounds.width + sv.contentInset.right)
+            let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.contentInset.bottom)
+            let clampedOffset = CGPoint(x: min(max(targetX, minX), maxX), y: min(max(targetY, minY), maxY))
+            sv.contentOffset = clampedOffset
+            if let pk = canvasView {
+                pk.zoomScale = clampedScale
+                pk.contentInset = sv.contentInset
+                pk.contentOffset = clampedOffset
+            }
+            onSetSyncingScroll?(false)
+            zoomScale = sv.zoomScale
+            onSyncTapeTransform?()
+            onProgrammaticViewportChanged?(sv.zoomScale)
+        }
+    }
+
+    /// Captures a clean, UI-chrome-free composite image of the currently visible canvas viewport
+    /// (paper background + PDF/images/cards + handwritten PencilKit strokes + tapes).
+    func captureVisibleViewportImage(maxDimension: CGFloat = 1440) -> UIImage? {
+        guard let sv = scrollView, let host = sv.superview, host.bounds.width > 40, host.bounds.height > 40 else {
+            return nil
+        }
+        let hostBounds = host.bounds
+        let maxSide = max(hostBounds.width, hostBounds.height)
+        let targetScale = min(1.5, maxDimension / max(1, maxSide))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = max(1.0, targetScale)
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(bounds: hostBounds, format: format)
+        return renderer.image { _ in
+            host.drawHierarchy(in: hostBounds, afterScreenUpdates: false)
+        }
+    }
+
+    /// Captures a composite image of a lassoed canvas region (preserving underlying PDFs/images/cards AND strokes).
+    /// Falls back cleanly to direct `PKDrawing` rasterization if the region is off-screen.
+    func captureCanvasRegionImage(
+        _ canvasRect: CGRect,
+        fallbackDrawing: PKDrawing,
+        backgroundColor: UIColor
+    ) -> UIImage? {
+        let padded = canvasRect.insetBy(dx: -20, dy: -20)
+        if let sv = scrollView,
+           let host = sv.superview,
+           host.bounds.width > 40,
+           host.bounds.height > 40 {
+            let topLeft = canvasToScreen(CGPoint(x: padded.minX, y: padded.minY))
+            let bottomRight = canvasToScreen(CGPoint(x: padded.maxX, y: padded.maxY))
+            let screenRect = CGRect(
+                x: min(topLeft.x, bottomRight.x),
+                y: min(topLeft.y, bottomRight.y),
+                width: abs(bottomRight.x - topLeft.x),
+                height: abs(bottomRight.y - topLeft.y)
+            ).intersection(host.bounds)
+
+            if screenRect.width >= 36, screenRect.height >= 36 {
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = min(2.0, 1400.0 / max(screenRect.width, screenRect.height, 1.0))
+                format.opaque = true
+                let renderer = UIGraphicsImageRenderer(size: screenRect.size, format: format)
+                return renderer.image { ctx in
+                    backgroundColor.setFill()
+                    ctx.fill(CGRect(origin: .zero, size: screenRect.size))
+                    ctx.cgContext.translateBy(x: -screenRect.minX, y: -screenRect.minY)
+                    host.drawHierarchy(in: host.bounds, afterScreenUpdates: false)
+                }
+            }
+        }
+
+        guard padded.width > 8, padded.height > 8, padded.width.isFinite, padded.height.isFinite else {
+            return nil
+        }
+        let scale = max(1.0, min(2.0, 1280.0 / max(padded.width, padded.height, 1.0)))
+        let strokeImg = fallbackDrawing.image(from: padded, scale: scale)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let outSize = CGSize(width: strokeImg.size.width * strokeImg.scale, height: strokeImg.size.height * strokeImg.scale)
+        return UIGraphicsImageRenderer(size: outSize, format: format).image { ctx in
+            backgroundColor.setFill()
+            ctx.fill(CGRect(origin: .zero, size: outSize))
+            strokeImg.draw(in: CGRect(origin: .zero, size: outSize))
         }
     }
 

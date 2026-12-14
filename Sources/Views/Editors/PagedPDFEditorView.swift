@@ -573,6 +573,11 @@ struct PagedPDFEditorView: View {
     @State private var showNativePicker = false
     @State private var showThumbnails = true
     @State private var showSearchPopover = false
+    @State private var showAI = false
+    @State private var hasActivatedAI = false
+    @State private var showAISettings = false
+    @State private var pdfToastMessage: String? = nil
+    @State private var pdfToastTask: Task<Void, Never>? = nil
     @State private var searchQuery = ""
     @State private var searchMatches: [PDFSearchMatch] = []
     @State private var hasExecutedSearch = false
@@ -605,93 +610,182 @@ struct PagedPDFEditorView: View {
                 Divider()
             }
 
-            ZStack {
-                ZoomablePageCanvasView(
-                    pageId: activePage.id,
-                    drawingRevision: drawingRevision,
-                    pageSize: currentPageSize(),
-                    pdfImage: renderedPageImage,
-                    canvasTheme: draft.canvasTheme,
-                    paperStyle: activePage.paperStyle,
-                    rotationDegrees: activePage.rotationDegrees,
-                    drawing: $currentDrawing,
-                    activeTool: activeTool,
-                    strokeColor: UIColor(hex: selectedColorHex),
-                    strokeWidth: strokeWidth,
-                    stylusMode: store.settings.stylusInputMode,
-                    eraserMode: store.settings.eraserMode,
-                    eraserWidth: CGFloat(store.settings.eraserWidth),
-                    showNativeToolPicker: showNativePicker,
-                    controller: pageController,
-                    onDrawingChanged: { sourcePageId, updated in
-                        store.savePageDrawing(updated, draftId: draftId, pageId: sourcePageId)
-                    }
-                )
-                .ignoresSafeArea(edges: .bottom)
-
-                // Top floating Liquid Glass toolbar
-                VStack {
-                    LiquidGlassContainer(spacing: 12) {
-                        HStack(spacing: 10) {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                leftToolsBar
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            rightNavBar
-                                .fixedSize(horizontal: true, vertical: false)
+            GeometryReader { geo in
+                ZStack {
+                    ZoomablePageCanvasView(
+                        pageId: activePage.id,
+                        drawingRevision: drawingRevision,
+                        pageSize: currentPageSize(),
+                        pdfImage: renderedPageImage,
+                        canvasTheme: draft.canvasTheme,
+                        paperStyle: activePage.paperStyle,
+                        rotationDegrees: activePage.rotationDegrees,
+                        drawing: $currentDrawing,
+                        activeTool: activeTool,
+                        strokeColor: UIColor(hex: selectedColorHex),
+                        strokeWidth: strokeWidth,
+                        stylusMode: store.settings.stylusInputMode,
+                        eraserMode: store.settings.eraserMode,
+                        eraserWidth: CGFloat(store.settings.eraserWidth),
+                        showNativeToolPicker: showNativePicker,
+                        controller: pageController,
+                        onDrawingChanged: { sourcePageId, updated in
+                            store.savePageDrawing(updated, draftId: draftId, pageId: sourcePageId)
                         }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
+                    )
+                    .ignoresSafeArea(edges: .bottom)
 
-                    Spacer()
-
-                    // Bottom quick page switcher Liquid Glass capsule
-                    HStack(spacing: 10) {
-                        Button {
-                            goToPage(currentPageIndex - 1)
-                        } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(width: 36, height: 36)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.liquidGlassPress)
-                        .disabled(currentPageIndex <= 0)
-                        .opacity(currentPageIndex <= 0 ? 0.35 : 1)
-
-                        Text("第 \(currentPageIndex + 1) / \(pages.count) 页")
-                            .font(.subheadline.weight(.semibold).monospacedDigit())
-                            .padding(.horizontal, 4)
-
-                        Button {
-                            goToPage(currentPageIndex + 1)
-                        } label: {
-                            Image(systemName: "chevron.right")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(width: 36, height: 36)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.liquidGlassPress)
-                        .disabled(currentPageIndex >= pages.count - 1)
-                        .opacity(currentPageIndex >= pages.count - 1 ? 0.35 : 1)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .liquidGlassPill(interactive: false)
-                    .padding(.bottom, 16)
-                }
-
-                if showSearchPopover {
+                    // Top floating Liquid Glass toolbar
                     VStack {
-                        HStack {
-                            Spacer()
-                            pdfSearchCard
-                                .padding(.trailing, 20)
-                                .padding(.top, 64)
+                        LiquidGlassContainer(spacing: 12) {
+                            HStack(spacing: 10) {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    leftToolsBar
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                rightNavBar
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 10)
+
+                        if let toast = pdfToastMessage {
+                            LiquidGlassToastPill(icon: "sparkles", message: toast, tint: .accentColor)
+                                .padding(.top, 6)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+
                         Spacer()
+
+                        // Bottom quick page switcher Liquid Glass capsule
+                        HStack(spacing: 10) {
+                            Button {
+                                goToPage(currentPageIndex - 1)
+                            } label: {
+                                Image(systemName: "chevron.left")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(width: 36, height: 36)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.liquidGlassPress)
+                            .disabled(currentPageIndex <= 0)
+                            .opacity(currentPageIndex <= 0 ? 0.35 : 1)
+
+                            Text("第 \(currentPageIndex + 1) / \(pages.count) 页")
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .padding(.horizontal, 4)
+
+                            Button {
+                                goToPage(currentPageIndex + 1)
+                            } label: {
+                                Image(systemName: "chevron.right")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(width: 36, height: 36)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.liquidGlassPress)
+                            .disabled(currentPageIndex >= pages.count - 1)
+                            .opacity(currentPageIndex >= pages.count - 1 ? 0.35 : 1)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .liquidGlassPill(interactive: false)
+                        .padding(.bottom, 16)
                     }
+
+                    if showSearchPopover {
+                        VStack {
+                            HStack {
+                                Spacer()
+                                pdfSearchCard
+                                    .padding(.trailing, 20)
+                                    .padding(.top, 64)
+                            }
+                            Spacer()
+                        }
+                    }
+
+                    if hasActivatedAI || showAI {
+                        VStack {
+                            HStack {
+                                Spacer()
+                                AIAssistantPopoverView(
+                                    settings: store.settings,
+                                    aiMode: Binding(
+                                        get: { store.settings.preferredAIMode },
+                                        set: { store.settings.preferredAIMode = $0 }
+                                    ),
+                                    doubaoCustomPrompt: Binding(
+                                        get: { store.settings.doubaoCustomPrompt },
+                                        set: { store.settings.doubaoCustomPrompt = $0 }
+                                    ),
+                                    doubaoUseDesktopUA: Binding(
+                                        get: { store.settings.doubaoUseDesktopUA },
+                                        set: { store.settings.doubaoUseDesktopUA = $0 }
+                                    ),
+                                    containerSize: geo.size,
+                                    isPanelVisible: showAI,
+                                    externalLayoutMode: Binding(
+                                        get: { store.settings.aiDefaultLayoutMode },
+                                        set: { store.settings.aiDefaultLayoutMode = $0 }
+                                    ),
+                                    externalSideDockWidth: Binding(
+                                        get: { store.settings.aiSideDockWidth },
+                                        set: { store.settings.aiSideDockWidth = $0 }
+                                    ),
+                                    draftSyncId: draftId,
+                                    persistedMessages: draft.aiChatHistory,
+                                    onMessagesChanged: { updated in
+                                        store.updateAIChatHistory(updated, for: draftId)
+                                    },
+                                    doubaoController: .shared,
+                                    canvasContextProvider: {
+                                        await buildCurrentPageAIContext()
+                                    },
+                                    fullCanvasContextProvider: {
+                                        await buildFullPDFAIContext()
+                                    },
+                                    canvasSnapshotProvider: {
+                                        renderCurrentPageCompositeSnapshot()
+                                    },
+                                    onInsertTextToCanvas: { reply in
+                                        saveAIExcerptForPDF(reply, label: "AI 笔记摘要")
+                                    },
+                                    onInsertStickyToCanvas: { reply in
+                                        saveAIExcerptForPDF(reply, label: "AI 要点便签")
+                                    },
+                                    onInsertMindMapToCanvas: { md in
+                                        saveAIExcerptForPDF(md, label: "AI 思维导图大纲")
+                                    },
+                                    onInsertFormulaToCanvas: { formula in
+                                        saveAIExcerptForPDF(formula, label: "AI 数学公式")
+                                    },
+                                    onOpenAISettings: {
+                                        showAISettings = true
+                                    },
+                                    onSettingsChanged: {
+                                        store.saveSettings()
+                                    },
+                                    onClose: {
+                                        withAnimation(.snappy) { showAI = false }
+                                    }
+                                )
+                                .padding(.trailing, 14)
+                                .padding(.top, 14)
+                            }
+                            Spacer()
+                        }
+                        .opacity(showAI ? 1 : 0)
+                        .scaleEffect(showAI ? 1.0 : 0.96, anchor: .topTrailing)
+                        .allowsHitTesting(showAI)
+                        .animation(InkMotion.popover, value: showAI)
+                    }
+                }
+            }
+            .onChange(of: showAI) { _, visible in
+                if visible && !hasActivatedAI {
+                    hasActivatedAI = true
                 }
             }
         }
@@ -724,9 +818,16 @@ struct PagedPDFEditorView: View {
             pageRenderTask?.cancel()
             searchTask?.cancel()
             exportTask?.cancel()
+            pdfToastTask?.cancel()
             saveCurrentPageDrawing(flushSync: true)
             renderCache.clearAll()
             DiagnosticsService.shared.setActiveContext("首页")
+        }
+        .sheet(isPresented: $showAISettings) {
+            SettingsModalView(initialSection: .ai)
+                .environmentObject(store)
+                .presentationBackground(.clear)
+                .presentationCornerRadius(34)
         }
         .confirmationDialog(
             "确定删除第 \((pendingDeletePageIndex ?? 0) + 1) 页及其批注吗？",
@@ -860,6 +961,22 @@ struct PagedPDFEditorView: View {
 
     private var rightNavBar: some View {
         HStack(spacing: 4) {
+            Button {
+                withAnimation(.snappy) {
+                    showSearchPopover = false
+                    showAI.toggle()
+                }
+            } label: {
+                Image(systemName: "sparkles")
+                    .foregroundStyle(showAI ? Color.accentColor : .primary)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(showAI ? Color.accentColor.opacity(0.16) : .clear))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.liquidGlassPress)
+            .keyboardShortcut("k", modifiers: .command)
+            .help("打开 AI 阅读与解题助手（⌘K）")
+
             Button {
                 toggleCurrentPageBookmark()
             } label: {
@@ -1238,6 +1355,110 @@ struct PagedPDFEditorView: View {
                 guard !Task.isCancelled else { return }
                 self.isExportingPDF = false
                 self.alertMessage = "导出 PDF 失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - PDF AI Assistant Context & Page Snapshot
+
+    @MainActor
+    private func buildCurrentPageAIContext() async -> String {
+        var parts: [String] = ["PDF 文档：\(draft.displayTitle)（当前第 \(currentPageIndex + 1) / \(pages.count) 页）"]
+        if let pdfIdx = activePage.pdfPageIndex,
+           let pageText = pdfDocument?.page(at: pdfIdx)?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !pageText.isEmpty {
+            parts.append("本页 PDF 原文：\n\(pageText)")
+        }
+        if !currentDrawing.strokes.isEmpty {
+            let isDark = (activePage.pdfPageIndex == nil) ? draft.canvasTheme.isDark : false
+            let ocr = await HandwritingOCRService.recognizeText(from: currentDrawing, darkCanvas: isDark)
+            let clean = ocr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                parts.append("本页手写批注识别：\n\(clean)")
+            }
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    @MainActor
+    private func buildFullPDFAIContext() async -> String {
+        var parts: [String] = ["PDF 文档全文：\(draft.displayTitle)（共 \(pages.count) 页，当前位于第 \(currentPageIndex + 1) 页）"]
+        if let doc = pdfDocument {
+            var remainingChars = 14_000
+            var pageTexts: [String] = []
+            for pIdx in 0..<doc.pageCount where remainingChars > 0 {
+                if let raw = doc.page(at: pIdx)?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                    let snippet = String(raw.prefix(remainingChars))
+                    pageTexts.append("--- 第 \(pIdx + 1) 页 ---\n\(snippet)")
+                    remainingChars -= snippet.count
+                }
+            }
+            if !pageTexts.isEmpty {
+                parts.append(pageTexts.joined(separator: "\n\n"))
+            }
+        }
+        if !currentDrawing.strokes.isEmpty {
+            let isDark = (activePage.pdfPageIndex == nil) ? draft.canvasTheme.isDark : false
+            let ocr = await HandwritingOCRService.recognizeText(from: currentDrawing, darkCanvas: isDark)
+            let clean = ocr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                parts.append("当前页手写批注：\n\(clean)")
+            }
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    @MainActor
+    private func renderCurrentPageCompositeSnapshot() -> UIImage? {
+        let size = currentPageSize()
+        guard size.width > 20, size.height > 20 else { return nil }
+        let maxSide = max(size.width, size.height)
+        let scale = min(1.5, 1400.0 / max(1, maxSide))
+        let outSize = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: outSize, format: format).image { ctx in
+            let bgColor = (renderedPageImage != nil) ? UIColor.white : draft.canvasTheme.uiColor
+            bgColor.setFill()
+            ctx.fill(CGRect(origin: .zero, size: outSize))
+            if let pdfImg = renderedPageImage {
+                pdfImg.draw(in: CGRect(origin: .zero, size: outSize))
+            }
+            if !currentDrawing.strokes.isEmpty {
+                let inkImg = currentDrawing.image(from: CGRect(origin: .zero, size: size), scale: scale)
+                inkImg.draw(in: CGRect(origin: .zero, size: outSize))
+            }
+        }
+    }
+
+    private func saveAIExcerptForPDF(_ text: String, label: String) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        UIPasteboard.general.string = clean
+        let pageHeader = "### 第 \(currentPageIndex + 1) 页 · \(label)\n\(clean)"
+        store.mutateDraft(id: draftId, bumpDate: true) { copy in
+            if copy.documentMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                copy.documentMarkdown = pageHeader
+            } else {
+                copy.documentMarkdown += "\n\n" + pageHeader
+            }
+        }
+        showPDFToast("已保存「\(label)」并复制到剪贴板")
+    }
+
+    private func showPDFToast(_ message: String) {
+        pdfToastTask?.cancel()
+        withAnimation(InkMotion.toast) {
+            pdfToastMessage = message
+        }
+        pdfToastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard !Task.isCancelled else { return }
+            if pdfToastMessage == message {
+                withAnimation(InkMotion.toast) {
+                    pdfToastMessage = nil
+                }
             }
         }
     }
