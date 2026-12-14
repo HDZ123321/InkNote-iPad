@@ -80,7 +80,7 @@ enum ExportService {
             }
             if !labeledShapes.isEmpty {
                 sections.append("## 图形标注")
-                sections.append(labeledShapes.map { "- [\($0.kind.label)] \($0.label)" }.joined(separator: "\n"))
+                sections.append(labeledShapes.map { "- [\($0.kind.displayName)] \($0.label)" }.joined(separator: "\n"))
             }
 
             if !draft.mindMaps.isEmpty {

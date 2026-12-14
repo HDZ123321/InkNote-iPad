@@ -449,7 +449,7 @@ final class InfiniteCanvasHostView: UIView {
 final class CanvasBackgroundUIView: UIView {
     override class var layerClass: AnyClass { CATiledLayer.self }
 
-    private struct RenderSnapshot {
+    private struct RenderSnapshot: @unchecked Sendable {
         var paperStyle: PaperStyle
         var canvasSize: CGSize
         var bgColor: CGColor
@@ -458,13 +458,26 @@ final class CanvasBackgroundUIView: UIView {
         var axisColor: CGColor
     }
 
-    private let stateLock = NSLock()
+    private final class RenderStateBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var snapshot: RenderSnapshot
+
+        init(_ initial: RenderSnapshot) {
+            self.snapshot = initial
+        }
+
+        func read() -> RenderSnapshot {
+            lock.withLock { snapshot }
+        }
+
+        @discardableResult
+        func update<T>(_ body: (inout RenderSnapshot) -> T) -> T {
+            lock.withLock { body(&snapshot) }
+        }
+    }
+
     private var _theme: CanvasTheme = .eyeCareGreen
-    private var _snapshot: RenderSnapshot = CanvasBackgroundUIView.makeSnapshot(
-        theme: .eyeCareGreen,
-        paperStyle: .blank,
-        canvasSize: CGSize(width: 6000, height: 6000)
-    )
+    private let renderState: RenderStateBox
 
     private static func makeSnapshot(theme: CanvasTheme, paperStyle: PaperStyle, canvasSize: CGSize) -> RenderSnapshot {
         RenderSnapshot(
@@ -478,31 +491,28 @@ final class CanvasBackgroundUIView: UIView {
     }
 
     var theme: CanvasTheme {
-        get { stateLock.withLock { _theme } }
+        get { _theme }
         set {
-            let changed = stateLock.withLock { () -> Bool in
-                if _theme == newValue { return false }
-                _theme = newValue
-                _snapshot = Self.makeSnapshot(
-                    theme: newValue,
-                    paperStyle: _snapshot.paperStyle,
-                    canvasSize: _snapshot.canvasSize
-                )
-                return true
-            }
-            if changed {
-                layer.contents = nil
-                setNeedsDisplay()
-            }
+            guard _theme != newValue else { return }
+            _theme = newValue
+            let current = renderState.read()
+            let updated = Self.makeSnapshot(
+                theme: newValue,
+                paperStyle: current.paperStyle,
+                canvasSize: current.canvasSize
+            )
+            renderState.update { $0 = updated }
+            layer.contents = nil
+            setNeedsDisplay()
         }
     }
 
     var paperStyle: PaperStyle {
-        get { stateLock.withLock { _snapshot.paperStyle } }
+        get { renderState.read().paperStyle }
         set {
-            let changed = stateLock.withLock { () -> Bool in
-                if _snapshot.paperStyle == newValue { return false }
-                _snapshot.paperStyle = newValue
+            let changed = renderState.update { snap -> Bool in
+                if snap.paperStyle == newValue { return false }
+                snap.paperStyle = newValue
                 return true
             }
             if changed {
@@ -514,19 +524,25 @@ final class CanvasBackgroundUIView: UIView {
 
     override var frame: CGRect {
         didSet {
-            stateLock.withLock { _snapshot.canvasSize = bounds.size }
+            renderState.update { $0.canvasSize = bounds.size }
         }
     }
 
     override var bounds: CGRect {
         didSet {
-            stateLock.withLock { _snapshot.canvasSize = bounds.size }
+            renderState.update { $0.canvasSize = bounds.size }
         }
     }
 
     override init(frame: CGRect) {
+        self.renderState = RenderStateBox(
+            Self.makeSnapshot(
+                theme: .eyeCareGreen,
+                paperStyle: .blank,
+                canvasSize: frame.size
+            )
+        )
         super.init(frame: frame)
-        _snapshot.canvasSize = frame.size
         isOpaque = true
         contentScaleFactor = 2.0
         if let tiled = layer as? CATiledLayer {
@@ -553,7 +569,7 @@ final class CanvasBackgroundUIView: UIView {
     nonisolated override func draw(_ layer: CALayer, in cg: CGContext) {
         let rect = cg.boundingBoxOfClipPath
         guard !rect.isEmpty, rect.width.isFinite, rect.height.isFinite else { return }
-        let snap = stateLock.withLock { _snapshot }
+        let snap = renderState.read()
         let fullSize = snap.canvasSize
 
         cg.setFillColor(snap.bgColor)
