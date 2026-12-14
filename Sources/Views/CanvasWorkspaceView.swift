@@ -3134,8 +3134,8 @@ struct CanvasWorkspaceView: View {
             include(CGRect(x: item.x, y: item.y, width: item.width, height: item.height))
         }
         for item in currentDraft.formulaItems {
-            let fw: Double = item.width
-            let fh: Double = item.height
+            let fw: Double = item.width ?? 360.0
+            let fh: Double = item.height ?? 140.0
             let fx: Double = item.x - fw * 0.5
             let fy: Double = item.y - fh * 0.5
             include(CGRect(x: fx, y: fy, width: fw, height: fh))
