@@ -345,6 +345,7 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
                             )
                         }
                     }
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: effectiveShadowRadius, y: effectiveShadowRadius * 0.45)
                 )
                 .overlay {
                     if showOpticalRim {
@@ -358,7 +359,6 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
                         )
                     }
                 }
-                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: effectiveShadowRadius, y: effectiveShadowRadius * 0.45)
         }
     }
 
@@ -366,7 +366,11 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
     private var resolvedGlass: Glass {
         var g: Glass = effectiveClear ? .clear : .regular
         if let tint {
-            g = g.tint(tint)
+            let alpha = UIColor(tint).cgColor.alpha
+            let normalizedTint = alpha > 0.45
+                ? tint.opacity(colorScheme == .dark ? 0.34 : 0.24)
+                : tint
+            g = g.tint(normalizedTint)
         } else if frostedBoostOpacity > 0 {
             let softTint = colorScheme == .dark
                 ? Color(white: 0.14).opacity(frostedBoostOpacity * 1.6)
@@ -567,6 +571,7 @@ struct DarkLiquidGlassCardModifier: ViewModifier {
                         shape.fill(.ultraThinMaterial)
                         shape.fill(Color(red: 0.06, green: 0.06, blue: 0.085).opacity(0.86))
                     }
+                    .shadow(color: .black.opacity(0.32), radius: shadowR, y: shadowR * 0.55)
                 )
                 .overlay {
                     LiquidGlassOpticalRimOverlay(
@@ -577,7 +582,6 @@ struct DarkLiquidGlassCardModifier: ViewModifier {
                         isDarkSurface: true
                     )
                 }
-                .shadow(color: .black.opacity(0.32), radius: shadowR, y: shadowR * 0.55)
         }
     }
 }
@@ -778,6 +782,7 @@ struct LiquidGlassSegmentedControl<Item: Identifiable & Hashable>: View {
     var badgeCount: ((Item) -> Int)? = nil
     var darkSurface: Bool = false
     var compact: Bool = false
+    var embeddedInGlass: Bool = false
 
     var body: some View {
         LiquidGlassTravellingTabs(
@@ -786,7 +791,8 @@ struct LiquidGlassSegmentedControl<Item: Identifiable & Hashable>: View {
             title: title,
             badgeCount: badgeCount,
             darkSurface: darkSurface,
-            compact: compact
+            compact: compact,
+            embeddedInGlass: embeddedInGlass
         )
     }
 }

@@ -9,7 +9,34 @@ struct ActivityShareSheet: UIViewControllerRepresentable {
     let url: URL
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        if let popover = controller.popoverPresentationController {
+            popover.sourceView = controller.view
+            popover.sourceRect = CGRect(
+                x: controller.view.bounds.midX,
+                y: controller.view.bounds.midY,
+                width: 1,
+                height: 1
+            )
+            popover.permittedArrowDirections = []
+        }
+        let sharedURL = url
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            // Safely clean up per-export temporary folder once sharing finishes or cancels
+            if sharedURL.path.contains("/InkNoteExports/") {
+                let parent = sharedURL.deletingLastPathComponent()
+                DispatchQueue.global(qos: .utility).async {
+                    try? FileManager.default.removeItem(at: sharedURL)
+                    if parent.lastPathComponent != "InkNoteExports" {
+                        let contents = (try? FileManager.default.contentsOfDirectory(atPath: parent.path)) ?? []
+                        if contents.isEmpty {
+                            try? FileManager.default.removeItem(at: parent)
+                        }
+                    }
+                }
+            }
+        }
+        return controller
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
@@ -21,7 +48,9 @@ struct ContentView: View {
     @State private var activeDraftId: UUID? = nil
     @State private var isProcessingIncoming = false
     @State private var incomingStatusToast: String? = nil
+    @State private var toastDismissTask: Task<Void, Never>? = nil
     @State private var toastSwipeOffsetY: CGFloat = 0
+    @GestureState private var isToastDragging = false
     @State private var incomingLayoutDirection: ScanLayoutDirection = .horizontal
     @State private var incomingRememberLayoutDefault: Bool = false
 
@@ -44,6 +73,7 @@ struct ContentView: View {
                             activeDraftId = nil
                         }
                     }
+                    .id(draftId)
                     .transition(.opacity)
 
                 case .pagedPDF:
@@ -52,6 +82,7 @@ struct ContentView: View {
                             activeDraftId = nil
                         }
                     }
+                    .id(draftId)
                     .transition(.opacity)
 
                 case .document:
@@ -60,6 +91,7 @@ struct ContentView: View {
                             activeDraftId = nil
                         }
                     }
+                    .id(draftId)
                     .transition(.opacity)
                 }
             } else {
@@ -76,7 +108,9 @@ struct ContentView: View {
                 Color.black.opacity(0.25)
                     .ignoresSafeArea()
                     .onTapGesture {
-                        if !isProcessingIncoming { store.pendingIncomingFile = nil }
+                        if !isProcessingIncoming {
+                            store.dismissPendingIncomingFile(deleteStagedFile: true)
+                        }
                     }
 
                 incomingFileGlassCard(incoming)
@@ -100,12 +134,16 @@ struct ContentView: View {
                     .offset(y: toastSwipeOffsetY)
                     .gesture(
                         DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                            .updating($isToastDragging) { _, state, _ in
+                                state = true
+                            }
                             .onChanged { val in
                                 let dy = val.translation.height
                                 toastSwipeOffsetY = dy >= 0 ? dy : InkPhysics.rubberBand(overshoot: dy, dimension: 80)
                             }
                             .onEnded { val in
                                 if val.translation.height > 36 || val.predictedEndTranslation.height > 80 {
+                                    toastDismissTask?.cancel()
                                     withAnimation(InkMotion.adaptive(InkMotion.toast, reduceMotion: reduceMotion)) {
                                         incomingStatusToast = nil
                                         toastSwipeOffsetY = 0
@@ -117,6 +155,13 @@ struct ContentView: View {
                                 }
                             }
                     )
+                    .onChange(of: isToastDragging) { _, active in
+                        if !active && toastSwipeOffsetY != 0 {
+                            withAnimation(InkMotion.adaptive(InkMotion.momentumSnap, reduceMotion: reduceMotion)) {
+                                toastSwipeOffsetY = 0
+                            }
+                        }
+                    }
                     .padding(.bottom, 34)
                 }
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
@@ -161,7 +206,7 @@ struct ContentView: View {
                 }
                 Spacer()
                 Button {
-                    store.pendingIncomingFile = nil
+                    store.dismissPendingIncomingFile(deleteStagedFile: true)
                 } label: {
                     Image(systemName: "xmark")
                         .font(.subheadline.bold())
@@ -237,7 +282,7 @@ struct ContentView: View {
                             tint: .accentColor,
                             primary: true
                         ) {
-                            performPaste(file: file, into: currentCanvas.id, asCard: false)
+                            performPaste(file: file, into: currentCanvas.id, asCard: false, useActiveViewport: true)
                         }
 
                         if file.isPDF || file.isOfficeOrRichDoc {
@@ -248,7 +293,7 @@ struct ContentView: View {
                                 tint: .indigo,
                                 primary: false
                             ) {
-                                performPaste(file: file, into: currentCanvas.id, asCard: true)
+                                performPaste(file: file, into: currentCanvas.id, asCard: true, useActiveViewport: true)
                             }
                         }
                     } else {
@@ -261,7 +306,7 @@ struct ContentView: View {
                                 primary: true
                             ) {
                                 activeDraftId = latest.id
-                                performPaste(file: file, into: latest.id, asCard: false)
+                                performPaste(file: file, into: latest.id, asCard: false, useActiveViewport: false)
                             }
                         }
 
@@ -274,7 +319,7 @@ struct ContentView: View {
                         ) {
                             let created = store.createDraft(kind: .infinite, title: file.displayName)
                             activeDraftId = created.id
-                            performPaste(file: file, into: created.id, asCard: false)
+                            performPaste(file: file, into: created.id, asCard: false, useActiveViewport: false)
                         }
                     }
 
@@ -288,13 +333,13 @@ struct ContentView: View {
                         ) {
                             do {
                                 let res = try store.importFile(from: file.stagedURL)
-                                store.pendingIncomingFile = nil
+                                store.dismissPendingIncomingFile(deleteStagedFile: true)
                                 if let newId = res.createdDraftId {
                                     activeDraftId = newId
                                 }
                                 showToast(res.message)
                             } catch {
-                                store.pendingIncomingFile = nil
+                                store.dismissPendingIncomingFile(deleteStagedFile: true)
                                 showToast("导入失败：\(error.localizedDescription)")
                             }
                         }
@@ -345,7 +390,7 @@ struct ContentView: View {
         .buttonStyle(.tactile(0.97))
     }
 
-    private func performPaste(file: IncomingSharedFile, into draftId: UUID, asCard: Bool) {
+    private func performPaste(file: IncomingSharedFile, into draftId: UUID, asCard: Bool, useActiveViewport: Bool) {
         isProcessingIncoming = true
         let chosenDirection = incomingLayoutDirection
         if file.isPDF || file.isOfficeOrRichDoc {
@@ -355,7 +400,7 @@ struct ContentView: View {
             }
             store.saveSettings()
         }
-        let pasteCenter: CGPoint? = (activeDraftId == draftId) ? store.activeViewportCenter : nil
+        let pasteCenter: CGPoint? = useActiveViewport ? store.activeViewportCenter : nil
         Task {
             let msg = await store.pasteFileOntoCanvas(
                 file,
@@ -366,15 +411,19 @@ struct ContentView: View {
             )
             await MainActor.run {
                 isProcessingIncoming = false
-                store.pendingIncomingFile = nil
+                store.dismissPendingIncomingFile(deleteStagedFile: true)
                 showToast(msg)
             }
         }
     }
 
     private func showToast(_ text: String) {
+        toastDismissTask?.cancel()
+        toastSwipeOffsetY = 0
         incomingStatusToast = text
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_200_000_000)
+            guard !Task.isCancelled else { return }
             if incomingStatusToast == text {
                 incomingStatusToast = nil
             }

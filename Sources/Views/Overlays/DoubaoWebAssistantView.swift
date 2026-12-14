@@ -27,6 +27,9 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
 
     private var hasLoadedInitialPage = false
     private var hasManualZoomOverride = false
+    private var activeOwnerID: UUID? = nil
+    private var needsReloadOnAppear = false
+    private var terminationTimestamps: [Date] = []
     private var progressObserver: NSKeyValueObservation?
     private var backObserver: NSKeyValueObservation?
     private var forwardObserver: NSKeyValueObservation?
@@ -57,18 +60,44 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         wv.navigationDelegate = self
         wv.uiDelegate = self
 
-        progressObserver = wv.observe(\.estimatedProgress, options: [.new]) { [weak self] view, _ in
-            Task { @MainActor in self?.estimatedProgress = view.estimatedProgress }
+        progressObserver = wv.observe(\.estimatedProgress, options: [.new]) { [weak self] _, change in
+            let newVal = change.newValue ?? 0
+            Task { @MainActor in self?.estimatedProgress = newVal }
         }
-        backObserver = wv.observe(\.canGoBack, options: [.new]) { [weak self] view, _ in
-            Task { @MainActor in self?.canGoBack = view.canGoBack }
+        backObserver = wv.observe(\.canGoBack, options: [.new]) { [weak self] _, change in
+            let newVal = change.newValue ?? false
+            Task { @MainActor in self?.canGoBack = newVal }
         }
-        forwardObserver = wv.observe(\.canGoForward, options: [.new]) { [weak self] view, _ in
-            Task { @MainActor in self?.canGoForward = view.canGoForward }
+        forwardObserver = wv.observe(\.canGoForward, options: [.new]) { [weak self] _, change in
+            let newVal = change.newValue ?? false
+            Task { @MainActor in self?.canGoForward = newVal }
         }
-        loadingObserver = wv.observe(\.isLoading, options: [.new]) { [weak self] view, _ in
-            Task { @MainActor in self?.isLoading = view.isLoading }
+        loadingObserver = wv.observe(\.isLoading, options: [.new]) { [weak self] _, change in
+            let newVal = change.newValue ?? false
+            Task { @MainActor in self?.isLoading = newVal }
         }
+    }
+
+    func claimPanelActivity(ownerID: UUID, active: Bool) {
+        if active {
+            activeOwnerID = ownerID
+            isPanelActive = true
+            if needsReloadOnAppear {
+                needsReloadOnAppear = false
+                let target = webView.url ?? Self.chatURL
+                webView.load(URLRequest(url: target))
+            }
+        } else if activeOwnerID == ownerID {
+            isPanelActive = false
+            stopWatchingReplyCompletion()
+        }
+    }
+
+    func releasePanelActivity(ownerID: UUID) {
+        guard activeOwnerID == ownerID else { return }
+        activeOwnerID = nil
+        isPanelActive = false
+        stopWatchingReplyCompletion()
     }
 
     /// Loads Doubao chat lazily on first open; subsequent panel re-opens or API/Doubao switches keep exact live DOM with ZERO reload!
@@ -167,16 +196,30 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         stopWatchingReplyCompletion()
         let store = WKWebsiteDataStore.default()
         let allTypes = WKWebsiteDataStore.allWebsiteDataTypes()
-        store.fetchDataRecords(ofTypes: allTypes) { [weak self] records in
-            let doubaoRecords = records.filter { rec in
-                let name = rec.displayName.lowercased()
-                return name.contains("doubao") || name.contains("bytedance") || name.contains("volc") || name.contains("zijie") || name.contains("snssdk")
+        let domainKeywords = [
+            "doubao", "bytedance", "volc", "zijie", "snssdk",
+            "douyin", "toutiao", "byte", "pstatp", "bdurl", "iesdouyin"
+        ]
+        URLCache.shared.removeAllCachedResponses()
+        store.httpCookieStore.getAllCookies { cookies in
+            for cookie in cookies {
+                let domain = cookie.domain.lowercased()
+                if domainKeywords.contains(where: { domain.contains($0) }) {
+                    store.httpCookieStore.delete(cookie)
+                }
             }
-            store.removeData(ofTypes: allTypes, for: doubaoRecords) {
-                Task { @MainActor in
-                    self?.hasLoadedInitialPage = true
-                    self?.webView.load(URLRequest(url: Self.chatURL))
-                    completion()
+            store.fetchDataRecords(ofTypes: allTypes) { [weak self] records in
+                let doubaoRecords = records.filter { rec in
+                    let name = rec.displayName.lowercased()
+                    return domainKeywords.contains(where: { name.contains($0) })
+                }
+                store.removeData(ofTypes: allTypes, for: doubaoRecords) {
+                    Task { @MainActor in
+                        self?.needsReloadOnAppear = false
+                        self?.hasLoadedInitialPage = true
+                        self?.webView.load(URLRequest(url: Self.chatURL))
+                        completion()
+                    }
                 }
             }
         }
@@ -293,18 +336,22 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                 }
 
                 if (target.isContentEditable) {
-                    // Strategy 1: Select all + execCommand('insertText')
+                    let usedNativeInput = false;
+                    // Strategy 1: Select all + execCommand('insertText') (emits native InputEvent automatically)
                     try {
                         const sel = window.getSelection();
                         const range = document.createRange();
                         range.selectNodeContents(target);
                         sel.removeAllRanges();
                         sel.addRange(range);
-                        document.execCommand('insertText', false, payload);
+                        const ok = document.execCommand('insertText', false, payload);
+                        if (ok && readComposerText(target).length > 0) {
+                            usedNativeInput = true;
+                        }
                     } catch (e) {}
 
                     // Strategy 2: Range insertion fallback if execCommand did not populate text
-                    if (readComposerText(target).length === 0) {
+                    if (!usedNativeInput && readComposerText(target).length === 0) {
                         try {
                             const sel = window.getSelection();
                             const range = document.createRange();
@@ -322,12 +369,15 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                     }
 
                     // Strategy 3: Synthetic ClipboardEvent paste fallback for custom Slate/Lexical/ProseMirror editors
-                    if (readComposerText(target).length === 0 && typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
+                    if (!usedNativeInput && readComposerText(target).length === 0 && typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
                         try {
                             const dt = new DataTransfer();
                             dt.setData('text/plain', payload);
                             const pasteEvt = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
                             target.dispatchEvent(pasteEvt);
+                            if (readComposerText(target).length > 0) {
+                                usedNativeInput = true;
+                            }
                         } catch (e) {}
                     }
 
@@ -335,12 +385,14 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                         target.textContent = payload;
                     }
 
-                    try {
-                        target.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: payload }));
-                    } catch (e) {
-                        target.dispatchEvent(new Event('input', { bubbles: true }));
+                    if (!usedNativeInput) {
+                        try {
+                            target.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: payload }));
+                        } catch (e) {
+                            target.dispatchEvent(new Event('input', { bubbles: true }));
+                        }
+                        target.dispatchEvent(new Event('change', { bubbles: true }));
                     }
-                    target.dispatchEvent(new Event('change', { bubbles: true }));
                     return readComposerText(target).length > 0;
                 }
                 return false;
@@ -583,6 +635,13 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                     const r = el.getBoundingClientRect();
                     return r.width >= minW && r.height >= minH && r.bottom > 0 && r.top < window.innerHeight + 40;
                 }
+                function isRendered(el, minW, minH) {
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.08) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width >= minW && r.height >= minH;
+                }
                 function isComposerOrChrome(el) {
                     if (!el) return true;
                     if (el.closest('textarea, input, [contenteditable="true"], [class*="input-box"], [class*="composer"], [class*="chat-input"], nav, header, footer, aside')) {
@@ -690,13 +749,14 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                 let latestNode = null;
                 for (const query of msgSelectors) {
                     const nodes = Array.from(document.querySelectorAll(query)).filter(el => {
-                        if (!isVisible(el, 20, 8)) return false;
+                        if (!isRendered(el, 20, 8)) return false;
                         if (isComposerOrChrome(el)) return false;
                         if (isUserMessageNode(el)) return false;
                         const txt = (el.innerText || el.textContent || '').trim();
                         return txt.length >= 1;
                     });
                     if (nodes.length > 0) {
+                        nodes.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
                         latestNode = nodes[nodes.length - 1];
                         break;
                     }
@@ -767,7 +827,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         }
     }
 
-    /// Polls Doubao every 1.1s (up to 45s max) to detect streaming generation and notify when reply completes.
+    /// Polls Doubao every 1.1s (up to 60s idle / 180s active growth) to detect streaming generation and notify when reply completes.
     func startWatchingReplyCompletion(
         initialFingerprint: String?,
         onCompleted: @escaping (_ replyLength: Int) -> Void
@@ -780,7 +840,9 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
 
         replyWatchTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let deadline = Date().addingTimeInterval(45.0)
+            let startTime = Date()
+            var deadline = startTime.addingTimeInterval(60.0)
+            let maxDeadline = startTime.addingTimeInterval(180.0)
             var baselineFingerprint: String? = initialFingerprint
             var sawGenerating = false
             var sawNewContent = false
@@ -828,6 +890,8 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                 if status.isGenerating {
                     sawGenerating = true
                     stableNonGeneratingPolls = 0
+                    // Extend timeout while actively generating long/deep-thinking responses (up to 180s max)
+                    deadline = min(maxDeadline, max(deadline, Date().addingTimeInterval(25.0)))
                     if !self.isGeneratingReply {
                         self.isGeneratingReply = true
                     }
@@ -836,22 +900,27 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                     continue
                 }
 
-                // Transition 1: isGenerating transitioned from true -> false
+                // Transition 1: isGenerating transitioned from true -> false (require 2 consecutive stable polls)
                 if sawGenerating {
-                    if status.textLength >= 4 && (hasChangedFromBaseline || baseFP.isEmpty || stableNonGeneratingPolls >= 1) {
-                        self.isGeneratingReply = false
-                        self.replyReadyCount += 1
-                        self.replyWatchTask = nil
-                        DiagnosticsService.log(
-                            .feature,
-                            level: .info,
-                            source: "DoubaoWeb",
-                            "检测到豆包流式生成完成 | \(status.textLength) 字 | readyCount=\(self.replyReadyCount)"
-                        )
-                        onCompleted(status.textLength)
-                        return
+                    if isGrowing {
+                        stableNonGeneratingPolls = 0
+                        deadline = min(maxDeadline, max(deadline, Date().addingTimeInterval(20.0)))
+                    } else if status.textLength >= 4 && (hasChangedFromBaseline || baseFP.isEmpty) {
+                        stableNonGeneratingPolls += 1
+                        if stableNonGeneratingPolls >= 2 {
+                            self.isGeneratingReply = false
+                            self.replyReadyCount += 1
+                            self.replyWatchTask = nil
+                            DiagnosticsService.log(
+                                .feature,
+                                level: .info,
+                                source: "DoubaoWeb",
+                                "检测到豆包流式生成完成 | \(status.textLength) 字 | readyCount=\(self.replyReadyCount)"
+                            )
+                            onCompleted(status.textLength)
+                            return
+                        }
                     }
-                    stableNonGeneratingPolls += 1
                     previousFingerprint = status.fingerprint
                     previousLength = status.textLength
                     continue
@@ -861,12 +930,13 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                 if sawNewContent && status.textLength >= 4 {
                     if isGrowing {
                         stableNonGeneratingPolls = 0
+                        deadline = min(maxDeadline, max(deadline, Date().addingTimeInterval(20.0)))
                         if !self.isGeneratingReply {
                             self.isGeneratingReply = true
                         }
                     } else if status.fingerprint == previousFingerprint {
                         stableNonGeneratingPolls += 1
-                        if stableNonGeneratingPolls >= 1 {
+                        if stableNonGeneratingPolls >= 2 {
                             self.isGeneratingReply = false
                             self.replyReadyCount += 1
                             self.replyWatchTask = nil
@@ -961,19 +1031,25 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                         el.remove();
                     });
 
-                    // 1. KaTeX display & inline math via <annotation encoding="application/x-tex">
+                    // 1. KaTeX display & inline math via <annotation encoding="application/x-tex"> (dedup fallback when annotation missing)
                     tmp.querySelectorAll('.katex-display').forEach(el => {
+                        if (!tmp.contains(el)) return;
                         const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
                         const tex = ann && ann.textContent ? ann.textContent.trim() : '';
                         if (tex) {
                             el.replaceWith(document.createTextNode('\\n\\n$$' + tex + '$$\\n\\n'));
+                        } else {
+                            el.querySelectorAll('.katex-mathml').forEach(m => m.remove());
                         }
                     });
                     tmp.querySelectorAll('.katex').forEach(el => {
+                        if (!tmp.contains(el)) return;
                         const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
                         const tex = ann && ann.textContent ? ann.textContent.trim() : '';
                         if (tex) {
                             el.replaceWith(document.createTextNode('$' + tex + '$'));
+                        } else {
+                            el.querySelectorAll('.katex-mathml').forEach(m => m.remove());
                         }
                     });
 
@@ -1032,18 +1108,10 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                         }
                     });
 
-                    tmp.querySelectorAll('blockquote').forEach(bq => {
-                        const rawQuote = (bq.textContent || '').trim();
-                        if (rawQuote) {
-                            const quoted = rawQuote.split(/\\r?\\n/).map(line => '> ' + line.trim()).join('\\n');
-                            bq.replaceWith(document.createTextNode('\\n\\n' + quoted + '\\n\\n'));
-                        }
-                    });
-
                     // Convert <li> innermost-first so nested lists keep parent items and proper indentation
                     const listItems = Array.from(tmp.querySelectorAll('li')).reverse();
                     listItems.forEach(li => {
-                        if (!li.isConnected) return;
+                        if (!tmp.contains(li)) return;
                         li.querySelectorAll('p').forEach(lp => lp.append(document.createTextNode('\\n')));
                         const content = (li.textContent || '').trim();
                         if (content) {
@@ -1060,7 +1128,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
 
                     // Wrap top-level lists with blank lines so lists stay separated from surrounding paragraphs
                     Array.from(tmp.querySelectorAll('ul, ol')).forEach(list => {
-                        if (!list.isConnected) return;
+                        if (!tmp.contains(list)) return;
                         if (list.parentElement && list.parentElement.closest('ul, ol')) return;
                         const content = (list.textContent || '').trim();
                         if (content) {
@@ -1070,13 +1138,23 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
 
                     // Guarantee distinct <p> / paragraph blocks stay separated by \\n\\n instead of merging
                     Array.from(tmp.querySelectorAll('p, [class*="paragraph"]')).reverse().forEach(p => {
-                        if (!p.isConnected) return;
+                        if (!tmp.contains(p)) return;
                         if (p.querySelector('p, [class*="paragraph"], ul, ol, pre, table, blockquote, h1, h2, h3, h4, h5, h6')) return;
                         const content = (p.textContent || '').trim();
                         if (content) {
                             p.replaceWith(document.createTextNode('\\n\\n' + content + '\\n\\n'));
                         } else {
                             p.remove();
+                        }
+                    });
+
+                    // Process blockquotes AFTER inner lists & paragraphs so multi-line quotes preserve structure
+                    Array.from(tmp.querySelectorAll('blockquote')).reverse().forEach(bq => {
+                        if (!tmp.contains(bq)) return;
+                        const rawQuote = (bq.textContent || '').trim();
+                        if (rawQuote) {
+                            const quoted = rawQuote.split(/\\r?\\n/).map(line => line.trim() ? ('> ' + line.trim()) : '>').join('\\n');
+                            bq.replaceWith(document.createTextNode('\\n\\n' + quoted + '\\n\\n'));
                         }
                     });
 
@@ -1139,6 +1217,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                         return txt.length >= 2;
                     });
                     if (valid.length > 0) {
+                        valid.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
                         bestNode = valid[valid.length - 1];
                         matchedSelector = query;
                         break;
@@ -1194,7 +1273,12 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         if navigationAction.targetFrame == nil || !(navigationAction.targetFrame?.isMainFrame ?? true) {
-            webView.load(navigationAction.request)
+            if let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
+               (scheme == "http" || scheme == "https"),
+               url.absoluteString.lowercased() != "about:blank" {
+                webView.load(navigationAction.request)
+            }
         }
         return nil
     }
@@ -1207,7 +1291,78 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     ) {
         preferences.preferredContentMode = isDesktopUA ? .desktop : .mobile
         preferences.allowsContentJavaScript = true
+        if let url = navigationAction.request.url, let scheme = url.scheme?.lowercased() {
+            let allowedSchemes: Set<String> = ["http", "https", "about", "blob", "data"]
+            if !allowedSchemes.contains(scheme) {
+                DiagnosticsService.log(.feature, level: .debug, source: "DoubaoWeb", "拦截外部跳转协议: \(scheme)://")
+                decisionHandler(.cancel, preferences)
+                return
+            }
+        }
         decisionHandler(.allow, preferences)
+    }
+
+    private func topMostPresenter() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        guard let root = activeScene?.windows.first(where: { $0.isKeyWindow })?.rootViewController
+            ?? activeScene?.windows.first?.rootViewController else { return nil }
+        var top = root
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        guard let presenter = topMostPresenter() else {
+            completionHandler()
+            return
+        }
+        let alert = UIAlertController(title: "豆包提示", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler() })
+        presenter.present(alert, animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        guard let presenter = topMostPresenter() else {
+            completionHandler(false)
+            return
+        }
+        let alert = UIAlertController(title: "豆包确认", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) })
+        alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler(true) })
+        presenter.present(alert, animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        guard let presenter = topMostPresenter() else {
+            completionHandler(nil)
+            return
+        }
+        let alert = UIAlertController(title: "豆包输入", message: prompt, preferredStyle: .alert)
+        alert.addTextField { $0.text = defaultText }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in
+            completionHandler(alert.textFields?.first?.text)
+        })
+        presenter.present(alert, animated: true)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -1229,6 +1384,19 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        stopWatchingReplyCompletion()
+        let now = Date()
+        terminationTimestamps = terminationTimestamps.filter { now.timeIntervalSince($0) < 30.0 }
+        terminationTimestamps.append(now)
+        if !isPanelActive {
+            needsReloadOnAppear = true
+            DiagnosticsService.log(.crash, level: .warn, source: "DoubaoWeb", "WKWebView 进程在面板隐藏时被回收，将在下次展开时按需恢复")
+            return
+        }
+        if terminationTimestamps.count > 2 {
+            DiagnosticsService.log(.crash, level: .error, source: "DoubaoWeb", "WKWebView 30 秒内多次终止，暂停自动重载以防内存雪崩，请手动点刷新")
+            return
+        }
         DiagnosticsService.log(.crash, level: .error, source: "DoubaoWeb", "WKWebView WebContent 进程被系统终止（疑似内存回收），正在自动恢复豆包页面")
         let target = webView.url ?? Self.chatURL
         webView.load(URLRequest(url: target))
@@ -1254,6 +1422,23 @@ private struct DoubaoWebViewContainer: UIViewRepresentable {
 // MARK: - Lightweight Formula & Multi-Paragraph Extraction Helper (Shared by Web Doubao & API Assistant)
 
 enum AIFormulaExtractor {
+    private static let regexCacheLock = NSLock()
+    private static var regexCache: [String: NSRegularExpression] = [:]
+
+    private static func cachedRegex(_ pattern: String) -> NSRegularExpression? {
+        regexCacheLock.lock()
+        if let existing = regexCache[pattern] {
+            regexCacheLock.unlock()
+            return existing
+        }
+        regexCacheLock.unlock()
+        guard let compiled = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+        regexCacheLock.lock()
+        regexCache[pattern] = compiled
+        regexCacheLock.unlock()
+        return compiled
+    }
+
     private static let mathOperators = CharacterSet(charactersIn: "=≈≠≤≥<>\\^_+-*/∫∑∏√±×÷→⇒↔⇌∂∇∞παβγθλΔσωφμ²³⁴⁵⁶⁷⁸⁹⁰₀₁₂₃₄₅₆₇₈₉")
     private static let relationSymbols: [String] = ["=", "≈", "≠", "≤", "≥", "→", "⇌", "⇒", "↔", "∝"]
     private static let strongMathTokens: [String] = [
@@ -1281,7 +1466,7 @@ enum AIFormulaExtractor {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "$"))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.count >= 2 && trimmed.count <= 240 else { return }
+            guard trimmed.count >= 2 && trimmed.count <= 800 else { return }
             let pretty = prettifyLaTeX(trimmed)
             guard !pretty.isEmpty else { return }
             let key = normalizedFormulaKey(pretty)
@@ -1328,9 +1513,25 @@ enum AIFormulaExtractor {
 
         let mutable = NSMutableString(string: normalizedInput)
 
+        // Pass 0: Mask non-math fenced code blocks so shell/PHP/JS `$var` expressions aren't misread as LaTeX
+        if let fenceRegex = cachedRegex(#"```([^\n`]*)\n[\s\S]*?```"#) {
+            let fullRange = NSRange(location: 0, length: mutable.length)
+            let matches = fenceRegex.matches(in: mutable as String, options: [], range: fullRange)
+            var nonMathCodeRanges: [NSRange] = []
+            for match in matches {
+                let lang = match.range(at: 1).location != NSNotFound
+                    ? mutable.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces).lowercased()
+                    : ""
+                if lang != "math" && lang != "latex" && lang != "tex" {
+                    nonMathCodeRanges.append(match.range)
+                }
+            }
+            maskRanges(nonMathCodeRanges, in: mutable)
+        }
+
         // Pass 1: Display math ($$...$$ and \[...\]) in document order
         let displayPattern = #"\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]"#
-        if let regex = try? NSRegularExpression(pattern: displayPattern, options: []) {
+        if let regex = cachedRegex(displayPattern) {
             let fullRange = NSRange(location: 0, length: mutable.length)
             let matches = regex.matches(in: mutable as String, options: [], range: fullRange)
             var rangesToMask: [NSRange] = []
@@ -1353,21 +1554,24 @@ enum AIFormulaExtractor {
         // Pass 2: Inline math ($...$ and \(...\)) on remaining text
         if results.count < limit {
             let inlinePattern = #"(?<!\$)\$(?!\$)([^\n\$]+?)(?<!\$)\$(?!\$)|\\\(([^\n]+?)\\\)"#
-            if let regex = try? NSRegularExpression(pattern: inlinePattern, options: []) {
+            if let regex = cachedRegex(inlinePattern) {
                 let fullRange = NSRange(location: 0, length: mutable.length)
                 let matches = regex.matches(in: mutable as String, options: [], range: fullRange)
                 var rangesToMask: [NSRange] = []
                 for match in matches {
+                    let isDollarWrapped = match.range(at: 1).location != NSNotFound
                     let captured: String
-                    if match.range(at: 1).location != NSNotFound {
+                    if isDollarWrapped {
                         captured = mutable.substring(with: match.range(at: 1))
                     } else if match.range(at: 2).location != NSNotFound {
                         captured = mutable.substring(with: match.range(at: 2))
                     } else {
                         continue
                     }
+                    // Reject "$10/月" / "$5-10" currency spans wrapped accidentally between two dollar signs
+                    if isDollarWrapped && isLikelyCurrencyFragment(captured) { continue }
                     let raw = captured.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard raw.count >= 2 && raw.count <= 220 else { continue }
+                    guard raw.count >= 2 && raw.count <= 360 else { continue }
                     guard hasMathSignal(raw), !isLikelyProse(raw, allowInline: true) else { continue }
                     rangesToMask.append(match.range)
                     appendFormula(raw)
@@ -1588,8 +1792,30 @@ enum AIFormulaExtractor {
         }
     }
 
+    private static func isLikelyCurrencyFragment(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        // In Markdown/LaTeX, currency ranges like "$10/月 ... $20/月" or "$5-10" start with digits followed by unit/slash/dash prose
+        let hasStrongOrRel = strongMathTokens.contains(where: { trimmed.contains($0) })
+            || relationSymbols.contains(where: { trimmed.contains($0) })
+        if hasStrongOrRel { return false }
+        if matchesCachedRegex(#"^\d+(?:[.,]\d+)?\s*(?:/\s*(?:月|年|天|日|周|次|个|人|小时|mo|yr|day|month|year)|[-~–—至到]\s*\d+(?:[.,]\d+)?(?:\s*(?:元|美元|刀|块|月|年|USD|usd))?)"#, in: trimmed) {
+            return true
+        }
+        if matchesCachedRegex(#"^\d+(?:[.,]\d+)?\s*(?:元|美元|美金|刀|万|亿|k|K|M|B|USD|usd)\b"#, in: trimmed) {
+            return true
+        }
+        return false
+    }
+
+    private static func matchesCachedRegex(_ pattern: String, in text: String) -> Bool {
+        guard let regex = cachedRegex(pattern) else { return false }
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
+    }
+
     private static func hasMathSignal(_ raw: String) -> Bool {
-        if raw.contains("\\") && raw.range(of: #"\\[A-Za-z]+"#, options: .regularExpression) != nil {
+        if raw.contains("\\") && matchesCachedRegex(#"\\[A-Za-z]+"#, in: raw) {
             return true
         }
         return raw.rangeOfCharacter(from: mathOperators) != nil
@@ -1748,7 +1974,9 @@ enum AIFormulaExtractor {
             let prev = result
             result = replacingRegex(#"\\(?:text|mathrm|mathbf|operatorname|boldsymbol)\{([^{}]+)\}"#, in: result, with: "$1")
             result = replacingRegex(#"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}"#, in: result, with: "($1)/($2)")
-            result = replacingRegex(#"\\sqrt\[([0-9A-Za-z]+)\]\{([^{}]+)\}"#, in: result, with: "$1√($2)")
+            result = replacingRegex(#"\\sqrt\[3\]\{([^{}]+)\}"#, in: result, with: "∛($1)")
+            result = replacingRegex(#"\\sqrt\[4\]\{([^{}]+)\}"#, in: result, with: "∜($1)")
+            result = replaceNthRoots(in: result)
             result = replacingRegex(#"\\sqrt\{([^{}]+)\}"#, in: result, with: "√($1)")
             result = replacingRegex(#"\\vec\{([^{}]+)\}"#, in: result, with: "$1⃗")
             if result == prev { break }
@@ -1822,7 +2050,8 @@ enum AIFormulaExtractor {
             result = replacingRegex(pattern, in: result, with: symbol)
         }
 
-        // Common subscripts and superscripts
+        // Multi-digit / braced numeric subscripts (e.g. x_{12} -> x₁₂) BEFORE single-character subscripts
+        result = replaceBracedNumericSubscripts(in: result)
         let subscriptDigits: [(String, String)] = [
             ("0", "₀"), ("1", "₁"), ("2", "₂"), ("3", "₃"), ("4", "₄"),
             ("5", "₅"), ("6", "₆"), ("7", "₇"), ("8", "₈"), ("9", "₉")
@@ -1849,6 +2078,47 @@ enum AIFormulaExtractor {
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static let superscriptMap: [Character: String] = [
+        "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
+        "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",
+        "n": "ⁿ", "i": "ⁱ", "+": "⁺", "-": "⁻"
+    ]
+
+    private static let subscriptMap: [Character: String] = [
+        "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄",
+        "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
+        "n": "ₙ", "i": "ᵢ", "j": "ⱼ", "k": "ₖ", "+": "₊", "-": "₋"
+    ]
+
+    private static func replaceNthRoots(in text: String) -> String {
+        guard let regex = cachedRegex(#"\\sqrt\[([0-9A-Za-z+-]+)\]\{([^{}]+)\}"#) else { return text }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        let mutable = NSMutableString(string: text)
+        for match in matches.reversed() {
+            let deg = ns.substring(with: match.range(at: 1))
+            let body = ns.substring(with: match.range(at: 2))
+            let supDeg = deg.map { superscriptMap[$0] ?? String($0) }.joined()
+            mutable.replaceCharacters(in: match.range, with: "\(supDeg)√(\(body))")
+        }
+        return mutable as String
+    }
+
+    private static func replaceBracedNumericSubscripts(in text: String) -> String {
+        guard let regex = cachedRegex(#"_\{([0-9nijk+-]{2,})\}"#) else { return text }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        let mutable = NSMutableString(string: text)
+        for match in matches.reversed() {
+            let inner = ns.substring(with: match.range(at: 1))
+            let converted = inner.map { subscriptMap[$0] ?? String($0) }.joined()
+            mutable.replaceCharacters(in: match.range, with: converted)
+        }
+        return mutable as String
+    }
+
     private static func cjkCharacterCount(in text: String) -> Int {
         var count = 0
         for scalar in text.unicodeScalars {
@@ -1861,7 +2131,7 @@ enum AIFormulaExtractor {
     }
 
     private static func replacingRegex(_ pattern: String, in text: String, with template: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return text }
+        guard let regex = cachedRegex(pattern) else { return text }
         let range = NSRange(location: 0, length: (text as NSString).length)
         return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
     }
@@ -1963,9 +2233,11 @@ struct DoubaoWebAssistantView: View {
     A: 简洁准确的答案（公式用 `$...$` 表示）
     """
 
+    @State private var ownerID = UUID()
     @State private var showPromptEditor = false
     @State private var statusBanner: String? = nil
     @State private var statusBannerTask: Task<Void, Never>? = nil
+    @State private var activeActionTask: Task<Void, Never>? = nil
     @State private var isReadingCanvas = false
     @State private var isConfirmingLogout = false
     @State private var autoSendEnabled = false
@@ -1975,123 +2247,126 @@ struct DoubaoWebAssistantView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Compact Single-Row Browser & Control Bar (<= 34pt height)
-            HStack(spacing: 5) {
-                browserIconButton("chevron.left", enabled: controller.canGoBack, help: "后退") {
-                    controller.goBack()
-                }
-                browserIconButton("chevron.right", enabled: controller.canGoForward, help: "前进") {
-                    controller.goForward()
-                }
-                browserIconButton("arrow.clockwise", enabled: true, help: "刷新豆包页面") {
-                    completedReplyLength = nil
-                    controller.reload()
-                }
-                browserIconButton("square.and.pencil", enabled: true, help: "开启新的豆包对话") {
-                    controller.stopWatchingReplyCompletion()
-                    completedReplyLength = nil
-                    pendingBackfill = nil
-                    controller.goHome()
-                    showStatus("已新建豆包对话")
-                }
-
-                Spacer(minLength: 2)
-
-                // Compact Webpage Zoom Pill (A- / % / A+)
-                HStack(spacing: 2) {
-                    Button {
-                        controller.zoomOut()
-                    } label: {
-                        Text("A-")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 4)
+            // Compact Single-Row Browser & Control Bar (<= 34pt height, horizontally scrollable on narrow Split View)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    browserIconButton("chevron.left", enabled: controller.canGoBack, help: "后退") {
+                        controller.goBack()
                     }
-                    .buttonStyle(.plain)
-                    .help("缩小网页比例")
-
-                    Button {
-                        controller.resetZoom(isExpanded: isExpanded)
-                        showStatus("网页缩放已恢复自动适配（\(Int((controller.pageZoom * 100).rounded()))%）")
-                    } label: {
-                        Text("\(Int((controller.pageZoom * 100).rounded()))%")
-                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 30)
+                    browserIconButton("chevron.right", enabled: controller.canGoForward, help: "前进") {
+                        controller.goForward()
                     }
-                    .buttonStyle(.plain)
-                    .help("点击重置自动缩放")
-
-                    Button {
-                        controller.zoomIn()
-                    } label: {
-                        Text("A+")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 4)
+                    browserIconButton("arrow.clockwise", enabled: true, help: "刷新豆包页面") {
+                        completedReplyLength = nil
+                        controller.reload()
                     }
-                    .buttonStyle(.plain)
-                    .help("放大网页比例")
-                }
-                .padding(.horizontal, 3)
-                .frame(height: 26)
-                .background(Color.primary.opacity(0.065), in: Capsule())
-
-                // Mobile (iPhone) vs Desktop (macOS) UA Switch
-                Button {
-                    let next = !useDesktopUA
-                    useDesktopUA = next
-                    controller.setDesktopUA(next, isExpanded: isExpanded)
-                    onSettingsChanged()
-                    showStatus(next ? "桌面版（\(Int((controller.pageZoom * 100).rounded()))%，适合宽屏与扫码）" : "移动版（iPhone 单列完整排版）")
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: useDesktopUA ? "desktopcomputer" : "iphone")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(useDesktopUA ? "桌面" : "移动")
-                            .font(.system(size: 11, weight: .semibold))
+                    browserIconButton("square.and.pencil", enabled: true, help: "开启新的豆包对话") {
+                        controller.stopWatchingReplyCompletion()
+                        completedReplyLength = nil
+                        pendingBackfill = nil
+                        controller.goHome()
+                        showStatus("已新建豆包对话")
                     }
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 7)
+
+                    Spacer(minLength: 4)
+
+                    // Compact Webpage Zoom Pill (A- / % / A+)
+                    HStack(spacing: 2) {
+                        Button {
+                            controller.zoomOut()
+                        } label: {
+                            Text("A-")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.plain)
+                        .help("缩小网页比例")
+
+                        Button {
+                            controller.resetZoom(isExpanded: isExpanded)
+                            showStatus("网页缩放已恢复自动适配（\(Int((controller.pageZoom * 100).rounded()))%）")
+                        } label: {
+                            Text("\(Int((controller.pageZoom * 100).rounded()))%")
+                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 30)
+                        }
+                        .buttonStyle(.plain)
+                        .help("点击重置自动缩放")
+
+                        Button {
+                            controller.zoomIn()
+                        } label: {
+                            Text("A+")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.plain)
+                        .help("放大网页比例")
+                    }
+                    .padding(.horizontal, 3)
                     .frame(height: 26)
-                    .background(Color.primary.opacity(0.07), in: Capsule())
-                }
-                .buttonStyle(.liquidGlassPress)
-                .help("切换移动单列排版 / 桌面完整排版")
+                    .background(Color.primary.opacity(0.065), in: Capsule())
 
-                // Adaptation Prompt Toggle
-                Button {
-                    withAnimation(InkMotion.popover) { showPromptEditor.toggle() }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "wand.and.stars")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text("适配词")
-                            .font(.system(size: 11, weight: .semibold))
+                    // Mobile (iPhone) vs Desktop (macOS) UA Switch
+                    Button {
+                        let next = !useDesktopUA
+                        useDesktopUA = next
+                        controller.setDesktopUA(next, isExpanded: isExpanded)
+                        onSettingsChanged()
+                        showStatus(next ? "桌面版（\(Int((controller.pageZoom * 100).rounded()))%，适合宽屏与扫码）" : "移动版（iPhone 单列完整排版）")
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: useDesktopUA ? "desktopcomputer" : "iphone")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(useDesktopUA ? "桌面" : "移动")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 7)
+                        .frame(height: 26)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
                     }
-                    .foregroundStyle(showPromptEditor ? Color.white : Color.accentColor)
-                    .padding(.horizontal, 7)
-                    .frame(height: 26)
-                    .background(showPromptEditor ? Color.accentColor : Color.accentColor.opacity(0.14), in: Capsule())
-                }
-                .buttonStyle(.liquidGlassPress(material: .tinted))
+                    .buttonStyle(.liquidGlassPress)
+                    .help("切换移动单列排版 / 桌面完整排版")
 
-                // Clear Login & Re-Scan QR
-                Button {
-                    isConfirmingLogout = true
-                } label: {
-                    Image(systemName: "qrcode.viewfinder")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.orange)
-                        .frame(width: 26, height: 26)
-                        .background(Color.orange.opacity(0.12), in: Circle())
+                    // Adaptation Prompt Toggle
+                    Button {
+                        withAnimation(InkMotion.popover) { showPromptEditor.toggle() }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("适配词")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(showPromptEditor ? Color.white : Color.accentColor)
+                        .padding(.horizontal, 7)
+                        .frame(height: 26)
+                        .background(showPromptEditor ? Color.accentColor : Color.accentColor.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.liquidGlassPress(material: .tinted))
+
+                    // Clear Login & Re-Scan QR
+                    Button {
+                        isConfirmingLogout = true
+                    } label: {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .frame(width: 26, height: 26)
+                            .background(Color.orange.opacity(0.12), in: Circle())
+                    }
+                    .buttonStyle(.liquidGlassPress)
+                    .help("清除登录态并重新扫码登录")
                 }
-                .buttonStyle(.liquidGlassPress)
-                .help("清除登录态并重新扫码登录")
+                .padding(.horizontal, 10)
+                .frame(minHeight: 34)
             }
-            .padding(.horizontal, 10)
             .frame(height: 34)
 
             // Collapsible InkNote Adaptation Prompt Editor
@@ -2201,7 +2476,7 @@ struct DoubaoWebAssistantView: View {
             }
 
             // Persistent WKWebView (82%+ vertical viewport area!)
-            ZStack(alignment: .bottom) {
+            ZStack(alignment: .top) {
                 DoubaoWebViewContainer(webView: controller.webView)
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
@@ -2211,98 +2486,102 @@ struct DoubaoWebAssistantView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
 
-                VStack(spacing: 6) {
-                    if let target = pendingBackfill {
-                        let isReady = completedReplyLength != nil
-                        HStack(spacing: 6) {
-                            Button {
-                                runPendingBackfill(target)
-                            } label: {
-                                HStack(spacing: 5) {
-                                    if controller.isGeneratingReply {
-                                        ProgressView()
-                                            .controlSize(.mini)
-                                            .tint(.white)
-                                    } else {
-                                        Image(systemName: isReady ? "checkmark.circle.fill" : target.icon)
-                                            .font(.system(size: 11, weight: .bold))
-                                    }
-                                    if let readyLen = completedReplyLength {
-                                        Text("豆包已回复（\(readyLen)字）· 点此一键\(target.promptTitle)")
-                                            .font(.caption.weight(.bold))
-                                            .lineLimit(1)
-                                    } else {
-                                        Text("回复后点此：\(target.promptTitle)")
-                                            .font(.caption.weight(.semibold))
-                                            .lineLimit(1)
-                                    }
-                                }
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(target.tint.gradient, in: Capsule())
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(Color.white.opacity(isReady ? 0.65 : 0.0), lineWidth: isReady ? 1.2 : 0)
-                                )
-                            }
-                            .buttonStyle(.liquidGlassPress(material: .tinted))
-
-                            if target == .explain, onInsertFormulaToCanvas != nil {
-                                Button {
-                                    extractFormulaFromReplyOrClipboard()
-                                    completedReplyLength = nil
-                                    pendingBackfill = nil
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "function")
-                                            .font(.system(size: 10.5, weight: .bold))
-                                        Text("提公式")
-                                            .font(.caption.weight(.semibold))
-                                    }
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(Color.indigo.gradient, in: Capsule())
-                                }
-                                .buttonStyle(.liquidGlassPress(material: .tinted))
-                            }
-
-                            Button {
-                                withAnimation(InkMotion.toast) {
-                                    completedReplyLength = nil
-                                    pendingBackfill = nil
-                                }
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.white.opacity(0.85))
-                                    .padding(4)
-                                    .background(Color.black.opacity(0.45), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .shadow(color: isReady ? target.tint.opacity(0.35) : .black.opacity(0.18), radius: isReady ? 10 : 8, y: 3)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    }
-
-                    if let banner = statusBanner {
-                        Text(banner)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Color.black.opacity(0.78), in: Capsule())
-                            .padding(.horizontal, 12)
-                            .allowsHitTesting(false)
-                            .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    }
+                if let banner = statusBanner {
+                    Text(banner)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.78), in: Capsule())
+                        .padding(.horizontal, 12)
+                        .padding(.top, 10)
+                        .allowsHitTesting(false)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                 }
-                .padding(.bottom, 10)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            // Non-overlapping Pending Backfill Action Strip (positioned cleanly outside WebView so Doubao's composer is never covered)
+            if let target = pendingBackfill {
+                let isReady = completedReplyLength != nil
+                HStack(spacing: 6) {
+                    Button {
+                        runPendingBackfill(target)
+                    } label: {
+                        HStack(spacing: 5) {
+                            if controller.isGeneratingReply {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(.white)
+                            } else {
+                                Image(systemName: isReady ? "checkmark.circle.fill" : target.icon)
+                                    .font(.system(size: 11, weight: .bold))
+                            }
+                            if let readyLen = completedReplyLength {
+                                Text("豆包已回复（\(readyLen)字）· 点此一键\(target.promptTitle)")
+                                    .font(.caption.weight(.bold))
+                                    .lineLimit(1)
+                            } else {
+                                Text("回复后点此：\(target.promptTitle)")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(target.tint.gradient, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(isReady ? 0.65 : 0.0), lineWidth: isReady ? 1.2 : 0)
+                        )
+                    }
+                    .buttonStyle(.liquidGlassPress(material: .tinted))
+
+                    if target == .explain, onInsertFormulaToCanvas != nil {
+                        Button {
+                            extractFormulaFromReplyOrClipboard { didSucceed in
+                                if didSucceed {
+                                    withAnimation(InkMotion.toast) {
+                                        completedReplyLength = nil
+                                        pendingBackfill = nil
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "function")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                Text("提公式")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.indigo.gradient, in: Capsule())
+                        }
+                        .buttonStyle(.liquidGlassPress(material: .tinted))
+                    }
+
+                    Button {
+                        withAnimation(InkMotion.toast) {
+                            completedReplyLength = nil
+                            pendingBackfill = nil
+                        }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(3)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
 
             // Compact Smart Context Scope + Auto-Send + One-Tap Workflow Strip (~30pt)
             ScrollView(.horizontal, showsIndicators: false) {
@@ -2590,13 +2869,15 @@ struct DoubaoWebAssistantView: View {
             .padding(.bottom, 8)
         }
         .onAppear {
-            controller.isPanelActive = isActive
+            controller.claimPanelActivity(ownerID: ownerID, active: isActive)
             controller.ensureLoaded(useDesktopUA: useDesktopUA, isExpanded: isExpanded)
         }
         .onChange(of: isActive) { _, active in
-            controller.isPanelActive = active
+            controller.claimPanelActivity(ownerID: ownerID, active: active)
             if !active {
-                controller.stopWatchingReplyCompletion()
+                activeActionTask?.cancel()
+                activeActionTask = nil
+                isReadingCanvas = false
                 completedReplyLength = nil
                 pendingBackfill = nil
                 statusBannerTask?.cancel()
@@ -2605,8 +2886,10 @@ struct DoubaoWebAssistantView: View {
             }
         }
         .onDisappear {
-            controller.isPanelActive = false
-            controller.stopWatchingReplyCompletion()
+            activeActionTask?.cancel()
+            activeActionTask = nil
+            isReadingCanvas = false
+            controller.releasePanelActivity(ownerID: ownerID)
             completedReplyLength = nil
             pendingBackfill = nil
             statusBannerTask?.cancel()
@@ -2663,12 +2946,16 @@ struct DoubaoWebAssistantView: View {
         let text = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let shouldAutoSend = autoSendEnabled
+        activeActionTask?.cancel()
         controller.stopWatchingReplyCompletion()
         completedReplyLength = nil
-        Task { @MainActor in
+        activeActionTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled, isActive else { return }
             let baselineFingerprint = await controller.probeCurrentReplyFingerprint()
+            guard !Task.isCancelled, isActive else { return }
             controller.injectPromptIntoInput(text, autoSend: shouldAutoSend) { injected, sent in
+                guard isActive else { return }
                 DiagnosticsService.log(
                     .feature,
                     level: .info,
@@ -2706,24 +2993,28 @@ struct DoubaoWebAssistantView: View {
         backfillTarget: DoubaoPendingBackfill? = nil
     ) {
         guard !isReadingCanvas else { return }
+        isReadingCanvas = true
         let shouldAutoSend = autoSendOverride ?? autoSendEnabled
+        activeActionTask?.cancel()
         controller.stopWatchingReplyCompletion()
         completedReplyLength = nil
-        Task { @MainActor in
+        activeActionTask = Task { @MainActor in
+            defer { isReadingCanvas = false }
             try? await Task.sleep(nanoseconds: 60_000_000)
-            guard !isReadingCanvas else { return }
-            isReadingCanvas = true
-            guard let sourceText = await resolveCanvasContextForCurrentScope() else {
-                isReadingCanvas = false
+            guard !Task.isCancelled, isActive else { return }
+            guard let sourceText = await resolveCanvasContextForCurrentScope(),
+                  !Task.isCancelled,
+                  isActive else {
                 return
             }
-            isReadingCanvas = false
             let trimmed = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
             let composed = trimmed.isEmpty
                 ? prefix
                 : "\(prefix)\n\n---\n\(trimmed)"
             let baselineFingerprint = await controller.probeCurrentReplyFingerprint()
+            guard !Task.isCancelled, isActive else { return }
             controller.injectPromptIntoInput(composed, autoSend: shouldAutoSend) { injected, sent in
+                guard isActive else { return }
                 DiagnosticsService.log(
                     .feature,
                     level: .info,
@@ -2752,9 +3043,9 @@ struct DoubaoWebAssistantView: View {
 
     @MainActor
     private func startWatchingForReply(initialFingerprint: String?) {
-        guard controller.isPanelActive else { return }
+        guard controller.isPanelActive, isActive else { return }
         controller.startWatchingReplyCompletion(initialFingerprint: initialFingerprint) { len in
-            guard controller.isPanelActive else { return }
+            guard controller.isPanelActive, isActive else { return }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             withAnimation(InkMotion.toast) {
                 completedReplyLength = len
@@ -2769,23 +3060,28 @@ struct DoubaoWebAssistantView: View {
 
     @MainActor
     private func runPendingBackfill(_ target: DoubaoPendingBackfill) {
+        let onDone: (Bool) -> Void = { didSucceed in
+            guard didSucceed else { return }
+            withAnimation(InkMotion.toast) {
+                completedReplyLength = nil
+                pendingBackfill = nil
+            }
+        }
         switch target {
         case .canvasText, .explain:
-            insertReplyOrClipboardToCanvas()
+            insertReplyOrClipboardToCanvas(completion: onDone)
         case .mindMap:
-            insertMindMapFromReplyOrClipboard()
+            insertMindMapFromReplyOrClipboard(completion: onDone)
         case .flashcards:
-            openFlashcardsFromReplyOrClipboard()
-        }
-        withAnimation(InkMotion.toast) {
-            completedReplyLength = nil
-            pendingBackfill = nil
+            openFlashcardsFromReplyOrClipboard(completion: onDone)
         }
     }
 
     @MainActor
-    private func insertReplyOrClipboardToCanvas() {
-        grabReplyOrClipboard { text, fromSelection, fromClipboard in
+    private func insertReplyOrClipboardToCanvas(completion: ((Bool) -> Void)? = nil) {
+        grabReplyOrClipboard(onEmpty: {
+            completion?(false)
+        }) { text, fromSelection, fromClipboard in
             let formatted = AIFormulaExtractor.normalizeParagraphSpacing(text)
             onInsertTextToCanvas(formatted.isEmpty ? text : formatted)
             if fromSelection {
@@ -2795,34 +3091,47 @@ struct DoubaoWebAssistantView: View {
             } else {
                 showStatus("已将豆包最新回复插入画布文本框")
             }
+            completion?(true)
         }
     }
 
     @MainActor
-    private func insertMindMapFromReplyOrClipboard() {
-        grabReplyOrClipboard { text, _, fromClipboard in
+    private func insertMindMapFromReplyOrClipboard(completion: ((Bool) -> Void)? = nil) {
+        grabReplyOrClipboard(onEmpty: {
+            completion?(false)
+        }) { text, _, fromClipboard in
             onInsertMindMapToCanvas(text)
             showStatus(fromClipboard ? "已从剪贴板生成画布思维导图" : "已按 Markdown 结构生成画布思维导图")
+            completion?(true)
         }
     }
 
     @MainActor
-    private func openFlashcardsFromReplyOrClipboard() {
-        grabReplyOrClipboard { text, _, fromClipboard in
+    private func openFlashcardsFromReplyOrClipboard(completion: ((Bool) -> Void)? = nil) {
+        grabReplyOrClipboard(onEmpty: {
+            completion?(false)
+        }) { text, _, fromClipboard in
             let cards = LearnFlashcard.parse(from: text)
             if !cards.isEmpty {
                 onOpenFlashcards(cards)
                 showStatus(fromClipboard ? "已从剪贴板解析 \(cards.count) 张闪卡" : "已解析 \(cards.count) 张复习闪卡")
+                completion?(true)
             } else {
                 showStatus("未检测到 Q:/A: 格式，可先点「一键生成闪卡」发送指令")
+                completion?(false)
             }
         }
     }
 
     @MainActor
-    private func extractFormulaFromReplyOrClipboard() {
-        guard let onInsertFormulaToCanvas else { return }
-        grabReplyOrClipboard { text, _, fromClipboard in
+    private func extractFormulaFromReplyOrClipboard(completion: ((Bool) -> Void)? = nil) {
+        guard let onInsertFormulaToCanvas else {
+            completion?(false)
+            return
+        }
+        grabReplyOrClipboard(onEmpty: {
+            completion?(false)
+        }) { text, _, fromClipboard in
             let formulas = AIFormulaExtractor.extractAll(from: text, maxItems: 8)
             if !formulas.isEmpty {
                 onInsertFormulaToCanvas(formulas.joined(separator: "\n"))
@@ -2831,16 +3140,24 @@ struct DoubaoWebAssistantView: View {
                 } else {
                     showStatus(fromClipboard ? "已从剪贴板提取公式并插入画布" : "已提取公式并插入画布公式卡片")
                 }
+                completion?(true)
             } else {
                 showStatus("未检测到数学公式，可先让豆包输出 LaTeX 公式")
+                completion?(false)
             }
         }
     }
 
+    @MainActor
     private func grabReplyOrClipboard(
+        onEmpty: (() -> Void)? = nil,
         _ onText: @escaping (_ text: String, _ fromSelection: Bool, _ fromClipboard: Bool) -> Void
     ) {
         controller.extractSelectionOrLatestReply { result in
+            guard isActive else {
+                onEmpty?()
+                return
+            }
             if let scraped = result.text, !scraped.isEmpty {
                 let selInfo = result.matchedSelector ?? "unknown"
                 DiagnosticsService.log(
@@ -2853,43 +3170,45 @@ struct DoubaoWebAssistantView: View {
                 return
             }
 
-            // Read UIPasteboard asynchronously off the main thread so Universal Clipboard / IPC never stalls MainThread!
-            Task { @MainActor in
-                if let clip = await readClipboardTextAsync() {
-                    DiagnosticsService.log(
-                        .feature,
-                        level: .info,
-                        source: "DoubaoWeb",
-                        "网页未抓取到回复（原因: \(result.reason)），回退使用剪贴板 (\(clip.count) 字)"
-                    )
-                    onText(clip, false, true)
-                } else {
-                    DiagnosticsService.log(
-                        .error,
-                        level: .warn,
-                        source: "DoubaoWeb",
-                        "抓取豆包回复失败（原因: \(result.reason)）且剪贴板为空"
-                    )
-                    switch result.reason {
-                    case "still_loading":
-                        showStatus("豆包尚未生成回复或仍在加载中，请稍候再抓取")
-                    case "no_assistant_reply":
-                        showStatus("豆包尚未生成回复（剪贴板为空），请先提问或点复制")
-                    default:
-                        showStatus("未抓到网页回复且剪贴板为空，可划选文字或点豆包复制")
-                    }
+            if let clip = readClipboardTextSync() {
+                DiagnosticsService.log(
+                    .feature,
+                    level: .info,
+                    source: "DoubaoWeb",
+                    "网页未抓取到回复（原因: \(result.reason)），回退使用剪贴板 (\(clip.count) 字)"
+                )
+                onText(clip, false, true)
+            } else {
+                DiagnosticsService.log(
+                    .error,
+                    level: .warn,
+                    source: "DoubaoWeb",
+                    "抓取豆包回复失败（原因: \(result.reason)）且剪贴板为空"
+                )
+                switch result.reason {
+                case "still_loading":
+                    showStatus("豆包尚未生成回复或仍在加载中，请稍候再抓取")
+                case "no_assistant_reply":
+                    showStatus("豆包尚未生成回复（剪贴板为空），请先提问或点复制")
+                default:
+                    showStatus("未抓到网页回复且剪贴板为空，可划选文字或点豆包复制")
                 }
+                onEmpty?()
             }
         }
     }
 
+    @MainActor
+    private func readClipboardTextSync() -> String? {
+        guard UIPasteboard.general.hasStrings,
+              let raw = UIPasteboard.general.string else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    @MainActor
     private func readClipboardTextAsync() async -> String? {
-        let raw: String? = await Task.detached(priority: .userInitiated) {
-            UIPasteboard.general.string
-        }.value
-        guard let str = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !str.isEmpty else { return nil }
-        return str
+        readClipboardTextSync()
     }
 
     private func showStatus(_ text: String, duration: UInt64 = 2_600_000_000) {

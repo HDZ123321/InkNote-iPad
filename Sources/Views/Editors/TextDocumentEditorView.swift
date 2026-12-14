@@ -1,12 +1,17 @@
 import SwiftUI
+import PencilKit
 
 struct TextDocumentEditorView: View {
     @EnvironmentObject private var store: DraftStore
+    @Environment(\.scenePhase) private var scenePhase
     let draftId: UUID
     let onBack: () -> Void
 
     @State private var title: String = ""
     @State private var markdown: String = ""
+    @State private var cachedHeadings: [HeadingItem] = []
+    @State private var cachedCharacterCount: Int = 0
+    @State private var saveDebounceTask: Task<Void, Never>? = nil
     @State private var showOutline = true
     @State private var isPreviewMode = false
     @State private var showFindReplace = false
@@ -23,8 +28,8 @@ struct TextDocumentEditorView: View {
         store.draft(for: draftId) ?? Draft(id: draftId, kind: .document)
     }
 
-    private struct HeadingItem: Identifiable {
-        let id = UUID()
+    private struct HeadingItem: Identifiable, Equatable {
+        let id: String
         let level: Int
         let text: String
     }
@@ -35,24 +40,21 @@ struct TextDocumentEditorView: View {
         var id: String { rawValue }
     }
 
-    private var headings: [HeadingItem] {
-        markdown
+    private static func parseHeadings(from text: String) -> [HeadingItem] {
+        text
             .components(separatedBy: .newlines)
-            .compactMap { line -> HeadingItem? in
+            .enumerated()
+            .compactMap { idx, line -> HeadingItem? in
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 guard trimmed.hasPrefix("#") else { return nil }
                 let level = trimmed.prefix(while: { $0 == "#" }).count
-                let text = trimmed.dropFirst(level).trimmingCharacters(in: .whitespaces)
-                return text.isEmpty ? nil : HeadingItem(level: min(level, 4), text: text)
+                let headingText = trimmed.dropFirst(level).trimmingCharacters(in: .whitespaces)
+                return headingText.isEmpty ? nil : HeadingItem(id: "\(idx)-\(level)-\(headingText)", level: min(level, 4), text: headingText)
             }
     }
 
-    private var characterCount: Int {
-        markdown.replacingOccurrences(of: "\n", with: "").count
-    }
-
     private var readingMinutes: Int {
-        max(1, Int(ceil(Double(characterCount) / 350.0)))
+        max(1, Int(ceil(Double(cachedCharacterCount) / 350.0)))
     }
 
     var body: some View {
@@ -104,13 +106,13 @@ struct TextDocumentEditorView: View {
                                     .padding(.horizontal, 40)
                                     .padding(.top, 26)
                                     .padding(.bottom, 10)
-                                    .onChange(of: title) { _, _ in persistChanges() }
+                                    .onChange(of: title) { _, _ in schedulePersistChanges() }
 
                                 TextEditor(text: $markdown)
                                     .font(.system(size: 17))
                                     .lineSpacing(7)
                                     .padding(.horizontal, 36)
-                                    .onChange(of: markdown) { _, _ in persistChanges() }
+                                    .onChange(of: markdown) { _, _ in schedulePersistChanges() }
                             }
                             .frame(maxWidth: 840)
                             .frame(maxWidth: .infinity)
@@ -137,19 +139,25 @@ struct TextDocumentEditorView: View {
                                         set: { store.settings.doubaoUseDesktopUA = $0 }
                                     ),
                                     containerSize: geo.size,
+                                    isPanelVisible: showAI,
                                     doubaoController: .shared,
-                                    canvasContextProvider: { "文稿标题：\(title)\n\n\(markdown)" },
+                                    canvasContextProvider: {
+                                        let bodyPreview = markdown.count > 16_000
+                                            ? String(markdown.prefix(16_000)) + "\n…（正文过长，已截断）"
+                                            : markdown
+                                        return "文稿标题：\(title)\n\n\(bodyPreview)"
+                                    },
                                     onInsertTextToCanvas: { reply in
                                         markdown += "\n\n" + reply
-                                        persistChanges()
+                                        persistChangesNow()
                                     },
                                     onInsertMindMapToCanvas: { md in
                                         markdown += "\n\n## AI 思维导图大纲\n" + md
-                                        persistChanges()
+                                        persistChangesNow()
                                     },
                                     onInsertFormulaToCanvas: { formula in
                                         markdown += "\n\n$$\n\(formula)\n$$\n"
-                                        persistChanges()
+                                        persistChangesNow()
                                     },
                                     onOpenAISettings: {
                                         showAISettings = true
@@ -181,12 +189,23 @@ struct TextDocumentEditorView: View {
             isLoadingDocument = true
             title = draft.title
             markdown = draft.documentMarkdown
+            refreshDocumentStats()
+            DiagnosticsService.shared.setActiveContext("文稿:\(draft.displayTitle)")
             DispatchQueue.main.async {
                 isLoadingDocument = false
             }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .inactive || phase == .background {
+                persistChangesNow(flushSync: true)
+            }
+        }
         .onDisappear {
-            store.regenerateThumbnail(for: draft, drawing: store.loadDrawing(for: draftId))
+            saveDebounceTask?.cancel()
+            saveDebounceTask = nil
+            persistChangesNow(flushSync: true)
+            store.regenerateThumbnail(for: draft, drawing: PKDrawing())
+            DiagnosticsService.shared.setActiveContext("首页")
         }
         .sheet(isPresented: $showAISettings) {
             SettingsModalView(initialSection: .ai)
@@ -219,7 +238,7 @@ struct TextDocumentEditorView: View {
             .padding(.horizontal, 16)
             .padding(.top, 16)
 
-            if headings.isEmpty {
+            if cachedHeadings.isEmpty {
                 Text("使用 # / ## 创建标题后，这里会自动生成文稿目录大纲。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -227,7 +246,7 @@ struct TextDocumentEditorView: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(headings) { h in
+                        ForEach(cachedHeadings) { h in
                             Text(h.text)
                                 .font(h.level == 1 ? .subheadline.bold() : .caption)
                                 .foregroundStyle(h.level == 1 ? .primary : .secondary)
@@ -243,7 +262,7 @@ struct TextDocumentEditorView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 Divider()
-                Text("字数统计：\(characterCount) 字")
+                Text("字数统计：\(cachedCharacterCount) 字")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Text("预计阅读：约 \(readingMinutes) 分钟")
@@ -257,12 +276,15 @@ struct TextDocumentEditorView: View {
     private var topBar: some View {
         LiquidGlassContainer(spacing: 10) {
             HStack(spacing: 12) {
-                Button(action: onBack) {
+                Button {
+                    persistChangesNow(flushSync: true)
+                    onBack()
+                } label: {
                     Image(systemName: "chevron.left")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .frame(width: 40, height: 40)
-                        .liquidGlassCircle(interactive: true)
+                        .liquidGlassCircle(interactive: false)
                 }
                 .buttonStyle(.liquidGlassPress)
 
@@ -272,7 +294,7 @@ struct TextDocumentEditorView: View {
                     Image(systemName: "sidebar.left")
                         .foregroundStyle(showOutline ? Color.accentColor : .primary)
                         .frame(width: 40, height: 40)
-                        .liquidGlassCircle(interactive: true, tint: showOutline ? .accentColor : nil)
+                        .liquidGlassCircle(interactive: false, tint: showOutline ? .accentColor : nil)
                 }
                 .buttonStyle(.liquidGlassPress)
 
@@ -296,7 +318,7 @@ struct TextDocumentEditorView: View {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(showFindReplace ? Color.accentColor : .primary)
                             .frame(width: 40, height: 40)
-                            .liquidGlassCircle(interactive: true)
+                            .liquidGlassCircle(interactive: false)
                     }
                     .buttonStyle(.liquidGlassPress)
 
@@ -306,7 +328,7 @@ struct TextDocumentEditorView: View {
                         Image(systemName: "sparkle")
                             .foregroundStyle(showAI ? Color.accentColor : .primary)
                             .frame(width: 40, height: 40)
-                            .liquidGlassCircle(interactive: true, tint: showAI ? .accentColor : nil)
+                            .liquidGlassCircle(interactive: false, tint: showAI ? .accentColor : nil)
                     }
                     .buttonStyle(.liquidGlassPress)
 
@@ -325,6 +347,7 @@ struct TextDocumentEditorView: View {
                             .frame(height: 40)
                             .liquidGlassPill(interactive: true)
                     }
+                    .tint(.primary)
                 }
             }
         }
@@ -378,7 +401,7 @@ struct TextDocumentEditorView: View {
                 guard !findQuery.isEmpty else { return }
                 let occurrences = markdown.components(separatedBy: findQuery).count - 1
                 markdown = markdown.replacingOccurrences(of: findQuery, with: replaceText)
-                persistChanges()
+                persistChangesNow()
                 alertMessage = "已完成替换，共替换 \(max(0, occurrences)) 处。"
             }
             .buttonStyle(.borderedProminent)
@@ -427,18 +450,42 @@ struct TextDocumentEditorView: View {
 
     private func appendSnippet(_ snippet: String) {
         markdown += snippet
-        persistChanges()
+        persistChangesNow()
     }
 
-    private func persistChanges() {
+    private func refreshDocumentStats() {
+        cachedHeadings = Self.parseHeadings(from: markdown)
+        cachedCharacterCount = markdown.reduce(0) { $0 + ($1 == "\n" ? 0 : 1) }
+    }
+
+    private func schedulePersistChanges() {
         guard !isLoadingDocument else { return }
-        var copy = draft
-        copy.title = title
-        copy.documentMarkdown = markdown
-        store.updateDraft(copy)
+        saveDebounceTask?.cancel()
+        saveDebounceTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            persistChangesNow()
+        }
+    }
+
+    private func persistChangesNow(flushSync: Bool = false) {
+        guard !isLoadingDocument else { return }
+        saveDebounceTask?.cancel()
+        saveDebounceTask = nil
+        refreshDocumentStats()
+        let latestTitle = title
+        let latestMarkdown = markdown
+        store.mutateDraft(id: draftId) { copy in
+            copy.title = latestTitle
+            copy.documentMarkdown = latestMarkdown
+        }
+        if flushSync {
+            store.flushPendingSaves(for: draftId, synchronous: true)
+        }
     }
 
     private func exportPDF() {
+        persistChangesNow()
         do {
             shareFile = ShareableFile(url: try ExportService.exportDocumentPDF(draft: draft))
         } catch {
@@ -447,6 +494,7 @@ struct TextDocumentEditorView: View {
     }
 
     private func exportMD() {
+        persistChangesNow()
         do {
             shareFile = ShareableFile(url: try ExportService.exportMarkdown(draft: draft))
         } catch {

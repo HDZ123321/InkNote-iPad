@@ -11,14 +11,28 @@ struct CanvasTapeOverlayLayerView: View {
     let canvasZoomScale: CGFloat
     let onUpdateDraft: (Draft) -> Void
     let onShowToast: (String) -> Void
+    var hitTestRegistry: CanvasHitTestRegistry? = nil
+    var onMutateDraft: (((inout Draft) -> Void) -> Void)? = nil
 
+    @Environment(\.displayScale) private var hostDisplayScale
     @State private var selectedTapeId: UUID? = nil
 
     private var computedDisplayScale: CGFloat {
         let clampedZoom: CGFloat = max(1.0, renderZoomScale)
-        let scaled: CGFloat = UIScreen.main.scale * clampedZoom
+        let baseScale: CGFloat = max(2.0, hostDisplayScale)
+        let scaled: CGFloat = baseScale * clampedZoom
         let maxScale: CGFloat = DiagnosticsService.isPowerSavingActiveSnapshot ? 2.5 : 4.0
         return min(maxScale, scaled)
+    }
+
+    private func applyMutation(_ mutate: (inout Draft) -> Void) {
+        if let onMutateDraft {
+            onMutateDraft(mutate)
+        } else {
+            var copy = draft
+            mutate(&copy)
+            onUpdateDraft(copy)
+        }
     }
 
     private func snap(_ value: Double) -> Double {
@@ -36,38 +50,38 @@ struct CanvasTapeOverlayLayerView: View {
                     canvasZoomScale: canvasZoomScale,
                     onSelect: { selectedTapeId = tape.id },
                     onToggleReveal: {
-                        var copy = draft
-                        if let idx = copy.tapeItems.firstIndex(where: { $0.id == tape.id }) {
-                            copy.tapeItems[idx].isRevealed.toggle()
-                            onUpdateDraft(copy)
+                        applyMutation { d in
+                            if let idx = d.tapeItems.firstIndex(where: { $0.id == tape.id }) {
+                                d.tapeItems[idx].isRevealed.toggle()
+                            }
                         }
                     },
                     onUpdate: { updated in
-                        var copy = draft
-                        if let idx = copy.tapeItems.firstIndex(where: { $0.id == tape.id }) {
-                            var snapped = updated
-                            snapped.x = snap(snapped.x)
-                            snapped.y = snap(snapped.y)
-                            copy.tapeItems[idx] = snapped
-                            onUpdateDraft(copy)
+                        applyMutation { d in
+                            if let idx = d.tapeItems.firstIndex(where: { $0.id == tape.id }) {
+                                var snapped = updated
+                                snapped.x = snap(snapped.x)
+                                snapped.y = snap(snapped.y)
+                                d.tapeItems[idx] = snapped
+                            }
                         }
                     },
                     onDuplicate: {
-                        var copy = draft
                         var dup = tape
                         dup.id = UUID()
                         dup.x += 28
                         dup.y += 28
-                        copy.tapeItems.append(dup)
-                        onUpdateDraft(copy)
+                        applyMutation { d in
+                            d.tapeItems.append(dup)
+                        }
                         selectedTapeId = dup.id
                         onShowToast("已复制遮挡胶带")
                     },
                     onDelete: {
-                        var copy = draft
-                        copy.tapeItems.removeAll { $0.id == tape.id }
                         if selectedTapeId == tape.id { selectedTapeId = nil }
-                        onUpdateDraft(copy)
+                        applyMutation { d in
+                            d.tapeItems.removeAll { $0.id == tape.id }
+                        }
                     }
                 )
             }
@@ -75,12 +89,24 @@ struct CanvasTapeOverlayLayerView: View {
         .frame(width: CGFloat(draft.canvasWidth), height: CGFloat(draft.canvasHeight), alignment: .topLeading)
         .coordinateSpace(name: "CanvasTapeSpace")
         .environment(\.displayScale, computedDisplayScale)
+        .onChange(of: draft.id) { _, _ in
+            selectedTapeId = nil
+        }
+        .onChange(of: selectedTapeId) { oldId, newId in
+            if let newId {
+                hitTestRegistry?.activeSelectedId = newId
+            } else if let oldId, hitTestRegistry?.activeSelectedId == oldId {
+                hitTestRegistry?.activeSelectedId = nil
+            }
+        }
         .onChange(of: isSelectMode) { _, active in
             if !active { selectedTapeId = nil }
         }
         .onChange(of: draft.tapeItems.count) { oldCount, newCount in
             if newCount > oldCount, let last = draft.tapeItems.last {
                 selectedTapeId = last.id
+            } else if let sel = selectedTapeId, !draft.tapeItems.contains(where: { $0.id == sel }) {
+                selectedTapeId = nil
             }
         }
     }
@@ -103,6 +129,8 @@ private struct OpaqueReviewTapeCard: View {
     @State private var isDragging = false
     @State private var liveRectDelta: CGRect = .zero
     @State private var isResizing = false
+    @GestureState private var isDragGestureActive = false
+    @GestureState private var isResizeGestureActive = false
 
     private let handlePad: CGFloat = 34
     private let tapePalette = ["#FFCC00", "#34C759", "#5AC8FA", "#FF9500", "#AF52DE", "#FF6B81"]
@@ -112,7 +140,7 @@ private struct OpaqueReviewTapeCard: View {
     private var isTransforming: Bool { isDragging || isResizing }
 
     private var handleScale: CGFloat {
-        max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale)))
+        max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale)))
     }
 
     var body: some View {
@@ -126,6 +154,18 @@ private struct OpaqueReviewTapeCard: View {
         .position(x: centerX, y: centerY)
         .transaction { txn in
             if isTransforming { txn.animation = nil }
+        }
+        .onChange(of: isDragGestureActive) { _, active in
+            if !active && (isDragging || dragOffset != .zero) {
+                isDragging = false
+                dragOffset = .zero
+            }
+        }
+        .onChange(of: isResizeGestureActive) { _, active in
+            if !active && (isResizing || liveRectDelta != .zero) {
+                isResizing = false
+                liveRectDelta = .zero
+            }
         }
         .zIndex(isSelected ? 60 : 5)
     }
@@ -182,13 +222,7 @@ private struct OpaqueReviewTapeCard: View {
             }
             .frame(width: effectiveW, height: effectiveH)
             .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    onToggleReveal()
-                }
-            }
-            .onTapGesture(count: 1) {
+            .onTapGesture {
                 if isSelectMode {
                     if isSelected {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -203,6 +237,9 @@ private struct OpaqueReviewTapeCard: View {
             }
             .gesture(
                 DragGesture(minimumDistance: 4, coordinateSpace: .named("CanvasTapeSpace"))
+                    .updating($isDragGestureActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { val in
                         guard isSelectMode else { return }
                         if !isSelected { onSelect() }
@@ -316,6 +353,9 @@ private struct OpaqueReviewTapeCard: View {
             .contentShape(Circle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasTapeSpace"))
+                    .updating($isResizeGestureActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { val in
                         isResizing = true
                         liveRectDelta = computeDelta(signX: signX, signY: signY, translation: val.translation)

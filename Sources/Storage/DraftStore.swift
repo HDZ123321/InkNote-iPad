@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import ImageIO
 import OSLog
 import PencilKit
 import PDFKit
@@ -23,13 +24,25 @@ final class DraftStore: ObservableObject {
     @Published var incomingErrorMessage: String? = nil
     @Published var activeViewportCenter: CGPoint? = nil
 
+    private var incomingFileQueue: [IncomingSharedFile] = []
+    private var metadataLoadFailed = false
+
+    private struct PageDrawingKey: Hashable, Sendable {
+        let draftId: UUID
+        let pageId: UUID
+    }
+
     private let fm = FileManager.default
     private let ioQueue = DispatchQueue(label: "com.inknote.store.io", qos: .utility)
     private var metadataSaveWorkItem: DispatchWorkItem?
     private var drawingSaveWorkItems: [UUID: DispatchWorkItem] = [:]
+    private var drawingSaveGenerations: [UUID: UInt64] = [:]
+    private var pageDrawingSaveWorkItems: [PageDrawingKey: DispatchWorkItem] = [:]
     private var thumbnailWorkItems: [UUID: DispatchWorkItem] = [:]
     private var viewportSaveWorkItems: [UUID: DispatchWorkItem] = [:]
     private var pendingDrawingsToFlush: [UUID: PKDrawing] = [:]
+    private var pendingPageDrawingsToFlush: [PageDrawingKey: PKDrawing] = [:]
+    private var pageDrawingSaveGenerations: [PageDrawingKey: UInt64] = [:]
     private var pendingViewports: [UUID: (center: CGPoint, zoom: CGFloat)] = [:]
     private var hasPendingMetadataWrite = false
 
@@ -55,6 +68,7 @@ final class DraftStore: ObservableObject {
     private let audioDir: URL
     private let filesDir: URL
     private let metadataURL: URL
+    private let metadataBackupURL: URL
     private let settingsURL: URL
 
     private let encoder: JSONEncoder = {
@@ -86,6 +100,7 @@ final class DraftStore: ObservableObject {
         self.audioDir = baseDir.appendingPathComponent("audio", isDirectory: true)
         self.filesDir = baseDir.appendingPathComponent("files", isDirectory: true)
         self.metadataURL = baseDir.appendingPathComponent("metadata.json")
+        self.metadataBackupURL = baseDir.appendingPathComponent("metadata.bak.json")
         self.settingsURL = baseDir.appendingPathComponent("settings.json")
 
         ensureDirectories()
@@ -105,7 +120,7 @@ final class DraftStore: ObservableObject {
 
         UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
 
-        if drafts.isEmpty {
+        if drafts.isEmpty && !metadataLoadFailed {
             seedWelcomeDrafts()
         }
     }
@@ -168,13 +183,18 @@ final class DraftStore: ObservableObject {
         drafts.first(where: { $0.id == id })
     }
 
-    // MARK: - Settings
+    // MARK: - Settings (API Key stored securely in Keychain, never plaintext in Documents/settings.json)
+
+    private static let apiKeyKeychainAccount = "inknote.ai.apiKey"
 
     func saveSettings() {
         UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
         DiagnosticsService.shared.applySettings(settings)
+        KeychainHelper.saveString(settings.aiAPIKey, account: Self.apiKeyKeychainAccount)
+        var sanitized = settings
+        sanitized.aiAPIKey = ""
         do {
-            let data = try encoder.encode(settings)
+            let data = try encoder.encode(sanitized)
             try data.write(to: settingsURL, options: .atomic)
         } catch {
             logger.error("Failed to save settings: \(error.localizedDescription, privacy: .public)")
@@ -256,10 +276,13 @@ final class DraftStore: ObservableObject {
                 copy.lastViewportCenterX = Double(pending.center.x)
                 copy.lastViewportCenterY = Double(pending.center.y)
                 copy.lastZoomScale = Double(pending.zoom)
-            } else if copy.lastViewportCenterX == nil, let existingX = drafts[idx].lastViewportCenterX {
+            } else if let existingX = drafts[idx].lastViewportCenterX,
+                      let existingY = drafts[idx].lastViewportCenterY,
+                      let existingZ = drafts[idx].lastZoomScale {
+                // Always prefer the store's latest committed viewport over potentially stale Draft snapshots
                 copy.lastViewportCenterX = existingX
-                copy.lastViewportCenterY = drafts[idx].lastViewportCenterY
-                copy.lastZoomScale = drafts[idx].lastZoomScale
+                copy.lastViewportCenterY = existingY
+                copy.lastZoomScale = existingZ
             }
         } else {
             pendingViewports.removeValue(forKey: updated.id)
@@ -268,6 +291,31 @@ final class DraftStore: ObservableObject {
             copy.updatedAt = Date()
         }
         drafts[idx] = copy
+        persistMetadata()
+    }
+
+    /// Atomic in-place mutation against the latest stored Draft so concurrent edits, deletions,
+    /// OCR results, and viewport updates NEVER get overwritten by stale value snapshots.
+    func mutateDraft(
+        id draftId: UUID,
+        bumpDate: Bool = true,
+        preserveViewport: Bool = true,
+        _ body: (inout Draft) -> Void
+    ) {
+        guard let idx = drafts.firstIndex(where: { $0.id == draftId }) else { return }
+        var latest = drafts[idx]
+        body(&latest)
+        if !preserveViewport {
+            pendingViewports.removeValue(forKey: draftId)
+        } else if let pending = pendingViewports[draftId] {
+            latest.lastViewportCenterX = Double(pending.center.x)
+            latest.lastViewportCenterY = Double(pending.center.y)
+            latest.lastZoomScale = Double(pending.zoom)
+        }
+        if bumpDate {
+            latest.updatedAt = Date()
+        }
+        drafts[idx] = latest
         persistMetadata()
     }
 
@@ -307,8 +355,21 @@ final class DraftStore: ObservableObject {
             let newPdf = "\(UUID().uuidString).pdf"
             if (try? fm.copyItem(at: pdfURL(named: srcPdf), to: pdfURL(named: newPdf))) != nil {
                 copy.pdfFileName = newPdf
+            } else {
+                copy.pdfFileName = nil
             }
         }
+        // Deep-copy audio recordings so deleting one copy never breaks the original
+        var copiedRecordings: [AudioRecordingItem] = []
+        for var rec in source.recordings {
+            let newAudio = "rec-\(UUID().uuidString).m4a"
+            if (try? fm.copyItem(at: audioURL(named: rec.fileName), to: audioURL(named: newAudio))) != nil {
+                rec.id = UUID()
+                rec.fileName = newAudio
+                copiedRecordings.append(rec)
+            }
+        }
+        copy.recordings = copiedRecordings
         var newPages: [DraftPage] = []
         for page in source.pages {
             var newPage = page
@@ -341,29 +402,106 @@ final class DraftStore: ObservableObject {
         persistMetadata()
     }
 
-    /// Permanently deletes a draft and its associated files.
+    /// Permanently deletes a draft and safely cleans up unreferenced associated files on ioQueue (prevents zombie rewrites).
     func permanentlyDeleteDraft(draftId: UUID) {
-        if let target = draft(for: draftId) {
-            for page in target.pages {
-                try? fm.removeItem(at: pageDrawingURL(draftId: draftId, pageId: page.id))
-            }
-            for rec in target.recordings {
-                try? fm.removeItem(at: audioURL(named: rec.fileName))
-            }
-            if let pdf = target.pdfFileName {
-                try? fm.removeItem(at: pdfURL(named: pdf))
-            }
-        }
+        let target = draft(for: draftId)
         drafts.removeAll { $0.id == draftId }
+
         drawingSaveWorkItems.removeValue(forKey: draftId)?.cancel()
+        drawingSaveGenerations.removeValue(forKey: draftId)
         thumbnailWorkItems.removeValue(forKey: draftId)?.cancel()
+        viewportSaveWorkItems.removeValue(forKey: draftId)?.cancel()
         pendingDrawingsToFlush.removeValue(forKey: draftId)
+        pendingViewports.removeValue(forKey: draftId)
+        for key in Array(pageDrawingSaveWorkItems.keys) where key.draftId == draftId {
+            pageDrawingSaveWorkItems.removeValue(forKey: key)?.cancel()
+        }
+        for key in Array(pendingPageDrawingsToFlush.keys) where key.draftId == draftId {
+            pendingPageDrawingsToFlush.removeValue(forKey: key)
+        }
+        for key in Array(pageDrawingSaveGenerations.keys) where key.draftId == draftId {
+            pageDrawingSaveGenerations.removeValue(forKey: key)
+        }
         thumbnailCache.removeObject(forKey: draftId.uuidString as NSString)
         lastThumbnailSignatures.removeValue(forKey: draftId)
-        try? fm.removeItem(at: drawingURL(for: draftId))
-        try? fm.removeItem(at: thumbnailURL(for: draftId))
+
+        var urlsToRemove: [URL] = [
+            drawingURL(for: draftId),
+            thumbnailURL(for: draftId)
+        ]
+
+        if let target {
+            for page in target.pages {
+                urlsToRemove.append(pageDrawingURL(draftId: draftId, pageId: page.id))
+            }
+            let remainingAudio = Set(drafts.flatMap { $0.recordings.map(\.fileName) })
+            for rec in target.recordings where !remainingAudio.contains(rec.fileName) {
+                urlsToRemove.append(audioURL(named: rec.fileName))
+            }
+            let remainingPdfs = Set(drafts.compactMap(\.pdfFileName))
+            if let pdf = target.pdfFileName, !remainingPdfs.contains(pdf) {
+                urlsToRemove.append(pdfURL(named: pdf))
+            }
+            let remainingMedia = Set(drafts.flatMap { $0.imageItems.map(\.fileName) })
+            for img in target.imageItems where !remainingMedia.contains(img.fileName) {
+                mediaImageCache.removeObject(forKey: img.fileName as NSString)
+                urlsToRemove.append(mediaDir.appendingPathComponent(img.fileName))
+            }
+            let remainingFiles = Set(drafts.flatMap { $0.fileCardItems.map(\.fileName) })
+            for card in target.fileCardItems where !remainingFiles.contains(card.fileName) {
+                urlsToRemove.append(fileURL(named: card.fileName))
+            }
+        }
+
+        // Dispatch file deletions onto ioQueue so they run strictly AFTER any previously enqueued async writes.
+        let removeList = urlsToRemove
+        ioQueue.async {
+            let localFM = FileManager.default
+            for url in removeList {
+                try? localFM.removeItem(at: url)
+            }
+        }
         persistMetadata()
         DiagnosticsService.log(.feature, level: .info, source: "DraftStore", "永久删除草稿 \(draftId.uuidString.prefix(8))")
+    }
+
+    /// Safely deletes an embedded image file from mediaDir when no remaining draft references it.
+    func cleanupMediaFileIfUnreferenced(_ fileName: String) {
+        guard !fileName.isEmpty else { return }
+        let stillReferenced = drafts.contains { draft in
+            draft.imageItems.contains { $0.fileName == fileName }
+        }
+        guard !stillReferenced else { return }
+        mediaImageCache.removeObject(forKey: fileName as NSString)
+        let url = mediaDir.appendingPathComponent(fileName)
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Safely deletes an embedded file card document from filesDir when no remaining draft references it.
+    func cleanupFileCardIfUnreferenced(_ fileName: String) {
+        guard !fileName.isEmpty else { return }
+        let stillReferenced = drafts.contains { draft in
+            draft.fileCardItems.contains { $0.fileName == fileName }
+        }
+        guard !stillReferenced else { return }
+        let url = fileURL(named: fileName)
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Removes a deleted PDF/paged page's drawing file & pending write state.
+    func deletePageDrawing(draftId: UUID, pageId: UUID) {
+        let key = PageDrawingKey(draftId: draftId, pageId: pageId)
+        pageDrawingSaveWorkItems.removeValue(forKey: key)?.cancel()
+        pendingPageDrawingsToFlush.removeValue(forKey: key)
+        pageDrawingSaveGenerations[key] = (pageDrawingSaveGenerations[key] ?? 0) &+ 1
+        let url = pageDrawingURL(draftId: draftId, pageId: pageId)
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     func emptyTrash() {
@@ -390,17 +528,25 @@ final class DraftStore: ObservableObject {
     /// Saves Apple Pencil strokes asynchronously with debouncing so writing stays locked at 120Hz with zero UI re-renders!
     func saveDrawing(_ drawing: PKDrawing, for draftId: UUID) {
         pendingDrawingsToFlush[draftId] = drawing
+        let generation = (drawingSaveGenerations[draftId] ?? 0) &+ 1
+        drawingSaveGenerations[draftId] = generation
         let url = drawingURL(for: draftId)
+        let log = logger
 
         drawingSaveWorkItems[draftId]?.cancel()
         let writeWork = DispatchWorkItem { [weak self] in
             guard let self else { return }
+            self.drawingSaveWorkItems.removeValue(forKey: draftId)
             let rawData = drawing.dataRepresentation()
-            self.ioQueue.async {
+            self.ioQueue.async { [weak self] in
                 do {
                     try rawData.write(to: url, options: .atomic)
+                    Task { @MainActor [weak self] in
+                        guard let self, self.drawingSaveGenerations[draftId] == generation else { return }
+                        self.pendingDrawingsToFlush.removeValue(forKey: draftId)
+                    }
                 } catch {
-                    self.logger.error("Failed to save drawing: \(error.localizedDescription, privacy: .public)")
+                    log.error("Failed to save drawing: \(error.localizedDescription, privacy: .public)")
                     DiagnosticsService.log(.error, level: .error, source: "DraftStore", "保存手写笔迹失败: \(error.localizedDescription)")
                 }
             }
@@ -419,6 +565,10 @@ final class DraftStore: ObservableObject {
     }
 
     func loadPageDrawing(draftId: UUID, pageId: UUID) -> PKDrawing {
+        let key = PageDrawingKey(draftId: draftId, pageId: pageId)
+        if let pending = pendingPageDrawingsToFlush[key] {
+            return pending
+        }
         let url = pageDrawingURL(draftId: draftId, pageId: pageId)
         guard let data = try? Data(contentsOf: url),
               let drawing = try? PKDrawing(data: data) else {
@@ -427,17 +577,44 @@ final class DraftStore: ObservableObject {
         return drawing
     }
 
+    func pageDrawingFileURL(draftId: UUID, pageId: UUID) -> URL {
+        pageDrawingURL(draftId: draftId, pageId: pageId)
+    }
+
+    func pendingPageDrawingData(draftId: UUID, pageId: UUID) -> Data? {
+        pendingPageDrawingsToFlush[PageDrawingKey(draftId: draftId, pageId: pageId)]?.dataRepresentation()
+    }
+
+    /// Debounced page drawing persistence (serializes on MainActor inside debounced block, writes atomically on ioQueue).
     func savePageDrawing(_ drawing: PKDrawing, draftId: UUID, pageId: UUID) {
+        let key = PageDrawingKey(draftId: draftId, pageId: pageId)
+        pendingPageDrawingsToFlush[key] = drawing
+        let generation = (pageDrawingSaveGenerations[key] ?? 0) &+ 1
+        pageDrawingSaveGenerations[key] = generation
+
         let url = pageDrawingURL(draftId: draftId, pageId: pageId)
-        let rawData = drawing.dataRepresentation()
-        ioQueue.async { [logger] in
-            do {
-                try rawData.write(to: url, options: .atomic)
-            } catch {
-                logger.error("Failed to save page drawing: \(error.localizedDescription, privacy: .public)")
-                DiagnosticsService.log(.error, level: .error, source: "DraftStore", "保存分页笔迹失败: \(error.localizedDescription)")
+        let log = logger
+
+        pageDrawingSaveWorkItems[key]?.cancel()
+        let writeWork = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pageDrawingSaveWorkItems.removeValue(forKey: key)
+            let rawData = drawing.dataRepresentation()
+            self.ioQueue.async { [weak self] in
+                do {
+                    try rawData.write(to: url, options: .atomic)
+                    Task { @MainActor [weak self] in
+                        guard let self, self.pageDrawingSaveGenerations[key] == generation else { return }
+                        self.pendingPageDrawingsToFlush.removeValue(forKey: key)
+                    }
+                } catch {
+                    log.error("Failed to save page drawing: \(error.localizedDescription, privacy: .public)")
+                    DiagnosticsService.log(.error, level: .error, source: "DraftStore", "保存分页笔迹失败: \(error.localizedDescription)")
+                }
             }
         }
+        pageDrawingSaveWorkItems[key] = writeWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: writeWork)
 
         thumbnailWorkItems[draftId]?.cancel()
         let thumbWork = DispatchWorkItem { [weak self] in
@@ -446,6 +623,49 @@ final class DraftStore: ObservableObject {
         }
         thumbnailWorkItems[draftId] = thumbWork
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: thumbWork)
+    }
+
+    func flushPageDrawingSaves(for specificDraftId: UUID? = nil, synchronous: Bool = false) {
+        let matchingWorkKeys = pageDrawingSaveWorkItems.keys.filter { specificDraftId == nil || $0.draftId == specificDraftId }
+        for key in matchingWorkKeys {
+            pageDrawingSaveWorkItems.removeValue(forKey: key)?.cancel()
+        }
+
+        let matchingPendingKeys = Array(pendingPageDrawingsToFlush.keys.filter { specificDraftId == nil || $0.draftId == specificDraftId })
+        let log = logger
+        for key in matchingPendingKeys {
+            guard let drawing = pendingPageDrawingsToFlush[key] else { continue }
+            let generation = (pageDrawingSaveGenerations[key] ?? 0) &+ 1
+            pageDrawingSaveGenerations[key] = generation
+            let url = pageDrawingURL(draftId: key.draftId, pageId: key.pageId)
+            let rawData = drawing.dataRepresentation()
+            if synchronous {
+                pendingPageDrawingsToFlush.removeValue(forKey: key)
+                let writeBlock: @Sendable () -> Void = {
+                    do {
+                        try rawData.write(to: url, options: .atomic)
+                    } catch {
+                        log.error("Failed to flush page drawing: \(error.localizedDescription, privacy: .public)")
+                        DiagnosticsService.log(.error, level: .error, source: "DraftStore", "刷新保存分页笔迹失败: \(error.localizedDescription)")
+                    }
+                }
+                ioQueue.sync(execute: writeBlock)
+            } else {
+                // Keep pending entry in memory until async write completes so intermediate loads never read stale disk data
+                ioQueue.async { [weak self] in
+                    do {
+                        try rawData.write(to: url, options: .atomic)
+                        Task { @MainActor [weak self] in
+                            guard let self, self.pageDrawingSaveGenerations[key] == generation else { return }
+                            self.pendingPageDrawingsToFlush.removeValue(forKey: key)
+                        }
+                    } catch {
+                        log.error("Failed to flush page drawing: \(error.localizedDescription, privacy: .public)")
+                        DiagnosticsService.log(.error, level: .error, source: "DraftStore", "刷新保存分页笔迹失败: \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
     }
 
     /// Records the user's latest viewport center & zoom scale with debounced metadata persistence (zero SwiftUI re-renders during writing/scrolling!).
@@ -533,16 +753,25 @@ final class DraftStore: ObservableObject {
 
         let targetIds = specificDraftId.map { [$0] } ?? Array(pendingDrawingsToFlush.keys)
         for id in targetIds {
-            if let drawing = pendingDrawingsToFlush.removeValue(forKey: id) {
+            if let drawing = pendingDrawingsToFlush[id] {
+                let generation = (drawingSaveGenerations[id] ?? 0) &+ 1
+                drawingSaveGenerations[id] = generation
                 let url = drawingURL(for: id)
                 let rawData = drawing.dataRepresentation()
-                let writeBlock: @Sendable () -> Void = {
-                    _ = try? rawData.write(to: url, options: .atomic)
-                }
                 if synchronous {
+                    pendingDrawingsToFlush.removeValue(forKey: id)
+                    let writeBlock: @Sendable () -> Void = {
+                        _ = try? rawData.write(to: url, options: .atomic)
+                    }
                     ioQueue.sync(execute: writeBlock)
                 } else {
-                    ioQueue.async(execute: writeBlock)
+                    ioQueue.async { [weak self] in
+                        _ = try? rawData.write(to: url, options: .atomic)
+                        Task { @MainActor [weak self] in
+                            guard let self, self.drawingSaveGenerations[id] == generation else { return }
+                            self.pendingDrawingsToFlush.removeValue(forKey: id)
+                        }
+                    }
                 }
                 if let current = draft(for: id) {
                     regenerateThumbnail(for: current, drawing: drawing)
@@ -551,6 +780,8 @@ final class DraftStore: ObservableObject {
             drawingSaveWorkItems.removeValue(forKey: id)
             thumbnailWorkItems.removeValue(forKey: id)
         }
+
+        flushPageDrawingSaves(for: specificDraftId, synchronous: synchronous)
 
         if hasPendingMetadataWrite || metadataSaveWorkItem != nil {
             metadataSaveWorkItem?.cancel()
@@ -589,6 +820,27 @@ final class DraftStore: ObservableObject {
         return "\(draft.kind.rawValue)|\(draft.canvasTheme.rawValue)|\(Int(draft.canvasWidth.rounded()))x\(Int(draft.canvasHeight.rounded()))|\(drawing.strokes.count)|\(boundsSig)|\(firstImgSig)|\(firstTextSig.hashValue)|\(docSig)|\(pdfSig)"
     }
 
+    func cachedThumbnailImage(for draftId: UUID) -> UIImage? {
+        thumbnailCache.object(forKey: draftId.uuidString as NSString)
+    }
+
+    /// Loads & decodes a thumbnail off the main thread so Home Gallery scrolling never stalls on disk I/O.
+    func loadThumbnailImageAsync(for draftId: UUID) async -> UIImage? {
+        let key = draftId.uuidString as NSString
+        if let cached = thumbnailCache.object(forKey: key) {
+            return cached
+        }
+        let url = thumbnailURL(for: draftId)
+        let decoded: UIImage? = await Task.detached(priority: .utility) {
+            guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return nil }
+            return img.preparingForDisplay() ?? img
+        }.value
+        if let decoded {
+            thumbnailCache.setObject(decoded, forKey: key, cost: decodedImageByteCost(decoded))
+        }
+        return decoded
+    }
+
     func thumbnailImage(for draftId: UUID) -> UIImage? {
         let key = draftId.uuidString as NSString
         if let cached = thumbnailCache.object(forKey: key) {
@@ -624,19 +876,19 @@ final class DraftStore: ObservableObject {
 
             if draft.kind == .pagedPDF, let pdfName = draft.pdfFileName,
                let doc = loadPDFDocument(named: pdfName),
-               let firstPage = doc.page(at: 0) {
+               let firstPDFIdx = draft.pages.first?.pdfPageIndex ?? (doc.pageCount > 0 ? 0 : nil),
+               let firstPage = doc.page(at: firstPDFIdx) {
                 let thumb = firstPage.thumbnail(of: size, for: .cropBox)
                 thumb.draw(in: rect)
                 if !drawing.strokes.isEmpty {
-                    let db = drawing.bounds
-                    if !db.isNull && !db.isEmpty && db.width.isFinite && db.height.isFinite && db.width > 0 && db.height > 0 {
-                        let safeScale = max(0.05, min(1.0, 540.0 / max(db.width, db.height, 1.0)))
-                        var inkImage: UIImage?
-                        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                            inkImage = drawing.image(from: db, scale: safeScale)
-                        }
-                        inkImage?.draw(in: rect.insetBy(dx: 24, dy: 24))
+                    let editorSize = PDFDocumentService.editorCanvasSize(for: firstPage)
+                    let editorRect = CGRect(origin: .zero, size: editorSize)
+                    let safeScale = max(0.05, min(1.0, 540.0 / max(editorRect.width, editorRect.height, 1.0)))
+                    var inkImage: UIImage?
+                    UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                        inkImage = drawing.image(from: editorRect, scale: safeScale)
                     }
+                    inkImage?.draw(in: rect)
                 }
                 return
             }
@@ -720,8 +972,9 @@ final class DraftStore: ObservableObject {
         lastThumbnailSignatures[draft.id] = sig
         thumbnailCache.setObject(img, forKey: key, cost: decodedImageByteCost(img))
         thumbnailVersion[draft.id, default: 0] += 1
+        let pngData = img.pngData()
         ioQueue.async {
-            if let png = img.pngData() {
+            if let png = pngData {
                 try? png.write(to: url, options: .atomic)
             }
         }
@@ -749,6 +1002,45 @@ final class DraftStore: ObservableObject {
         } catch {
             return nil
         }
+    }
+
+    func cachedMediaImage(named fileName: String) -> UIImage? {
+        mediaImageCache.object(forKey: fileName as NSString)
+    }
+
+    /// Background ImageIO-downsampled image loader for canvas image cards (zero main-thread disk I/O or OOM thrash).
+    func loadMediaImageDownsampledAsync(named fileName: String, maxPixelDimension: CGFloat = 1800) async -> UIImage? {
+        let bucket = max(400, min(2800, Int((maxPixelDimension / 400.0).rounded(.up) * 400)))
+        let cacheKey = "\(fileName)#\(bucket)" as NSString
+        if let cached = mediaImageCache.object(forKey: cacheKey) {
+            return cached
+        }
+        if let fullCached = mediaImageCache.object(forKey: fileName as NSString) {
+            return fullCached
+        }
+        let url = mediaDir.appendingPathComponent(fileName)
+        let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+            autoreleasepool {
+                let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+                if let src = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) {
+                    let thumbOpts: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceShouldCacheImmediately: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: bucket
+                    ]
+                    if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+                        return UIImage(cgImage: cg)
+                    }
+                }
+                guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return nil }
+                return img.preparingForDisplay() ?? img
+            }
+        }.value
+        if let decoded {
+            mediaImageCache.setObject(decoded, forKey: cacheKey, cost: decodedImageByteCost(decoded))
+        }
+        return decoded
     }
 
     func loadMediaImage(named fileName: String) -> UIImage? {
@@ -874,8 +1166,67 @@ final class DraftStore: ObservableObject {
             displayName: displayName.isEmpty ? "导入文件" : displayName,
             fileExtension: safeExt
         )
-        pendingIncomingFile = incoming
+        if pendingIncomingFile == nil {
+            pendingIncomingFile = incoming
+        } else {
+            incomingFileQueue.append(incoming)
+        }
         return incoming
+    }
+
+    /// Dismisses the current incoming shared file, optionally deleting its staged sandbox copy if unused,
+    /// and promotes the next queued shared file if any.
+    func dismissPendingIncomingFile(deleteStagedFile: Bool = true) {
+        if let current = pendingIncomingFile, deleteStagedFile {
+            cleanupFileCardIfUnreferenced(current.fileName)
+        }
+        if !incomingFileQueue.isEmpty {
+            pendingIncomingFile = incomingFileQueue.removeFirst()
+        } else {
+            pendingIncomingFile = nil
+        }
+    }
+
+    /// Decodes a plain text or markdown file with UTF-8 -> UTF-16 -> GB18030 fallback.
+    private static func decodeTextFile(at url: URL) -> String? {
+        if let utf8 = try? String(contentsOf: url, encoding: .utf8) {
+            return utf8
+        }
+        if let utf16 = try? String(contentsOf: url, encoding: .utf16) {
+            return utf16
+        }
+        let gbkEncoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        if let gbk = try? String(contentsOf: url, encoding: gbkEncoding) {
+            return gbk
+        }
+        var used: String.Encoding = .utf8
+        return try? String(contentsOf: url, usedEncoding: &used)
+    }
+
+    /// Non-recursive helper that inserts a file as an interactive document card on the target canvas.
+    private func appendInteractiveFileCard(
+        _ file: IncomingSharedFile,
+        draftId: UUID,
+        originX: Double,
+        originY: Double
+    ) -> String {
+        guard var latest = draft(for: draftId), !latest.isTrashed else { return "未找到目标画布" }
+        let cardW = min(640.0, max(420.0, latest.canvasWidth * 0.52))
+        let cardH = cardW * 1.28
+        latest.fileCardItems.append(
+            CanvasFileCardItem(
+                fileName: file.fileName,
+                displayName: file.displayName,
+                fileExtension: file.fileExtension,
+                x: max(40, originX - cardW / 2),
+                y: max(40, originY - cardH / 2),
+                width: cardW,
+                height: cardH
+            )
+        )
+        updateDraft(latest)
+        regenerateThumbnail(for: latest, drawing: loadDrawing(for: latest.id))
+        return "已将「\(file.displayName).\(file.fileExtension)」以文档卡片形式贴到画布"
     }
 
     /// Pastes a PDF, Word (.docx/.doc), Office doc, image, or text file directly onto the target canvas as annotatable pages/items.
@@ -886,116 +1237,152 @@ final class DraftStore: ObservableObject {
         asInteractiveCard: Bool = false,
         layoutDirection: ScanLayoutDirection? = nil
     ) async -> String {
-        guard var target = draft(for: draftId) else { return "未找到目标画布" }
-        let originX = Double(center?.x ?? CGFloat(target.canvasWidth / 2))
-        let originY = Double(center?.y ?? CGFloat(target.canvasHeight / 2))
+        guard let initialDraft = draft(for: draftId), !initialDraft.isTrashed else { return "未找到目标画布" }
+        let originX = Double(center?.x ?? CGFloat(initialDraft.canvasWidth / 2))
+        let originY = Double(center?.y ?? CGFloat(initialDraft.canvasHeight / 2))
         let resolvedDirection = layoutDirection ?? settings.scanLayoutDirection
 
-        if asInteractiveCard && (file.isPDF || file.isOfficeOrRichDoc) {
-            let cardW = min(640.0, max(420.0, target.canvasWidth * 0.52))
-            let cardH = cardW * 1.28
-            target.fileCardItems.append(
-                CanvasFileCardItem(
-                    fileName: file.fileName,
-                    displayName: file.displayName,
-                    fileExtension: file.fileExtension,
-                    x: max(40, originX - cardW / 2),
-                    y: max(40, originY - cardH / 2),
-                    width: cardW,
-                    height: cardH
-                )
-            )
-            updateDraft(target)
-            regenerateThumbnail(for: target, drawing: loadDrawing(for: target.id))
-            return "已将「\(file.displayName).\(file.fileExtension)」以文档卡片形式贴到画布"
+        if asInteractiveCard {
+            return appendInteractiveFileCard(file, draftId: draftId, originX: originX, originY: originY)
         }
 
         if file.isImage {
             if let data = try? Data(contentsOf: file.stagedURL),
                let img = UIImage(data: data),
-               let savedName = saveMediaImage(img, compressed: target.kind == .infinite ? settings.compressImagesInfinite : settings.compressImagesNotes) {
+               let savedName = saveMediaImage(img, compressed: initialDraft.kind == .infinite ? settings.compressImagesInfinite : settings.compressImagesNotes) {
+                guard var latest = draft(for: draftId), !latest.isTrashed else {
+                    cleanupMediaFileIfUnreferenced(savedName)
+                    return "目标画布已关闭或删除"
+                }
                 let aspect = max(0.3, min(3.0, img.size.height / max(1, img.size.width)))
-                let w = min(520.0, target.canvasWidth * 0.6)
+                let w = min(520.0, latest.canvasWidth * 0.6)
                 let h = w * aspect
-                target.imageItems.append(
+                latest.imageItems.append(
                     CanvasImageItem(fileName: savedName, x: max(40, originX - w / 2), y: max(40, originY - h / 2), width: w, height: h)
                 )
-                updateDraft(target)
-                regenerateThumbnail(for: target, drawing: loadDrawing(for: target.id))
+                updateDraft(latest)
+                regenerateThumbnail(for: latest, drawing: loadDrawing(for: latest.id))
+                cleanupFileCardIfUnreferenced(file.fileName)
                 return "已将图片「\(file.displayName)」贴到当前画布"
             }
             return "无法解析该图片文件"
         }
 
         if file.isPlainTextOrMarkdown {
-            if let text = try? String(contentsOf: file.stagedURL, encoding: .utf8) {
+            if let text = Self.decodeTextFile(at: file.stagedURL) {
+                guard var latest = draft(for: draftId), !latest.isTrashed else { return "未找到目标画布" }
                 let preview = String(text.prefix(1800))
-                target.textItems.append(
+                latest.textItems.append(
                     CanvasTextItem(
                         text: preview,
                         x: max(40, originX - 240),
                         y: max(40, originY - 120),
                         width: 480,
                         fontSize: 17,
-                        colorHex: target.canvasTheme.defaultTextColorHex,
+                        colorHex: latest.canvasTheme.defaultTextColorHex,
                         isSticky: true,
                         stickyColorHex: "#FFFFFF"
                     )
                 )
-                updateDraft(target)
-                regenerateThumbnail(for: target, drawing: loadDrawing(for: target.id))
+                updateDraft(latest)
+                regenerateThumbnail(for: latest, drawing: loadDrawing(for: latest.id))
+                cleanupFileCardIfUnreferenced(file.fileName)
                 return "已将文本「\(file.displayName)」贴到当前画布"
             }
+            return "无法识别该文本文件的编码格式"
         }
 
         if file.isPDF {
-            let pages = DocumentCanvasImportService.renderPDFPages(url: file.stagedURL, maxPages: 12)
-            if !pages.isEmpty {
-                let result = appendRenderedPages(
-                    pages,
-                    to: &target,
+            let stagedURL = file.stagedURL
+            let targetMediaDir = mediaDir
+            let batch = await Task.detached(priority: .userInitiated) {
+                DocumentCanvasImportService.renderAndSavePDFBatch(
+                    url: stagedURL,
+                    into: targetMediaDir,
+                    maxPages: 12,
+                    targetWidth: 1400,
+                    jpegQuality: 0.90
+                )
+            }.value
+            if !batch.pages.isEmpty {
+                guard var latest = draft(for: draftId), !latest.isTrashed else {
+                    for page in batch.pages { cleanupMediaFileIfUnreferenced(page.fileName) }
+                    return "目标画布已删除，已取消导入"
+                }
+                let result = appendSavedPageFiles(
+                    batch.pages,
+                    to: &latest,
                     around: CGPoint(x: originX, y: originY),
                     layoutDirection: resolvedDirection
                 )
-                updateDraft(target)
-                regenerateThumbnail(for: target, drawing: loadDrawing(for: target.id))
+                if !batch.extractedText.isEmpty {
+                    let existing = latest.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    latest.recognizedText = existing.isEmpty ? batch.extractedText : "\(existing)\n\n\(batch.extractedText)"
+                }
+                updateDraft(latest)
+                regenerateThumbnail(for: latest, drawing: loadDrawing(for: latest.id))
+                cleanupFileCardIfUnreferenced(file.fileName)
                 let dirLabel = resolvedDirection == .horizontal ? "横向" : "竖向"
                 let upgradeNote = result.upgradedToInfinite ? "（已自动升级为无限画布）" : ""
-                return "已将 PDF「\(file.displayName)」共 \(result.count) 页以\(dirLabel)排布贴到当前画布\(upgradeNote)，可直接用笔批注"
+                let truncNote = batch.totalPageCount > result.count ? "（原共 \(batch.totalPageCount) 页，已导入前 \(result.count) 页）" : ""
+                return "已将 PDF「\(file.displayName)」共 \(result.count) 页以\(dirLabel)排布贴到当前画布\(upgradeNote)\(truncNote)，可直接用笔批注"
             }
         }
 
         if file.isOfficeOrRichDoc {
             let rendered = await DocumentCanvasImportService.renderOfficeDocument(url: file.stagedURL, maxPages: 14)
             if !rendered.pages.isEmpty {
+                guard var latest = draft(for: draftId), !latest.isTrashed else {
+                    return "目标画布已删除，已取消导入"
+                }
                 let result = appendRenderedPages(
                     rendered.pages,
-                    to: &target,
+                    to: &latest,
                     around: CGPoint(x: originX, y: originY),
                     layoutDirection: resolvedDirection
                 )
                 if !rendered.extractedText.isEmpty {
-                    let existing = target.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    target.recognizedText = existing.isEmpty ? rendered.extractedText : "\(existing)\n\n\(rendered.extractedText)"
+                    let existing = latest.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    latest.recognizedText = existing.isEmpty ? rendered.extractedText : "\(existing)\n\n\(rendered.extractedText)"
                 }
-                updateDraft(target)
-                regenerateThumbnail(for: target, drawing: loadDrawing(for: target.id))
+                updateDraft(latest)
+                regenerateThumbnail(for: latest, drawing: loadDrawing(for: latest.id))
+                cleanupFileCardIfUnreferenced(file.fileName)
                 let dirLabel = resolvedDirection == .horizontal ? "横向" : "竖向"
                 let upgradeNote = result.upgradedToInfinite ? "（已自动升级为无限画布）" : ""
                 return "已将文档「\(file.displayName).\(file.fileExtension)」解析为 \(result.count) 页（\(dirLabel)排布\(upgradeNote)）贴到画布，可直接批注与 AI 提问"
             } else {
-                // Graceful fallback: embed interactive QuickLook-capable document card
-                return await pasteFileOntoCanvas(file, draftId: draftId, at: center, asInteractiveCard: true, layoutDirection: resolvedDirection)
+                // Non-recursive fallback: embed interactive QuickLook-capable document card
+                return appendInteractiveFileCard(file, draftId: draftId, originX: originX, originY: originY)
             }
         }
 
-        // Generic fallback: interactive document card
-        return await pasteFileOntoCanvas(file, draftId: draftId, at: center, asInteractiveCard: true, layoutDirection: resolvedDirection)
+        // Generic non-recursive fallback: interactive document card
+        return appendInteractiveFileCard(file, draftId: draftId, originX: originX, originY: originY)
     }
 
     @discardableResult
     private func appendRenderedPages(
         _ images: [UIImage],
+        to draft: inout Draft,
+        around center: CGPoint,
+        layoutDirection: ScanLayoutDirection? = nil
+    ) -> (count: Int, upgradedToInfinite: Bool) {
+        var savedPages: [SavedCanvasPageFile] = []
+        savedPages.reserveCapacity(images.count)
+        for img in images {
+            autoreleasepool {
+                guard let saved = saveMediaImage(img, compressed: false) else { return }
+                let aspect = max(0.25, min(3.2, Double(img.size.height / max(1, img.size.width))))
+                savedPages.append(SavedCanvasPageFile(fileName: saved, aspectRatio: aspect))
+            }
+        }
+        return appendSavedPageFiles(savedPages, to: &draft, around: center, layoutDirection: layoutDirection)
+    }
+
+    @discardableResult
+    private func appendSavedPageFiles(
+        _ savedPages: [SavedCanvasPageFile],
         to draft: inout Draft,
         around center: CGPoint,
         layoutDirection: ScanLayoutDirection? = nil
@@ -1025,12 +1412,11 @@ final class DraftStore: ObservableObject {
         var maxBottomY = cursorY
         var added = 0
 
-        for img in images {
-            guard let saved = saveMediaImage(img, compressed: false) else { continue }
-            let aspect = max(0.25, min(3.2, Double(img.size.height / max(1, img.size.width))))
+        for page in savedPages {
+            let aspect = max(0.25, min(3.2, page.aspectRatio))
             let pageH = pageW * aspect
             draft.imageItems.append(
-                CanvasImageItem(fileName: saved, x: cursorX, y: cursorY, width: pageW, height: pageH)
+                CanvasImageItem(fileName: page.fileName, x: cursorX, y: cursorY, width: pageW, height: pageH)
             )
             maxRightX = max(maxRightX, cursorX + pageW)
             maxBottomY = max(maxBottomY, cursorY + pageH)
@@ -1099,35 +1485,65 @@ final class DraftStore: ObservableObject {
     func clearCache() {
         purgeMemoryCaches(reason: "清理临时缓存")
         lastThumbnailSignatures.removeAll()
-        for dir in [thumbnailsDir, fm.temporaryDirectory] {
-            if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                for item in items {
-                    try? fm.removeItem(at: item)
+        let thumbDir = thumbnailsDir
+        let exportTmpDir = fm.temporaryDirectory.appendingPathComponent("InkNoteExports", isDirectory: true)
+        let pickedTmpDir = fm.temporaryDirectory.appendingPathComponent("InkNotePicked", isDirectory: true)
+        ioQueue.async {
+            let localFM = FileManager.default
+            for dir in [thumbDir, exportTmpDir, pickedTmpDir] {
+                if let items = try? localFM.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                    for item in items {
+                        try? localFM.removeItem(at: item)
+                    }
                 }
             }
         }
-        for draft in drafts where !draft.isTrashed {
-            let drawing = loadDrawing(for: draft.id)
-            regenerateThumbnail(for: draft, drawing: drawing, force: true)
+
+        let activeDrafts = drafts.filter { !$0.isTrashed }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            for draft in activeDrafts {
+                let drawing: PKDrawing
+                if draft.kind == .pagedPDF, let firstPage = draft.pages.first {
+                    drawing = self.loadPageDrawing(draftId: draft.id, pageId: firstPage.id)
+                } else if draft.kind == .document {
+                    drawing = PKDrawing()
+                } else {
+                    drawing = self.loadDrawing(for: draft.id)
+                }
+                self.regenerateThumbnail(for: draft, drawing: drawing, force: true)
+                await Task.yield()
+            }
+            DiagnosticsService.log(.feature, level: .info, source: "DraftStore", "已清理磁盘缓存并异步重建 \(activeDrafts.count) 份缩略图")
         }
-        DiagnosticsService.log(.feature, level: .info, source: "DraftStore", "已清理磁盘缓存并重建 \(drafts.filter { !$0.isTrashed }.count) 份缩略图")
     }
 
     // MARK: - Backup & Multi-Format Import (PDF / Markdown / Image / JSON)
 
     func exportBackupJSON() throws -> URL {
+        flushPendingSaves(synchronous: true)
         var drawingMap: [String: String] = [:]
+        var pageDrawingMap: [String: String] = [:]
         for draft in drafts {
             let url = drawingURL(for: draft.id)
             if let data = try? Data(contentsOf: url), !data.isEmpty {
                 drawingMap[draft.id.uuidString] = data.base64EncodedString()
             }
+            for page in draft.pages {
+                let pURL = pageDrawingURL(draftId: draft.id, pageId: page.id)
+                if let pData = try? Data(contentsOf: pURL), !pData.isEmpty {
+                    pageDrawingMap["\(draft.id.uuidString)-\(page.id.uuidString)"] = pData.base64EncodedString()
+                }
+            }
         }
-        let payload = BackupPayload(folders: folders, drafts: drafts, drawings: drawingMap)
+        let payload = BackupPayload(folders: folders, drafts: drafts, drawings: drawingMap, pageDrawings: pageDrawingMap)
         let data = try prettyEncoder.encode(payload)
         let df = DateFormatter()
         df.dateFormat = "yyyyMMdd-HHmmss"
-        let url = fm.temporaryDirectory.appendingPathComponent("InkNote-Backup-\(df.string(from: Date())).json")
+        let exportDir = fm.temporaryDirectory.appendingPathComponent("InkNoteExports", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        let url = exportDir.appendingPathComponent("InkNote-Backup-\(df.string(from: Date())).json")
         try data.write(to: url, options: .atomic)
         return url
     }
@@ -1228,26 +1644,48 @@ final class DraftStore: ObservableObject {
             }
             var count = 0
             for incoming in payload.drafts {
+                var shouldRestoreDrawing = false
                 if let idx = drafts.firstIndex(where: { $0.id == incoming.id }) {
                     if incoming.updatedAt > drafts[idx].updatedAt {
                         drafts[idx] = incoming
                         count += 1
+                        shouldRestoreDrawing = true
                     }
                 } else {
                     drafts.append(incoming)
                     count += 1
+                    shouldRestoreDrawing = true
                 }
-                if let b64 = payload.drawings[incoming.id.uuidString],
-                   let raw = Data(base64Encoded: b64) {
-                    try? raw.write(to: drawingURL(for: incoming.id), options: .atomic)
+                if shouldRestoreDrawing {
+                    drawingSaveWorkItems.removeValue(forKey: incoming.id)?.cancel()
+                    pendingDrawingsToFlush.removeValue(forKey: incoming.id)
+                    if let b64 = payload.drawings[incoming.id.uuidString],
+                       let raw = Data(base64Encoded: b64) {
+                        try? raw.write(to: drawingURL(for: incoming.id), options: .atomic)
+                    }
+                    for page in incoming.pages {
+                        let pKey = "\(incoming.id.uuidString)-\(page.id.uuidString)"
+                        let cacheKey = PageDrawingKey(draftId: incoming.id, pageId: page.id)
+                        pageDrawingSaveWorkItems.removeValue(forKey: cacheKey)?.cancel()
+                        pendingPageDrawingsToFlush.removeValue(forKey: cacheKey)
+                        if let pb64 = payload.pageDrawings[pKey],
+                           let pRaw = Data(base64Encoded: pb64) {
+                            try? pRaw.write(to: pageDrawingURL(draftId: incoming.id, pageId: page.id), options: .atomic)
+                        }
+                    }
+                    let previewDrawing = (incoming.kind == .pagedPDF && !incoming.pages.isEmpty)
+                        ? loadPageDrawing(draftId: incoming.id, pageId: incoming.pages[0].id)
+                        : loadDrawing(for: incoming.id)
+                    regenerateThumbnail(for: incoming, drawing: previewDrawing, force: true)
                 }
-                regenerateThumbnail(for: incoming, drawing: loadDrawing(for: incoming.id))
             }
             persistMetadata()
             return ("已恢复 \(count) 篇草稿", nil)
 
         } else if ext == "md" || ext == "markdown" || ext == "txt" {
-            let content = try String(contentsOf: readableURL, encoding: .utf8)
+            guard let content = Self.decodeTextFile(at: readableURL) else {
+                throw NSError(domain: "InkNote", code: 5, userInfo: [NSLocalizedDescriptionKey: "无法识别该文本文件编码"])
+            }
             var draft = createDraft(kind: .document, title: baseName)
             draft.documentMarkdown = content
             updateDraft(draft)
@@ -1276,7 +1714,7 @@ final class DraftStore: ObservableObject {
             regenerateThumbnail(for: draft, drawing: PKDrawing())
             return ("已将图片导入为新草稿「\(baseName)」", draft.id)
 
-        } else if ["docx", "doc", "rtf", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm"].contains(ext) {
+        } else if ["docx", "doc", "rtf", "rtfd", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm"].contains(ext) {
             let storedName = "\(UUID().uuidString).\(ext)"
             let dest = fileURL(named: storedName)
             try fm.copyItem(at: readableURL, to: dest)
@@ -1324,16 +1762,65 @@ final class DraftStore: ObservableObject {
     }
 
     private func loadSettings() {
-        guard let data = try? Data(contentsOf: settingsURL),
-              let loaded = try? decoder.decode(AppSettings.self, from: data) else { return }
-        self.settings = loaded
+        var loaded = AppSettings()
+        if let data = try? Data(contentsOf: settingsURL) {
+            if let decoded = try? decoder.decode(AppSettings.self, from: data) {
+                loaded = decoded
+            } else {
+                DiagnosticsService.log(.error, level: .warn, source: "DraftStore", "settings.json 解码失败，已保留备份并使用默认设置")
+                let corruptURL = baseDir.appendingPathComponent("settings.corrupted-\(Int(Date().timeIntervalSince1970)).json")
+                try? fm.copyItem(at: settingsURL, to: corruptURL)
+            }
+        }
+        // Migrate legacy plaintext API Key into Keychain and scrub it from settings.json
+        if !loaded.aiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            KeychainHelper.saveString(loaded.aiAPIKey, account: Self.apiKeyKeychainAccount)
+            self.settings = loaded
+            saveSettings()
+        } else {
+            if let secureKey = KeychainHelper.loadString(account: Self.apiKeyKeychainAccount) {
+                loaded.aiAPIKey = secureKey
+            }
+            self.settings = loaded
+        }
     }
 
     private func loadAll() {
-        guard let data = try? Data(contentsOf: metadataURL),
-              let snapshot = try? decoder.decode(StoreSnapshot.self, from: data) else { return }
-        self.folders = snapshot.folders
-        self.drafts = snapshot.drafts
+        guard fm.fileExists(atPath: metadataURL.path) else {
+            // Check rolling backup if primary metadata is missing
+            if fm.fileExists(atPath: metadataBackupURL.path),
+               let bakData = try? Data(contentsOf: metadataBackupURL),
+               let bakSnapshot = try? decoder.decode(StoreSnapshot.self, from: bakData) {
+                self.folders = bakSnapshot.folders
+                self.drafts = bakSnapshot.drafts
+                DiagnosticsService.log(.error, level: .warn, source: "DraftStore", "主 metadata.json 缺失，已从滚动备份恢复 \(bakSnapshot.drafts.count) 篇草稿")
+            }
+            return
+        }
+
+        do {
+            let data = try Data(contentsOf: metadataURL)
+            let snapshot = try decoder.decode(StoreSnapshot.self, from: data)
+            self.folders = snapshot.folders
+            self.drafts = snapshot.drafts
+        } catch {
+            // NEVER silently wipe user data with welcome drafts! Preserve corrupted file and try backup.
+            metadataLoadFailed = true
+            let ts = Int(Date().timeIntervalSince1970)
+            let corruptURL = baseDir.appendingPathComponent("metadata.corrupted-\(ts).json")
+            try? fm.copyItem(at: metadataURL, to: corruptURL)
+            logger.error("metadata.json decode failed: \(error.localizedDescription, privacy: .public)")
+            DiagnosticsService.log(.error, level: .fault, source: "DraftStore", "metadata.json 解码失败，已备份至 \(corruptURL.lastPathComponent): \(error.localizedDescription)")
+
+            if let bakData = try? Data(contentsOf: metadataBackupURL),
+               let bakSnapshot = try? decoder.decode(StoreSnapshot.self, from: bakData) {
+                self.folders = bakSnapshot.folders
+                self.drafts = bakSnapshot.drafts
+                self.incomingErrorMessage = "检测到上次数据索引异常，已自动从备份恢复 \(bakSnapshot.drafts.count) 篇笔记"
+            } else {
+                self.incomingErrorMessage = "读取笔记索引异常，已保留原数据备份 \(corruptURL.lastPathComponent) 防止覆盖"
+            }
+        }
     }
 
     private func persistMetadata() {
@@ -1350,12 +1837,19 @@ final class DraftStore: ObservableObject {
         hasPendingMetadataWrite = false
         let snapshot = StoreSnapshot(folders: folders, drafts: drafts)
         let url = metadataURL
+        let backupURL = metadataBackupURL
         let log = logger
         let task: @Sendable () -> Void = {
             do {
                 let enc = JSONEncoder()
                 enc.dateEncodingStrategy = .iso8601
                 let data = try enc.encode(snapshot)
+                let localFM = FileManager.default
+                if localFM.fileExists(atPath: url.path) {
+                    if let prevData = try? Data(contentsOf: url), !prevData.isEmpty {
+                        try? prevData.write(to: backupURL, options: .atomic)
+                    }
+                }
                 try data.write(to: url, options: .atomic)
             } catch {
                 log.error("Failed to persist metadata: \(error.localizedDescription, privacy: .public)")
@@ -1377,13 +1871,13 @@ final class DraftStore: ObservableObject {
         var welcome = Draft(
             folderId: study.id,
             kind: .infinite,
-            title: "欢迎使用 InkNote 2.5",
+            title: "欢迎使用 InkNote",
             isFavorite: true,
             canvasTheme: .eyeCareGreen,
             paperStyle: .blank,
             textItems: [
                 CanvasTextItem(
-                    text: "InkNote 2.5 已对照 Prodrafts 完整升级：\n• 四大文稿：无限画布、竖直画布、分页 PDF 批注、文本文稿\n• 复习神器：彩色遮挡胶带（轻点揭示答案）、大头针定位、AI Learn 闪卡\n• 效率套件：激光笔、形状与画布表格、课堂录音倍速回放、AI 计算器 & 专注计时器",
+                    text: "InkNote 全功能手写笔记工作台：\n• 四大文稿：无限画布、竖直画布、分页 PDF 批注、文本文稿\n• 复习神器：彩色遮挡胶带（轻点揭示答案）、大头针定位、AI 闪卡\n• 效率套件：激光笔、公式与对比表格、课堂录音回放、计算器 & 网页豆包",
                     x: 1120,
                     y: 1120,
                     width: 500,
@@ -1421,7 +1915,7 @@ final class DraftStore: ObservableObject {
             - 支持查找替换与高清 PDF / Markdown 导出
 
             ## 待办事项
-            - [x] 安装 InkNote 2.5 到 iPad
+            - [x] 安装 InkNote 到 iPad
             - [ ] 导入一份 PDF 讲义体验分页批注
             - [ ] 在 AI 设置中填入自己的 API Key 体验 Learn 闪卡
             """

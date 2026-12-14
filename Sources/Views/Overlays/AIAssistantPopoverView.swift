@@ -49,10 +49,19 @@ struct AIAssistantPopoverView: View {
     let onSettingsChanged: () -> Void
     let onClose: () -> Void
 
+    private struct FlashcardDeckPresentation: Identifiable {
+        let id = UUID()
+        let cards: [LearnFlashcard]
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     @State private var messages: [AIMessage] = []
+    @State private var parsedFlashcardsCache: [UUID: [LearnFlashcard]] = [:]
+    @State private var extractedFormulaCache: [UUID: String] = [:]
     @State private var inputText: String = ""
     @State private var isLoading: Bool = false
+    @State private var activeRequestTask: Task<Void, Never>? = nil
+    @State private var sessionEpoch: Int = 0
     @State private var includeCanvasContext: Bool = true
     @State private var useFullCanvasContext: Bool = false
     @State private var layoutMode: AIPanelLayoutMode = .floating
@@ -61,7 +70,7 @@ struct AIAssistantPopoverView: View {
     @State private var copiedMessageId: UUID? = nil
     @State private var statusToastMessage: String? = nil
     @State private var statusToastTask: Task<Void, Never>? = nil
-    @State private var activeFlashcards: [LearnFlashcard]? = nil
+    @State private var activeFlashcardDeck: FlashcardDeckPresentation? = nil
     @State private var panelOffset: CGSize = CGSize(width: 0, height: 64)
     @State private var dragStartOffset: CGSize? = nil
     @State private var isDraggingPanel: Bool = false
@@ -77,28 +86,26 @@ struct AIAssistantPopoverView: View {
     }
 
     private var resolvedPanelSize: CGSize {
-        let screenW = max(360, containerSize.width)
-        let screenH = max(500, containerSize.height)
+        let maxW = max(280, containerSize.width - 24)
+        let maxH = max(260, containerSize.height - 28)
         let isDoubao = (aiMode == .doubaoWeb)
         switch layoutMode {
         case .floating:
             if isDoubao {
-                let w = min(screenW - 24, max(360, min(500, screenW * 0.44)))
-                let h = max(440, min(screenH - 96, 720))
-                return CGSize(width: w, height: h)
+                let targetW = max(320, min(500, containerSize.width * 0.44))
+                let targetH = max(340, min(containerSize.height - 96, 720))
+                return CGSize(width: min(maxW, targetW), height: min(maxH, targetH))
             } else {
-                let w = min(screenW - 24, max(340, min(420, screenW * 0.37)))
-                let h = max(440, min(screenH - 104, 610))
-                return CGSize(width: w, height: h)
+                let targetW = max(310, min(420, containerSize.width * 0.37))
+                let targetH = max(340, min(containerSize.height - 104, 610))
+                return CGSize(width: min(maxW, targetW), height: min(maxH, targetH))
             }
         case .sideDock:
-            let w = min(screenW - 24, max(380, min(isDoubao ? 560 : 480, screenW * 0.46)))
-            let h = max(480, screenH - 28)
-            return CGSize(width: w, height: h)
+            let targetW = max(340, min(isDoubao ? 560 : 480, containerSize.width * 0.46))
+            return CGSize(width: min(maxW, targetW), height: maxH)
         case .widescreen:
-            let w = min(screenW - 24, max(440, min(isDoubao ? 940 : 660, screenW * (isDoubao ? 0.84 : 0.62))))
-            let h = max(480, screenH - 28)
-            return CGSize(width: w, height: h)
+            let targetW = max(380, min(isDoubao ? 940 : 660, containerSize.width * (isDoubao ? 0.84 : 0.62)))
+            return CGSize(width: min(maxW, targetW), height: maxH)
         }
     }
 
@@ -120,7 +127,7 @@ struct AIAssistantPopoverView: View {
     }
 
     private var panelDragGesture: some Gesture {
-        DragGesture(minimumDistance: 3, coordinateSpace: .global)
+        DragGesture(minimumDistance: 6, coordinateSpace: .global)
             .updating($isDragGestureActive) { _, state, _ in
                 state = true
             }
@@ -159,13 +166,6 @@ struct AIAssistantPopoverView: View {
         aiMode == .doubaoWeb
     }
 
-    private var flashcardsSheetBinding: Binding<Bool> {
-        Binding(
-            get: { activeFlashcards != nil },
-            set: { if !$0 { activeFlashcards = nil } }
-        )
-    }
-
     var body: some View {
         let size: CGSize = resolvedPanelSize
 
@@ -195,6 +195,7 @@ struct AIAssistantPopoverView: View {
             }
         }
         .onDisappear {
+            cancelActiveRequest()
             clearStatusToast()
         }
         .onChange(of: isDragGestureActive) { _, active in
@@ -202,8 +203,8 @@ struct AIAssistantPopoverView: View {
                 finishPanelDrag()
             }
         }
-        .sheet(isPresented: flashcardsSheetBinding) {
-            LearnFlashcardsView(cards: activeFlashcards ?? [])
+        .sheet(item: $activeFlashcardDeck) { deck in
+            LearnFlashcardsView(cards: deck.cards)
         }
     }
 
@@ -268,7 +269,10 @@ struct AIAssistantPopoverView: View {
 
     private var clearConversationButton: some View {
         Button {
+            cancelActiveRequest()
             messages.removeAll()
+            parsedFlashcardsCache.removeAll()
+            extractedFormulaCache.removeAll()
             errorMessage = nil
         } label: {
             Image(systemName: "clock.arrow.circlepath")
@@ -336,14 +340,17 @@ struct AIAssistantPopoverView: View {
             : "已关闭画布上下文（点击开启）"
 
         return Button {
+            // 3-state cycle: focused/lasso -> full canvas (if available) -> off -> focused/lasso
             if !includeCanvasContext {
                 includeCanvasContext = true
+                useFullCanvasContext = false
                 showStatusToast("已开启：\(activeContextModeLabel)")
-            } else if fullCanvasContextProvider != nil {
-                useFullCanvasContext.toggle()
+            } else if !useFullCanvasContext && fullCanvasContextProvider != nil {
+                useFullCanvasContext = true
                 showStatusToast("已切换：\(activeContextModeLabel)")
             } else {
                 includeCanvasContext = false
+                useFullCanvasContext = false
                 showStatusToast("已关闭画布上下文")
             }
         } label: {
@@ -438,7 +445,8 @@ struct AIAssistantPopoverView: View {
                 onInsertMindMapToCanvas: onInsertMindMapToCanvas,
                 onInsertFormulaToCanvas: onInsertFormulaToCanvas,
                 onOpenFlashcards: { cards in
-                    activeFlashcards = cards
+                    guard !cards.isEmpty else { return }
+                    activeFlashcardDeck = FlashcardDeckPresentation(cards: cards)
                 },
                 onSettingsChanged: onSettingsChanged
             )
@@ -828,8 +836,8 @@ struct AIAssistantPopoverView: View {
     }
 
     private func assistantMessageActionsBar(for msg: AIMessage) -> some View {
-        let parsedCards: [LearnFlashcard] = LearnFlashcard.parse(from: msg.content)
-        let extractedFormula: String? = AIFormulaExtractor.extract(from: msg.content)
+        let parsedCards: [LearnFlashcard] = parsedFlashcardsCache[msg.id] ?? []
+        let extractedFormula: String? = extractedFormulaCache[msg.id]
         let isCopied: Bool = copiedMessageId == msg.id
 
         return ScrollView(.horizontal, showsIndicators: false) {
@@ -873,7 +881,7 @@ struct AIAssistantPopoverView: View {
                     prominent: !parsedCards.isEmpty
                 ) {
                     if !parsedCards.isEmpty {
-                        activeFlashcards = parsedCards
+                        activeFlashcardDeck = FlashcardDeckPresentation(cards: parsedCards)
                         showStatusToast("已打开 \(parsedCards.count) 张交互复习闪卡")
                     } else {
                         showStatusToast("正在基于本条回复生成复习闪卡...")
@@ -980,39 +988,63 @@ struct AIAssistantPopoverView: View {
         .buttonStyle(.liquidGlassPress(material: .tinted))
     }
 
+    private func cancelActiveRequest() {
+        sessionEpoch &+= 1
+        activeRequestTask?.cancel()
+        activeRequestTask = nil
+        isLoading = false
+    }
+
     private func sendPrompt(_ prompt: String, isMindMap: Bool, appendUserBubble: Bool = true) {
         guard !isLoading else { return }
         errorMessage = nil
         if appendUserBubble {
             messages.append(AIMessage(isUser: true, content: prompt))
         }
+        let historySnapshot = Array(messages.dropLast())
+        let capturedEpoch = sessionEpoch
+        let shouldIncludeContext = includeCanvasContext
+        let shouldUseFullContext = useFullCanvasContext
+        let capturedSettings = settings
         isLoading = true
 
-        Task {
+        activeRequestTask?.cancel()
+        activeRequestTask = Task { @MainActor in
+            defer {
+                if capturedEpoch == sessionEpoch {
+                    isLoading = false
+                    activeRequestTask = nil
+                }
+            }
             let context: String
-            if !includeCanvasContext {
+            if !shouldIncludeContext {
                 context = ""
-            } else if useFullCanvasContext, let fullProvider = fullCanvasContextProvider {
+            } else if shouldUseFullContext, let fullProvider = fullCanvasContextProvider {
                 context = await fullProvider()
             } else {
                 context = await canvasContextProvider()
             }
+            guard !Task.isCancelled, capturedEpoch == sessionEpoch else { return }
             do {
                 let reply = try await AIService.sendChat(
-                    history: Array(messages.dropLast()),
+                    history: historySnapshot,
                     userPrompt: prompt,
                     canvasContext: context,
-                    settings: settings
+                    settings: capturedSettings
                 )
-                await MainActor.run {
-                    messages.append(AIMessage(isUser: false, content: reply, canImportAsMindMap: isMindMap))
-                    isLoading = false
+                guard !Task.isCancelled, capturedEpoch == sessionEpoch else { return }
+                let assistantMsg = AIMessage(isUser: false, content: reply, canImportAsMindMap: isMindMap)
+                parsedFlashcardsCache[assistantMsg.id] = LearnFlashcard.parse(from: reply)
+                if let formula = AIFormulaExtractor.extract(from: reply) {
+                    extractedFormulaCache[assistantMsg.id] = formula
                 }
+                messages.append(assistantMsg)
+            } catch is CancellationError {
+                return
             } catch {
-                await MainActor.run {
-                    errorMessage = error.localizedDescription
-                    isLoading = false
-                }
+                if let urlErr = error as? URLError, urlErr.code == .cancelled { return }
+                guard !Task.isCancelled, capturedEpoch == sessionEpoch else { return }
+                errorMessage = error.localizedDescription
             }
         }
     }

@@ -3,37 +3,73 @@ import PDFKit
 import PencilKit
 import UIKit
 
-struct PDFSearchMatch: Identifiable {
+struct PDFSearchMatch: Identifiable, Sendable {
     let id = UUID()
     let pageIndex: Int
     let snippet: String
 }
 
 enum PDFDocumentService {
-    /// Renders a PDF page cleanly into a UIImage for fast crisp display beneath PKCanvasView (handles cropBox + rotation cleanly!).
-    static func renderPage(_ page: PDFPage, targetWidth: CGFloat = 1600) -> UIImage {
+    struct ExportPageSpec: Sendable {
+        let id: UUID
+        let pdfPageIndex: Int?
+        let paperStyle: PaperStyle
+        let drawingURL: URL
+        let pendingDrawingData: Data?
+    }
+
+    /// Returns the upright display dimensions of a PDF page using its `.cropBox` and rotation.
+    static func displaySize(for page: PDFPage) -> CGSize {
         let cropBox = page.bounds(for: .cropBox)
         let rot = ((page.rotation % 360) + 360) % 360
         let isQuarterTurn = (rot == 90 || rot == 270)
-        let displayW = max(1, isQuarterTurn ? cropBox.height : cropBox.width)
-        let displayH = max(1, isQuarterTurn ? cropBox.width : cropBox.height)
-        let scale = targetWidth / displayW
-        let size = CGSize(width: (displayW * scale).rounded(), height: (displayH * scale).rounded())
+        let w = max(1, isQuarterTurn ? cropBox.height : cropBox.width)
+        let h = max(1, isQuarterTurn ? cropBox.width : cropBox.height)
+        return CGSize(width: w, height: h)
+    }
 
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1.5
-        format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: size, format: format)
-        return renderer.image { ctx in
-            UIColor.white.setFill()
-            ctx.fill(CGRect(origin: .zero, size: size))
+    /// Canonical editor canvas coordinate space shared by `PagedPDFEditorView`, thumbnails, and PDF export.
+    static func editorCanvasSize(for page: PDFPage?) -> CGSize {
+        guard let page else {
+            return CGSize(width: 820, height: 1160)
+        }
+        let display = displaySize(for: page)
+        let w: CGFloat = 920
+        let rawH = (w * display.height / max(display.width, 1)).rounded()
+        let h = max(600, min(4800, rawH))
+        return CGSize(width: w, height: h)
+    }
 
-            ctx.cgContext.saveGState()
-            ctx.cgContext.translateBy(x: 0, y: size.height)
-            ctx.cgContext.scaleBy(x: scale, y: -scale)
-            ctx.cgContext.concatenate(page.transform(for: .cropBox))
-            page.draw(with: .cropBox, to: ctx.cgContext)
-            ctx.cgContext.restoreGState()
+    /// Renders a PDF page cleanly into a UIImage for fast crisp display beneath PKCanvasView (handles cropBox + rotation cleanly!).
+    static func renderPage(_ page: PDFPage, targetWidth: CGFloat = 1600) -> UIImage {
+        autoreleasepool {
+            let display = displaySize(for: page)
+            let renderScale: CGFloat = 1.5
+            let maxPixelDim: CGFloat = 3600
+            let maxLogicalDim = maxPixelDim / renderScale
+            let rawScale = targetWidth / display.width
+            let cappedScale = min(rawScale, maxLogicalDim / max(display.width, display.height))
+            let scale = max(0.1, cappedScale)
+            let size = CGSize(
+                width: max(1, (display.width * scale).rounded()),
+                height: max(1, (display.height * scale).rounded())
+            )
+
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = renderScale
+            format.opaque = true
+            let renderer = UIGraphicsImageRenderer(size: size, format: format)
+            return renderer.image { ctx in
+                UIColor.white.setFill()
+                ctx.fill(CGRect(origin: .zero, size: size))
+
+                ctx.cgContext.saveGState()
+                ctx.cgContext.translateBy(x: 0, y: size.height)
+                ctx.cgContext.scaleBy(x: scale, y: -scale)
+                ctx.cgContext.concatenate(page.transform(for: .cropBox))
+                page.draw(with: .cropBox, to: ctx.cgContext)
+                ctx.cgContext.restoreGState()
+            }
         }
     }
 
@@ -44,85 +80,224 @@ enum PDFDocumentService {
 
         var matches: [PDFSearchMatch] = []
         for idx in 0..<document.pageCount {
-            guard let text = document.page(at: idx)?.string,
-                  let range = text.range(of: trimmed, options: .caseInsensitive) else {
-                continue
+            if Task.isCancelled { return [] }
+            autoreleasepool {
+                guard let text = document.page(at: idx)?.string,
+                      let range = text.range(of: trimmed, options: .caseInsensitive) else {
+                    return
+                }
+                let start = text.index(range.lowerBound, offsetBy: -24, limitedBy: text.startIndex) ?? text.startIndex
+                let end = text.index(range.upperBound, offsetBy: 40, limitedBy: text.endIndex) ?? text.endIndex
+                let snippet = String(text[start..<end])
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                matches.append(PDFSearchMatch(pageIndex: idx, snippet: snippet))
             }
-            let start = text.index(range.lowerBound, offsetBy: -24, limitedBy: text.startIndex) ?? text.startIndex
-            let end = text.index(range.upperBound, offsetBy: 40, limitedBy: text.endIndex) ?? text.endIndex
-            let snippet = String(text[start..<end])
-                .replacingOccurrences(of: "\n", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            matches.append(PDFSearchMatch(pageIndex: idx, snippet: snippet))
         }
         return matches
     }
 
-    /// Exports a multi-page Paged/PDF draft with every page's PencilKit annotations baked in.
+    /// Performs full-document PDF text search off the main thread using a dedicated PDFDocument instance.
+    static func searchTextAsync(pdfURL: URL, query: String) async -> [PDFSearchMatch] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        return await Task.detached(priority: .userInitiated) {
+            if Task.isCancelled { return [] }
+            guard let doc = PDFDocument(url: pdfURL) else { return [] }
+            return searchText(in: doc, query: trimmed)
+        }.value
+    }
+
+    @MainActor
+    private static func renderDrawingCGImageOnMain(data: Data, editorRect: CGRect, scale: CGFloat) -> CGImage? {
+        autoreleasepool {
+            guard let drawing = try? PKDrawing(data: data), !drawing.strokes.isEmpty else {
+                return nil
+            }
+            var inkImage: UIImage?
+            UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                inkImage = drawing.image(from: editorRect, scale: scale)
+            }
+            return inkImage?.cgImage
+        }
+    }
+
+    /// Exports a multi-page Paged/PDF draft with every page's PencilKit annotations baked in (must be called on MainActor).
+    @MainActor
     static func exportAnnotatedPDF(
         draft: Draft,
         sourceDocument: PDFDocument?,
         loadPageDrawing: (UUID) -> PKDrawing
     ) throws -> URL {
-        let defaultPageSize = CGSize(width: 794, height: 1123) // A4 @ ~96dpi
+        let outURL = try ExportService.makeUniqueExportURL(title: draft.displayTitle, ext: "pdf")
+        let defaultPageSize = editorCanvasSize(for: nil)
         let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: defaultPageSize))
 
-        let data = renderer.pdfData { ctx in
+        try renderer.writePDF(to: outURL) { ctx in
             let pages = draft.pages.isEmpty ? [DraftPage(paperStyle: draft.paperStyle)] : draft.pages
             for pageItem in pages {
-                let pageSize: CGSize
-                let pdfPage: PDFPage?
-                if let pdfIdx = pageItem.pdfPageIndex, let doc = sourceDocument, let p = doc.page(at: pdfIdx) {
-                    pdfPage = p
-                    let media = p.bounds(for: .mediaBox)
-                    pageSize = CGSize(width: max(media.width, 400), height: max(media.height, 400))
-                } else {
-                    pdfPage = nil
-                    pageSize = defaultPageSize
-                }
-
-                let pageRect = CGRect(origin: .zero, size: pageSize)
-                ctx.beginPage(withBounds: pageRect, pageInfo: [:])
-                let cg = ctx.cgContext
-
-                UIColor.white.setFill()
-                cg.fill(pageRect)
-
-                if let pdfPage {
-                    cg.saveGState()
-                    cg.translateBy(x: 0, y: pageSize.height)
-                    cg.scaleBy(x: 1, y: -1)
-                    pdfPage.draw(with: .mediaBox, to: cg)
-                    cg.restoreGState()
-                } else {
-                    ExportService.drawPaperPatternPublic(
-                        in: cg,
-                        rect: pageRect,
-                        style: pageItem.paperStyle,
-                        color: UIColor.black.withAlphaComponent(0.10)
-                    )
-                }
-
-                let drawing = loadPageDrawing(pageItem.id)
-                if !drawing.strokes.isEmpty
-                    && pageRect.width.isFinite
-                    && pageRect.height.isFinite
-                    && pageRect.width > 0
-                    && pageRect.height > 0 {
-                    let maxExportDim: CGFloat = 4096
-                    let safeInkScale = max(0.1, min(2.0, maxExportDim / max(pageRect.width, pageRect.height, 1.0)))
-                    var inkImage: UIImage?
-                    UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                        inkImage = drawing.image(from: pageRect, scale: safeInkScale)
+                autoreleasepool {
+                    let pageSize: CGSize
+                    let pdfPage: PDFPage?
+                    if let pdfIdx = pageItem.pdfPageIndex, let doc = sourceDocument, let p = doc.page(at: pdfIdx) {
+                        pdfPage = p
+                        pageSize = displaySize(for: p)
+                    } else {
+                        pdfPage = nil
+                        pageSize = defaultPageSize
                     }
-                    inkImage?.draw(in: pageRect)
+
+                    let pageRect = CGRect(origin: .zero, size: pageSize)
+                    ctx.beginPage(withBounds: pageRect, pageInfo: [:])
+                    let cg = ctx.cgContext
+
+                    UIColor.white.setFill()
+                    cg.fill(pageRect)
+
+                    if let pdfPage {
+                        cg.saveGState()
+                        cg.translateBy(x: 0, y: pageSize.height)
+                        cg.scaleBy(x: 1, y: -1)
+                        cg.concatenate(pdfPage.transform(for: .cropBox))
+                        pdfPage.draw(with: .cropBox, to: cg)
+                        cg.restoreGState()
+                    } else {
+                        ExportService.drawPaperPatternPublic(
+                            in: cg,
+                            rect: pageRect,
+                            style: pageItem.paperStyle,
+                            color: UIColor.black.withAlphaComponent(0.10)
+                        )
+                    }
+
+                    let drawing = loadPageDrawing(pageItem.id)
+                    let editorRect = CGRect(origin: .zero, size: editorCanvasSize(for: pdfPage))
+                    if !drawing.strokes.isEmpty
+                        && editorRect.width.isFinite
+                        && editorRect.height.isFinite
+                        && editorRect.width > 0
+                        && editorRect.height > 0 {
+                        let maxExportDim: CGFloat = 4096
+                        let safeInkScale = max(0.1, min(2.0, maxExportDim / max(editorRect.width, editorRect.height, 1.0)))
+                        var inkImage: UIImage?
+                        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                            inkImage = drawing.image(from: editorRect, scale: safeInkScale)
+                        }
+                        inkImage?.draw(in: pageRect)
+                    }
                 }
             }
         }
 
-        let fileName = "\(ExportService.sanitizedFileName(draft.displayTitle)).pdf"
-        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
-        try data.write(to: outURL, options: .atomic)
         return outURL
+    }
+
+    /// Streaming multi-page PDF exporter: draws PDF pages off-main into a streaming CoreGraphics PDF context,
+    /// while safely hopping to MainActor solely for per-page `PKDrawing.image` rasterization (zero Jetsam OOM & zero background UIKit crashes).
+    static func exportAnnotatedPDFAsync(
+        displayTitle: String,
+        sourcePDFURL: URL?,
+        pages: [ExportPageSpec]
+    ) async throws -> URL {
+        let outURL = try ExportService.makeUniqueExportURL(title: displayTitle, ext: "pdf")
+        let defaultPageSize = editorCanvasSize(for: nil)
+
+        return try await Task.detached(priority: .userInitiated) {
+            let sourceDocument = sourcePDFURL.flatMap { PDFDocument(url: $0) }
+            var initialMediaBox = CGRect(origin: .zero, size: defaultPageSize)
+            guard let pdfContext = CGContext(outURL as CFURL, mediaBox: &initialMediaBox, nil) else {
+                throw NSError(
+                    domain: "InkNote.PDFExport",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "无法创建 PDF 导出文件上下文"]
+                )
+            }
+
+            let effectivePages = pages.isEmpty
+                ? [ExportPageSpec(id: UUID(), pdfPageIndex: nil, paperStyle: .blank, drawingURL: outURL, pendingDrawingData: nil)]
+                : pages
+
+            var didFail = false
+            defer {
+                pdfContext.closePDF()
+                if didFail {
+                    try? FileManager.default.removeItem(at: outURL)
+                }
+            }
+
+            do {
+                for pageSpec in effectivePages {
+                    try Task.checkCancellation()
+
+                    let pdfPage: PDFPage? = {
+                        if let pdfIdx = pageSpec.pdfPageIndex,
+                           let doc = sourceDocument,
+                           let p = doc.page(at: pdfIdx) {
+                            return p
+                        }
+                        return nil
+                    }()
+                    let pageSize = pdfPage.map { displaySize(for: $0) } ?? defaultPageSize
+                    let pageRect = CGRect(origin: .zero, size: pageSize)
+                    let editorRect = CGRect(origin: .zero, size: editorCanvasSize(for: pdfPage))
+
+                    let rawData = pageSpec.pendingDrawingData ?? (try? Data(contentsOf: pageSpec.drawingURL))
+                    var inkCGImage: CGImage?
+                    if let rawData, !rawData.isEmpty,
+                       editorRect.width.isFinite, editorRect.height.isFinite,
+                       editorRect.width > 0, editorRect.height > 0 {
+                        let maxExportDim: CGFloat = 4096
+                        let safeInkScale = max(0.1, min(2.0, maxExportDim / max(editorRect.width, editorRect.height, 1.0)))
+                        inkCGImage = await renderDrawingCGImageOnMain(
+                            data: rawData,
+                            editorRect: editorRect,
+                            scale: safeInkScale
+                        )
+                    }
+
+                    autoreleasepool {
+                        var box = pageRect
+                        let pageInfo: [CFString: Any] = [
+                            kCGPDFContextMediaBox: Data(bytes: &box, count: MemoryLayout<CGRect>.size)
+                        ]
+                        pdfContext.beginPDFPage(pageInfo as CFDictionary)
+
+                        pdfContext.setFillColor(UIColor.white.cgColor)
+                        pdfContext.fill(pageRect)
+
+                        if let pdfPage {
+                            pdfContext.saveGState()
+                            pdfContext.concatenate(pdfPage.transform(for: .cropBox))
+                            pdfPage.draw(with: .cropBox, to: pdfContext)
+                            pdfContext.restoreGState()
+                        } else {
+                            // `drawPaperPatternPublic` assumes top-left UIKit coordinates
+                            pdfContext.saveGState()
+                            pdfContext.translateBy(x: 0, y: pageSize.height)
+                            pdfContext.scaleBy(x: 1, y: -1)
+                            ExportService.drawPaperPatternPublic(
+                                in: pdfContext,
+                                rect: pageRect,
+                                style: pageSpec.paperStyle,
+                                color: UIColor.black.withAlphaComponent(0.10)
+                            )
+                            pdfContext.restoreGState()
+                        }
+
+                        if let inkCGImage {
+                            // In CoreGraphics bottom-left PDF coordinates, CGContext.draw draws top-down CGImages upright.
+                            pdfContext.draw(inkCGImage, in: pageRect)
+                        }
+
+                        pdfContext.endPDFPage()
+                    }
+                }
+            } catch {
+                didFail = true
+                throw error
+            }
+
+            return outURL
+        }.value
     }
 }

@@ -57,7 +57,9 @@ struct ProdraftsImageCard: View {
     let onPreview: (UIImage) -> Void
     let onConvertToMindMap: () -> Void
     let onToast: (String) -> Void
+    var loadImageAsync: ((String, CGFloat) async -> UIImage?)? = nil
 
+    @State private var asyncLoadedImage: UIImage? = nil
     @State private var moveOffset: CGSize = .zero
     @State private var isDraggingMove = false
     @State private var liveRectDelta: CGRect = .zero
@@ -66,11 +68,18 @@ struct ProdraftsImageCard: View {
     @State private var isRotating = false
     @State private var isResizing = false
     @State private var showStyleBar = false
+    @GestureState private var isMoveGestureActive = false
+    @GestureState private var isResizeGestureActive = false
+    @GestureState private var isRotateGestureActive = false
 
     private let handlePad: CGFloat = 46
 
+    private var resolvedImage: UIImage? {
+        image ?? asyncLoadedImage
+    }
+
     private var handleScale: CGFloat {
-        max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale)))
+        max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale)))
     }
 
     private var effectiveW: CGFloat { max(72, min(2200, CGFloat(item.width) + liveRectDelta.width)) }
@@ -96,6 +105,37 @@ struct ProdraftsImageCard: View {
         .transaction { txn in
             if isActivelyTransforming { txn.animation = nil }
         }
+        .onChange(of: isMoveGestureActive) { _, active in
+            if !active && (isDraggingMove || moveOffset != .zero) {
+                isDraggingMove = false
+                moveOffset = .zero
+            }
+        }
+        .onChange(of: isResizeGestureActive) { _, active in
+            if !active && (isResizing || liveRectDelta != .zero) {
+                isResizing = false
+                liveRectDelta = .zero
+            }
+        }
+        .onChange(of: isRotateGestureActive) { _, active in
+            if !active && (isRotating || liveRotationDelta != 0 || rotationStartAngle != nil) {
+                isRotating = false
+                liveRotationDelta = 0
+                rotationStartAngle = nil
+            }
+        }
+        .task(id: item.fileName) {
+            if image != nil {
+                asyncLoadedImage = nil
+                return
+            }
+            guard let loader = loadImageAsync else { return }
+            let targetPx = max(800, min(2600, max(CGFloat(item.width), CGFloat(item.height)) * 2.5))
+            let loaded = await loader(item.fileName, targetPx)
+            if !Task.isCancelled {
+                asyncLoadedImage = loaded
+            }
+        }
         .zIndex(isSelected ? 50 : 1)
     }
 
@@ -116,6 +156,9 @@ struct ProdraftsImageCard: View {
                 }
                 .gesture(
                     DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
+                        .updating($isMoveGestureActive) { _, state, _ in
+                            state = true
+                        }
                         .onChanged { value in
                             guard isCanvasSelectMode else { return }
                             if !isSelected { onSelect() }
@@ -169,8 +212,8 @@ struct ProdraftsImageCard: View {
 
     private var imageBodyView: some View {
         Group {
-            if let image {
-                Image(uiImage: image)
+            if let img = resolvedImage {
+                Image(uiImage: img)
                     .resizable()
                     .interpolation(.high)
                     .scaledToFill()
@@ -215,7 +258,7 @@ struct ProdraftsImageCard: View {
         if isCanvasSelectMode && isSelected && !isActivelyTransforming {
             let rad = effectiveRotation * .pi / 180.0
             let visualHalfH = abs(CGFloat(cos(rad))) * effectiveH * 0.5 + abs(CGFloat(sin(rad))) * effectiveW * 0.5
-            let barScale = max(0.42, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
+            let barScale = max(0.32, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
             let unscaledHalfH: CGFloat = showStyleBar ? 48 : 24
             let gapInCanvasPts: CGFloat = 16 * barScale
 
@@ -242,7 +285,7 @@ struct ProdraftsImageCard: View {
             .help("AI 识图与讲解")
 
             ProdraftsToolbarIconButton(icon: "eye") {
-                if let image { onPreview(image) }
+                if let img = resolvedImage { onPreview(img) }
             }
             .help("全屏预览图片")
 
@@ -268,15 +311,15 @@ struct ProdraftsImageCard: View {
             Divider().frame(height: 18).padding(.horizontal, 4)
 
             ProdraftsToolbarIconButton(icon: "doc.on.doc") {
-                if let image {
-                    UIPasteboard.general.image = image
+                if let img = resolvedImage {
+                    UIPasteboard.general.image = img
                     onToast("已复制图片到剪贴板")
                 }
             }
             .help("复制图片")
 
             ProdraftsToolbarIconButton(icon: "scissors") {
-                if let image { UIPasteboard.general.image = image }
+                if let img = resolvedImage { UIPasteboard.general.image = img }
                 onDelete()
                 onToast("已剪切图片")
             }
@@ -402,6 +445,9 @@ struct ProdraftsImageCard: View {
             .contentShape(Circle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .updating($isResizeGestureActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { val in
                         isResizing = true
                         liveRectDelta = computeResizeDelta(corner: corner, canvasTranslation: val.translation)
@@ -475,6 +521,9 @@ struct ProdraftsImageCard: View {
         .contentShape(Circle())
         .highPriorityGesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
+                .updating($isRotateGestureActive) { _, state, _ in
+                    state = true
+                }
                 .onChanged { val in
                     isRotating = true
                     let currentAngle = Double(atan2(val.location.y - centerY, val.location.x - centerX) * 180 / .pi)
@@ -532,6 +581,8 @@ struct ProdraftsTextStickyCard: View {
 
     @State private var localText: String = ""
     @State private var isEditingText = false
+    @State private var isDeleted = false
+    @State private var measuredBoxHeight: CGFloat = 0
     @FocusState private var isTextFieldFocused: Bool
     @State private var moveOffset: CGSize = .zero
     @State private var isDraggingMove = false
@@ -541,6 +592,8 @@ struct ProdraftsTextStickyCard: View {
     @State private var liveCenterShiftY: CGFloat = 0
     @State private var isResizing = false
     @State private var activeSubPanel: TextSubPanel? = nil
+    @GestureState private var isMoveGestureActive = false
+    @GestureState private var isResizeGestureActive = false
 
     private enum TextSubPanel { case color, fontSize, style }
 
@@ -549,7 +602,7 @@ struct ProdraftsTextStickyCard: View {
     private let stickyColors = ["#FFF3B0", "#D8F5E3", "#FFE0EC", "#DCEEFF", "#FFFFFF", "#EDE4FF"]
 
     private var handleScale: CGFloat {
-        max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale)))
+        max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale)))
     }
 
     private var baseHeight: CGFloat {
@@ -564,11 +617,16 @@ struct ProdraftsTextStickyCard: View {
         max(48, min(1100, baseHeight + liveHeightDelta))
     }
 
+    private var renderedBoxHeight: CGFloat {
+        max(effectiveMinHeight, measuredBoxHeight)
+    }
+
     private var isActivelyTransforming: Bool {
         isDraggingMove || isResizing
     }
 
     private func commitTextEdit() {
+        guard !isDeleted else { return }
         if localText != item.text {
             var copy = item
             copy.text = localText
@@ -619,66 +677,79 @@ struct ProdraftsTextStickyCard: View {
                 isTextFieldFocused = false
             }
         }
+        .onChange(of: isMoveGestureActive) { _, active in
+            if !active && (isDraggingMove || moveOffset != .zero) {
+                isDraggingMove = false
+                moveOffset = .zero
+            }
+        }
+        .onChange(of: isResizeGestureActive) { _, active in
+            if !active && (isResizing || liveWidthDelta != 0 || liveHeightDelta != 0 || liveCenterShiftX != 0 || liveCenterShiftY != 0) {
+                isResizing = false
+                liveWidthDelta = 0
+                liveHeightDelta = 0
+                liveCenterShiftX = 0
+                liveCenterShiftY = 0
+            }
+        }
         .onDisappear {
-            if isEditingText || localText != item.text {
+            if !isDeleted && (isEditingText || localText != item.text) {
                 commitTextEdit()
             }
         }
     }
 
     // CRITICAL: Single-tap selects (renders pure Text -> ZERO TextField/Scribble stealing corner or move drags!).
-    // Double-tap OR tap "编辑" (pencil) in top bar activates TextField; while editing, zero outer tap/drag gestures hijack cursor selection!
+    // Double-tap OR tap "编辑" (pencil) in top bar activates TextField; while editing, outer drag yields to subviews without destroying view identity!
     private var cardWithHandlesView: some View {
         let editingActive = isCanvasSelectMode && isSelected && isEditingText
 
-        return Group {
-            if editingActive {
-                textContentBox
-            } else {
-                textContentBox
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) {
-                        guard isCanvasSelectMode else { return }
-                        onSelect()
-                        localText = item.text
-                        isEditingText = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                            isTextFieldFocused = true
-                        }
-                    }
-                    .onTapGesture(count: 1) {
-                        guard isCanvasSelectMode else { return }
-                        withAnimation(InkMotion.popover) {
-                            onSelect()
-                        }
-                    }
-                    .gesture(
-                        DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                            .onChanged { val in
-                                guard isCanvasSelectMode && !isEditingText else { return }
-                                if !isSelected { onSelect() }
-                                isDraggingMove = true
-                                moveOffset = val.translation
-                            }
-                            .onEnded { val in
-                                guard isCanvasSelectMode && !isEditingText else { return }
-                                isDraggingMove = false
-                                var copy = item
-                                copy.x += Double(val.translation.width)
-                                copy.y += Double(val.translation.height)
-                                onUpdate(copy)
-                                moveOffset = .zero
-                            }
-                    )
+        return textContentBox
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                guard isCanvasSelectMode && !editingActive else { return }
+                onSelect()
+                localText = item.text
+                isEditingText = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    isTextFieldFocused = true
+                }
             }
-        }
-        .padding(handlePad)
-        .overlay {
-            if isCanvasSelectMode && isSelected && !isEditingText {
-                selectionHandlesOverlay
+            .onTapGesture(count: 1) {
+                guard isCanvasSelectMode && !editingActive else { return }
+                withAnimation(InkMotion.popover) {
+                    onSelect()
+                }
             }
-        }
-        .rotationEffect(.degrees(item.rotationDegrees))
+            .gesture(
+                DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .updating($isMoveGestureActive) { _, state, _ in
+                        state = true
+                    }
+                    .onChanged { val in
+                        guard isCanvasSelectMode && !isEditingText else { return }
+                        if !isSelected { onSelect() }
+                        isDraggingMove = true
+                        moveOffset = val.translation
+                    }
+                    .onEnded { val in
+                        guard isCanvasSelectMode && !isEditingText else { return }
+                        isDraggingMove = false
+                        var copy = item
+                        copy.x += Double(val.translation.width)
+                        copy.y += Double(val.translation.height)
+                        onUpdate(copy)
+                        moveOffset = .zero
+                    },
+                including: editingActive ? .subviews : .all
+            )
+            .padding(handlePad)
+            .overlay {
+                if isCanvasSelectMode && isSelected && !isEditingText {
+                    selectionHandlesOverlay
+                }
+            }
+            .rotationEffect(.degrees(item.rotationDegrees))
     }
 
     private var textContentBox: some View {
@@ -718,6 +789,22 @@ struct ProdraftsTextStickyCard: View {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(fillColor)
                 .shadow(color: shadowColor, radius: 10, y: 4)
+        )
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        let h = geo.size.height
+                        if h.isFinite && h > 10 && abs(measuredBoxHeight - h) > 1 {
+                            measuredBoxHeight = h
+                        }
+                    }
+                    .onChange(of: geo.size.height) { _, h in
+                        if h.isFinite && h > 10 && abs(measuredBoxHeight - h) > 1 {
+                            measuredBoxHeight = h
+                        }
+                    }
+            }
         )
         .overlay(
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -772,9 +859,9 @@ struct ProdraftsTextStickyCard: View {
     @ViewBuilder
     private var floatingToolbarOverlay: some View {
         if isCanvasSelectMode && isSelected && !isActivelyTransforming {
-            let barScale = max(0.42, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
+            let barScale = max(0.32, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
             let unscaledHalfH: CGFloat = activeSubPanel != nil ? 48 : 24
-            let offsetY: CGFloat = -(effectiveMinHeight * 0.5 + unscaledHalfH + 16 * barScale)
+            let offsetY: CGFloat = -(renderedBoxHeight * 0.5 + unscaledHalfH + 16 * barScale)
             VStack(spacing: 8) {
                 if let panel = activeSubPanel {
                     textSubPanelView(panel)
@@ -888,6 +975,7 @@ struct ProdraftsTextStickyCard: View {
 
             ProdraftsToolbarIconButton(icon: "scissors") {
                 UIPasteboard.general.string = isEditingText ? localText : item.text
+                isDeleted = true
                 onDelete()
                 onToast("已剪切文字")
             }
@@ -899,6 +987,7 @@ struct ProdraftsTextStickyCard: View {
             }
 
             ProdraftsToolbarIconButton(icon: "trash", tint: .red) {
+                isDeleted = true
                 onDelete()
             }
         }
@@ -1032,6 +1121,9 @@ struct ProdraftsTextStickyCard: View {
             .contentShape(Circle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .updating($isResizeGestureActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { val in
                         isEditingText = false
                         isTextFieldFocused = false
@@ -1063,6 +1155,9 @@ struct ProdraftsTextStickyCard: View {
             .contentShape(Circle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .updating($isResizeGestureActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { val in
                         isEditingText = false
                         isTextFieldFocused = false

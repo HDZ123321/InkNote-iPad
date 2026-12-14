@@ -22,12 +22,15 @@ struct CanvasFileCard: View {
     @State private var isResizing = false
     @State private var isRasterizing = false
     @State private var quickLookURL: URL? = nil
+    @GestureState private var isDragGestureActive = false
+    @GestureState private var isResizeGestureActive = false
 
     private let handlePad: CGFloat = 34
     private var effectiveW: CGFloat { max(260, min(1400, CGFloat(item.width) + liveRectDelta.width)) }
     private var effectiveH: CGFloat { max(300, min(1800, CGFloat(item.height) + liveRectDelta.height)) }
-    private var handleScale: CGFloat { max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale))) }
+    private var handleScale: CGFloat { max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale))) }
     private var isTransforming: Bool { isDragging || isResizing }
+    private var fileExists: Bool { FileManager.default.fileExists(atPath: fileURL.path) }
 
     private var badgeColor: Color {
         switch item.fileExtension.lowercased() {
@@ -62,6 +65,18 @@ struct CanvasFileCard: View {
             if isTransforming { txn.animation = nil }
         }
         .zIndex(isSelected ? 52 : 2)
+        .onChange(of: isDragGestureActive) { _, active in
+            if !active && (isDragging || dragOffset != .zero) {
+                isDragging = false
+                dragOffset = .zero
+            }
+        }
+        .onChange(of: isResizeGestureActive) { _, active in
+            if !active && (isResizing || liveRectDelta != .zero) {
+                isResizing = false
+                liveRectDelta = .zero
+            }
+        }
         .quickLookPreview($quickLookURL)
     }
 
@@ -100,6 +115,9 @@ struct CanvasFileCard: View {
                 }
                 .gesture(
                     DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
+                        .updating($isDragGestureActive) { _, state, _ in
+                            state = true
+                        }
                         .onChanged { value in
                             guard isInteractive else { return }
                             if !isSelected { onSelect() }
@@ -119,8 +137,27 @@ struct CanvasFileCard: View {
 
                 Divider()
 
-                LocalFileWebPreview(fileURL: fileURL)
-                    .allowsHitTesting(isInteractive && !isTransforming)
+                if fileExists {
+                    LocalFileWebPreview(fileURL: fileURL)
+                        .allowsHitTesting(isInteractive && !isTransforming)
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: "doc.questionmark")
+                            .font(.system(size: 32, weight: .light))
+                            .foregroundStyle(.secondary)
+                        Text("文件已缺失或被清理")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(item.displayName)
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(uiColor: .secondarySystemBackground))
+                }
             }
             .frame(width: effectiveW, height: effectiveH)
             .background(Color.white)
@@ -149,23 +186,26 @@ struct CanvasFileCard: View {
     @ViewBuilder
     private var fileFloatingTopBar: some View {
         if isInteractive && isSelected && !isTransforming {
-            let barScale = max(0.45, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
+            let barScale = max(0.32, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
             let offsetY = -(effectiveH * 0.5 + 24 + 16 * barScale)
 
             HStack(spacing: 4) {
                 Button {
+                    guard fileExists else { return }
                     quickLookURL = fileURL
                 } label: {
                     Label("系统预览", systemImage: "eye")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(fileExists ? .primary : .secondary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(Color.primary.opacity(0.08), in: Capsule())
                 }
+                .disabled(!fileExists)
                 .buttonStyle(.tactile(0.92))
 
                 Button {
+                    guard fileExists && !isRasterizing else { return }
                     isRasterizing = true
                     onRasterizeToImages()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
@@ -182,11 +222,12 @@ struct CanvasFileCard: View {
                         Text("转为可涂写页")
                             .font(.caption.weight(.semibold))
                     }
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(fileExists ? Color.accentColor : Color.secondary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .background(Color.accentColor.opacity(fileExists ? 0.14 : 0.06), in: Capsule())
                 }
+                .disabled(!fileExists || isRasterizing)
                 .buttonStyle(.tactile(0.92))
 
                 Divider().frame(height: 18).padding(.horizontal, 2)
@@ -214,6 +255,9 @@ struct CanvasFileCard: View {
             .contentShape(Circle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .updating($isResizeGestureActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { val in
                         isResizing = true
                         let newW = max(260, min(1400, CGFloat(item.width) + val.translation.width * signX))
@@ -256,5 +300,12 @@ private struct LocalFileWebPreview: UIViewRepresentable {
         if uiView.url != fileURL {
             uiView.loadFileURL(fileURL, allowingReadAccessTo: fileURL.deletingLastPathComponent())
         }
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: ()) {
+        uiView.stopLoading()
+        uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
+        uiView.loadHTMLString("", baseURL: nil)
     }
 }

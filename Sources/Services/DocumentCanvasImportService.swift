@@ -1,5 +1,6 @@
 import Compression
 import Foundation
+import ImageIO
 import PDFKit
 import QuickLookThumbnailing
 import UIKit
@@ -12,45 +13,160 @@ struct RenderedDocumentResult {
     let extractedText: String
 }
 
+/// Lightweight descriptor for a rendered canvas page already written to disk (zero peak bitmap retention).
+struct SavedCanvasPageFile: Sendable {
+    let fileName: String
+    let aspectRatio: Double
+}
+
+/// Batch output for streaming PDF-to-canvas rasterization + native text extraction in a single pass.
+struct PDFCanvasRenderBatch: Sendable {
+    let pages: [SavedCanvasPageFile]
+    let extractedText: String
+    let totalPageCount: Int
+}
+
 /// Bulletproof 3-Tier Native Document Importer & Renderer for InkNote:
 /// - PDF: `.cropBox` + `page.rotation` + `page.transform(for: .cropBox)` (zero blank top bands, zero right-edge clipping)
-/// - Word `.docx`: 100% pure-Swift ZIP Central-Directory reader (`Compression`/DEFLATE) + `XMLParser` (`word/document.xml`, tables, headings, bold/italic, embedded images) + `NSLayoutManager` A4 paginator
-/// - RTF / HTML: Native `NSAttributedString` + `NSLayoutManager` A4 paginator
+/// - Word `.docx`: 100% pure-Swift streaming ZIP Central-Directory reader (`Compression`/DEFLATE) + `XMLParser` (`word/document.xml`, tables, headings, bold/italic, downsampled embedded images) + `NSLayoutManager` A4 paginator
+/// - RTF / RTFD / HTML: Native `NSAttributedString` + `NSLayoutManager` A4 paginator
 /// - Legacy `.doc` / `.pptx` / `.xlsx` / `.pages`: Verified `WKWebView` (with blank-image pixel rejection!) + `QLThumbnailGenerator` + text fallback
 @MainActor
 enum DocumentCanvasImportService {
 
-    // MARK: - PDF Renderer (Zero Blank Bands, Handles Rotation & CropBox)
+    // MARK: - PDF Renderer (Zero Blank Bands, Handles Rotation, CropBox & Long-Page OOM Guard)
+
+    /// Single-pass streaming PDF-to-disk rasterizer + native text extractor.
+    /// Caps max rendered pixel dimension to prevent Jetsam OOM on ultra-tall web-export PDFs.
+    nonisolated static func renderAndSavePDFBatch(
+        url: URL,
+        into mediaDir: URL,
+        maxPages: Int = 16,
+        targetWidth: CGFloat = 1400,
+        jpegQuality: CGFloat = 0.90
+    ) -> PDFCanvasRenderBatch {
+        guard let doc = PDFDocument(url: url), doc.pageCount > 0 else {
+            return PDFCanvasRenderBatch(pages: [], extractedText: "", totalPageCount: 0)
+        }
+        let totalPages = doc.pageCount
+        let count = min(totalPages, maxPages)
+        var saved: [SavedCanvasPageFile] = []
+        saved.reserveCapacity(count)
+        var textChunks: [String] = []
+        var totalTextChars = 0
+        let maxTextChars = 24_000
+        let renderScale: CGFloat = 1.5
+        let maxPixelDim: CGFloat = 2600
+        let maxLogicalDim = maxPixelDim / renderScale
+
+        for idx in 0..<count {
+            autoreleasepool {
+                guard let page = doc.page(at: idx) else { return }
+                let display = PDFDocumentService.displaySize(for: page)
+                guard display.width > 1 && display.height > 1 else { return }
+
+                let rawScale = targetWidth / display.width
+                let cappedScale = min(rawScale, maxLogicalDim / max(display.width, display.height))
+                let scale = max(0.1, cappedScale)
+                let size = CGSize(
+                    width: max(1, (display.width * scale).rounded()),
+                    height: max(1, (display.height * scale).rounded())
+                )
+
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = renderScale
+                format.opaque = true
+                let renderer = UIGraphicsImageRenderer(size: size, format: format)
+                let img = renderer.image { ctx in
+                    UIColor.white.setFill()
+                    ctx.fill(CGRect(origin: .zero, size: size))
+                    ctx.cgContext.saveGState()
+                    ctx.cgContext.translateBy(x: 0, y: size.height)
+                    ctx.cgContext.scaleBy(x: scale, y: -scale)
+                    ctx.cgContext.concatenate(page.transform(for: .cropBox))
+                    page.draw(with: .cropBox, to: ctx.cgContext)
+                    ctx.cgContext.restoreGState()
+                }
+
+                if totalTextChars < maxTextChars,
+                   let rawText = page.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !rawText.isEmpty {
+                    let remaining = maxTextChars - totalTextChars
+                    let clipped = String(rawText.prefix(remaining))
+                    textChunks.append(clipped)
+                    totalTextChars += clipped.count
+                }
+
+                guard let jpegData = img.jpegData(compressionQuality: jpegQuality) else { return }
+                let fileName = "\(UUID().uuidString).jpg"
+                let destURL = mediaDir.appendingPathComponent(fileName)
+                do {
+                    try jpegData.write(to: destURL, options: .atomic)
+                    let aspect = max(0.25, min(3.2, Double(size.height / max(1, size.width))))
+                    saved.append(SavedCanvasPageFile(fileName: fileName, aspectRatio: aspect))
+                } catch {
+                    DiagnosticsService.log(.error, level: .error, source: "CanvasImport", "写入 PDF 页面图片失败: \(error.localizedDescription)")
+                }
+            }
+        }
+        return PDFCanvasRenderBatch(
+            pages: saved,
+            extractedText: textChunks.joined(separator: "\n\n"),
+            totalPageCount: totalPages
+        )
+    }
+
+    /// Streams PDF pages directly to disk one page at a time inside `autoreleasepool` so multi-page imports
+    /// never retain hundreds of megabytes of uncompressed bitmaps in RAM and never block the main thread.
+    nonisolated static func renderAndSavePDFPages(
+        url: URL,
+        into mediaDir: URL,
+        maxPages: Int = 16,
+        targetWidth: CGFloat = 1400,
+        jpegQuality: CGFloat = 0.90
+    ) -> [SavedCanvasPageFile] {
+        renderAndSavePDFBatch(
+            url: url,
+            into: mediaDir,
+            maxPages: maxPages,
+            targetWidth: targetWidth,
+            jpegQuality: jpegQuality
+        ).pages
+    }
 
     static func renderPDFPages(url: URL, maxPages: Int = 16, targetWidth: CGFloat = 1400) -> [UIImage] {
         guard let doc = PDFDocument(url: url), doc.pageCount > 0 else { return [] }
         let count = min(doc.pageCount, maxPages)
         var results: [UIImage] = []
+        let renderScale: CGFloat = 1.5
+        let maxLogicalDim: CGFloat = 2600 / renderScale
         for idx in 0..<count {
-            guard let page = doc.page(at: idx) else { continue }
-            let cropBox = page.bounds(for: .cropBox)
-            guard cropBox.width > 1 && cropBox.height > 1 else { continue }
-            let rot = ((page.rotation % 360) + 360) % 360
-            let isQuarterTurn = (rot == 90 || rot == 270)
-            let displayW = isQuarterTurn ? cropBox.height : cropBox.width
-            let displayH = isQuarterTurn ? cropBox.width : cropBox.height
-            let scale = targetWidth / max(1, displayW)
-            let size = CGSize(width: (displayW * scale).rounded(), height: (displayH * scale).rounded())
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1.5
-            format.opaque = true
-            let renderer = UIGraphicsImageRenderer(size: size, format: format)
-            let img = renderer.image { ctx in
-                UIColor.white.setFill()
-                ctx.fill(CGRect(origin: .zero, size: size))
-                ctx.cgContext.saveGState()
-                ctx.cgContext.translateBy(x: 0, y: size.height)
-                ctx.cgContext.scaleBy(x: scale, y: -scale)
-                ctx.cgContext.concatenate(page.transform(for: .cropBox))
-                page.draw(with: .cropBox, to: ctx.cgContext)
-                ctx.cgContext.restoreGState()
+            autoreleasepool {
+                guard let page = doc.page(at: idx) else { return }
+                let display = PDFDocumentService.displaySize(for: page)
+                guard display.width > 1 && display.height > 1 else { return }
+                let rawScale = targetWidth / display.width
+                let scale = max(0.1, min(rawScale, maxLogicalDim / max(display.width, display.height)))
+                let size = CGSize(
+                    width: max(1, (display.width * scale).rounded()),
+                    height: max(1, (display.height * scale).rounded())
+                )
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = renderScale
+                format.opaque = true
+                let renderer = UIGraphicsImageRenderer(size: size, format: format)
+                let img = renderer.image { ctx in
+                    UIColor.white.setFill()
+                    ctx.fill(CGRect(origin: .zero, size: size))
+                    ctx.cgContext.saveGState()
+                    ctx.cgContext.translateBy(x: 0, y: size.height)
+                    ctx.cgContext.scaleBy(x: scale, y: -scale)
+                    ctx.cgContext.concatenate(page.transform(for: .cropBox))
+                    page.draw(with: .cropBox, to: ctx.cgContext)
+                    ctx.cgContext.restoreGState()
+                }
+                results.append(img)
             }
-            results.append(img)
         }
         return results
     }
@@ -76,10 +192,18 @@ enum DocumentCanvasImportService {
 
         // TIER 2: Native Apple `NSAttributedString` for `.rtf` / `.rtfd` / `.html` / `.htm`
         if ["rtf", "rtfd", "html", "htm"].contains(ext) {
-            let docType: NSAttributedString.DocumentType = (ext == "html" || ext == "htm") ? .html : .rtf
+            let docType: NSAttributedString.DocumentType = {
+                if ext == "html" || ext == "htm" { return .html }
+                if ext == "rtfd" { return .rtfd }
+                return .rtf
+            }()
+            var opts: [NSAttributedString.DocumentReadingOptionKey: Any] = [.documentType: docType]
+            if ext != "rtfd" {
+                opts[.characterEncoding] = String.Encoding.utf8.rawValue
+            }
             if let attr = try? NSAttributedString(
                 url: url,
-                options: [.documentType: docType, .characterEncoding: String.Encoding.utf8.rawValue],
+                options: opts,
                 documentAttributes: nil
             ), attr.length > 0 {
                 let pages = renderAttributedStringToA4Pages(attr, documentTitle: title, maxPages: maxPages)
@@ -179,33 +303,35 @@ enum DocumentCanvasImportService {
         var pages: [UIImage] = []
         let totalPages = containers.count
         for (idx, container) in containers.enumerated() {
-            let glyphRange = layoutManager.glyphRange(for: container)
-            if glyphRange.length == 0 && idx > 0 { continue }
+            autoreleasepool {
+                let glyphRange = layoutManager.glyphRange(for: container)
+                if glyphRange.length == 0 && idx > 0 { return }
 
-            let renderer = UIGraphicsImageRenderer(size: pageSize, format: format)
-            let pageImg = renderer.image { ctx in
-                UIColor.white.setFill()
-                ctx.fill(CGRect(origin: .zero, size: pageSize))
+                let renderer = UIGraphicsImageRenderer(size: pageSize, format: format)
+                let pageImg = renderer.image { ctx in
+                    UIColor.white.setFill()
+                    ctx.fill(CGRect(origin: .zero, size: pageSize))
 
-                // Subtle top accent hairline on page 1
-                if idx == 0 {
-                    UIColor.systemBlue.withAlphaComponent(0.16).setFill()
-                    ctx.fill(CGRect(x: marginX, y: 34, width: contentRect.width, height: 2))
+                    // Subtle top accent hairline on page 1
+                    if idx == 0 {
+                        UIColor.systemBlue.withAlphaComponent(0.16).setFill()
+                        ctx.fill(CGRect(x: marginX, y: 34, width: contentRect.width, height: 2))
+                    }
+
+                    layoutManager.drawBackground(forGlyphRange: glyphRange, at: contentRect.origin)
+                    layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: contentRect.origin)
+
+                    // Clean footer with document title & page number
+                    let footerText = "\(documentTitle)   ·   第 \(idx + 1) / \(totalPages) 页"
+                    let footerSize = footerText.size(withAttributes: footerAttrs)
+                    let footerPt = CGPoint(
+                        x: (pageSize.width - footerSize.width) * 0.5,
+                        y: pageSize.height - 44
+                    )
+                    footerText.draw(at: footerPt, withAttributes: footerAttrs)
                 }
-
-                layoutManager.drawBackground(forGlyphRange: glyphRange, at: contentRect.origin)
-                layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: contentRect.origin)
-
-                // Clean footer with document title & page number
-                let footerText = "\(documentTitle)   ·   第 \(idx + 1) / \(totalPages) 页"
-                let footerSize = footerText.size(withAttributes: footerAttrs)
-                let footerPt = CGPoint(
-                    x: (pageSize.width - footerSize.width) * 0.5,
-                    y: pageSize.height - 44
-                )
-                footerText.draw(at: footerPt, withAttributes: footerAttrs)
+                pages.append(pageImg)
             }
-            pages.append(pageImg)
         }
 
         return pages
@@ -316,7 +442,7 @@ private enum NativeDocxParser {
             return nil
         }
 
-        // Parse image relationship map (rId -> word/media/image1.png)
+        // Parse image relationship map (rId -> relative target)
         var relsMap: [String: String] = [:]
         if let relEntry = entries["word/_rels/document.xml.rels"],
            let relXML = ZipCentralDirectoryReader.extract(entry: relEntry, from: data) {
@@ -327,29 +453,61 @@ private enum NativeDocxParser {
             relsMap = relParser.idToTarget
         }
 
-        // Load embedded images referenced in rels (capped for memory safety)
-        var embeddedImages: [String: UIImage] = [:]
-        for (rId, target) in relsMap {
-            let normalized = target.hasPrefix("word/") ? target : "word/\(target.trimmingCharacters(in: CharacterSet(charactersIn: "/")))"
-            if let imgEntry = entries[normalized],
-               let imgData = ZipCentralDirectoryReader.extract(entry: imgEntry, from: data),
-               let img = UIImage(data: imgData) {
-                embeddedImages[rId] = img
-            }
-        }
-
-        let builder = DocxDocumentXMLParser(embeddedImages: embeddedImages)
+        let builder = DocxDocumentXMLParser()
         let xmlParser = XMLParser(data: docXML)
         xmlParser.delegate = builder
         xmlParser.parse()
 
-        let result = builder.buildAttributedString(fallbackTitle: fallbackTitle)
+        // On-demand, ImageIO-downsampled embedded image loader (capped at 24 images, 1600px max)
+        var loadedCache: [String: UIImage] = [:]
+        var loadedCount = 0
+        let maxImages = 24
+        let imageLoader: (String) -> UIImage? = { rId in
+            if let existing = loadedCache[rId] { return existing }
+            guard loadedCount < maxImages, let rawTarget = relsMap[rId] else { return nil }
+            let trimmedTarget = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedTarget.hasPrefix("http://") || trimmedTarget.hasPrefix("https://") { return nil }
+            let joined = trimmedTarget.hasPrefix("/")
+                ? String(trimmedTarget.dropFirst())
+                : (trimmedTarget.lowercased().hasPrefix("word/") ? trimmedTarget : "word/\(trimmedTarget)")
+            let normalized = ZipCentralDirectoryReader.normalizePath(joined)
+            guard let imgEntry = entries[normalized] ?? entries[normalized.lowercased()],
+                  let imgData = ZipCentralDirectoryReader.extract(entry: imgEntry, from: data) else {
+                return nil
+            }
+            let decoded: UIImage? = autoreleasepool {
+                downsampleImage(from: imgData, maxPixelSize: 1600)
+            }
+            if let decoded {
+                loadedCount += 1
+                loadedCache[rId] = decoded
+            }
+            return decoded
+        }
+
+        let result = builder.buildAttributedString(fallbackTitle: fallbackTitle, resolveImage: imageLoader)
         guard result.attributedText.length > 0 else { return nil }
         return result
     }
+
+    private static func downsampleImage(from data: Data, maxPixelSize: Int) -> UIImage? {
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let src = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary) {
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+                return UIImage(cgImage: cg)
+            }
+        }
+        return UIImage(data: data)
+    }
 }
 
-// MARK: - Standards-Compliant ZIP Central Directory Reader (Handles Data Descriptors from Word/WPS/Pages!)
+// MARK: - Standards-Compliant Zero-Copy Streaming ZIP Central Directory Reader (Handles Data Descriptors from Word/WPS/Pages!)
 
 private struct ZipEntryInfo {
     let name: String
@@ -360,111 +518,167 @@ private struct ZipEntryInfo {
 }
 
 private enum ZipCentralDirectoryReader {
+    static func normalizePath(_ raw: String) -> String {
+        let unified = raw.replacingOccurrences(of: "\\", with: "/")
+        var parts: [String] = []
+        for component in unified.split(separator: "/", omittingEmptySubsequences: true) {
+            if component == "." { continue }
+            if component == ".." {
+                if !parts.isEmpty { parts.removeLast() }
+            } else {
+                parts.append(String(component))
+            }
+        }
+        return parts.joined(separator: "/")
+    }
+
     static func readEntries(from data: Data) -> [String: ZipEntryInfo] {
-        let bytes = [UInt8](data)
-        let count = bytes.count
+        let count = data.count
         guard count >= 22 else { return [:] }
 
-        // Locate End-Of-Central-Directory (EOCD) signature 0x06054b50 from tail
-        let minSearch = max(0, count - 65_557)
-        var eocdOffset = -1
-        var i = count - 22
-        while i >= minSearch {
-            if bytes[i] == 0x50 && bytes[i + 1] == 0x4B && bytes[i + 2] == 0x05 && bytes[i + 3] == 0x06 {
-                eocdOffset = i
-                break
+        return data.withUnsafeBytes { rawBuf -> [String: ZipEntryInfo] in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            // Locate End-Of-Central-Directory (EOCD) signature 0x06054b50 from tail
+            let minSearch = max(0, count - 65_557)
+            var eocdOffset = -1
+            var i = count - 22
+            while i >= minSearch {
+                if bytes[i] == 0x50 && bytes[i + 1] == 0x4B && bytes[i + 2] == 0x05 && bytes[i + 3] == 0x06 {
+                    eocdOffset = i
+                    break
+                }
+                i -= 1
             }
-            i -= 1
-        }
-        guard eocdOffset >= 0 else { return [:] }
+            guard eocdOffset >= 0 else { return [:] }
 
-        let totalEntries = Int(readUInt16(bytes, eocdOffset + 10))
-        let cdOffset = Int(readUInt32(bytes, eocdOffset + 16))
-        guard cdOffset >= 0 && cdOffset < count else { return [:] }
+            let totalEntries = Int(readUInt16(bytes, eocdOffset + 10))
+            let cdOffset = Int(readUInt32(bytes, eocdOffset + 16))
+            guard cdOffset >= 0 && cdOffset < count else { return [:] }
 
-        var result: [String: ZipEntryInfo] = [:]
-        var cursor = cdOffset
-        for _ in 0..<totalEntries {
-            guard cursor + 46 <= count else { break }
-            guard bytes[cursor] == 0x50 && bytes[cursor + 1] == 0x4B && bytes[cursor + 2] == 0x01 && bytes[cursor + 3] == 0x02 else {
-                break
+            var result: [String: ZipEntryInfo] = [:]
+            var cursor = cdOffset
+            for _ in 0..<totalEntries {
+                guard cursor + 46 <= count else { break }
+                guard bytes[cursor] == 0x50 && bytes[cursor + 1] == 0x4B && bytes[cursor + 2] == 0x01 && bytes[cursor + 3] == 0x02 else {
+                    break
+                }
+                let method = readUInt16(bytes, cursor + 10)
+                let compSize = Int(readUInt32(bytes, cursor + 20))
+                let uncompSize = Int(readUInt32(bytes, cursor + 24))
+                let nameLen = Int(readUInt16(bytes, cursor + 28))
+                let extraLen = Int(readUInt16(bytes, cursor + 30))
+                let commentLen = Int(readUInt16(bytes, cursor + 32))
+                let localOffset = Int(readUInt32(bytes, cursor + 42))
+
+                let nameStart = cursor + 46
+                let nameEnd = nameStart + nameLen
+                guard nameEnd <= count else { break }
+                let rawName = String(decoding: bytes[nameStart..<nameEnd], as: UTF8.self)
+                let normalized = normalizePath(rawName)
+                let info = ZipEntryInfo(
+                    name: normalized,
+                    compressionMethod: method,
+                    compressedSize: compSize,
+                    uncompressedSize: uncompSize,
+                    localHeaderOffset: localOffset
+                )
+                result[normalized] = info
+                let lower = normalized.lowercased()
+                if result[lower] == nil {
+                    result[lower] = info
+                }
+                cursor = nameEnd + extraLen + commentLen
             }
-            let method = readUInt16(bytes, cursor + 10)
-            let compSize = Int(readUInt32(bytes, cursor + 20))
-            let uncompSize = Int(readUInt32(bytes, cursor + 24))
-            let nameLen = Int(readUInt16(bytes, cursor + 28))
-            let extraLen = Int(readUInt16(bytes, cursor + 30))
-            let commentLen = Int(readUInt16(bytes, cursor + 32))
-            let localOffset = Int(readUInt32(bytes, cursor + 42))
-
-            let nameStart = cursor + 46
-            let nameEnd = nameStart + nameLen
-            guard nameEnd <= count else { break }
-            let name = String(bytes: bytes[nameStart..<nameEnd], encoding: .utf8) ?? ""
-            result[name] = ZipEntryInfo(
-                name: name,
-                compressionMethod: method,
-                compressedSize: compSize,
-                uncompressedSize: uncompSize,
-                localHeaderOffset: localOffset
-            )
-            cursor = nameEnd + extraLen + commentLen
+            return result
         }
-        return result
     }
 
     static func extract(entry: ZipEntryInfo, from data: Data) -> Data? {
-        let bytes = [UInt8](data)
+        let count = data.count
         let lo = entry.localHeaderOffset
-        guard lo >= 0 && lo + 30 <= bytes.count else { return nil }
-        guard bytes[lo] == 0x50 && bytes[lo + 1] == 0x4B && bytes[lo + 2] == 0x03 && bytes[lo + 3] == 0x04 else {
-            return nil
-        }
-        let nameLen = Int(readUInt16(bytes, lo + 26))
-        let extraLen = Int(readUInt16(bytes, lo + 28))
-        let dataStart = lo + 30 + nameLen + extraLen
-        let dataEnd = dataStart + entry.compressedSize
-        guard dataStart >= 0 && dataEnd <= bytes.count && entry.compressedSize >= 0 else { return nil }
+        guard lo >= 0 && lo + 30 <= count else { return nil }
 
-        if entry.compressionMethod == 0 {
-            return Data(bytes[dataStart..<dataEnd])
-        } else if entry.compressionMethod == 8 {
-            let expected = max(entry.uncompressedSize, entry.compressedSize * 4, 4096)
-            return inflateRawDeflate(bytes: bytes, start: dataStart, length: entry.compressedSize, expectedSize: expected)
-        }
-        return nil
-    }
+        return data.withUnsafeBytes { rawBuf -> Data? in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            guard bytes[lo] == 0x50 && bytes[lo + 1] == 0x4B && bytes[lo + 2] == 0x03 && bytes[lo + 3] == 0x04 else {
+                return nil
+            }
+            let nameLen = Int(readUInt16(bytes, lo + 26))
+            let extraLen = Int(readUInt16(bytes, lo + 28))
+            let dataStart = lo + 30 + nameLen + extraLen
+            let dataEnd = dataStart + entry.compressedSize
+            guard dataStart >= 0 && dataEnd <= count && entry.compressedSize >= 0 else { return nil }
 
-    private static func inflateRawDeflate(bytes: [UInt8], start: Int, length: Int, expectedSize: Int) -> Data? {
-        guard length > 0 else { return Data() }
-        var dstCapacity = max(expectedSize + 1024, 8192)
-        // Cap allocation safely at 48 MB
-        dstCapacity = min(dstCapacity, 48 * 1024 * 1024)
-
-        var dst = [UInt8](repeating: 0, count: dstCapacity)
-        let decodedCount: Int = bytes.withUnsafeBufferPointer { srcBuf in
-            guard let srcBase = srcBuf.baseAddress?.advanced(by: start) else { return 0 }
-            return dst.withUnsafeMutableBufferPointer { dstBuf in
-                guard let dstBase = dstBuf.baseAddress else { return 0 }
-                return compression_decode_buffer(
-                    dstBase,
-                    dstCapacity,
-                    srcBase,
-                    length,
-                    nil,
-                    COMPRESSION_ZLIB
+            if entry.compressionMethod == 0 {
+                guard let base = bytes.baseAddress else { return nil }
+                return Data(bytes: base.advanced(by: dataStart), count: entry.compressedSize)
+            } else if entry.compressionMethod == 8 {
+                guard let base = bytes.baseAddress else { return nil }
+                return inflateRawDeflateStreaming(
+                    srcPointer: base.advanced(by: dataStart),
+                    srcLength: entry.compressedSize
                 )
             }
+            return nil
         }
-        guard decodedCount > 0 else { return nil }
-        return Data(dst[0..<decodedCount])
     }
 
-    private static func readUInt16(_ b: [UInt8], _ o: Int) -> UInt16 {
+    /// Streaming DEFLATE decoder (64 KB chunks, 32 MB hard cap) — never silently truncates high-ratio XML entries
+    /// even when Word/WPS writes `uncompressedSize = 0` via ZIP Data Descriptors.
+    private static func inflateRawDeflateStreaming(srcPointer: UnsafePointer<UInt8>, srcLength: Int) -> Data? {
+        guard srcLength > 0 else { return Data() }
+        let dummyDst = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        defer { dummyDst.deallocate() }
+        var stream = compression_stream(
+            dst_ptr: dummyDst,
+            dst_size: 0,
+            src_ptr: srcPointer,
+            src_size: srcLength,
+            state: nil
+        )
+        let initStatus = compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB)
+        guard initStatus != COMPRESSION_STATUS_ERROR else { return nil }
+        defer { compression_stream_destroy(&stream) }
+
+        let chunkSize = 64 * 1024
+        let maxOutputBytes = 32 * 1024 * 1024
+        let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { dstBuffer.deallocate() }
+
+        var output = Data()
+        output.reserveCapacity(min(maxOutputBytes, max(4096, srcLength * 4)))
+        stream.src_ptr = srcPointer
+        stream.src_size = srcLength
+
+        while true {
+            stream.dst_ptr = dstBuffer
+            stream.dst_size = chunkSize
+            let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+            let produced = chunkSize - stream.dst_size
+            if produced > 0 {
+                if output.count + produced > maxOutputBytes {
+                    return nil
+                }
+                output.append(dstBuffer, count: produced)
+            }
+            switch status {
+            case COMPRESSION_STATUS_OK:
+                if produced == 0 && stream.src_size == 0 {
+                    return output
+                }
+            case COMPRESSION_STATUS_END:
+                return output
+            default:
+                return nil
+            }
+        }
+    }
+
+    private static func readUInt16(_ b: UnsafeBufferPointer<UInt8>, _ o: Int) -> UInt16 {
         UInt16(b[o]) | (UInt16(b[o + 1]) << 8)
     }
 
-    private static func readUInt32(_ b: [UInt8], _ o: Int) -> UInt32 {
+    private static func readUInt32(_ b: UnsafeBufferPointer<UInt8>, _ o: Int) -> UInt32 {
         UInt32(b[o]) | (UInt32(b[o + 1]) << 8) | (UInt32(b[o + 2]) << 16) | (UInt32(b[o + 3]) << 24)
     }
 }
@@ -500,24 +714,27 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
         var runs: [RunPiece] = []
     }
 
-    private enum Block {
-        case paragraph(ParagraphBlock)
-        case table([[String]])
+    private struct TableState {
+        var rows: [[String]] = []
+        var currentRow: [String] = []
+        var currentCellText: String = ""
+        var inRow: Bool = false
+        var inCell: Bool = false
+        var embeddedImageIds: [String] = []
     }
 
-    private let embeddedImages: [String: UIImage]
+    private enum Block {
+        case paragraph(ParagraphBlock)
+        case table(rows: [[String]], embeddedImageIds: [String])
+    }
+
     private var blocks: [Block] = []
 
-    // State
-    private var inTable = false
-    private var currentTableRows: [[String]] = []
-    private var currentRowCells: [String] = []
-    private var currentCellText = ""
+    // Stack-based state handles nested tables, textboxes, and mc:Fallback deduplication cleanly
+    private var fallbackDepth = 0
+    private var tableStack: [TableState] = []
+    private var paragraphStack: [ParagraphBlock] = []
 
-    private var inParagraph = false
-    private var currentParagraph = ParagraphBlock()
-
-    private var inRun = false
     private var currentRunBold = false
     private var currentRunItalic = false
     private var currentRunUnderline = false
@@ -526,34 +743,45 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
     private var inTextElement = false
     private var currentTextBuffer = ""
 
-    init(embeddedImages: [String: UIImage]) {
-        self.embeddedImages = embeddedImages
-    }
+    private var isInTable: Bool { !tableStack.isEmpty }
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         let tag = elementName.components(separatedBy: ":").last ?? elementName
+        if tag == "Fallback" {
+            fallbackDepth += 1
+            return
+        }
+        guard fallbackDepth == 0 else { return }
+
         switch tag {
         case "tbl":
-            inTable = true
-            currentTableRows = []
+            tableStack.append(TableState())
         case "tr":
-            if inTable { currentRowCells = [] }
+            if !tableStack.isEmpty {
+                tableStack[tableStack.count - 1].inRow = true
+                tableStack[tableStack.count - 1].currentRow = []
+            }
         case "tc":
-            if inTable { currentCellText = "" }
+            if !tableStack.isEmpty {
+                tableStack[tableStack.count - 1].inCell = true
+                tableStack[tableStack.count - 1].currentCellText = ""
+            }
         case "p":
-            inParagraph = true
-            currentParagraph = ParagraphBlock()
+            paragraphStack.append(ParagraphBlock())
         case "pStyle":
-            if let val = attributeDict["w:val"] ?? attributeDict["val"] {
-                currentParagraph.styleName = val
+            if !paragraphStack.isEmpty, let val = attributeDict["w:val"] ?? attributeDict["val"] {
+                paragraphStack[paragraphStack.count - 1].styleName = val
             }
         case "numPr":
-            currentParagraph.isListItem = true
+            if !paragraphStack.isEmpty {
+                paragraphStack[paragraphStack.count - 1].isListItem = true
+            }
         case "jc":
             let val = (attributeDict["w:val"] ?? attributeDict["val"] ?? "").lowercased()
-            if val == "center" { currentParagraph.isCentered = true }
+            if val == "center", !paragraphStack.isEmpty {
+                paragraphStack[paragraphStack.count - 1].isCentered = true
+            }
         case "r":
-            inRun = true
             currentRunBold = false
             currentRunItalic = false
             currentRunUnderline = false
@@ -585,8 +813,12 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
             appendRunText("\n")
         case "blip":
             if let rId = attributeDict["r:embed"] ?? attributeDict["embed"] {
-                if !inTable {
-                    currentParagraph.runs.append(RunPiece(text: "", isBold: false, isItalic: false, isUnderlined: false, fontSize: nil, colorHex: nil, imageId: rId))
+                if isInTable {
+                    tableStack[tableStack.count - 1].embeddedImageIds.append(rId)
+                } else if !paragraphStack.isEmpty {
+                    paragraphStack[paragraphStack.count - 1].runs.append(
+                        RunPiece(text: "", isBold: false, isItalic: false, isUnderlined: false, fontSize: nil, colorHex: nil, imageId: rId)
+                    )
                 }
             }
         default:
@@ -595,6 +827,7 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
+        guard fallbackDepth == 0 else { return }
         if inTextElement {
             currentTextBuffer += string
         }
@@ -602,6 +835,12 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
         let tag = elementName.components(separatedBy: ":").last ?? elementName
+        if tag == "Fallback" {
+            fallbackDepth = max(0, fallbackDepth - 1)
+            return
+        }
+        guard fallbackDepth == 0 else { return }
+
         switch tag {
         case "t":
             inTextElement = false
@@ -609,29 +848,58 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
                 appendRunText(currentTextBuffer)
                 currentTextBuffer = ""
             }
-        case "r":
-            inRun = false
         case "p":
-            inParagraph = false
-            if inTable {
-                if !currentCellText.isEmpty && !currentCellText.hasSuffix("\n") {
-                    currentCellText += " "
+            guard let finishedPara = paragraphStack.popLast() else { return }
+            if isInTable {
+                let topIdx = tableStack.count - 1
+                if !tableStack[topIdx].currentCellText.isEmpty && !tableStack[topIdx].currentCellText.hasSuffix("\n") {
+                    tableStack[topIdx].currentCellText += " "
                 }
-            } else if !currentParagraph.runs.isEmpty {
-                blocks.append(.paragraph(currentParagraph))
+            } else if !finishedPara.runs.isEmpty {
+                if !paragraphStack.isEmpty {
+                    // Nested paragraph inside a drawing/textbox: keep as its own block so text is never lost
+                    blocks.append(.paragraph(finishedPara))
+                } else {
+                    blocks.append(.paragraph(finishedPara))
+                }
             }
         case "tc":
-            if inTable {
-                currentRowCells.append(currentCellText.trimmingCharacters(in: .whitespacesAndNewlines))
+            if !tableStack.isEmpty {
+                let topIdx = tableStack.count - 1
+                if tableStack[topIdx].inCell {
+                    let trimmed = tableStack[topIdx].currentCellText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    tableStack[topIdx].currentRow.append(trimmed)
+                    tableStack[topIdx].currentCellText = ""
+                    tableStack[topIdx].inCell = false
+                }
             }
         case "tr":
-            if inTable && !currentRowCells.isEmpty {
-                currentTableRows.append(currentRowCells)
+            if !tableStack.isEmpty {
+                let topIdx = tableStack.count - 1
+                if tableStack[topIdx].inRow {
+                    if !tableStack[topIdx].currentRow.isEmpty {
+                        let row = tableStack[topIdx].currentRow
+                        tableStack[topIdx].rows.append(row)
+                    }
+                    tableStack[topIdx].currentRow = []
+                    tableStack[topIdx].inRow = false
+                }
             }
         case "tbl":
-            inTable = false
-            if !currentTableRows.isEmpty {
-                blocks.append(.table(currentTableRows))
+            guard let finishedTable = tableStack.popLast() else { return }
+            if !tableStack.isEmpty {
+                // Nested table: flatten cleanly into outer cell text & preserve images
+                let flat = finishedTable.rows.map { $0.joined(separator: " | ") }.joined(separator: "; ")
+                let topIdx = tableStack.count - 1
+                if !flat.isEmpty {
+                    if !tableStack[topIdx].currentCellText.isEmpty {
+                        tableStack[topIdx].currentCellText += " "
+                    }
+                    tableStack[topIdx].currentCellText += flat
+                }
+                tableStack[topIdx].embeddedImageIds.append(contentsOf: finishedTable.embeddedImageIds)
+            } else if !finishedTable.rows.isEmpty || !finishedTable.embeddedImageIds.isEmpty {
+                blocks.append(.table(rows: finishedTable.rows, embeddedImageIds: finishedTable.embeddedImageIds))
             }
         default:
             break
@@ -639,10 +907,10 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
     }
 
     private func appendRunText(_ text: String) {
-        if inTable {
-            currentCellText += text
-        } else if inParagraph {
-            currentParagraph.runs.append(
+        if isInTable {
+            tableStack[tableStack.count - 1].currentCellText += text
+        } else if !paragraphStack.isEmpty {
+            paragraphStack[paragraphStack.count - 1].runs.append(
                 RunPiece(
                     text: text,
                     isBold: currentRunBold,
@@ -656,7 +924,10 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
         }
     }
 
-    func buildAttributedString(fallbackTitle: String) -> ParsedDocxContent {
+    func buildAttributedString(
+        fallbackTitle: String,
+        resolveImage: (String) -> UIImage?
+    ) -> ParsedDocxContent {
         let out = NSMutableAttributedString()
         var plainLines: [String] = []
         let maxImgWidth: CGFloat = 780
@@ -695,7 +966,7 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
                 }
 
                 for run in para.runs {
-                    if let imgId = run.imageId, let uiImg = embeddedImages[imgId] {
+                    if let imgId = run.imageId, let uiImg = resolveImage(imgId) {
                         let aspect = uiImg.size.height / max(1, uiImg.size.width)
                         let drawW = min(maxImgWidth, max(160, uiImg.size.width))
                         let drawH = min(560, drawW * aspect)
@@ -739,7 +1010,7 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
                 let trimmed = linePlain.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty { plainLines.append(trimmed) }
 
-            case .table(let rows):
+            case .table(let rows, let embeddedImageIds):
                 let tablePara = NSMutableParagraphStyle()
                 tablePara.lineSpacing = 6
                 tablePara.paragraphSpacing = 6
@@ -758,6 +1029,18 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
                     out.append(NSAttributedString(string: "  \(rowStr)  \n", attributes: attrs))
                     plainLines.append(rowStr)
                 }
+                for imgId in embeddedImageIds {
+                    if let uiImg = resolveImage(imgId) {
+                        let aspect = uiImg.size.height / max(1, uiImg.size.width)
+                        let drawW = min(maxImgWidth, max(160, uiImg.size.width))
+                        let drawH = min(480, drawW * aspect)
+                        let attachment = NSTextAttachment()
+                        attachment.image = uiImg
+                        attachment.bounds = CGRect(x: 0, y: 0, width: drawW, height: drawH)
+                        out.append(NSAttributedString(attachment: attachment))
+                        out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: tablePara]))
+                    }
+                }
                 out.append(NSAttributedString(string: "\n"))
             }
         }
@@ -774,25 +1057,36 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
 private enum LegacyDocTextExtractor {
     static func extractReadableText(from url: URL) -> String {
         guard let data = try? Data(contentsOf: url), !data.isEmpty else { return "" }
-        // Try UTF-16LE scan (classic Word 97-2003 stores Chinese & Unicode body text in UTF-16LE runs!)
+        let even = scanUTF16LE(data: data, startOffset: 0)
+        if !even.isEmpty { return even }
+        return scanUTF16LE(data: data, startOffset: 1)
+    }
+
+    private static func scanUTF16LE(data: Data, startOffset: Int) -> String {
         var bestChunks: [String] = []
-        let bytes = [UInt8](data)
-        var current = ""
-        var i = 0
-        while i + 1 < bytes.count {
-            let code = UInt16(bytes[i]) | (UInt16(bytes[i + 1]) << 8)
-            let isCJK = (code >= 0x4E00 && code <= 0x9FFF) || (code >= 0x3000 && code <= 0x303F) || (code >= 0xFF00 && code <= 0xFFEF)
-            let isPrintableASCII = (code >= 0x20 && code <= 0x7E) || code == 0x0A || code == 0x0D || code == 0x09
-            if isCJK || isPrintableASCII, let scalar = UnicodeScalar(code) {
-                current.append(Character(scalar))
-            } else {
+        data.withUnsafeBytes { rawBuf in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            var current = ""
+            var i = startOffset
+            let flushCurrent = {
                 let cleaned = current.trimmingCharacters(in: .whitespacesAndNewlines)
                 if cleaned.count >= 8 && cleaned.contains(where: { $0.isLetter || ($0.unicodeScalars.first.map { $0.value >= 0x4E00 && $0.value <= 0x9FFF } ?? false) }) {
                     bestChunks.append(cleaned)
                 }
                 current = ""
             }
-            i += 2
+            while i + 1 < bytes.count {
+                let code = UInt16(bytes[i]) | (UInt16(bytes[i + 1]) << 8)
+                let isCJK = (code >= 0x4E00 && code <= 0x9FFF) || (code >= 0x3000 && code <= 0x303F) || (code >= 0xFF00 && code <= 0xFFEF)
+                let isPrintableASCII = (code >= 0x20 && code <= 0x7E) || code == 0x0A || code == 0x0D || code == 0x09
+                if isCJK || isPrintableASCII, let scalar = UnicodeScalar(code) {
+                    current.append(Character(scalar))
+                } else {
+                    flushCurrent()
+                }
+                i += 2
+            }
+            flushCurrent()
         }
         let joined = bestChunks.prefix(120).joined(separator: "\n\n")
         return String(joined.prefix(16_000))
@@ -824,6 +1118,7 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
 
     private var hostContainer: UIView?
     private var webView: WKWebView?
+    private var timeoutWorkItem: DispatchWorkItem?
     private var finished = false
 
     init(fileURL: URL, pageWidth: CGFloat, maxPages: Int, completion: @escaping ([UIImage]) -> Void) {
@@ -833,6 +1128,15 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
         self.maxPages = maxPages
         self.completion = completion
         super.init()
+    }
+
+    private func scheduleTimeout(seconds: TimeInterval) {
+        timeoutWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.finish(with: [])
+        }
+        timeoutWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
     }
 
     func start() {
@@ -855,21 +1159,24 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
         wv.scrollView.showsHorizontalScrollIndicator = false
         container.addSubview(wv)
 
-        if let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
-           let window = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first {
+        let windowScenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let targetScene = windowScenes.first(where: { $0.activationState == .foregroundActive })
+            ?? windowScenes.first(where: { $0.activationState == .foregroundInactive })
+            ?? windowScenes.first
+        if let window = targetScene?.windows.first(where: { $0.isKeyWindow }) ?? targetScene?.windows.first {
             window.insertSubview(container, at: 0)
         }
         self.hostContainer = container
         self.webView = wv
 
         wv.loadFileURL(fileURL, allowingReadAccessTo: fileURL.deletingLastPathComponent())
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 9.0) { [weak self] in
-            self?.finish(with: [])
-        }
+        scheduleTimeout(seconds: 9.0)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard !finished else { return }
+        // Renew deadline now that initial document load completed so multi-page snapshots are not prematurely aborted
+        scheduleTimeout(seconds: 15.0)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.95) { [weak self] in
             self?.captureSlices()
         }
@@ -891,12 +1198,14 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
         Task { @MainActor in
             var images: [UIImage] = []
             for idx in 0..<pageCount {
+                if self.finished { return }
                 let offsetY = CGFloat(idx) * pageHeight
                 let sliceHeight = min(pageHeight, max(240, contentHeight - offsetY))
                 wv.frame = CGRect(x: 0, y: 0, width: pageWidth, height: sliceHeight)
                 wv.scrollView.contentOffset = CGPoint(x: 0, y: offsetY)
                 try? await Task.sleep(nanoseconds: 180_000_000)
 
+                if self.finished { return }
                 let snapConfig = WKSnapshotConfiguration()
                 snapConfig.rect = CGRect(x: 0, y: 0, width: pageWidth, height: sliceHeight)
                 snapConfig.snapshotWidth = NSNumber(value: Double(pageWidth * 1.5))
@@ -913,6 +1222,9 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
     private func finish(with images: [UIImage]) {
         guard !finished else { return }
         finished = true
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        webView?.stopLoading()
         webView?.navigationDelegate = nil
         webView?.removeFromSuperview()
         hostContainer?.removeFromSuperview()

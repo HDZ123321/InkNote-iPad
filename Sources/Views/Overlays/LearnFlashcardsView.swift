@@ -21,7 +21,9 @@ struct LearnFlashcardsView: View {
                     let safeIndex = min(max(0, index), cards.count - 1)
                     let current = cards[safeIndex]
                     let isMastered = masteredIds.contains(current.id)
-                    let masteryProgress = Double(masteredIds.count) / Double(max(1, cards.count))
+                    let currentIds = Set(cards.map(\.id))
+                    let masteredCount = masteredIds.intersection(currentIds).count
+                    let masteryProgress = Double(masteredCount) / Double(max(1, cards.count))
 
                     VStack(spacing: 10) {
                         HStack {
@@ -29,7 +31,7 @@ struct LearnFlashcardsView: View {
                                 .font(.subheadline.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text("已掌握 \(masteredIds.count) / \(cards.count) 张")
+                            Text("已掌握 \(masteredCount) / \(cards.count) 张")
                                 .font(.subheadline.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(.green)
                         }
@@ -47,7 +49,7 @@ struct LearnFlashcardsView: View {
                                         )
                                     )
                                     .frame(width: max(0, barGeo.size.width * CGFloat(min(1.0, max(0.0, masteryProgress)))))
-                                    .animation(.spring(response: 0.35, dampingFraction: 0.82), value: masteredIds.count)
+                                    .animation(.spring(response: 0.35, dampingFraction: 0.82), value: masteredCount)
                             }
                         }
                         .frame(height: 6)
@@ -149,8 +151,10 @@ struct LearnFlashcardsView: View {
                 }
             }
             .padding()
-            .onChange(of: cards.count) { _, newCount in
-                index = min(max(0, index), max(0, newCount - 1))
+            .onChange(of: cards.map(\.id)) { _, _ in
+                index = 0
+                isFlipped = false
+                masteredIds.removeAll()
             }
             .navigationTitle("Learn 闪卡练习")
             .navigationBarTitleDisplayMode(.inline)

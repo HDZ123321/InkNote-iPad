@@ -35,6 +35,7 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
     @State private var isTravelling: Bool = false
     @State private var landingFlashOpacity: Double = 0.0
     @State private var travelTask: Task<Void, Never>? = nil
+    @State private var flashTask: Task<Void, Never>? = nil
     @GestureState private var isGestureActive: Bool = false
 
     private var selectedIndex: Int {
@@ -125,8 +126,15 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
         }
         .modifier(TravellingTabsOuterGlassModifier(applyOuterGlass: !darkSurface, embeddedInGlass: embeddedInGlass))
         .onPreferenceChange(TravellingTabFrameKey.self) { updated in
-            if frames != updated {
-                frames = updated
+            let pruned = updated.filter { $0.key >= 0 && $0.key < items.count }
+            if frames != pruned {
+                frames = pruned
+            }
+        }
+        .onChange(of: items.count) { _, newCount in
+            let pruned = frames.filter { $0.key >= 0 && $0.key < newCount }
+            if frames != pruned {
+                frames = pruned
             }
         }
         .simultaneousGesture(
@@ -189,10 +197,14 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
         }
         .onDisappear {
             travelTask?.cancel()
+            travelTask = nil
+            flashTask?.cancel()
+            flashTask = nil
             isDraggingLens = false
             didDragSwitch = false
             dragCenterX = nil
             isTravelling = false
+            landingFlashOpacity = 0.0
         }
     }
 
@@ -334,11 +346,13 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
 
     private func triggerLandingFlash() {
         guard glassConfig.interactivePhysics && !reduceMotion else { return }
+        flashTask?.cancel()
         withAnimation(.easeOut(duration: 0.07)) {
             landingFlashOpacity = 0.42
         }
-        Task { @MainActor in
+        flashTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 75_000_000)
+            guard !Task.isCancelled else { return }
             withAnimation(InkMotion.glassBriefFlash) {
                 landingFlashOpacity = 0.0
             }
@@ -468,6 +482,9 @@ struct LiquidGlassSlider: View {
             let travelMin = restW * 0.5
             let travelMax = max(travelMin, trackWidth - restW * 0.5)
             let thumbCenterX = travelMin + normalized * (travelMax - travelMin)
+            let visualMinX = activeLens ? max(travelMin, lensW * 0.5 - 6) : travelMin
+            let visualMaxX = activeLens ? max(visualMinX, min(travelMax, trackWidth - lensW * 0.5 + 6)) : travelMax
+            let visualThumbCenterX = min(max(thumbCenterX, visualMinX), visualMaxX)
             let fillWidth = max(trackHeight, min(trackWidth, thumbCenterX + (activeLens ? 2 : 0)))
 
             ZStack(alignment: .leading) {
@@ -503,7 +520,7 @@ struct LiquidGlassSlider: View {
                     scaleX: stretch.scaleX,
                     scaleY: stretch.scaleY
                 )
-                .position(x: thumbCenterX, y: geo.size.height * 0.5)
+                .position(x: visualThumbCenterX, y: geo.size.height * 0.5)
             }
             .frame(height: geo.size.height)
             .contentShape(Rectangle())
@@ -543,6 +560,15 @@ struct LiquidGlassSlider: View {
             }
         }
         .frame(height: 36)
+        .onDisappear {
+            if isDragging {
+                resetSliderGesture()
+            } else {
+                velocityX = 0
+                lastDragX = nil
+                hitBoundaryHaptic = false
+            }
+        }
         .accessibilityElement()
         .accessibilityValue("\(Int((normalized * 100).rounded()))%")
         .accessibilityAdjustableAction { direction in
@@ -682,6 +708,7 @@ struct LiquidGlassSwitch: View {
     @State private var isPressed: Bool = false
     @State private var isCrossing: Bool = false
     @State private var isHorizontalDragging: Bool = false
+    @State private var didHandleDrag: Bool = false
     @State private var dragProgress: CGFloat? = nil
     @State private var crossingTask: Task<Void, Never>? = nil
     @GestureState private var isGestureActive: Bool = false
@@ -788,6 +815,7 @@ struct LiquidGlassSwitch: View {
         .frame(width: trackW, height: trackH)
         .contentShape(Rectangle().inset(by: -6))
         .onTapGesture {
+            guard !didHandleDrag && !isHorizontalDragging else { return }
             toggleSwitch()
         }
         .simultaneousGesture(
@@ -822,6 +850,7 @@ struct LiquidGlassSwitch: View {
 
                     let changed = (nextValue != isOn)
                     isHorizontalDragging = false
+                    didHandleDrag = true
                     dragProgress = nil
 
                     if changed {
@@ -832,6 +861,9 @@ struct LiquidGlassSwitch: View {
                         isOn = nextValue
                         isPressed = false
                     }
+                    DispatchQueue.main.async {
+                        didHandleDrag = false
+                    }
                 }
         )
         .onChange(of: isGestureActive) { _, active in
@@ -840,6 +872,9 @@ struct LiquidGlassSwitch: View {
                 withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
                     isPressed = false
                     dragProgress = nil
+                }
+                DispatchQueue.main.async {
+                    didHandleDrag = false
                 }
             }
         }
@@ -850,6 +885,7 @@ struct LiquidGlassSwitch: View {
             crossingTask?.cancel()
             isPressed = false
             isHorizontalDragging = false
+            didHandleDrag = false
             dragProgress = nil
             isCrossing = false
         }
@@ -978,13 +1014,33 @@ struct LiquidGlassSlideToConfirm: View {
                         .allowsHitTesting(false)
                 }
 
-                // Sliding Refracting Glass Droplet Thumb
+                // Sliding Refracting Glass Droplet Thumb (pure optical glass lens to avoid `.glassEffect` churn during drag)
                 if !isCompleted {
                     ZStack {
                         if activeLens {
                             Capsule()
-                                .fill(Color.clear)
-                                .liquidGlass(in: Capsule(), interactive: false, tint: tint.opacity(0.35), clear: true, shadowRadius: 10)
+                                .fill(
+                                    LinearGradient(
+                                        stops: [
+                                            .init(color: tint.opacity(0.45), location: 0.0),
+                                            .init(color: Color.white.opacity(colorScheme == .dark ? 0.16 : 0.34), location: 0.5),
+                                            .init(color: tint.opacity(0.32), location: 1.0)
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                                .overlay {
+                                    LiquidGlassOpticalRimOverlay(
+                                        shape: Capsule(),
+                                        isClear: true,
+                                        tint: tint,
+                                        chromaticRim: glassConfig.chromaticRim,
+                                        isDarkSurface: colorScheme == .dark,
+                                        nativeGlassMode: false
+                                    )
+                                }
+                                .shadow(color: tint.opacity(0.28), radius: 10, y: 3)
                         } else {
                             Capsule()
                                 .fill(
@@ -1010,13 +1066,18 @@ struct LiquidGlassSlideToConfirm: View {
             .frame(height: trackHeight)
             .contentShape(Capsule())
             .gesture(
-                DragGesture(minimumDistance: 2)
+                DragGesture(minimumDistance: 6)
                     .updating($isGestureActive) { _, state, _ in
                         state = true
                     }
                     .onChanged { drag in
                         guard !isCompleted else { return }
                         if !isDragging {
+                            // Require drag to originate near the left thumb and move predominantly horizontally
+                            guard drag.startLocation.x <= thumbRestW + 32 else { return }
+                            let dx = drag.translation.width
+                            let dy = abs(drag.translation.height)
+                            guard dx > 6 && dx > dy * 1.25 else { return }
                             withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
                                 isDragging = true
                             }
@@ -1026,7 +1087,7 @@ struct LiquidGlassSlideToConfirm: View {
                         progress = min(1.0, max(0.0, raw))
                     }
                     .onEnded { _ in
-                        guard !isCompleted else { return }
+                        guard !isCompleted, isDragging else { return }
                         if progress >= 0.82 {
                             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                             withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
@@ -1185,7 +1246,9 @@ struct LiquidGlassButtonGroup<Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.liquidGlassConfig) private var glassConfig
 
-    @State private var isAnyItemPressed: Bool = false
+    @State private var pressedCount: Int = 0
+
+    private var isAnyItemPressed: Bool { pressedCount > 0 }
 
     var body: some View {
         let activePhysics = glassConfig.interactivePhysics && !reduceMotion
@@ -1195,8 +1258,10 @@ struct LiquidGlassButtonGroup<Content: View>: View {
         .padding(.horizontal, 4)
         .frame(minHeight: size.height)
         .environment(\.glassButtonGroupPressHandler) { pressed in
-            if isAnyItemPressed != pressed {
-                isAnyItemPressed = pressed
+            if pressed {
+                pressedCount += 1
+            } else {
+                pressedCount = max(0, pressedCount - 1)
             }
         }
 
@@ -1220,6 +1285,9 @@ struct LiquidGlassButtonGroup<Content: View>: View {
         }
         .scaleEffect((isAnyItemPressed && activePhysics) ? 1.022 : 1.0)
         .animation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion), value: isAnyItemPressed)
+        .onDisappear {
+            pressedCount = 0
+        }
     }
 }
 

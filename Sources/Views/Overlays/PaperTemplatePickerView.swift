@@ -13,8 +13,7 @@ struct PaperTemplatePickerView: View {
 
     private var displayedStyles: [PaperStyle] {
         if showFavoritesOnly {
-            let favs = PaperStyle.allCases.filter { store.settings.favoritePaperStyles.contains($0) }
-            return favs.isEmpty ? PaperStyle.allCases : favs
+            return PaperStyle.allCases.filter { store.settings.favoritePaperStyles.contains($0) }
         }
         return PaperStyle.allCases
     }
@@ -83,38 +82,61 @@ struct PaperTemplatePickerView: View {
                 .buttonStyle(.plain)
             }
 
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 12) {
-                ForEach(displayedStyles) { style in
-                    let isSelected = (currentStyle == style)
-                    let isFav = store.settings.favoritePaperStyles.contains(style)
+            if displayedStyles.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "star.slash")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                    Text("暂无收藏的纸张模板，轻点模板右上角星标即可收藏。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button("查看全部模板") {
+                        withAnimation(.snappy) { showFavoritesOnly = false }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+            } else {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 12) {
+                    ForEach(displayedStyles) { style in
+                        let isSelected = (currentStyle == style)
+                        let isFav = store.settings.favoritePaperStyles.contains(style)
 
-                    VStack(spacing: 6) {
-                        ZStack(alignment: .topTrailing) {
-                            PaperMiniPreview(theme: currentTheme, style: style)
-                                .frame(height: 62)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .strokeBorder(isSelected ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: isSelected ? 2.5 : 1)
-                                )
-                                .onTapGesture {
-                                    onSelectStyle(style)
+                        VStack(spacing: 6) {
+                            ZStack(alignment: .topTrailing) {
+                                PaperMiniPreview(theme: currentTheme, style: style)
+                                    .frame(height: 62)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(isSelected ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: isSelected ? 2.5 : 1)
+                                    )
+                                    .onTapGesture {
+                                        onSelectStyle(style)
+                                    }
+
+                                Button {
+                                    toggleFavorite(style)
+                                } label: {
+                                    Image(systemName: isFav ? "star.fill" : "star")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(isFav ? .orange : .secondary)
+                                        .frame(width: 24, height: 24)
+                                        .background(Color.black.opacity(currentTheme.isDark ? 0.25 : 0.06), in: Circle())
+                                        .contentShape(Circle())
                                 }
-
-                            Button {
-                                toggleFavorite(style)
-                            } label: {
-                                Image(systemName: isFav ? "star.fill" : "star")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(isFav ? .orange : .secondary)
-                                    .padding(4)
+                                .buttonStyle(.plain)
+                                .padding(2)
                             }
-                            .buttonStyle(.plain)
-                        }
 
-                        Text(style.displayName)
-                            .font(.caption2.weight(isSelected ? .bold : .regular))
-                            .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                            Text(style.displayName)
+                                .font(.caption2.weight(isSelected ? .bold : .regular))
+                                .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                        }
                     }
                 }
             }

@@ -38,6 +38,11 @@ struct ImportLayoutPickerView: View {
         fileExtension.lowercased() == "pdf"
     }
 
+    private var displayFileTitle: String {
+        let ext = fileExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ext.isEmpty ? fileName : "\(fileName).\(ext)"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             // Header
@@ -51,7 +56,7 @@ struct ImportLayoutPickerView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("选择多页文档排布方向")
                         .font(.headline)
-                    Text("\(fileName).\(fileExtension)")
+                    Text(displayFileTitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -151,23 +156,21 @@ struct ImportLayoutPickerView: View {
                 .buttonStyle(.plain)
             }
 
-            // Remember Preference Toggle
-            if !pdfAsPagedNotebook {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("设为默认，以后不再询问")
-                            .font(.subheadline.weight(.medium))
-                        Text("随时可在「设置 → 编辑与媒体」中重新开启询问")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    LiquidGlassSwitch(isOn: $setAsDefault, tint: .accentColor, compact: true)
+            // Remember Preference Toggle (supports remembering both layout direction and default PDF mode)
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("设为默认，以后不再询问")
+                        .font(.subheadline.weight(.medium))
+                    Text("随时可在「设置 → 编辑与媒体」中重新开启询问")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                Spacer()
+                LiquidGlassSwitch(isOn: $setAsDefault, tint: .accentColor, compact: true)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
             // Bottom Buttons
             HStack(spacing: 10) {
@@ -202,8 +205,9 @@ struct ImportLayoutPickerView: View {
             }
         }
         .padding(22)
-        .frame(width: 440)
+        .frame(maxWidth: 440)
         .liquidGlassCard(cornerRadius: 30, interactive: false)
+        .padding(.horizontal, 16)
     }
 
     private func layoutOptionCard(

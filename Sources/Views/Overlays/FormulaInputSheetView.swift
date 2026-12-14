@@ -200,8 +200,14 @@ struct FormulaInputSheetView: View {
         return AIFormulaExtractor.prettifyLaTeX(trimmed) != trimmed
     }
 
+    private static let maxFormulaChars = 1000
+
     private var canInsert: Bool {
-        !formulaInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let trimmed = formulaInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let balanced = balanceUnmatchedParentheses(trimmed)
+        let stripped = balanced.trimmingCharacters(in: CharacterSet(charactersIn: "()[]{} \t\n"))
+        return !stripped.isEmpty
     }
 
     var body: some View {
@@ -299,6 +305,11 @@ struct FormulaInputSheetView: View {
                                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                                     .strokeBorder(isInputFocused ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.12), lineWidth: 1.2)
                             )
+                            .onChange(of: formulaInput) { _, newVal in
+                                if newVal.count > Self.maxFormulaChars {
+                                    formulaInput = String(newVal.prefix(Self.maxFormulaChars))
+                                }
+                            }
 
                         // Structured Math Helpers (√(...), 1/x, x², x³, a/b, ∫, ∑, lim)
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -457,10 +468,11 @@ struct FormulaInputSheetView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
+                        guard canInsert else { return }
                         let raw = formulaInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !raw.isEmpty else { return }
                         let balanced = balanceUnmatchedParentheses(raw)
                         let output = autoPrettifyLaTeX ? AIFormulaExtractor.prettifyLaTeX(balanced) : balanced
+                        guard !output.trimmingCharacters(in: CharacterSet(charactersIn: "()[]{} \t\n")).isEmpty else { return }
                         onInsert(output, selectedAccentHex, selectedFontSize)
                     } label: {
                         Text("插入到画布")

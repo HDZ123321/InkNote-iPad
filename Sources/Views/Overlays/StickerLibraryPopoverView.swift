@@ -52,10 +52,12 @@ struct StickerLibraryPopoverView: View {
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.caption.bold())
+                        .foregroundStyle(.primary)
                         .frame(width: 28, height: 28)
-                        .liquidGlassCircle(interactive: true)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.liquidGlassPress)
             }
 
             // Pack selector pills
@@ -84,6 +86,7 @@ struct StickerLibraryPopoverView: View {
                 case .study:
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 10)], spacing: 10) {
                         ForEach(studyBadges, id: \.text) { badge in
+                            let isLightBadge = badge.color.uppercased() == "#FFCC00"
                             Button {
                                 onSelectSticker(badge.text, badge.symbol, badge.color, true)
                                 onClose()
@@ -94,7 +97,7 @@ struct StickerLibraryPopoverView: View {
                                     Text(badge.text)
                                         .font(.caption.bold())
                                 }
-                                .foregroundStyle(.white)
+                                .foregroundStyle(isLightBadge ? Color(white: 0.12) : .white)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 9)
                                 .background(Color(hex: badge.color), in: Capsule())
@@ -113,8 +116,13 @@ struct StickerLibraryPopoverView: View {
                             } label: {
                                 Text(sym)
                                     .font(.title2.weight(.medium))
+                                    .foregroundStyle(.primary)
                                     .frame(maxWidth: .infinity, minHeight: 46)
-                                    .liquidGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous), interactive: false, clear: true, shadowRadius: 3)
+                                    .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.7)
+                                    )
                             }
                             .buttonStyle(.tactile(0.92))
                         }
@@ -130,7 +138,11 @@ struct StickerLibraryPopoverView: View {
                                 Text(em)
                                     .font(.title)
                                     .frame(maxWidth: .infinity, minHeight: 50)
-                                    .liquidGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous), interactive: false, clear: true, shadowRadius: 3)
+                                    .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.7)
+                                    )
                             }
                             .buttonStyle(.tactile(0.92))
                         }
@@ -205,13 +217,17 @@ struct StickerLibraryPopoverView: View {
                                             store.saveSettings()
                                         } label: {
                                             Image(systemName: "xmark")
-                                                .font(.system(size: 9, weight: .bold))
-                                                .foregroundStyle(.white.opacity(0.8))
+                                                .font(.system(size: 10, weight: .bold))
+                                                .foregroundStyle(.white.opacity(0.9))
+                                                .frame(width: 24, height: 24)
+                                                .background(Color.black.opacity(0.16), in: Circle())
+                                                .contentShape(Circle())
                                         }
                                         .buttonStyle(.plain)
                                     }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
+                                    .padding(.leading, 12)
+                                    .padding(.trailing, 5)
+                                    .padding(.vertical, 5)
                                     .background(Color(hex: preset.colorHex), in: Capsule())
                                 }
                             }

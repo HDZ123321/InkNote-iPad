@@ -6,15 +6,25 @@ struct FloatingCalculatorView: View {
     let onInsertToCanvas: (String) -> Void
     let onClose: () -> Void
 
+    private struct CalcHistoryEntry: Identifiable {
+        let id = UUID()
+        let formula: String
+        let result: String
+        var displayLine: String { "\(formula) = \(result)" }
+    }
+
     private let cardWidth: CGFloat = 274
 
     @State private var expression: String = ""
     @State private var displayText: String = "0"
+    @State private var lastEvaluatedFormula: String? = nil
+    @State private var isErrorDisplay: Bool = false
     @State private var justEvaluated: Bool = false
-    @State private var history: [String] = []
+    @State private var history: [CalcHistoryEntry] = []
     @State private var showScientific = false
     @State private var showHistory = false
     @State private var isRecognizingAI = false
+    @State private var recognitionTask: Task<Void, Never>? = nil
     @State private var aiHintText: String? = "点一下「AI」，就能识别画布手写算式并计算结果。"
     @State private var positionOffset: CGSize = .zero
     @State private var dragStartOffset: CGSize? = nil
@@ -71,14 +81,20 @@ struct FloatingCalculatorView: View {
             }
 
             VStack(spacing: 10) {
-                // Smooth drag grabber pill
-                Capsule()
-                    .fill(Color.white.opacity(isDragging ? 0.55 : 0.28))
-                    .frame(width: 42, height: 4)
-                    .padding(.top, 2)
-                    .padding(.bottom, -2)
+                // Dedicated top drag grabber strip (keeps buttons completely free of drag gesture interception!)
+                ZStack {
+                    Color.clear
+                    Capsule()
+                        .fill(Color.white.opacity(isDragging ? 0.55 : 0.28))
+                        .frame(width: 42, height: 4)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 16)
+                .contentShape(Rectangle())
+                .gesture(calculatorDragGesture)
+                .padding(.bottom, -4)
 
-                // Top control bar (draggable handle in global coordinate space -> zero jitter or ghosting!)
+                // Top control bar (drag only on the middle empty spacer; buttons stay crisp & unintercepted)
                 HStack(spacing: 8) {
                     calcTopPill(icon: "x.squareroot", isActive: showScientific) {
                         withAnimation(.snappy) { showScientific.toggle() }
@@ -93,12 +109,21 @@ struct FloatingCalculatorView: View {
                         }
 
                         Button {
-                            let textToInsert = (expression.isEmpty || expression == displayText) ? displayText : "\(expression) = \(displayText)"
+                            let textToInsert: String
+                            if justEvaluated, let formula = lastEvaluatedFormula, !formula.isEmpty, formula != displayText {
+                                textToInsert = "\(formula) = \(displayText)"
+                            } else if !expression.isEmpty && expression != displayText && !isErrorDisplay {
+                                textToInsert = "\(expression) = \(displayText)"
+                            } else {
+                                textToInsert = displayText
+                            }
                             onInsertToCanvas(textToInsert)
                         } label: {
                             Image(systemName: "arrow.left.arrow.right")
                                 .foregroundStyle(.white)
                         }
+                        .disabled(isErrorDisplay)
+                        .opacity(isErrorDisplay ? 0.4 : 1.0)
                         .help("插入结果到画布")
                     }
                     .font(.subheadline)
@@ -106,7 +131,11 @@ struct FloatingCalculatorView: View {
                     .padding(.vertical, 8)
                     .background(Color.white.opacity(0.14), in: Capsule())
 
-                    Spacer()
+                    Color.clear
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 32)
+                        .contentShape(Rectangle())
+                        .gesture(calculatorDragGesture)
 
                     HStack(spacing: 10) {
                         Button {
@@ -134,8 +163,6 @@ struct FloatingCalculatorView: View {
                     .padding(.vertical, 8)
                     .background(Color.white.opacity(0.14), in: Capsule())
                 }
-                .contentShape(Rectangle())
-                .gesture(calculatorDragGesture)
 
                 if showHistory {
                     ScrollView {
@@ -147,16 +174,16 @@ struct FloatingCalculatorView: View {
                                     .frame(maxWidth: .infinity, alignment: .center)
                                     .padding(.vertical, 12)
                             } else {
-                                ForEach(history.reversed(), id: \.self) { entry in
+                                ForEach(history.reversed()) { entry in
                                     Button {
-                                        if let ans = entry.components(separatedBy: " = ").last {
-                                            expression = ans
-                                            displayText = ans
-                                            justEvaluated = true
-                                            showHistory = false
-                                        }
+                                        expression = entry.result
+                                        displayText = entry.result
+                                        lastEvaluatedFormula = entry.formula
+                                        isErrorDisplay = false
+                                        justEvaluated = true
+                                        showHistory = false
                                     } label: {
-                                        Text(entry)
+                                        Text(entry.displayLine)
                                             .font(.caption)
                                             .foregroundStyle(.white.opacity(0.85))
                                             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -239,10 +266,24 @@ struct FloatingCalculatorView: View {
         .onChange(of: containerSize) { _, _ in
             clampOffsetToBounds(animated: false)
         }
+        .onChange(of: showScientific) { _, _ in
+            clampOffsetToBounds(animated: true)
+        }
+        .onChange(of: showHistory) { _, _ in
+            clampOffsetToBounds(animated: true)
+        }
+        .onChange(of: aiHintText) { _, _ in
+            clampOffsetToBounds(animated: true)
+        }
         .onChange(of: isDragGestureActive) { _, active in
             if !active && isDragging {
                 finishCalculatorDrag()
             }
+        }
+        .onDisappear {
+            recognitionTask?.cancel()
+            recognitionTask = nil
+            isRecognizingAI = false
         }
     }
 
@@ -347,10 +388,19 @@ struct FloatingCalculatorView: View {
         return .white
     }
 
+    private func appendHistory(formula: String, result: String) {
+        history.append(CalcHistoryEntry(formula: formula, result: result))
+        if history.count > 50 {
+            history.removeFirst(history.count - 50)
+        }
+    }
+
     private func appendToken(_ token: String) {
-        if displayText == "格式错误" {
+        if isErrorDisplay {
             expression = ""
+            isErrorDisplay = false
             justEvaluated = false
+            lastEvaluatedFormula = nil
         }
 
         if token == "^" {
@@ -359,6 +409,7 @@ struct FloatingCalculatorView: View {
                     expression = displayText
                 }
                 justEvaluated = false
+                lastEvaluatedFormula = nil
             }
             if expression.isEmpty {
                 expression = "0"
@@ -370,6 +421,7 @@ struct FloatingCalculatorView: View {
 
         if justEvaluated && ["sin", "cos", "tan", "(", "π", "√"].contains(token) {
             expression = ""
+            lastEvaluatedFormula = nil
         }
         justEvaluated = false
 
@@ -387,12 +439,16 @@ struct FloatingCalculatorView: View {
         case "AC":
             expression = ""
             displayText = "0"
+            lastEvaluatedFormula = nil
+            isErrorDisplay = false
             justEvaluated = false
         case "⌫":
             justEvaluated = false
-            if displayText == "格式错误" {
+            lastEvaluatedFormula = nil
+            if isErrorDisplay {
                 expression = ""
                 displayText = "0"
+                isErrorDisplay = false
             } else if !expression.isEmpty {
                 expression.removeLast()
                 displayText = expression.isEmpty ? "0" : expression
@@ -403,23 +459,33 @@ struct FloatingCalculatorView: View {
             let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 displayText = "0"
+                isErrorDisplay = false
                 justEvaluated = false
+                lastEvaluatedFormula = nil
                 return
             }
-            if let value = MathEvaluator.evaluate(trimmed) {
+            let evalResult = MathEvaluator.evaluateDetailed(trimmed)
+            switch evalResult {
+            case .value(let value):
                 let formatted = MathEvaluator.formatNumber(value)
-                history.append("\(trimmed) = \(formatted)")
+                appendHistory(formula: trimmed, result: formatted)
+                lastEvaluatedFormula = trimmed
                 displayText = formatted
                 expression = formatted
+                isErrorDisplay = false
                 justEvaluated = true
-            } else {
-                displayText = "格式错误"
+            default:
+                displayText = evalResult.errorMessage ?? "格式错误"
+                isErrorDisplay = true
                 justEvaluated = false
+                lastEvaluatedFormula = nil
             }
         default:
-            if displayText == "格式错误" {
+            if isErrorDisplay {
                 expression = ""
+                isErrorDisplay = false
                 justEvaluated = false
+                lastEvaluatedFormula = nil
             }
 
             let isContinuationOp = binaryOps.contains(key) || key == "%"
@@ -432,6 +498,7 @@ struct FloatingCalculatorView: View {
                     expression = ""
                 }
                 justEvaluated = false
+                lastEvaluatedFormula = nil
             }
 
             if binaryOps.contains(key), let last = expression.last, binaryOps.contains(String(last)) {
@@ -448,7 +515,7 @@ struct FloatingCalculatorView: View {
     }
 
     private func toggleSign() {
-        guard displayText != "格式错误" else { return }
+        guard !isErrorDisplay else { return }
         if justEvaluated && expression != displayText {
             expression = displayText
         }
@@ -463,6 +530,7 @@ struct FloatingCalculatorView: View {
             }
             displayText = expression.isEmpty ? "0" : expression
             justEvaluated = false
+            lastEvaluatedFormula = nil
             return
         }
 
@@ -474,6 +542,7 @@ struct FloatingCalculatorView: View {
             expression.replaceSubrange(negRange, with: inner)
             displayText = expression
             justEvaluated = false
+            lastEvaluatedFormula = nil
             return
         }
 
@@ -483,30 +552,37 @@ struct FloatingCalculatorView: View {
             expression.replaceSubrange(numRange, with: "(-\(num))")
             displayText = expression
             justEvaluated = false
+            lastEvaluatedFormula = nil
         }
     }
 
     private func runAIMathRecognition() {
         guard !isRecognizingAI else { return }
         isRecognizingAI = true
-        Task {
+        recognitionTask?.cancel()
+        recognitionTask = Task { @MainActor in
             let outcome = await onRecognizeHandwrittenMath()
-            await MainActor.run {
+            guard !Task.isCancelled else {
                 isRecognizingAI = false
-                if let res = outcome.result {
-                    expression = outcome.formula
-                    displayText = res
-                    justEvaluated = true
-                    history.append("\(outcome.formula) = \(res)")
-                    aiHintText = "已识别手写算式：\(outcome.formula) = \(res)"
-                } else if !outcome.formula.isEmpty {
-                    expression = outcome.formula
-                    displayText = outcome.formula
-                    justEvaluated = false
-                    aiHintText = "已识别到内容「\(outcome.formula)」，可微调后按 = 计算。"
-                } else {
-                    aiHintText = "未在画布中检测到手写算式，请先在画布写下例如 125×48 后再点 AI。"
-                }
+                return
+            }
+            isRecognizingAI = false
+            isErrorDisplay = false
+            if let res = outcome.result {
+                expression = outcome.formula
+                displayText = res
+                lastEvaluatedFormula = outcome.formula
+                justEvaluated = true
+                appendHistory(formula: outcome.formula, result: res)
+                aiHintText = "已识别手写算式：\(outcome.formula) = \(res)"
+            } else if !outcome.formula.isEmpty {
+                expression = outcome.formula
+                displayText = outcome.formula
+                lastEvaluatedFormula = nil
+                justEvaluated = false
+                aiHintText = "已识别到内容「\(outcome.formula)」，可微调后按 = 计算。"
+            } else {
+                aiHintText = "未在画布中检测到手写算式，请先在画布写下例如 125×48 后再点 AI。"
             }
         }
     }

@@ -42,6 +42,8 @@
 				<string>org.openxmlformats.wordprocessingml.document</string>
 				<string>com.microsoft.word.doc</string>
 				<string>public.rtf</string>
+				<string>com.apple.rtfd</string>
+				<string>com.apple.iwork.pages.sffpages</string>
 			</array>
 		</dict>
 		<dict>
@@ -66,6 +68,7 @@
 			<array>
 				<string>public.plain-text</string>
 				<string>net.daringfireball.markdown</string>
+				<string>public.html</string>
 				<string>public.json</string>
 			</array>
 		</dict>
@@ -111,6 +114,38 @@
 	<string>允许访问相册以将图片插入到笔记画布中</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>允许使用麦克风以在笔记中录制课堂或会议音频</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>允许访问局域网以连接您自定义的本地 AI 模型服务（如 Ollama / LM Studio）</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.plain-text</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Markdown Document</string>
+			<key>UTTypeIdentifier</key>
+			<string>net.daringfireball.markdown</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>md</string>
+					<string>markdown</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -15,11 +15,12 @@ final class FocusTimerController: ObservableObject {
 
     @Published var mode: TimerMode = .countdown
 
-    // Countdown state (independent wall-clock endDate)
+    // Countdown state (independent wall-clock endDate with sub-second precision to prevent pause/resume drift)
     @Published var presetMinutes: Int = 25
     @Published var remainingSeconds: Int = 25 * 60
     @Published var isCountdownRunning: Bool = false
     @Published var didFinishCountdown: Bool = false
+    private var remainingInterval: TimeInterval = 25 * 60
     private var countdownEndDate: Date? = nil
 
     // Stopwatch state (completely independent from countdown)
@@ -29,7 +30,12 @@ final class FocusTimerController: ObservableObject {
     private var stopwatchAccumulated: TimeInterval = 0
 
     // Single lightweight wall-clock sync timer (only active while running)
-    private var tickTimer: Timer? = nil
+    nonisolated(unsafe) private var tickTimer: Timer? = nil
+
+    deinit {
+        tickTimer?.invalidate()
+        tickTimer = nil
+    }
 
     var isCurrentModeRunning: Bool {
         mode == .countdown ? isCountdownRunning : isStopwatchRunning
@@ -75,6 +81,7 @@ final class FocusTimerController: ObservableObject {
         isCountdownRunning = false
         countdownEndDate = nil
         didFinishCountdown = false
+        remainingInterval = TimeInterval(clamped * 60)
         remainingSeconds = clamped * 60
         updateTickTimerState()
     }
@@ -89,6 +96,7 @@ final class FocusTimerController: ObservableObject {
         }
         let nextMinutes = max(1, min(180, baseMinutes + deltaMinutes))
         presetMinutes = nextMinutes
+        remainingInterval = TimeInterval(nextMinutes * 60)
         remainingSeconds = nextMinutes * 60
         didFinishCountdown = false
     }
@@ -117,6 +125,7 @@ final class FocusTimerController: ObservableObject {
             isCountdownRunning = false
             countdownEndDate = nil
             didFinishCountdown = false
+            remainingInterval = TimeInterval(presetMinutes * 60)
             remainingSeconds = presetMinutes * 60
         case .stopwatch:
             isStopwatchRunning = false
@@ -129,6 +138,7 @@ final class FocusTimerController: ObservableObject {
 
     func dismissFinishedAndRestart() {
         didFinishCountdown = false
+        remainingInterval = TimeInterval(presetMinutes * 60)
         remainingSeconds = presetMinutes * 60
         startCountdown()
         updateTickTimerState()
@@ -137,14 +147,17 @@ final class FocusTimerController: ObservableObject {
     func dismissFinishedBadge() {
         didFinishCountdown = false
         if remainingSeconds == 0 {
+            remainingInterval = TimeInterval(presetMinutes * 60)
             remainingSeconds = presetMinutes * 60
         }
     }
 
     func syncWallClock() {
         if isCountdownRunning, let end = countdownEndDate {
-            let left = max(0, Int(ceil(end.timeIntervalSinceNow)))
-            if left == 0 {
+            let exactLeft = max(0, end.timeIntervalSinceNow)
+            remainingInterval = exactLeft
+            let left = Int(ceil(exactLeft))
+            if exactLeft <= 0.05 || left == 0 {
                 completeCountdown()
             } else if left != remainingSeconds {
                 remainingSeconds = left
@@ -170,28 +183,31 @@ final class FocusTimerController: ObservableObject {
     // MARK: - Private Mode Helpers
 
     private func startCountdown() {
-        if remainingSeconds <= 0 {
+        if remainingInterval <= 0.05 || remainingSeconds <= 0 {
+            remainingInterval = TimeInterval(presetMinutes * 60)
             remainingSeconds = presetMinutes * 60
         }
         didFinishCountdown = false
-        countdownEndDate = Date().addingTimeInterval(TimeInterval(remainingSeconds))
+        countdownEndDate = Date().addingTimeInterval(remainingInterval)
         isCountdownRunning = true
     }
 
     private func pauseCountdown() {
         if let end = countdownEndDate {
-            let left = max(0, Int(ceil(end.timeIntervalSinceNow)))
-            if left == 0 {
+            let exactLeft = max(0, end.timeIntervalSinceNow)
+            if exactLeft <= 0.05 {
                 completeCountdown()
                 return
             }
-            remainingSeconds = left
+            remainingInterval = exactLeft
+            remainingSeconds = Int(ceil(exactLeft))
         }
         countdownEndDate = nil
         isCountdownRunning = false
     }
 
     private func completeCountdown() {
+        remainingInterval = 0
         remainingSeconds = 0
         isCountdownRunning = false
         countdownEndDate = nil
@@ -247,6 +263,7 @@ struct FloatingTimerView: View {
     var containerSize: CGSize = CGSize(width: 1194, height: 834)
     let onClose: () -> Void
 
+    @Environment(\.scenePhase) private var scenePhase
     private let cardWidth: CGFloat = 296
     private let presetOptions = [5, 15, 25, 45, 60]
     private let adjustDeltas = [-5, -1, 1, 5]
@@ -328,14 +345,15 @@ struct FloatingTimerView: View {
                 )
                 .fixedSize(horizontal: true, vertical: true)
 
-                // Dedicated drag handle spacer between tabs and close button
+                // Dedicated drag handle spacer between tabs and close button (strictly fixed 32pt height so Color.clear never expands!)
                 ZStack {
                     Color.clear
                     Capsule()
                         .fill(Color.white.opacity(isDragging ? 0.55 : 0.28))
                         .frame(width: 24, height: 4)
                 }
-                .frame(maxWidth: .infinity, minHeight: 32)
+                .frame(maxWidth: .infinity)
+                .frame(height: 32)
                 .contentShape(Rectangle())
                 .gesture(windowDragGesture)
 
@@ -459,6 +477,22 @@ struct FloatingTimerView: View {
         }
         .onChange(of: containerSize) { _, _ in
             clampOffsetToBounds(animated: false)
+        }
+        .onChange(of: controller.mode) { _, _ in
+            clampOffsetToBounds(animated: true)
+        }
+        .onChange(of: controller.isCountdownRunning) { _, _ in
+            clampOffsetToBounds(animated: true)
+        }
+        .onChange(of: controller.didFinishCountdown) { _, _ in
+            clampOffsetToBounds(animated: true)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                controller.invalidateTickTimer()
+            } else if phase == .active {
+                controller.syncWallClock()
+            }
         }
         .onChange(of: isWindowGestureActive) { _, active in
             if !active && isDragging {

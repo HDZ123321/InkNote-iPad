@@ -12,7 +12,15 @@ struct SettingsModalView: View {
     @State private var cacheSize: String = "计算中..."
     @State private var statusBanner: String?
     @State private var isRunningBatchOCR = false
+    @State private var batchOCRStatus: String? = nil
+    @State private var batchOCRTask: Task<Void, Never>? = nil
     @State private var navigationPath: [SettingsDestination] = []
+
+    private var appVersionDisplayString: String {
+        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.6.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "30"
+        return "\(marketing) (Build \(build))"
+    }
 
     enum SettingsDestination: Hashable {
         case appearance
@@ -179,6 +187,11 @@ struct SettingsModalView: View {
                 if let initial = initialSection, navigationPath.isEmpty {
                     navigationPath = [initial]
                 }
+            }
+            .onDisappear {
+                batchOCRTask?.cancel()
+                batchOCRTask = nil
+                isRunningBatchOCR = false
             }
         }
         .background(settingsLiquidGlassBackdrop)
@@ -369,29 +382,19 @@ struct SettingsModalView: View {
                     }
                     .padding(.vertical, 4)
 
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("棱镜色散光边")
-                                .font(.body)
-                            Text("在玻璃倒角边缘呈现细微的光学色散与双高光反射")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        LiquidGlassSwitch(isOn: settingBinding(\.glassChromaticRim), tint: .cyan, compact: true)
-                    }
+                    glassToggleRow(
+                        "棱镜色散光边",
+                        subtitle: "在玻璃倒角边缘呈现细微的光学色散与双高光反射",
+                        isOn: settingBinding(\.glassChromaticRim),
+                        tint: .cyan
+                    )
 
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("触控内发光与液态透镜物理")
-                                .font(.body)
-                            Text("开启按钮按压内发光、滑块与开关光学膨胀透镜、浮窗果冻牵引弹性")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        LiquidGlassSwitch(isOn: settingBinding(\.glassInteractivePhysics), tint: .blue, compact: true)
-                    }
+                    glassToggleRow(
+                        "触控内发光与液态透镜物理",
+                        subtitle: "开启按钮按压内发光、滑块与开关光学膨胀透镜、浮窗果冻牵引弹性",
+                        isOn: settingBinding(\.glassInteractivePhysics),
+                        tint: .blue
+                    )
 
                     LiquidGlassLivePreviewStage()
                         .padding(.vertical, 4)
@@ -696,16 +699,20 @@ struct SettingsModalView: View {
                         }
                     }
 
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("导入 PDF / Word 时询问排布方向")
-                                .font(.body)
-                            Text("每次导入多页文档时弹出横向/竖向可视化排布选择器")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        LiquidGlassSwitch(isOn: settingBinding(\.askImportLayoutDirection), tint: .accentColor, compact: true)
+                    glassToggleRow(
+                        "导入 PDF / Word 时询问排布方向",
+                        subtitle: "每次导入多页文档时弹出横向/竖向可视化排布选择器",
+                        isOn: settingBinding(\.askImportLayoutDirection),
+                        tint: .accentColor
+                    )
+
+                    if !store.settings.askImportLayoutDirection {
+                        glassToggleRow(
+                            "导入 PDF 默认贴入无限画布",
+                            subtitle: "关闭时将默认以独立分页 PDF 笔记本方式打开",
+                            isOn: settingBinding(\.defaultPDFImportAsCanvas),
+                            tint: .indigo
+                        )
                     }
                 }
                 .listRowBackground(glassRowFill)
@@ -934,6 +941,16 @@ struct SettingsModalView: View {
                         }
                     }
                     .disabled(isRunningBatchOCR)
+
+                    if let batchOCRStatus {
+                        HStack(spacing: 8) {
+                            Image(systemName: isRunningBatchOCR ? "hourglass" : "checkmark.circle.fill")
+                                .foregroundStyle(isRunningBatchOCR ? .orange : .green)
+                            Text(batchOCRStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 .listRowBackground(glassRowFill)
             }
@@ -958,6 +975,15 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.6.0 全量深度体检 · 稳定性/PDF 导出/豆包抓图/安全与流畅度大升级") {
+                    Label("核心数据安全与持久化加固：AI API Key 迁移至 iOS Keychain 安全存储；全部数据模型补齐向前兼容解码；元数据自动备份防损坏恢复、原子级并发变更防竞态覆盖、媒体/文件引用计数防误删泄漏", systemImage: "lock.shield.fill")
+                    Label("PDF 批注与导出引擎根因级重构：修复真机导出批注 PDF 线程崩溃与旋转/裁切页坐标错位，分页 PDF 编辑器切页零串笔迹、双队列独立加载主视图与缩略图、搜索精准映射插入空白页", systemImage: "doc.richtext.fill")
+                    Label("画布内核与全对象卡片打磨：修复竖向画布与定宽纸张缩放居中公式、Apple Pencil Pro 轻捏跟随笔尖弹出快捷盘、完善撤销栈与第三方笔防误触，全卡片支持异步降采样加载与手势中断防卡死", systemImage: "pencil.and.outline")
+                    Label("豆包网页版与 AI 助手全面修复：修复离屏节点导致列表/段落抓取失效的根因，升级多实例所有权隔离、推理模型自动兼容、代码/货币公式防误判与非遮挡底部回填条", systemImage: "sparkles.rectangle.stack.fill")
+                    Label("悬浮工具与交互细节精修：彻底消除计时器空白撑高、计算器表达式引擎全面增强（隐式乘法/科学计数法/精确特殊角）、首页危险删除二次确认与 120Hz 异步缩略图", systemImage: "wrench.and.screwdriver.fill")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.5.0 AI 与豆包深度适配 · 零卡顿回填 · 三轮精修") {
                     Label("消除 1,789ms 主线程卡顿与小笔画 OCR 升级：剪贴板读取全面迁移至异步后台线程、思维导图 Markdown 解析后台异步构建（支持节点限幅与左右自动平衡），画布插入采用非动画事务批处理；单簇小笔画识别为 0 字时自动以 2.0x + 64pt 留白高清重试（关闭语言纠错防止误吞符号）", systemImage: "bolt.shield.fill")
                     Label("数学公式面板与卡片全面精修：录入面板强化 √( 快捷结构助手与未闭合括号「插入自动补全 )」提示，支持一次联合提取最多 8 条去重公式（覆盖块级/行内 LaTeX 与数理化方程行），公式卡片按内容动态宽高自适应（340–540 × 120–210）并深度清洗 KaTeX / MathJax 排版指令", systemImage: "function")
@@ -1089,7 +1115,7 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("4.5.0 (AI 与豆包深度适配 · 零卡顿回填 · 三轮精修)").foregroundStyle(.secondary)
+                        Text("\(appVersionDisplayString) · 全量深度体检旗舰版").foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("核心引擎")
@@ -1104,22 +1130,45 @@ struct SettingsModalView: View {
     }
 
     private func runBatchOCR() {
+        batchOCRTask?.cancel()
         isRunningBatchOCR = true
-        let allDrafts = store.drafts.filter { !$0.isTrashed }
-        DiagnosticsService.log(.feature, level: .info, source: "BatchOCR", "开始批量手写索引，共 \(allDrafts.count) 篇草稿")
-        Task {
-            for draft in allDrafts {
+        let targetDrafts = store.drafts.filter { !$0.isTrashed && $0.kind != .document }
+        batchOCRStatus = "正在扫描 \(targetDrafts.count) 份画布与笔记..."
+        DiagnosticsService.log(.feature, level: .info, source: "BatchOCR", "开始批量手写索引，共 \(targetDrafts.count) 篇非纯文本草稿")
+        batchOCRTask = Task { @MainActor in
+            var indexedCount = 0
+            var skippedEmptyCount = 0
+            for (idx, draft) in targetDrafts.enumerated() {
+                guard !Task.isCancelled else { break }
+                batchOCRStatus = "正在处理 (\(idx + 1)/\(targetDrafts.count))：\(draft.displayTitle)"
                 let drawing = store.loadDrawing(for: draft.id)
+                guard !drawing.strokes.isEmpty else {
+                    skippedEmptyCount += 1
+                    continue
+                }
                 let recognized = await HandwritingOCRService.recognizeText(from: drawing, darkCanvas: draft.canvasTheme.isDark)
-                await MainActor.run {
-                    store.updateRecognizedText(recognized, for: draft.id)
+                guard !Task.isCancelled else { break }
+                let clean = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    // Preserve existing imported PDF / Office text while merging newly recognized handwriting
+                    let existing = store.draft(for: draft.id)?.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if existing.isEmpty || draft.kind == .infinite || draft.kind == .vertical {
+                        store.updateRecognizedText(clean, for: draft.id)
+                    } else if !existing.contains(clean) {
+                        store.updateRecognizedText("\(existing)\n\n\(clean)", for: draft.id)
+                    }
+                    indexedCount += 1
                 }
             }
-            await MainActor.run {
+            guard !Task.isCancelled else {
                 isRunningBatchOCR = false
-                statusBanner = "已完成 \(allDrafts.count) 篇草稿的离线手写索引！"
-                DiagnosticsService.log(.feature, level: .info, source: "BatchOCR", "批量手写索引完成，共处理 \(allDrafts.count) 篇草稿")
+                return
             }
+            isRunningBatchOCR = false
+            let summary = "已完成手写索引：更新 \(indexedCount) 篇，跳过无笔迹 \(skippedEmptyCount) 篇"
+            batchOCRStatus = summary
+            statusBanner = summary
+            DiagnosticsService.log(.feature, level: .info, source: "BatchOCR", summary)
         }
     }
 }

@@ -12,6 +12,7 @@ struct DiagnosticsLogView: View {
     @State private var shareFile: ShareableFile? = nil
     @State private var isExportingReport: Bool = false
     @State private var toastMessage: String? = nil
+    @State private var toastTask: Task<Void, Never>? = nil
     @State private var isConfirmingClear: Bool = false
 
     private static let rowTimeFormatter: DateFormatter = {
@@ -81,6 +82,10 @@ struct DiagnosticsLogView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             diagnostics.refreshLiveTelemetry(writeSessionSnapshot: false)
+        }
+        .onDisappear {
+            toastTask?.cancel()
+            toastTask = nil
         }
         .sheet(item: $shareFile) { file in
             ActivityShareSheet(url: file.url)
@@ -459,12 +464,18 @@ struct DiagnosticsLogView: View {
     // MARK: - 5. Interactive Log Browser
 
     private var logBrowserCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let allEntries = diagnostics.entries
+        let entries = filteredEntries
+        var categoryCounts: [LogCategory: Int] = [:]
+        for item in allEntries {
+            categoryCounts[item.category, default: 0] += 1
+        }
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("运行日志浏览器", systemImage: "terminal.fill")
                     .font(.subheadline.weight(.bold))
                 Spacer()
-                Text("显示 \(filteredEntries.count) / \(diagnostics.entries.count) 条")
+                Text("显示 \(entries.count) / \(allEntries.count) 条")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -472,11 +483,11 @@ struct DiagnosticsLogView: View {
             // Category Filter Pills
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    categoryFilterPill(title: "全部", count: diagnostics.entries.count, tint: .accentColor, isSelected: selectedCategory == nil) {
+                    categoryFilterPill(title: "全部", count: allEntries.count, tint: .accentColor, isSelected: selectedCategory == nil) {
                         selectedCategory = nil
                     }
                     ForEach(LogCategory.allCases) { cat in
-                        let count = diagnostics.entries.filter { $0.category == cat }.count
+                        let count = categoryCounts[cat] ?? 0
                         categoryFilterPill(
                             title: cat.title,
                             icon: cat.systemImage,
@@ -514,7 +525,7 @@ struct DiagnosticsLogView: View {
             .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             // Monospaced Log Rows
-            if filteredEntries.isEmpty {
+            if entries.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "doc.text.magnifyingglass")
                         .font(.title3)
@@ -527,7 +538,7 @@ struct DiagnosticsLogView: View {
                 .padding(.vertical, 28)
             } else {
                 LazyVStack(spacing: 6) {
-                    ForEach(filteredEntries) { entry in
+                    ForEach(entries) { entry in
                         logEntryRow(entry)
                     }
                 }
@@ -676,11 +687,13 @@ struct DiagnosticsLogView: View {
     }
 
     private func showToast(_ text: String) {
+        toastTask?.cancel()
         withAnimation(InkMotion.toast) {
             toastMessage = text
         }
-        Task { @MainActor in
+        toastTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard !Task.isCancelled else { return }
             if toastMessage == text {
                 withAnimation(InkMotion.toast) {
                     toastMessage = nil

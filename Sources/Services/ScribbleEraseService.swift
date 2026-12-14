@@ -14,7 +14,8 @@ enum ScribbleEraseService {
 
     static func evaluate(
         newDrawing: PKDrawing,
-        mode: ScribbleEraseMode
+        mode: ScribbleEraseMode,
+        zoomScale: CGFloat = 1.0
     ) -> Result? {
         guard mode != .off else { return nil }
         let allStrokes = newDrawing.strokes
@@ -23,10 +24,12 @@ enum ScribbleEraseService {
         let pts = samplePoints(from: scribble)
         guard pts.count >= 14 else { return nil }
 
-        // Require meaningful scribble size & back-and-forth zig-zag motion
+        let invScale = 1.0 / max(0.2, min(5.0, zoomScale))
+
+        // Require meaningful scribble size & back-and-forth zig-zag motion normalized to screen space
         let bbox = scribble.renderBounds
         let diag = hypot(bbox.width, bbox.height)
-        guard diag >= 28 && diag <= 620 else { return nil }
+        guard diag >= 24.0 * invScale && diag <= 660.0 * invScale else { return nil }
 
         let pathLen = polylineLength(pts)
         let densityRatio = pathLen / max(1, diag)
@@ -35,17 +38,19 @@ enum ScribbleEraseService {
 
         guard densityRatio >= minDensity else { return nil }
 
-        let reversals = countSharpReversals(points: pts, minStep: 7.0)
+        let reversals = countSharpReversals(points: pts, minStep: max(2.0, 7.0 * invScale))
         guard reversals >= minReversals else { return nil }
 
-        // Find earlier strokes that actually intersect this scribble's points
-        let expandedBox = bbox.insetBy(dx: -12, dy: -12)
+        // Find earlier strokes that actually intersect this scribble's points/segments
+        let pad = max(4.0, 12.0 * invScale)
+        let overlapThreshold = max(5.0, 16.0 * invScale)
+        let expandedBox = bbox.insetBy(dx: -pad, dy: -pad)
         var remaining: [PKStroke] = []
         var erased: [PKStroke] = []
 
         for idx in 0..<(allStrokes.count - 1) {
             let candidate = allStrokes[idx]
-            if candidate.renderBounds.intersects(expandedBox) && strokesOverlap(scribblePoints: pts, target: candidate, threshold: 16.0) {
+            if candidate.renderBounds.intersects(expandedBox) && strokesOverlap(scribblePoints: pts, target: candidate, threshold: overlapThreshold) {
                 erased.append(candidate)
             } else {
                 remaining.append(candidate)
@@ -116,16 +121,42 @@ enum ScribbleEraseService {
 
     private static func strokesOverlap(scribblePoints: [CGPoint], target: PKStroke, threshold: CGFloat) -> Bool {
         let targetPts = samplePoints(from: target)
+        guard !targetPts.isEmpty else { return false }
         let threshSq = threshold * threshold
-        for sp in scribblePoints {
-            for tp in targetPts {
+        if targetPts.count == 1 {
+            let tp = targetPts[0]
+            for sp in scribblePoints {
                 let dx = sp.x - tp.x
                 let dy = sp.y - tp.y
-                if dx * dx + dy * dy <= threshSq {
+                if dx * dx + dy * dy <= threshSq { return true }
+            }
+            return false
+        }
+        // Point-to-segment distance check ensures even sparse/snapped long straight strokes are reliably erased
+        for sp in scribblePoints {
+            for i in 0..<(targetPts.count - 1) {
+                if pointToSegmentDistanceSquared(p: sp, a: targetPts[i], b: targetPts[i + 1]) <= threshSq {
                     return true
                 }
             }
         }
         return false
+    }
+
+    private static func pointToSegmentDistanceSquared(p: CGPoint, a: CGPoint, b: CGPoint) -> CGFloat {
+        let abx = b.x - a.x
+        let aby = b.y - a.y
+        let abLenSq = abx * abx + aby * aby
+        if abLenSq <= 0.0001 {
+            let dx = p.x - a.x
+            let dy = p.y - a.y
+            return dx * dx + dy * dy
+        }
+        let t = max(0, min(1, ((p.x - a.x) * abx + (p.y - a.y) * aby) / abLenSq))
+        let projX = a.x + t * abx
+        let projY = a.y + t * aby
+        let dx = p.x - projX
+        let dy = p.y - projY
+        return dx * dx + dy * dy
     }
 }

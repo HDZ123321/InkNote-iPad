@@ -22,6 +22,7 @@ struct NewDraftSheetView: View {
     @State private var selectedPreset: CanvasSizePreset = .infinite
     @State private var selectedTheme: CanvasTheme = .eyeCareGreen
     @State private var selectedPaper: PaperStyle = .blank
+    @State private var hasSubmitted: Bool = false
 
     private let presetColumns = [
         GridItem(.adaptive(minimum: 122, maximum: 150), spacing: 12)
@@ -63,7 +64,8 @@ struct NewDraftSheetView: View {
                         LiquidGlassSegmentedControl(
                             items: CreationCategory.allCases,
                             selection: $category,
-                            title: \.rawValue
+                            title: \.rawValue,
+                            embeddedInGlass: true
                         )
                         Spacer()
                     }
@@ -75,6 +77,10 @@ struct NewDraftSheetView: View {
                             .foregroundStyle(.secondary)
                         TextField("输入文稿名称（留空默认「未命名」）", text: $titleInput)
                             .font(.subheadline)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                createAndOpen()
+                            }
                         if !titleInput.isEmpty {
                             Button { titleInput = "" } label: {
                                 Image(systemName: "xmark.circle.fill")
@@ -251,6 +257,7 @@ struct NewDraftSheetView: View {
                         .shadow(color: Color.accentColor.opacity(0.28), radius: 10, y: 4)
                 }
                 .buttonStyle(.tactile(0.96))
+                .disabled(hasSubmitted)
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 16)
@@ -365,6 +372,8 @@ struct NewDraftSheetView: View {
     }
 
     private func createAndOpen() {
+        guard !hasSubmitted else { return }
+        hasSubmitted = true
         let trimmed = titleInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = trimmed.isEmpty ? "未命名" : trimmed
         let created: Draft

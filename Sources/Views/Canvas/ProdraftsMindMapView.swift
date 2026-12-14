@@ -40,6 +40,9 @@ struct ProdraftsMindMapCard: View {
     @State private var liveNodeFontDelta: CGFloat = 0
     @State private var isScalingNodeFont = false
     @State private var activeNodePanel: NodeSubPanel? = nil
+    @GestureState private var isMoveGestureActive = false
+    @GestureState private var isScaleMapGestureActive = false
+    @GestureState private var isScaleNodeFontGestureActive = false
 
     private enum NodeSubPanel { case color, fontSize, style }
 
@@ -48,7 +51,7 @@ struct ProdraftsMindMapCard: View {
     private let wholeBoxHandlePad: CGFloat = 28
 
     private var handleScale: CGFloat {
-        max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale)))
+        max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale)))
     }
 
     private var effectiveScale: CGFloat {
@@ -107,13 +110,31 @@ struct ProdraftsMindMapCard: View {
                 activeNodePanel = nil
             }
         }
+        .onChange(of: isMoveGestureActive) { _, active in
+            if !active && (isDraggingMap || moveOffset != .zero) {
+                isDraggingMap = false
+                moveOffset = .zero
+            }
+        }
+        .onChange(of: isScaleMapGestureActive) { _, active in
+            if !active && (isScalingMap || liveScaleDelta != 0) {
+                isScalingMap = false
+                liveScaleDelta = 0
+            }
+        }
+        .onChange(of: isScaleNodeFontGestureActive) { _, active in
+            if !active && (isScalingNodeFont || liveNodeFontDelta != 0) {
+                isScalingNodeFont = false
+                liveNodeFontDelta = 0
+            }
+        }
         .onDisappear {
             hitTestRegistry?.measuredRects.removeValue(forKey: map.id)
         }
     }
 
     // MARK: - Stage (Tree + Whole-Map Blue Selection Box + 100%-Hittable Corner Scale Dots)
-    // CRITICAL: Background tap/drag and selection handles are attached via .background / .overlay
+    // CRITICAL: Background tap and selection handles are attached via .background / .overlay
     // on mindMapTreeCanvas so they NEVER expand greedily to 6000x6000!
 
     private var mindMapInteractiveStage: some View {
@@ -130,10 +151,9 @@ struct ProdraftsMindMapCard: View {
                             activeNodePanel = nil
                         }
                     }
-                    .gesture(mapMoveDragGesture)
             }
             .padding(wholeBoxHandlePad)
-            .gesture(mapMoveDragGesture)
+            .gesture(mapMoveDragGesture, including: editingNodeId != nil ? .subviews : .all)
             .overlay {
                 if isWholeMapBoxVisible {
                     wholeMapSelectionOverlay
@@ -155,6 +175,9 @@ struct ProdraftsMindMapCard: View {
 
     private var mapMoveDragGesture: some Gesture {
         DragGesture(minimumDistance: 3, coordinateSpace: .named("CanvasObjectsSpace"))
+            .updating($isMoveGestureActive) { _, state, _ in
+                state = true
+            }
             .onChanged { val in
                 guard isCanvasSelectMode && editingNodeId == nil else { return }
                 if !isMapSelected { onSelectMap() }
@@ -201,7 +224,7 @@ struct ProdraftsMindMapCard: View {
     @ViewBuilder
     private var floatingActionBar: some View {
         if isCanvasSelectMode && isMapSelected && !isDraggingMap && !isScalingMap {
-            let barScale = max(0.42, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
+            let barScale = max(0.32, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
             Group {
                 if let info = selectedNodeInfo {
                     VStack(spacing: 8) {
@@ -253,12 +276,14 @@ struct ProdraftsMindMapCard: View {
         .padding(.horizontal, max(54, 48 * s))
         .padding(.vertical, max(48, 42 * s))
         .backgroundPreferenceValue(MindMapNodeBoundsKey.self) { anchors in
-            GeometryReader { proxy in
-                Canvas { ctx, _ in
-                    drawConnections(from: map.root, anchors: anchors, proxy: proxy, ctx: &ctx, isRoot: true, isLeftSide: false)
+            if settings.mindMapShowConnectors {
+                GeometryReader { proxy in
+                    Canvas { ctx, _ in
+                        drawConnections(from: map.root, anchors: anchors, proxy: proxy, ctx: &ctx, isRoot: true, isLeftSide: false)
+                    }
                 }
+                .allowsHitTesting(false)
             }
-            .allowsHitTesting(false)
         }
         // CRITICAL: Selected node chrome, green font-scale dot & sky-blue quick-add arrows render in a TOP overlay
         // above EVERY node in the tree -> NEVER covered by sibling nodes, NEVER clipped, 100% instant tap response!
@@ -308,6 +333,9 @@ struct ProdraftsMindMapCard: View {
                 .position(x: rect.maxX, y: rect.maxY)
                 .highPriorityGesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
+                        .updating($isScaleNodeFontGestureActive) { _, state, _ in
+                            state = true
+                        }
                         .onChanged { val in
                             editingNodeId = nil
                             isScalingNodeFont = true
@@ -895,6 +923,9 @@ struct ProdraftsMindMapCard: View {
             .contentShape(Circle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .updating($isScaleMapGestureActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { val in
                         isScalingMap = true
                         let proj = (val.translation.width * signX + val.translation.height * signY) * 0.0034
@@ -975,16 +1006,27 @@ struct ProdraftsMindMapCard: View {
 
     private func addChild(to parentId: UUID, side: String) {
         let keepEditing = (editingNodeId != nil)
-        let newChildColor: String = {
-            if map.themeStyle == "colorful" {
-                return branchPalette[Int.random(in: 0..<branchPalette.count)]
-            }
-            return "#1C1C1E"
-        }()
+        let parentNode = findNodeInfo(id: parentId, in: map.root, isRoot: true, inheritedLeft: false)?.node
+        let resolvedColor: String
+        let resolvedFill: String
+        switch settings.mindMapNewNodeStyle {
+        case .duplicateNode:
+            resolvedColor = parentNode?.colorHex ?? "#1C1C1E"
+            resolvedFill = parentNode?.fillStyle ?? "plain"
+        case .rainbow:
+            resolvedColor = branchPalette[Int.random(in: 0..<branchPalette.count)]
+            resolvedFill = "plain"
+        case .defaultColor:
+            resolvedColor = (map.themeStyle == "colorful")
+                ? branchPalette[Int.random(in: 0..<branchPalette.count)]
+                : "#1C1C1E"
+            resolvedFill = "plain"
+        }
         let newNode = MindMapNode(
             title: "新想法",
-            colorHex: newChildColor,
+            colorHex: resolvedColor,
             fontSize: 17,
+            fillStyle: resolvedFill,
             side: side
         )
         updateNode(id: parentId) { parent in
@@ -1095,58 +1137,57 @@ private struct ProdraftsMindMapNodeCell: View {
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        Group {
-            if isEditingTitle {
-                // Zero outer tap gesture hijack over TextField while editing so cursor placement & text selection work cleanly
-                nodeSurface
-            } else {
-                nodeSurface
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) {
-                        onDoubleTapEdit()
-                    }
-                    .onTapGesture(count: 1) {
-                        onTapSelect()
-                    }
+        nodeSurface
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                guard !isEditingTitle else { return }
+                onDoubleTapEdit()
             }
-        }
-        .onAppear {
-            editingText = node.title
-            if isEditingTitle {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isFocused = true }
+            .onTapGesture(count: 1) {
+                guard !isEditingTitle else { return }
+                onTapSelect()
             }
-        }
-        .onChange(of: node.title) { _, val in
-            if !isEditingTitle && editingText != val {
-                editingText = val
-            }
-        }
-        .onChange(of: isFocused) { _, focused in
-            if !focused {
-                commitIfNeeded()
-            }
-        }
-        .onChange(of: isEditingTitle) { _, editing in
-            if editing {
+            .onAppear {
                 editingText = node.title
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isFocused = true }
-            } else {
-                commitIfNeeded()
-                isFocused = false
-            }
-        }
-        .onChange(of: focusRestoreToken) { _, _ in
-            guard isEditingTitle else { return }
-            commitIfNeeded()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
                 if isEditingTitle {
-                    isFocused = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isFocused = true }
                 }
             }
-        }
-        .onDisappear {
-            commitIfNeeded()
-        }
+            .onChange(of: node.title) { _, val in
+                if !isEditingTitle && editingText != val {
+                    editingText = val
+                }
+            }
+            .onChange(of: isFocused) { _, focused in
+                if !focused && isEditingTitle {
+                    commitIfNeeded()
+                }
+            }
+            .onChange(of: isEditingTitle) { _, editing in
+                if editing {
+                    editingText = node.title
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isFocused = true }
+                } else {
+                    commitIfNeeded()
+                    isFocused = false
+                }
+            }
+            .onChange(of: focusRestoreToken) { _, _ in
+                guard isEditingTitle else { return }
+                commitIfNeeded()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                    if isEditingTitle {
+                        isFocused = true
+                    }
+                }
+            }
+            .onDisappear {
+                // Only commit pending edits when this node was actually in active editing mode
+                // (prevents deleted nodes or unedited nodes from writing back stale values on disappear)
+                if isEditingTitle && isFocused {
+                    commitIfNeeded()
+                }
+            }
     }
 
     private var nodeSurface: some View {

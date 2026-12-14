@@ -6,7 +6,7 @@ import PencilKit
 /// handwriting-to-text OCR, send-to-AI, duplicate, rasterize-to-image, and animated dissolve delete.
 struct SmartLassoOverlayView: View {
     let drawing: PKDrawing
-    let canvasController: InfiniteCanvasController
+    @ObservedObject var canvasController: InfiniteCanvasController
     let isDarkCanvas: Bool
 
     let onMoveStrokes: (Set<Int>, CGSize) -> Void
@@ -27,6 +27,7 @@ struct SmartLassoOverlayView: View {
     @State private var scaleFactor: CGFloat = 1.0
     @State private var isDraggingSelection = false
     @State private var isScalingSelection = false
+    @GestureState private var isLassoDragActive: Bool = false
     @GestureState private var isMoveGestureActive: Bool = false
     @GestureState private var isScaleGestureActive: Bool = false
 
@@ -52,8 +53,19 @@ struct SmartLassoOverlayView: View {
                 // Fullscreen Lasso Capture Layer
                 Color.clear
                     .contentShape(Rectangle())
+                    .onTapGesture {
+                        if !selectedIndices.isEmpty || showColorRow {
+                            withAnimation(.snappy) {
+                                selectedIndices.removeAll()
+                                showColorRow = false
+                            }
+                        }
+                    }
                     .gesture(
-                        DragGesture(minimumDistance: 2)
+                        DragGesture(minimumDistance: 3)
+                            .updating($isLassoDragActive) { _, state, _ in
+                                state = true
+                            }
                             .onChanged { value in
                                 if lassoScreenPoints.isEmpty {
                                     // Starting a new lasso clears previous selection
@@ -61,7 +73,14 @@ struct SmartLassoOverlayView: View {
                                     showColorRow = false
                                     lassoScreenPoints = [value.startLocation]
                                 }
-                                lassoScreenPoints.append(value.location)
+                                if let prev = lassoScreenPoints.last {
+                                    let d = hypot(value.location.x - prev.x, value.location.y - prev.y)
+                                    if d >= 3.0 && lassoScreenPoints.count < 600 {
+                                        lassoScreenPoints.append(value.location)
+                                    }
+                                } else {
+                                    lassoScreenPoints.append(value.location)
+                                }
                             }
                             .onEnded { value in
                                 finishLassoSelection(endPoint: value.location)
@@ -117,8 +136,10 @@ struct SmartLassoOverlayView: View {
                                 .frame(width: 28, height: 28)
                                 .background(Color.accentColor.gradient, in: Circle())
                                 .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+                                .frame(width: 40, height: 40)
+                                .contentShape(Circle())
                                 .offset(x: 12, y: 12)
-                                .gesture(
+                                .highPriorityGesture(
                                     DragGesture(minimumDistance: 2, coordinateSpace: .named("SmartLassoSpace"))
                                         .updating($isScaleGestureActive) { _, state, _ in
                                             state = true
@@ -211,6 +232,11 @@ struct SmartLassoOverlayView: View {
         .onChange(of: drawing.strokes.count) { _, newCount in
             // Prune out-of-range indices safely
             selectedIndices = selectedIndices.filter { $0 < newCount }
+        }
+        .onChange(of: isLassoDragActive) { _, active in
+            if !active && !lassoScreenPoints.isEmpty {
+                lassoScreenPoints.removeAll()
+            }
         }
         .onChange(of: isMoveGestureActive) { _, active in
             if !active && (isDraggingSelection || moveDeltaScreen != .zero) {

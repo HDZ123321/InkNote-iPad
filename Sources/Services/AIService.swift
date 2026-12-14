@@ -60,9 +60,9 @@ enum AIQuickAction: String, CaseIterable, Identifiable {
         case .quiz:
             return "请根据我的笔记内容，出 4 道带解析的单项选择题检验我的掌握程度："
         case .flashcards:
-            return "请将我的笔记整理成「正面问题 / 背面答案」格式的复习闪卡（5~8 组）："
+            return "请基于我的笔记生成 5–8 张高价值复习抽背闪卡，严格只按以下格式逐组输出（不要输出多余开场白或编号前缀）：\nQ: 清晰具体的问题\nA: 简洁准确的答案"
         case .mindMap:
-            return "请将我的笔记整理成标准的 Markdown 层级思维导图大纲（仅使用 # 中心主题 和 - / 缩进 - 表示层级，不要额外废话），以便我直接导入画布生成思维导图："
+            return "请将我的笔记整理成标准的 Markdown 层级思维导图大纲（仅使用 # 中心主题、## 一级分支 和 - / 缩进 - 表示层级，不要额外废话），以便我直接导入画布生成思维导图："
         }
     }
 }
@@ -96,6 +96,71 @@ enum AIServiceError: LocalizedError {
 }
 
 enum AIService {
+    private static let maxCanvasContextChars = 16_000
+
+    private static func normalizedChatCompletionsURL(from rawBaseURL: String) -> URL? {
+        let trimmed = rawBaseURL
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty,
+              let parsed = URL(string: trimmed),
+              let scheme = parsed.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = parsed.host,
+              !host.isEmpty else {
+            return nil
+        }
+        if trimmed.lowercased().hasSuffix("/chat/completions") {
+            return URL(string: trimmed)
+        }
+        return URL(string: "\(trimmed)/chat/completions")
+    }
+
+    private static func isReasoningModel(_ model: String) -> Bool {
+        let lower = model.lowercased()
+        return lower.hasPrefix("o1")
+            || lower.hasPrefix("o3")
+            || lower.hasPrefix("o4")
+            || lower.hasPrefix("gpt-5")
+            || lower.contains("deepseek-reasoner")
+            || lower.contains("qwq")
+    }
+
+    private static func extractAssistantText(from json: [String: Any]) throws -> String? {
+        if let errObj = json["error"] as? [String: Any] {
+            let msg = (errObj["message"] as? String)
+                ?? (errObj["msg"] as? String)
+                ?? String(describing: errObj)
+            throw AIServiceError.httpError(200, msg)
+        } else if let errStr = json["error"] as? String, !errStr.isEmpty {
+            throw AIServiceError.httpError(200, errStr)
+        }
+
+        guard let choices = json["choices"] as? [[String: Any]],
+              let first = choices.first,
+              let message = first["message"] as? [String: Any] else {
+            return nil
+        }
+
+        if let strContent = message["content"] as? String {
+            let cleaned = strContent.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty { return cleaned }
+        } else if let parts = message["content"] as? [[String: Any]] {
+            let joined = parts.compactMap { part -> String? in
+                if let text = part["text"] as? String { return text }
+                if let textObj = part["text"] as? [String: Any], let val = textObj["value"] as? String { return val }
+                return nil
+            }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty { return joined }
+        }
+
+        if let reasoning = message["reasoning_content"] as? String {
+            let cleaned = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        return nil
+    }
+
     static func sendChat(
         history: [AIMessage],
         userPrompt: String,
@@ -107,26 +172,32 @@ enum AIService {
             throw AIServiceError.missingAPIKey
         }
 
-        let base = settings.aiBaseURL
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(base)/chat/completions") else {
+        guard let url = normalizedChatCompletionsURL(from: settings.aiBaseURL) else {
             throw AIServiceError.invalidURL
+        }
+
+        let maxDepth = max(2, min(6, settings.aiOutlineMaxDepth))
+        var systemSections: [String] = [
+            "你是 InkNote iPad 无边草稿笔记应用中的内置学习与效率 AI 助手。风格要求：\(settings.aiReplyStyle.systemInstruction) 适合在 iPad 侧边悬浮窗口阅读。生成大纲或思维导图时，层级深度不超过 \(maxDepth) 级。"
+        ]
+
+        let trimmedContext = canvasContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedContext.isEmpty {
+            let safeContext: String
+            if trimmedContext.count > maxCanvasContextChars {
+                safeContext = String(trimmedContext.prefix(maxCanvasContextChars)) + "\n…（上下文过长，已自动截断）"
+            } else {
+                safeContext = trimmedContext
+            }
+            systemSections.append("以下是用户当前画布上的文字、思维导图与手写 OCR 识别内容，供你作为上下文参考：\n\(safeContext)")
         }
 
         var payloadMessages: [[String: Any]] = [
             [
                 "role": "system",
-                "content": "你是 InkNote iPad 无边草稿笔记应用中的内置学习与效率 AI 助手。风格要求：\(settings.aiReplyStyle.systemInstruction) 适合在 iPad 侧边悬浮窗口阅读。"
+                "content": systemSections.joined(separator: "\n\n")
             ]
         ]
-
-        if !canvasContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            payloadMessages.append([
-                "role": "system",
-                "content": "以下是用户当前画布上的文字、思维导图与手写 OCR 识别内容，供你作为上下文参考：\n\(canvasContext)"
-            ])
-        }
 
         for msg in history.suffix(8) {
             payloadMessages.append([
@@ -140,18 +211,23 @@ enum AIService {
             "content": userPrompt
         ])
 
-        let body: [String: Any] = [
-            "model": settings.aiModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "gpt-4o-mini" : settings.aiModel,
-            "messages": payloadMessages,
-            "temperature": 0.6
+        let trimmedModel = settings.aiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedModel = trimmedModel.isEmpty ? "gpt-4o-mini" : trimmedModel
+
+        var body: [String: Any] = [
+            "model": resolvedModel,
+            "messages": payloadMessages
         ]
+        if !isReasoningModel(resolvedModel) {
+            body["temperature"] = 0.6
+        }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        request.timeoutInterval = 45
+        request.timeoutInterval = 120
 
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -160,11 +236,9 @@ enum AIService {
         }
 
         if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let choices = json["choices"] as? [[String: Any]],
-           let first = choices.first,
-           let message = first["message"] as? [String: Any],
-           let content = message["content"] as? String {
-            return content.trimmingCharacters(in: .whitespacesAndNewlines)
+           let text = try extractAssistantText(from: json),
+           !text.isEmpty {
+            return text
         }
 
         throw AIServiceError.emptyResponse

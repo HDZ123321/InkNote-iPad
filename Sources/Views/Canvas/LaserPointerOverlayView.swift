@@ -14,22 +14,38 @@ struct LaserPointerOverlayView: View {
     @State private var headPoint: CGPoint? = nil
     @State private var isAnimatingFade: Bool = false
     @State private var idleStopTask: Task<Void, Never>? = nil
+    @GestureState private var isDraggingLaser: Bool = false
 
     private let fadeDuration: TimeInterval = 1.15
+
+    private func finishLaserStroke() {
+        headPoint = nil
+        currentStrokeId = UUID()
+        idleStopTask?.cancel()
+        let delayNs = UInt64((fadeDuration + 0.15) * 1_000_000_000)
+        idleStopTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled else { return }
+            let now = Date()
+            points.removeAll { now.timeIntervalSince($0.time) >= fadeDuration }
+            if headPoint == nil && points.isEmpty {
+                isAnimatingFade = false
+            }
+        }
+    }
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isAnimatingFade && headPoint == nil)) { timeline in
             let now = timeline.date
             Canvas { context, _ in
-                let active = points.filter { now.timeIntervalSince($0.time) < fadeDuration }
-                let grouped = Dictionary(grouping: active, by: \.strokeId)
-
-                for (_, strokePoints) in grouped {
-                    guard strokePoints.count >= 2 else { continue }
-                    for i in 1..<strokePoints.count {
-                        let p0 = strokePoints[i - 1]
-                        let p1 = strokePoints[i]
+                // Draw ordered segments directly without per-frame Dictionary allocation
+                if points.count >= 2 {
+                    for i in 1..<points.count {
+                        let p0 = points[i - 1]
+                        let p1 = points[i]
+                        guard p0.strokeId == p1.strokeId else { continue }
                         let age = now.timeIntervalSince(p1.time)
+                        guard age >= 0 && age < fadeDuration else { continue }
                         let progress = max(0, 1.0 - age / fadeDuration)
                         var seg = Path()
                         seg.move(to: p0.point)
@@ -60,6 +76,9 @@ struct LaserPointerOverlayView: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($isDraggingLaser) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { value in
                         idleStopTask?.cancel()
                         idleStopTask = nil
@@ -71,24 +90,20 @@ struct LaserPointerOverlayView: View {
                         points.append(TrailPoint(point: value.location, time: nowTime, strokeId: currentStrokeId))
                         if points.count > 240 {
                             points.removeAll { nowTime.timeIntervalSince($0.time) > fadeDuration }
-                        }
-                    }
-                    .onEnded { _ in
-                        headPoint = nil
-                        currentStrokeId = UUID()
-                        idleStopTask?.cancel()
-                        let delayNs = UInt64((fadeDuration + 0.15) * 1_000_000_000)
-                        idleStopTask = Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: delayNs)
-                            guard !Task.isCancelled else { return }
-                            let now = Date()
-                            points.removeAll { now.timeIntervalSince($0.time) >= fadeDuration }
-                            if headPoint == nil && points.isEmpty {
-                                isAnimatingFade = false
+                            if points.count > 240 {
+                                points.removeFirst(points.count - 240)
                             }
                         }
                     }
+                    .onEnded { _ in
+                        finishLaserStroke()
+                    }
             )
+        }
+        .onChange(of: isDraggingLaser) { _, active in
+            if !active && headPoint != nil {
+                finishLaserStroke()
+            }
         }
         .onDisappear {
             idleStopTask?.cancel()

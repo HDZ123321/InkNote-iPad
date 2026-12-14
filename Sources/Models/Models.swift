@@ -254,6 +254,19 @@ struct ToolBrushConfig: Codable, Equatable {
     var colorHex: String
     var width: Double
     var opacity: Double = 1.0
+
+    init(colorHex: String, width: Double, opacity: Double = 1.0) {
+        self.colorHex = colorHex
+        self.width = width
+        self.opacity = opacity
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex) ?? "#1C1C1E"
+        width = try c.decodeIfPresent(Double.self, forKey: .width) ?? 3.5
+        opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 1.0
+    }
 }
 
 // MARK: - Canvas Embedded Objects
@@ -386,6 +399,38 @@ struct CanvasFileCardItem: Identifiable, Codable, Hashable {
     var y: Double
     var width: Double = 560
     var height: Double = 720
+
+    init(
+        id: UUID = UUID(),
+        fileName: String,
+        displayName: String,
+        fileExtension: String,
+        x: Double,
+        y: Double,
+        width: Double = 560,
+        height: Double = 720
+    ) {
+        self.id = id
+        self.fileName = fileName
+        self.displayName = displayName
+        self.fileExtension = fileExtension
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        fileName = try c.decodeIfPresent(String.self, forKey: .fileName) ?? ""
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? "未命名文档"
+        fileExtension = try c.decodeIfPresent(String.self, forKey: .fileExtension) ?? ""
+        x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 1200
+        y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 1200
+        width = try c.decodeIfPresent(Double.self, forKey: .width) ?? 560
+        height = try c.decodeIfPresent(Double.self, forKey: .height) ?? 720
+    }
 }
 
 /// Incoming file shared into InkNote from iPadOS Files / WPS / WeChat / Safari
@@ -401,7 +446,7 @@ struct IncomingSharedFile: Identifiable, Equatable {
     }
     var isPDF: Bool { fileExtension == "pdf" }
     var isOfficeOrRichDoc: Bool {
-        ["docx", "doc", "rtf", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm"].contains(fileExtension)
+        ["docx", "doc", "rtf", "rtfd", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm"].contains(fileExtension)
     }
     var isPlainTextOrMarkdown: Bool {
         ["txt", "md", "markdown"].contains(fileExtension)
@@ -419,6 +464,38 @@ struct CanvasTapeItem: Identifiable, Codable, Hashable {
     var colorHex: String = "#FFCC00"
     var label: String = "轻点揭示"
     var isRevealed: Bool = false
+
+    init(
+        id: UUID = UUID(),
+        x: Double,
+        y: Double,
+        width: Double = 220,
+        height: Double = 46,
+        colorHex: String = "#FFCC00",
+        label: String = "轻点揭示",
+        isRevealed: Bool = false
+    ) {
+        self.id = id
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.colorHex = colorHex
+        self.label = label
+        self.isRevealed = isRevealed
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 1200
+        y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 1200
+        width = try c.decodeIfPresent(Double.self, forKey: .width) ?? 220
+        height = try c.decodeIfPresent(Double.self, forKey: .height) ?? 46
+        colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex) ?? "#FFCC00"
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? "轻点揭示"
+        isRevealed = try c.decodeIfPresent(Bool.self, forKey: .isRevealed) ?? false
+    }
 }
 
 enum CanvasShapeKind: String, Codable, CaseIterable, Identifiable {
@@ -464,6 +541,41 @@ struct CanvasShapeItem: Identifiable, Codable, Hashable {
     var strokeColorHex: String = "#007AFF"
     var fillOpacity: Double = 0.14
     var label: String = ""
+
+    init(
+        id: UUID = UUID(),
+        kind: CanvasShapeKind = .roundedRect,
+        x: Double,
+        y: Double,
+        width: Double = 180,
+        height: Double = 110,
+        strokeColorHex: String = "#007AFF",
+        fillOpacity: Double = 0.14,
+        label: String = ""
+    ) {
+        self.id = id
+        self.kind = kind
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.strokeColorHex = strokeColorHex
+        self.fillOpacity = fillOpacity
+        self.label = label
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        kind = (try? c.decodeIfPresent(CanvasShapeKind.self, forKey: .kind)) ?? .roundedRect
+        x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 1200
+        y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 1200
+        width = try c.decodeIfPresent(Double.self, forKey: .width) ?? 180
+        height = try c.decodeIfPresent(Double.self, forKey: .height) ?? 110
+        strokeColorHex = try c.decodeIfPresent(String.self, forKey: .strokeColorHex) ?? "#007AFF"
+        fillOpacity = try c.decodeIfPresent(Double.self, forKey: .fillOpacity) ?? 0.14
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
+    }
 }
 
 struct CanvasTableItem: Identifiable, Codable, Hashable {
@@ -524,6 +636,41 @@ struct CanvasStickerItem: Identifiable, Codable, Hashable {
     var y: Double
     var scale: Double = 1.0
     var rotationDegrees: Double = 0
+
+    init(
+        id: UUID = UUID(),
+        text: String,
+        symbolName: String? = nil,
+        colorHex: String = "#FF9500",
+        isBadge: Bool = true,
+        x: Double,
+        y: Double,
+        scale: Double = 1.0,
+        rotationDegrees: Double = 0
+    ) {
+        self.id = id
+        self.text = text
+        self.symbolName = symbolName
+        self.colorHex = colorHex
+        self.isBadge = isBadge
+        self.x = x
+        self.y = y
+        self.scale = scale
+        self.rotationDegrees = rotationDegrees
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        symbolName = try c.decodeIfPresent(String.self, forKey: .symbolName)
+        colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex) ?? "#FF9500"
+        isBadge = try c.decodeIfPresent(Bool.self, forKey: .isBadge) ?? true
+        x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 1200
+        y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 1200
+        scale = try c.decodeIfPresent(Double.self, forKey: .scale) ?? 1.0
+        rotationDegrees = try c.decodeIfPresent(Double.self, forKey: .rotationDegrees) ?? 0
+    }
 }
 
 /// Reusable user-created custom sticker in the personal Sticker Pack
@@ -533,6 +680,29 @@ struct CustomStickerPreset: Identifiable, Codable, Hashable {
     var symbolName: String? = nil
     var colorHex: String = "#007AFF"
     var isBadge: Bool = true
+
+    init(
+        id: UUID = UUID(),
+        text: String,
+        symbolName: String? = nil,
+        colorHex: String = "#007AFF",
+        isBadge: Bool = true
+    ) {
+        self.id = id
+        self.text = text
+        self.symbolName = symbolName
+        self.colorHex = colorHex
+        self.isBadge = isBadge
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        symbolName = try c.decodeIfPresent(String.self, forKey: .symbolName)
+        colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex) ?? "#007AFF"
+        isBadge = try c.decodeIfPresent(Bool.self, forKey: .isBadge) ?? true
+    }
 }
 
 /// Embedded live Web Card on canvas (画布网页卡片)
@@ -544,6 +714,35 @@ struct CanvasWebCardItem: Identifiable, Codable, Hashable {
     var y: Double
     var width: Double = 460
     var height: Double = 360
+
+    init(
+        id: UUID = UUID(),
+        title: String = "网页卡片",
+        urlString: String = "https://zh.wikipedia.org",
+        x: Double,
+        y: Double,
+        width: Double = 460,
+        height: Double = 360
+    ) {
+        self.id = id
+        self.title = title
+        self.urlString = urlString
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "网页卡片"
+        urlString = try c.decodeIfPresent(String.self, forKey: .urlString) ?? "https://zh.wikipedia.org"
+        x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 1200
+        y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 1200
+        width = try c.decodeIfPresent(Double.self, forKey: .width) ?? 460
+        height = try c.decodeIfPresent(Double.self, forKey: .height) ?? 360
+    }
 }
 
 /// Math Formula Card on canvas (画布数学公式)
@@ -850,6 +1049,41 @@ struct DraftBookmark: Identifiable, Codable, Hashable {
     var offsetY: Double
     var zoomScale: Double
     var createdAt: Date = Date()
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        pinX: Double = 1200,
+        pinY: Double = 1200,
+        colorHex: String = "#FF3B30",
+        offsetX: Double,
+        offsetY: Double,
+        zoomScale: Double,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.pinX = pinX
+        self.pinY = pinY
+        self.colorHex = colorHex
+        self.offsetX = offsetX
+        self.offsetY = offsetY
+        self.zoomScale = zoomScale
+        self.createdAt = createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "视图"
+        pinX = try c.decodeIfPresent(Double.self, forKey: .pinX) ?? 1200
+        pinY = try c.decodeIfPresent(Double.self, forKey: .pinY) ?? 1200
+        colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex) ?? "#FF3B30"
+        offsetX = try c.decodeIfPresent(Double.self, forKey: .offsetX) ?? 0
+        offsetY = try c.decodeIfPresent(Double.self, forKey: .offsetY) ?? 0
+        zoomScale = try c.decodeIfPresent(Double.self, forKey: .zoomScale) ?? 1.0
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+    }
 }
 
 /// Audio recording attached to a draft
@@ -859,6 +1093,29 @@ struct AudioRecordingItem: Identifiable, Codable, Hashable {
     var fileName: String
     var duration: Double
     var createdAt: Date = Date()
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        fileName: String,
+        duration: Double,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.fileName = fileName
+        self.duration = duration
+        self.createdAt = createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "课堂录音"
+        fileName = try c.decodeIfPresent(String.self, forKey: .fileName) ?? ""
+        duration = try c.decodeIfPresent(Double.self, forKey: .duration) ?? 0
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+    }
 }
 
 /// Page item for Paged Notes & Imported PDFs
@@ -869,6 +1126,32 @@ struct DraftPage: Identifiable, Codable, Hashable {
     var rotationDegrees: Int = 0
     var isBookmarked: Bool = false
     var label: String = ""
+
+    init(
+        id: UUID = UUID(),
+        pdfPageIndex: Int? = nil,
+        paperStyle: PaperStyle = .lined,
+        rotationDegrees: Int = 0,
+        isBookmarked: Bool = false,
+        label: String = ""
+    ) {
+        self.id = id
+        self.pdfPageIndex = pdfPageIndex
+        self.paperStyle = paperStyle
+        self.rotationDegrees = rotationDegrees
+        self.isBookmarked = isBookmarked
+        self.label = label
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        pdfPageIndex = try c.decodeIfPresent(Int.self, forKey: .pdfPageIndex)
+        paperStyle = (try? c.decodeIfPresent(PaperStyle.self, forKey: .paperStyle)) ?? .lined
+        rotationDegrees = try c.decodeIfPresent(Int.self, forKey: .rotationDegrees) ?? 0
+        isBookmarked = try c.decodeIfPresent(Bool.self, forKey: .isBookmarked) ?? false
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
+    }
 }
 
 // MARK: - Flashcard (Learn Mode)
@@ -881,7 +1164,20 @@ struct LearnFlashcard: Identifiable, Hashable {
     static func parse(from aiReply: String) -> [LearnFlashcard] {
         let lines = aiReply.components(separatedBy: .newlines)
         var cards: [LearnFlashcard] = []
-        var currentFront: String?
+        var currentFrontLines: [String] = []
+        var currentBackLines: [String] = []
+        var state: Int = 0 // 0 = idle, 1 = reading front, 2 = reading back
+
+        func flushCardIfReady() {
+            let front = currentFrontLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            let back = currentBackLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !front.isEmpty && !back.isEmpty {
+                cards.append(LearnFlashcard(front: front, back: back))
+            }
+            currentFrontLines.removeAll()
+            currentBackLines.removeAll()
+            state = 0
+        }
 
         func normalizeCardLine(_ raw: String) -> String {
             var line = raw
@@ -917,33 +1213,113 @@ struct LearnFlashcard: Identifiable, Hashable {
             return line
         }
 
-        func extractAfterLabel(_ line: String, prefixes: [String]) -> String? {
-            guard let colonIdx = line.firstIndex(where: { $0 == ":" || $0 == "：" }) else { return nil }
-            let rawLabel = String(line[..<colonIdx]).trimmingCharacters(in: .whitespaces)
-            let labelNoDigits = rawLabel.filter { !($0.isASCII && $0.isNumber) && !$0.isWhitespace }.lowercased()
-            let lowerLine = line.lowercased()
-            let matched = prefixes.contains(where: { prefix in
-                labelNoDigits == prefix || lowerLine.hasPrefix(prefix + ":") || lowerLine.hasPrefix(prefix + "：")
-            })
-            guard matched else { return nil }
-            let body = String(line[line.index(after: colonIdx)...])
-                .replacingOccurrences(of: "**", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return body.isEmpty ? nil : body
+        let frontPrefixes = ["q", "question", "front", "问", "问题", "正面", "正面问题", "题目", "考点"]
+        let backPrefixes = ["a", "answer", "back", "答", "答案", "背面", "背面答案", "解析", "解答"]
+
+        func matchLabel(_ line: String, prefixes: [String]) -> (matched: Bool, body: String) {
+            // Support bracketed labels like 【正面】xxx or [Q1] xxx
+            if (line.hasPrefix("【") || line.hasPrefix("[")) {
+                let closeChar: Character = line.hasPrefix("【") ? "】" : "]"
+                if let closeIdx = line.firstIndex(of: closeChar) {
+                    let inside = String(line[line.index(after: line.startIndex)..<closeIdx])
+                        .filter { !($0.isASCII && $0.isNumber) && !$0.isWhitespace }
+                        .lowercased()
+                    if prefixes.contains(inside) {
+                        var rest = String(line[line.index(after: closeIdx)...]).trimmingCharacters(in: .whitespaces)
+                        if rest.hasPrefix(":") || rest.hasPrefix("：") {
+                            rest = String(rest.dropFirst()).trimmingCharacters(in: .whitespaces)
+                        }
+                        return (true, rest)
+                    }
+                }
+            }
+
+            // Support colon labels ("Q: xxx", "正面问题：xxx") or "Q1. xxx"
+            if let colonIdx = line.firstIndex(where: { $0 == ":" || $0 == "：" }) {
+                let rawLabel = String(line[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+                let cleanedLabel = rawLabel
+                    .filter { !($0.isASCII && $0.isNumber) && !$0.isWhitespace && $0 != "【" && $0 != "】" && $0 != "[" && $0 != "]" }
+                    .lowercased()
+                let lowerLine = line.lowercased()
+                let matched = prefixes.contains(where: { prefix in
+                    cleanedLabel == prefix || lowerLine.hasPrefix(prefix + ":") || lowerLine.hasPrefix(prefix + "：")
+                })
+                if matched {
+                    let body = String(line[line.index(after: colonIdx)...])
+                        .replacingOccurrences(of: "**", with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (true, body)
+                }
+            }
+
+            // Support "Q1. xxx" / "A1. xxx"
+            if let sepIdx = line.firstIndex(where: { $0 == "." || $0 == "、" }) {
+                let rawLabel = String(line[..<sepIdx]).trimmingCharacters(in: .whitespaces)
+                let cleanedLabel = rawLabel.filter { !($0.isASCII && $0.isNumber) && !$0.isWhitespace }.lowercased()
+                if prefixes.contains(cleanedLabel) && rawLabel.count <= 8 {
+                    let body = String(line[line.index(after: sepIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (true, body)
+                }
+            }
+
+            return (false, "")
         }
 
         for raw in lines {
             let line = normalizeCardLine(raw)
-            if line.isEmpty { continue }
+            if line.isEmpty {
+                if state == 2 && !currentBackLines.isEmpty {
+                    flushCardIfReady()
+                }
+                continue
+            }
+            if line == "---" || line == "***" || line == "___" {
+                if state == 2 { flushCardIfReady() }
+                continue
+            }
 
-            if let front = extractAfterLabel(line, prefixes: ["q", "question", "front", "问", "问题", "正面"]) {
-                currentFront = front
-            } else if let front = currentFront,
-                      let back = extractAfterLabel(line, prefixes: ["a", "answer", "back", "答", "答案", "背面"]) {
-                cards.append(LearnFlashcard(front: front, back: back))
-                currentFront = nil
+            let frontHit = matchLabel(line, prefixes: frontPrefixes)
+            if frontHit.matched {
+                if state == 2 { flushCardIfReady() }
+                else {
+                    currentFrontLines.removeAll()
+                    currentBackLines.removeAll()
+                }
+                state = 1
+                if !frontHit.body.isEmpty {
+                    // Handle single-line "正面：xxx / 背面：yyy"
+                    if let splitRange = frontHit.body.range(of: "背面：") ?? frontHit.body.range(of: "背面:") ?? frontHit.body.range(of: "A:") ?? frontHit.body.range(of: "A：") {
+                        let f = String(frontHit.body[..<splitRange.lowerBound]).trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "/|｜;；")))
+                        let b = String(frontHit.body[splitRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !f.isEmpty { currentFrontLines.append(f) }
+                        if !b.isEmpty {
+                            currentBackLines.append(b)
+                            state = 2
+                        }
+                    } else {
+                        currentFrontLines.append(frontHit.body)
+                    }
+                }
+                continue
+            }
+
+            let backHit = matchLabel(line, prefixes: backPrefixes)
+            if backHit.matched && (state == 1 || !currentFrontLines.isEmpty) {
+                state = 2
+                if !backHit.body.isEmpty {
+                    currentBackLines.append(backHit.body)
+                }
+                continue
+            }
+
+            // Multiline continuation for front or back
+            if state == 1 {
+                currentFrontLines.append(line)
+            } else if state == 2 {
+                currentBackLines.append(line)
             }
         }
+        flushCardIfReady()
         return cards
     }
 }
@@ -955,6 +1331,21 @@ struct Folder: Identifiable, Codable, Hashable {
     var name: String
     var icon: String = "folder"
     var createdAt: Date = Date()
+
+    init(id: UUID = UUID(), name: String, icon: String = "folder", createdAt: Date = Date()) {
+        self.id = id
+        self.name = name
+        self.icon = icon
+        self.createdAt = createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "未命名文件夹"
+        icon = try c.decodeIfPresent(String.self, forKey: .icon) ?? "folder"
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+    }
 }
 
 struct Draft: Identifiable, Codable, Hashable {
@@ -1412,6 +1803,7 @@ struct AppSettings: Codable, Equatable {
     var gifPauseByDefault: Bool = true
     var scanLayoutDirection: ScanLayoutDirection = .horizontal
     var askImportLayoutDirection: Bool = true
+    var defaultPDFImportAsCanvas: Bool = true
 
     // AI 设置
     var aiBaseURL: String = "https://api.openai.com/v1"
@@ -1516,8 +1908,9 @@ struct AppSettings: Codable, Equatable {
         compressImagesInfinite = try c.decodeIfPresent(Bool.self, forKey: .compressImagesInfinite) ?? d.compressImagesInfinite
         compressImagesNotes = try c.decodeIfPresent(Bool.self, forKey: .compressImagesNotes) ?? d.compressImagesNotes
         gifPauseByDefault = try c.decodeIfPresent(Bool.self, forKey: .gifPauseByDefault) ?? d.gifPauseByDefault
-        scanLayoutDirection = try c.decodeIfPresent(ScanLayoutDirection.self, forKey: .scanLayoutDirection) ?? d.scanLayoutDirection
+        scanLayoutDirection = (try? c.decodeIfPresent(ScanLayoutDirection.self, forKey: .scanLayoutDirection)) ?? d.scanLayoutDirection
         askImportLayoutDirection = try c.decodeIfPresent(Bool.self, forKey: .askImportLayoutDirection) ?? d.askImportLayoutDirection
+        defaultPDFImportAsCanvas = try c.decodeIfPresent(Bool.self, forKey: .defaultPDFImportAsCanvas) ?? d.defaultPDFImportAsCanvas
         aiBaseURL = try c.decodeIfPresent(String.self, forKey: .aiBaseURL) ?? d.aiBaseURL
         aiAPIKey = try c.decodeIfPresent(String.self, forKey: .aiAPIKey) ?? d.aiAPIKey
         aiModel = try c.decodeIfPresent(String.self, forKey: .aiModel) ?? d.aiModel
@@ -1575,9 +1968,35 @@ enum DraftSortOption: String, CaseIterable, Identifiable {
     }
 }
 
+/// Lossy array decoder that skips individual corrupted items instead of failing the entire snapshot.
+private struct AnyDecodableDrop: Decodable {}
+
 struct StoreSnapshot: Codable {
     var folders: [Folder]
     var drafts: [Draft]
+
+    init(folders: [Folder], drafts: [Draft]) {
+        self.folders = folders
+        self.drafts = drafts
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        folders = (try? c.decodeIfPresent([Folder].self, forKey: .folders)) ?? []
+        if var unkeyed = try? c.nestedUnkeyedContainer(forKey: .drafts) {
+            var decoded: [Draft] = []
+            while !unkeyed.isAtEnd {
+                if let item = try? unkeyed.decode(Draft.self) {
+                    decoded.append(item)
+                } else {
+                    _ = try? unkeyed.decode(AnyDecodableDrop.self)
+                }
+            }
+            drafts = decoded
+        } else {
+            drafts = (try? c.decodeIfPresent([Draft].self, forKey: .drafts)) ?? []
+        }
+    }
 }
 
 struct BackupPayload: Codable {
@@ -1586,6 +2005,33 @@ struct BackupPayload: Codable {
     var folders: [Folder]
     var drafts: [Draft]
     var drawings: [String: String]
+    var pageDrawings: [String: String] = [:]
+
+    init(
+        version: Int = 4,
+        exportedAt: Date = Date(),
+        folders: [Folder],
+        drafts: [Draft],
+        drawings: [String: String],
+        pageDrawings: [String: String] = [:]
+    ) {
+        self.version = version
+        self.exportedAt = exportedAt
+        self.folders = folders
+        self.drafts = drafts
+        self.drawings = drawings
+        self.pageDrawings = pageDrawings
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 3
+        exportedAt = try c.decodeIfPresent(Date.self, forKey: .exportedAt) ?? Date()
+        folders = (try? c.decodeIfPresent([Folder].self, forKey: .folders)) ?? []
+        drafts = (try? c.decodeIfPresent([Draft].self, forKey: .drafts)) ?? []
+        drawings = (try? c.decodeIfPresent([String: String].self, forKey: .drawings)) ?? [:]
+        pageDrawings = (try? c.decodeIfPresent([String: String].self, forKey: .pageDrawings)) ?? [:]
+    }
 }
 
 // MARK: - Color Hex Helper
@@ -1629,10 +2075,25 @@ extension UIColor {
         var g: CGFloat = 0
         var b: CGFloat = 0
         var a: CGFloat = 0
-        getRed(&r, green: &g, blue: &b, alpha: &a)
-        let ri = Int(max(0, min(255, (r * 255).rounded())))
-        let gi = Int(max(0, min(255, (g * 255).rounded())))
-        let bi = Int(max(0, min(255, (b * 255).rounded())))
-        return String(format: "#%02X%02X%02X", ri, gi, bi)
+        if getRed(&r, green: &g, blue: &b, alpha: &a) {
+            let ri = Int(max(0, min(255, (r * 255).rounded())))
+            let gi = Int(max(0, min(255, (g * 255).rounded())))
+            let bi = Int(max(0, min(255, (b * 255).rounded())))
+            return String(format: "#%02X%02X%02X", ri, gi, bi)
+        }
+        var w: CGFloat = 0
+        if getWhite(&w, alpha: &a) {
+            let vi = Int(max(0, min(255, (w * 255).rounded())))
+            return String(format: "#%02X%02X%02X", vi, vi, vi)
+        }
+        if let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+           let converted = cgColor.converted(to: srgb, intent: .defaultIntent, options: nil),
+           let comps = converted.components, comps.count >= 3 {
+            let ri = Int(max(0, min(255, (comps[0] * 255).rounded())))
+            let gi = Int(max(0, min(255, (comps[1] * 255).rounded())))
+            let bi = Int(max(0, min(255, (comps[2] * 255).rounded())))
+            return String(format: "#%02X%02X%02X", ri, gi, bi)
+        }
+        return "#1C1C1E"
     }
 }

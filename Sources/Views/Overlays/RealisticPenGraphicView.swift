@@ -11,14 +11,15 @@ struct RealisticPenGraphicView: View {
     /// -90 = pointing right (Left dock), +90 = pointing left (Right dock).
     var rotationDegrees: Double = 0
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var popOffset: CGSize {
         let delta: CGFloat = isSelected ? 4.5 * sizeScale : 0
-        switch rotationDegrees {
-        case -90: return CGSize(width: delta, height: 0)   // Left edge -> pop right toward canvas
-        case 90:  return CGSize(width: -delta, height: 0)  // Right edge -> pop left toward canvas
-        case 180: return CGSize(width: 0, height: -delta)  // Bottom edge -> pop up toward canvas
-        default:  return CGSize(width: 0, height: delta)   // Top edge -> pop down toward canvas
-        }
+        let rad = rotationDegrees * .pi / 180.0
+        return CGSize(
+            width: -CGFloat(sin(rad)) * delta,
+            height: CGFloat(cos(rad)) * delta
+        )
     }
 
     var body: some View {
@@ -181,8 +182,8 @@ struct RealisticPenGraphicView: View {
         .shadow(color: .black.opacity(isSelected ? 0.22 : 0.10), radius: isSelected ? 5 : 2.5, y: 2.5)
         .offset(popOffset)
         .scaleEffect(isSelected ? 1.12 : 0.95)
-        .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isSelected)
-        .animation(.spring(response: 0.36, dampingFraction: 0.78), value: rotationDegrees)
+        .animation(reduceMotion ? .none : .spring(response: 0.26, dampingFraction: 0.72), value: isSelected)
+        .animation(reduceMotion ? .none : .spring(response: 0.36, dampingFraction: 0.78), value: rotationDegrees)
     }
 }
 

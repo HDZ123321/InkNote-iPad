@@ -10,9 +10,11 @@ struct RulerOverlayView: View {
     @State private var isDragging: Bool = false
     @GestureState private var isDragGestureActive: Bool = false
     @State private var angleDegrees: Double = 0
-    @State private var gestureRotation: Angle = .zero
+    @GestureState private var gestureRotation: Angle = .zero
 
-    private let rulerLength: CGFloat = 520
+    private var rulerLength: CGFloat {
+        min(520, max(280, containerSize.width - 64))
+    }
     private let rulerHeight: CGFloat = 62
 
     private var dragBounds: (minX: CGFloat, maxX: CGFloat, minY: CGFloat, maxY: CGFloat) {
@@ -24,7 +26,7 @@ struct RulerOverlayView: View {
     }
 
     var body: some View {
-        let totalAngle = angleDegrees + gestureRotation.degrees
+        let totalAngle = normalizeDegrees(angleDegrees + gestureRotation.degrees)
 
         ZStack {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -52,7 +54,7 @@ struct RulerOverlayView: View {
                 ctx.stroke(tickPath, with: .color(Color.primary.opacity(0.45)), lineWidth: 1)
             }
 
-            // Center controls
+            // Center controls (counter-rotated angle pill stays upright & readable at any angle!)
             HStack(spacing: 8) {
                 Button {
                     withAnimation(.snappy) { angleDegrees = snapAngle(angleDegrees - 15) }
@@ -73,6 +75,7 @@ struct RulerOverlayView: View {
                         .frame(minHeight: 28)
                         .background(Color.accentColor.opacity(0.15), in: Capsule())
                         .contentShape(Capsule())
+                        .rotationEffect(.degrees(-totalAngle))
                 }
                 .buttonStyle(.liquidGlassPress)
 
@@ -127,10 +130,11 @@ struct RulerOverlayView: View {
         )
         .simultaneousGesture(
             RotationGesture()
-                .onChanged { angle in gestureRotation = angle }
+                .updating($gestureRotation) { value, state, _ in
+                    state = value
+                }
                 .onEnded { angle in
                     angleDegrees = snapAngle(angleDegrees + angle.degrees)
-                    gestureRotation = .zero
                 }
         )
         .onAppear {
@@ -167,12 +171,22 @@ struct RulerOverlayView: View {
         }
     }
 
+    private func normalizeDegrees(_ raw: Double) -> Double {
+        var angle = raw.truncatingRemainder(dividingBy: 360.0)
+        if angle > 180.0 { angle -= 360.0 }
+        if angle <= -180.0 { angle += 360.0 }
+        return angle
+    }
+
     private func snapAngle(_ raw: Double) -> Double {
-        let normalized = raw.truncatingRemainder(dividingBy: 360)
-        for snap in [-180.0, -90.0, -45.0, 0.0, 45.0, 90.0, 180.0] {
+        let normalized = normalizeDegrees(raw)
+        for snap in [-135.0, -90.0, -45.0, 0.0, 45.0, 90.0, 135.0, 180.0] {
             if abs(normalized - snap) < 4 {
                 return snap
             }
+        }
+        if abs(normalized + 180.0) < 4 {
+            return 180.0
         }
         return normalized
     }

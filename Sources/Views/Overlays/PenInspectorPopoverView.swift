@@ -11,6 +11,8 @@ struct PenInspectorPopoverView: View {
     @Binding var eraserAnimationEnabled: Bool
     let onClose: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
+
     private let paletteHexes: [String] = [
         "#1C1C1E", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE",
         "#5AC8FA", "#FF2D55", "#FFCC00", "#30B0C7", "#8E8E93", "#FFFFFF"
@@ -19,15 +21,24 @@ struct PenInspectorPopoverView: View {
     private let penWidthPresets: [CGFloat] = [1.5, 3.0, 5.5, 9.5, 15.0]
     private let eraserWidthPresets: [CGFloat] = [14, 24, 36, 50]
 
+    private var isLightInk: Bool {
+        let hex = colorHex.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return hex == "#FFFFFF" || hex == "#FFF" || hex == "FFFFFF"
+    }
+
     var body: some View {
+        let headerTint: Color = tool == .eraser
+            ? .pink
+            : (isLightInk && colorScheme == .light ? Color(white: 0.28) : Color(hex: colorHex))
+
         VStack(alignment: .leading, spacing: 14) {
             // Header
             HStack(spacing: 10) {
                 Image(systemName: tool.systemImage)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(tool == .eraser ? Color.pink : Color(hex: colorHex))
+                    .foregroundStyle(headerTint)
                     .frame(width: 30, height: 30)
-                    .background((tool == .eraser ? Color.pink : Color(hex: colorHex)).opacity(0.14), in: Circle())
+                    .background(headerTint.opacity(0.14), in: Circle())
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text("\(tool.displayName)参数")
@@ -65,23 +76,24 @@ struct PenInspectorPopoverView: View {
 
     @ViewBuilder
     private var penInspectorContent: some View {
-        // Live S-curve Stroke Preview
+        // Live S-curve Stroke Preview (dark backing when white ink is selected in light mode; clipped cleanly)
         ZStack {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.primary.opacity(0.05))
+                .fill(isLightInk && colorScheme == .light ? Color(white: 0.22) : Color.primary.opacity(0.05))
                 .frame(height: 58)
 
             StrokePreviewWave()
                 .stroke(
                     Color(hex: colorHex).opacity(tool == .highlighter ? highlighterOpacity : 1.0),
                     style: StrokeStyle(
-                        lineWidth: tool == .highlighter ? max(10, strokeWidth * 1.4) : strokeWidth,
+                        lineWidth: min(28, tool == .highlighter ? max(10, strokeWidth * 1.4) : strokeWidth),
                         lineCap: .round,
                         lineJoin: .round
                     )
                 )
                 .frame(width: 220, height: 34)
         }
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
         // Quick Thickness Presets + Slider
         VStack(alignment: .leading, spacing: 8) {
@@ -111,6 +123,12 @@ struct PenInspectorPopoverView: View {
                             Circle()
                                 .fill(Color(hex: colorHex))
                                 .frame(width: max(4, min(20, preset * 1.25)), height: max(4, min(20, preset * 1.25)))
+                                .overlay(
+                                    Circle().strokeBorder(
+                                        isLightInk && colorScheme == .light ? Color.black.opacity(0.32) : Color.clear,
+                                        lineWidth: 0.8
+                                    )
+                                )
                         }
                         .overlay(
                             Circle().stroke(isChosen ? Color.accentColor : Color.clear, lineWidth: 2)
@@ -163,6 +181,7 @@ struct PenInspectorPopoverView: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 6), spacing: 10) {
                 ForEach(paletteHexes, id: \.self) { hex in
                     let isSelected = (colorHex.uppercased() == hex.uppercased())
+                    let isWhiteSwatch = hex.uppercased() == "#FFFFFF"
                     Button {
                         withAnimation(.snappy) { colorHex = hex }
                     } label: {
@@ -171,8 +190,10 @@ struct PenInspectorPopoverView: View {
                             .frame(width: 32, height: 32)
                             .overlay(
                                 Circle().stroke(
-                                    isSelected ? Color.accentColor : Color.primary.opacity(0.18),
-                                    lineWidth: isSelected ? 3 : 1
+                                    isSelected
+                                        ? Color.accentColor
+                                        : (isWhiteSwatch && colorScheme == .light ? Color.black.opacity(0.32) : Color.primary.opacity(0.18)),
+                                    lineWidth: isSelected ? 3 : (isWhiteSwatch ? 1.4 : 1)
                                 )
                             )
                             .scaleEffect(isSelected ? 1.1 : 1.0)

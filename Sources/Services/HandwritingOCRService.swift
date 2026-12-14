@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import PencilKit
 import UIKit
 import Vision
@@ -32,7 +33,7 @@ enum HandwritingOCRService {
     }
 
     /// Recognizes handwritten text from a PKDrawing using on-device Apple Vision OCR.
-    /// Automatically splits sparse/huge infinite-canvas drawings into spatial chunks (max 6)
+    /// Automatically splits sparse/huge infinite-canvas drawings into spatial chunks (max 12)
     /// whenever single-shot scale drops below 0.75x so strokes never shrink to unreadable pixels.
     static func recognizeText(from drawing: PKDrawing, darkCanvas: Bool = false) async -> String {
         guard !drawing.strokes.isEmpty,
@@ -51,7 +52,8 @@ enum HandwritingOCRService {
         let singleShotScale = max(0.1, min(2.0, maxDim / max(rect.width, rect.height)))
 
         if singleShotScale >= 0.75 {
-            let rendered = await renderDrawingChunk(drawing, rect: rect, maxDim: maxDim)
+            if Task.isCancelled { return "" }
+            let rendered = await renderDrawingChunk(drawing, rect: rect, maxDim: maxDim, darkCanvas: darkCanvas)
             var recognized = await recognizeText(from: rendered.image)
             var didRetrySmallCluster = false
             var finalScale = rendered.scale
@@ -60,7 +62,8 @@ enum HandwritingOCRService {
             // Small/light/angled stroke cluster retry: upscale cleanly to 2.0x with 64pt white margin and disable language correction
             let clusterWidth = rect.maxX - rect.minX
             let clusterHeight = rect.maxY - rect.minY
-            if recognized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            if !Task.isCancelled,
+               recognized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                drawing.strokes.count >= 1,
                (drawing.bounds.width >= 10 || drawing.bounds.height >= 10),
                clusterWidth < 900,
@@ -68,7 +71,7 @@ enum HandwritingOCRService {
                 let retryRect = drawing.bounds.insetBy(dx: -64, dy: -64)
                 if retryRect.width > 4, retryRect.height > 4, retryRect.width.isFinite, retryRect.height.isFinite {
                     didRetrySmallCluster = true
-                    let retryRendered = await renderDrawingChunk(drawing, rect: retryRect, maxDim: maxDim, forcedScale: 2.0)
+                    let retryRendered = await renderDrawingChunk(drawing, rect: retryRect, maxDim: maxDim, forcedScale: 2.0, darkCanvas: darkCanvas)
                     finalScale = retryRendered.scale
                     finalPixelSize = retryRendered.pixelSize
                     let retryText = await recognizeText(from: retryRendered.image, usesLanguageCorrection: false)
@@ -89,12 +92,13 @@ enum HandwritingOCRService {
             return recognized
         }
 
-        // Infinite-canvas spatial chunking (1400pt bands/grid, max 6 chunks ordered top-to-bottom)
-        let chunks = clusterStrokes(drawing.strokes, origin: drawing.bounds.origin, bandSize: 1400, maxChunks: 6)
+        // Infinite-canvas spatial chunking (1400pt bands/grid, up to 12 chunks ordered top-to-bottom)
+        let chunks = clusterStrokes(drawing.strokes, origin: drawing.bounds.origin, bandSize: 1400, maxChunks: 12)
         var results: [String] = []
         var chunkScales: [CGFloat] = []
 
         for chunkStrokes in chunks {
+            if Task.isCancelled { return "" }
             let subDrawing = PKDrawing(strokes: chunkStrokes)
             guard !subDrawing.bounds.isNull,
                   !subDrawing.bounds.isEmpty,
@@ -104,7 +108,7 @@ enum HandwritingOCRService {
             let chunkRect = subDrawing.bounds.insetBy(dx: -padding, dy: -padding)
             guard chunkRect.width > 4, chunkRect.height > 4 else { continue }
 
-            let rendered = await renderDrawingChunk(subDrawing, rect: chunkRect, maxDim: maxDim)
+            let rendered = await renderDrawingChunk(subDrawing, rect: chunkRect, maxDim: maxDim, darkCanvas: darkCanvas)
             chunkScales.append(rendered.scale)
 
             let text = await recognizeText(from: rendered.image)
@@ -156,11 +160,42 @@ enum HandwritingOCRService {
         return selectedKeys.compactMap { buckets[$0] }
     }
 
+    private static func colorLuminance(_ color: UIColor) -> CGFloat {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        if color.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return 0.299 * r + 0.587 * g + 0.114 * b
+        }
+        var white: CGFloat = 0
+        if color.getWhite(&white, alpha: &a) {
+            return white
+        }
+        return 0.0
+    }
+
+    /// Re-colors light/white ink strokes to high-contrast charcoal black so white-on-dark handwriting
+    /// remains 100% legible when rasterized on white for Apple Vision OCR.
+    private static func highContrastDrawingForOCR(_ drawing: PKDrawing, darkCanvas: Bool) -> PKDrawing {
+        let darkInk = UIColor(white: 0.08, alpha: 1.0)
+        var changed = false
+        let mapped: [PKStroke] = drawing.strokes.map { stroke in
+            let lum = colorLuminance(stroke.ink.color)
+            if darkCanvas || lum > 0.72 {
+                changed = true
+                var copy = stroke
+                copy.ink = PKInk(stroke.ink.inkType, color: darkInk)
+                return copy
+            }
+            return stroke
+        }
+        return changed ? PKDrawing(strokes: mapped) : drawing
+    }
+
     private static func renderDrawingChunk(
         _ drawing: PKDrawing,
         rect: CGRect,
         maxDim: CGFloat,
-        forcedScale: CGFloat? = nil
+        forcedScale: CGFloat? = nil,
+        darkCanvas: Bool = false
     ) async -> (image: UIImage, scale: CGFloat, pixelSize: CGSize) {
         let maxFitScale = maxDim / max(rect.width, rect.height)
         let targetScale = forcedScale ?? maxFitScale
@@ -170,6 +205,7 @@ enum HandwritingOCRService {
             height: max(1, min(maxDim, ceil(rect.height * renderScale)))
         )
 
+        let contrastDrawing = highContrastDrawingForOCR(drawing, darkCanvas: darkCanvas)
         let renderedImage: UIImage = await MainActor.run {
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1.0
@@ -182,7 +218,7 @@ enum HandwritingOCRService {
 
                 var inkImage: UIImage?
                 UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                    inkImage = drawing.image(from: rect, scale: renderScale)
+                    inkImage = contrastDrawing.image(from: rect, scale: renderScale)
                 }
                 inkImage?.draw(in: outRect)
             }
@@ -190,9 +226,24 @@ enum HandwritingOCRService {
         return (renderedImage, renderScale, pixelSize)
     }
 
-    /// Recognizes text from any UIImage using on-device Apple Vision OCR.
+    private static func cgOrientation(from orientation: UIImage.Orientation) -> CGImagePropertyOrientation {
+        switch orientation {
+        case .up: return .up
+        case .down: return .down
+        case .left: return .left
+        case .right: return .right
+        case .upMirrored: return .upMirrored
+        case .downMirrored: return .downMirrored
+        case .leftMirrored: return .leftMirrored
+        case .rightMirrored: return .rightMirrored
+        @unknown default: return .up
+        }
+    }
+
+    /// Recognizes text from any UIImage using on-device Apple Vision OCR (preserving EXIF image orientation).
     static func recognizeText(from image: UIImage, usesLanguageCorrection: Bool = true) async -> String {
         guard let cgImage = image.cgImage else { return "" }
+        let orientation = cgOrientation(from: image.imageOrientation)
 
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -201,7 +252,7 @@ enum HandwritingOCRService {
                 request.usesLanguageCorrection = usesLanguageCorrection
                 request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
 
-                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
                 do {
                     try handler.perform([request])
                     let observations = request.results ?? []
@@ -218,6 +269,35 @@ enum HandwritingOCRService {
 
 /// Safe pure-Swift mathematical expression evaluator (no Obj-C NSExpression crash risk).
 enum MathEvaluator {
+    enum EvalResult: Equatable, Sendable {
+        case value(Double)
+        case divideByZero
+        case domainError
+        case overflow
+        case syntaxError
+
+        var errorMessage: String? {
+            switch self {
+            case .value: return nil
+            case .divideByZero: return "不能除以 0"
+            case .domainError: return "超出定义域"
+            case .overflow: return "数值溢出"
+            case .syntaxError: return "表达式格式有误"
+            }
+        }
+    }
+
+    private static let multiplyXRegex = try? NSRegularExpression(pattern: #"(?<=[\d\)%π\s])[xX](?=[\d\(√π\s\-])"#)
+    private static let formatterLock = NSLock()
+    private static let cachedNumberFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.maximumFractionDigits = 8
+        formatter.minimumFractionDigits = 0
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        return formatter
+    }()
+
     static func normalizeExpression(_ raw: String) -> String {
         var s = raw
             .replacingOccurrences(of: "×", with: "*")
@@ -229,7 +309,7 @@ enum MathEvaluator {
             .replacingOccurrences(of: "＝", with: "=")
 
         // Only replace standalone 'x'/'X' multiplication signs between numbers/parens/spaces so identifiers like 'exp' are never corrupted
-        if let regex = try? NSRegularExpression(pattern: #"(?<=[\d\)%π\s])[xX](?=[\d\(√π\s\-])"#) {
+        if let regex = multiplyXRegex {
             let fullRange = NSRange(s.startIndex..<s.endIndex, in: s)
             s = regex.stringByReplacingMatches(in: s, range: fullRange, withTemplate: "*")
         }
@@ -238,39 +318,66 @@ enum MathEvaluator {
             .replacingOccurrences(of: "π", with: "pi")
             .replacingOccurrences(of: " ", with: "")
             .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\t", with: "")
 
         if let eqIdx = s.firstIndex(of: "=") {
             s = String(s[..<eqIdx])
         }
+
+        // Auto-close unmatched trailing '(' so inputs like `sin(30` evaluate cleanly
+        var openCount = 0
+        for ch in s {
+            if ch == "(" { openCount += 1 }
+            else if ch == ")" { openCount = max(0, openCount - 1) }
+        }
+        if openCount > 0 && openCount <= 8 {
+            s += String(repeating: ")", count: openCount)
+        }
         return s
     }
 
-    static func evaluate(_ raw: String) -> Double? {
+    static func evaluateDetailed(_ raw: String) -> EvalResult {
         let normalized = normalizeExpression(raw)
-        guard !normalized.isEmpty else { return nil }
+        guard !normalized.isEmpty else { return .syntaxError }
         var parser = Parser(input: normalized)
-        guard let value = parser.parseExpression(), parser.isAtEnd, value.isFinite else {
-            return nil
+        let res = parser.parseExpression()
+        switch res {
+        case .value(let val):
+            guard parser.isAtEnd else { return .syntaxError }
+            if val.isNaN { return .domainError }
+            if !val.isFinite { return .overflow }
+            return .value(val)
+        default:
+            return res
         }
-        return value
+    }
+
+    static func evaluate(_ raw: String) -> Double? {
+        if case .value(let v) = evaluateDetailed(raw) {
+            return v
+        }
+        return nil
     }
 
     static func formatNumber(_ value: Double) -> String {
         if value.isNaN || value.isInfinite { return "错误" }
-        if abs(value - value.rounded()) < 1e-9 && abs(value) < 1e15 {
-            return String(format: "%.0f", value.rounded())
+        let cleaned = abs(value) < 1e-12 ? 0.0 : value
+        if abs(cleaned - cleaned.rounded()) < 1e-9 && abs(cleaned) < 1e15 {
+            return String(format: "%.0f", cleaned.rounded())
         }
-        let formatter = NumberFormatter()
-        formatter.maximumFractionDigits = 8
-        formatter.minimumFractionDigits = 0
-        formatter.numberStyle = .decimal
-        formatter.usesGroupingSeparator = false
-        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+        if abs(cleaned) >= 1e12 || (abs(cleaned) > 0 && abs(cleaned) < 1e-6) {
+            return String(format: "%.6g", cleaned)
+        }
+        return formatterLock.withLock {
+            cachedNumberFormatter.string(from: NSNumber(value: cleaned)) ?? "\(cleaned)"
+        }
     }
 
     private struct Parser {
         let chars: [Character]
         var index: Int = 0
+        var depth: Int = 0
+        private let maxDepth = 64
 
         init(input: String) {
             self.chars = Array(input)
@@ -279,85 +386,149 @@ enum MathEvaluator {
         var isAtEnd: Bool { index >= chars.count }
         var current: Character? { isAtEnd ? nil : chars[index] }
 
-        mutating func parseExpression() -> Double? {
-            guard var left = parseTerm() else { return nil }
+        private func startsImplicitFactor(_ ch: Character) -> Bool {
+            ch == "(" || ch == "√" || ch.isLetter
+        }
+
+        mutating func parseExpression() -> EvalResult {
+            guard depth < maxDepth else { return .syntaxError }
+            depth += 1
+            defer { depth -= 1 }
+
+            let firstRes = parseTerm()
+            guard case .value(var left) = firstRes else { return firstRes }
             while let ch = current, ch == "+" || ch == "-" {
                 index += 1
-                guard let right = parseTerm() else { return nil }
+                let rightRes = parseTerm()
+                guard case .value(let right) = rightRes else { return rightRes }
                 left = (ch == "+") ? (left + right) : (left - right)
+                if !left.isFinite { return .overflow }
             }
-            return left
+            return .value(left)
         }
 
-        mutating func parseTerm() -> Double? {
-            guard var left = parsePower() else { return nil }
-            while let ch = current, ch == "*" || ch == "/" {
-                index += 1
-                guard let right = parsePower() else { return nil }
-                if ch == "/" {
-                    guard right != 0 else { return nil }
-                    left /= right
-                } else {
+        mutating func parseTerm() -> EvalResult {
+            let firstRes = parseUnary()
+            guard case .value(var left) = firstRes else { return firstRes }
+            while let ch = current {
+                if ch == "*" || ch == "/" {
+                    index += 1
+                    let rightRes = parseUnary()
+                    guard case .value(let right) = rightRes else { return rightRes }
+                    if ch == "/" {
+                        guard right != 0 else { return .divideByZero }
+                        left /= right
+                    } else {
+                        left *= right
+                    }
+                    if !left.isFinite { return .overflow }
+                } else if startsImplicitFactor(ch) {
+                    // Implicit multiplication: 2pi, 2(3+4), 2√9, 2sin(30), (a)(b)
+                    let rightRes = parsePower()
+                    guard case .value(let right) = rightRes else { return rightRes }
                     left *= right
+                    if !left.isFinite { return .overflow }
+                } else {
+                    break
                 }
             }
-            return left
+            return .value(left)
         }
 
-        mutating func parsePower() -> Double? {
-            guard var base = parseUnary() else { return nil }
-            if current == "^" {
-                index += 1
-                guard let exp = parsePower() else { return nil }
-                base = pow(base, exp)
-            }
-            return base
-        }
+        /// Unary operators have LOWER precedence than `^` on the left (`-2^2 == -(2^2) == -4`)
+        /// while right-hand exponents call `parseUnary()` (`2^-3 == 0.125`).
+        mutating func parseUnary() -> EvalResult {
+            guard depth < maxDepth else { return .syntaxError }
+            depth += 1
+            defer { depth -= 1 }
 
-        mutating func parseUnary() -> Double? {
             if current == "+" {
                 index += 1
                 return parseUnary()
             }
             if current == "-" {
                 index += 1
-                guard let v = parseUnary() else { return nil }
-                return -v
+                let res = parseUnary()
+                guard case .value(let v) = res else { return res }
+                return .value(-v)
             }
             if current == "√" {
                 index += 1
-                guard let v = parseUnary(), v >= 0 else { return nil }
-                return sqrt(v)
+                let res = parseUnary()
+                guard case .value(let v) = res else { return res }
+                guard v >= 0 else { return .domainError }
+                return .value(sqrt(v))
             }
-            return parsePostfix()
+            return parsePower()
         }
 
-        mutating func parsePostfix() -> Double? {
-            guard var val = parsePrimary() else { return nil }
+        mutating func parsePower() -> EvalResult {
+            let baseRes = parsePostfix()
+            guard case .value(let base) = baseRes else { return baseRes }
+            if current == "^" {
+                index += 1
+                let expRes = parseUnary()
+                guard case .value(let expVal) = expRes else { return expRes }
+                let result = pow(base, expVal)
+                if result.isNaN { return .domainError }
+                if !result.isFinite { return .overflow }
+                return .value(result)
+            }
+            return .value(base)
+        }
+
+        mutating func parsePostfix() -> EvalResult {
+            let primaryRes = parsePrimary()
+            guard case .value(var val) = primaryRes else { return primaryRes }
             while current == "%" {
                 index += 1
                 val /= 100.0
             }
-            return val
+            return .value(val)
         }
 
-        mutating func parsePrimary() -> Double? {
-            guard let ch = current else { return nil }
+        mutating func parsePrimary() -> EvalResult {
+            guard let ch = current else { return .syntaxError }
 
             if ch == "(" {
                 index += 1
-                guard let val = parseExpression(), current == ")" else { return nil }
+                let inner = parseExpression()
+                guard case .value(let val) = inner else { return inner }
+                guard current == ")" else { return .syntaxError }
                 index += 1
-                return val
+                return .value(val)
             }
 
             if ch.isNumber || ch == "." {
                 var numStr = ""
-                while let c = current, c.isNumber || c == "." {
+                var hasDot = false
+                while let c = current, c.isNumber || (c == "." && !hasDot) {
+                    if c == "." { hasDot = true }
                     numStr.append(c)
                     index += 1
                 }
-                return Double(numStr)
+                // Scientific notation (`1e+20`, `2.5E-4`) — only consume `e`/`E` when followed by exponent digits
+                if let expChar = current, expChar == "e" || expChar == "E" {
+                    var look = index + 1
+                    if look < chars.count && (chars[look] == "+" || chars[look] == "-") {
+                        look += 1
+                    }
+                    if look < chars.count && chars[look].isNumber {
+                        numStr.append(expChar)
+                        index += 1
+                        if let sign = current, sign == "+" || sign == "-" {
+                            numStr.append(sign)
+                            index += 1
+                        }
+                        while let d = current, d.isNumber {
+                            numStr.append(d)
+                            index += 1
+                        }
+                    }
+                }
+                guard let parsed = Double(numStr) else { return .syntaxError }
+                if !parsed.isFinite { return .overflow }
+                return .value(parsed)
             }
 
             if ch.isLetter {
@@ -367,23 +538,45 @@ enum MathEvaluator {
                     index += 1
                 }
                 let lower = ident.lowercased()
-                if lower == "pi" { return Double.pi }
-                if lower == "e" { return M_E }
-                guard let arg = parsePrimary() else { return nil }
+                if lower == "pi" { return .value(Double.pi) }
+                if lower == "e" { return .value(M_E) }
+                let argRes = parseUnary()
+                guard case .value(let arg) = argRes else { return argRes }
                 switch lower {
-                case "sqrt": return arg >= 0 ? sqrt(arg) : nil
-                case "sin": return sin(arg * Double.pi / 180.0)
-                case "cos": return cos(arg * Double.pi / 180.0)
-                case "tan": return tan(arg * Double.pi / 180.0)
-                case "ln": return arg > 0 ? log(arg) : nil
-                case "log": return arg > 0 ? log10(arg) : nil
-                case "exp": return exp(arg)
-                case "abs": return abs(arg)
-                default: return nil
+                case "sqrt":
+                    guard arg >= 0 else { return .domainError }
+                    return .value(sqrt(arg))
+                case "sin":
+                    let norm = ((arg.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
+                    if abs(norm) < 1e-9 || abs(norm - 180.0) < 1e-9 || abs(norm - 360.0) < 1e-9 { return .value(0) }
+                    return .value(sin(arg * Double.pi / 180.0))
+                case "cos":
+                    let norm = ((arg.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
+                    if abs(norm - 90.0) < 1e-9 || abs(norm - 270.0) < 1e-9 { return .value(0) }
+                    return .value(cos(arg * Double.pi / 180.0))
+                case "tan":
+                    let norm = ((arg.truncatingRemainder(dividingBy: 180.0)) + 180.0).truncatingRemainder(dividingBy: 180.0)
+                    if abs(norm - 90.0) < 1e-9 { return .domainError }
+                    if abs(norm) < 1e-9 || abs(norm - 180.0) < 1e-9 { return .value(0) }
+                    let val = tan(arg * Double.pi / 180.0)
+                    return val.isFinite ? .value(val) : .domainError
+                case "ln":
+                    guard arg > 0 else { return .domainError }
+                    return .value(log(arg))
+                case "log":
+                    guard arg > 0 else { return .domainError }
+                    return .value(log10(arg))
+                case "exp":
+                    let val = exp(arg)
+                    return val.isFinite ? .value(val) : .overflow
+                case "abs":
+                    return .value(abs(arg))
+                default:
+                    return .syntaxError
                 }
             }
 
-            return nil
+            return .syntaxError
         }
     }
 }

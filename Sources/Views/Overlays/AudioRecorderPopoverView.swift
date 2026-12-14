@@ -109,6 +109,9 @@ struct AudioRecorderPopoverView: View {
                                         .foregroundStyle(Color.accentColor)
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(audioService.isRecording)
+                                .opacity(audioService.isRecording ? 0.35 : 1.0)
+                                .help(audioService.isRecording ? "请先停止当前录音后再回放" : (isPlaying ? "暂停播放" : "播放录音"))
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.title)
@@ -131,6 +134,8 @@ struct AudioRecorderPopoverView: View {
                                     Image(systemName: "trash")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
+                                        .frame(width: 28, height: 28)
+                                        .contentShape(Circle())
                                 }
                                 .buttonStyle(.plain)
                             }

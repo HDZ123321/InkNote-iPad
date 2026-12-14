@@ -4,36 +4,54 @@ import OSLog
 import QuartzCore
 import SwiftUI
 import UIKit
-import os
 
 // MARK: - Async-Signal-Safe Crash Persistence Globals
 
-private var gCrashSignalPath: UnsafeMutablePointer<CChar>? = nil
-private var gCrashExceptionPath: UnsafeMutablePointer<CChar>? = nil
-private var gPreviousExceptionHandler: (@convention(c) (NSException) -> Void)? = nil
+private nonisolated(unsafe) var gCrashSignalPath: UnsafeMutablePointer<CChar>? = nil
+private nonisolated(unsafe) var gCrashSignalPrefix: UnsafeMutablePointer<CChar>? = nil
+private nonisolated(unsafe) var gCrashSignalPrefixLen: Int = 0
+private nonisolated(unsafe) var gCrashExceptionPath: UnsafeMutablePointer<CChar>? = nil
+private nonisolated(unsafe) var gPreviousExceptionHandler: (@convention(c) (NSException) -> Void)? = nil
 
 private func inkNoteSignalHandler(_ sig: Int32) {
     if let path = gCrashSignalPath {
         let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_TRUNC, mode_t(0o600))
         if fd >= 0 {
-            let prefix: StaticString = "FATAL_SIGNAL="
-            prefix.withUTF8Buffer { buf in
-                if let base = buf.baseAddress {
-                    _ = Darwin.write(fd, base, buf.count)
-                }
+            if let prefix = gCrashSignalPrefix, gCrashSignalPrefixLen > 0 {
+                _ = Darwin.write(fd, prefix, gCrashSignalPrefixLen)
             }
-            var stackBuf: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0, 0, 10)
             var n = sig < 0 ? -sig : sig
-            var startIdx = 7
-            withUnsafeMutableBytes(of: &stackBuf) { raw in
-                repeat {
-                    startIdx -= 1
-                    raw[startIdx] = UInt8(48 + (n % 10))
-                    n /= 10
-                } while n > 0 && startIdx > 0
-                if let base = raw.baseAddress {
-                    _ = Darwin.write(fd, base.advanced(by: startIdx), 8 - startIdx)
+            var digits: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0, 0, 10)
+            var idx = 7
+            repeat {
+                idx -= 1
+                let ch = UInt8(48 + (n % 10))
+                switch idx {
+                case 6: digits.6 = ch
+                case 5: digits.5 = ch
+                case 4: digits.4 = ch
+                case 3: digits.3 = ch
+                case 2: digits.2 = ch
+                case 1: digits.1 = ch
+                default: digits.0 = ch
                 }
+                n /= 10
+            } while n > 0 && idx > 0
+
+            // Write decimal digits + trailing newline using pure C pointer math (zero Swift closures/exclusivity checks)
+            var chOut: UInt8 = 0
+            for pos in idx..<8 {
+                switch pos {
+                case 0: chOut = digits.0
+                case 1: chOut = digits.1
+                case 2: chOut = digits.2
+                case 3: chOut = digits.3
+                case 4: chOut = digits.4
+                case 5: chOut = digits.5
+                case 6: chOut = digits.6
+                default: chOut = digits.7
+                }
+                _ = Darwin.write(fd, &chOut, 1)
             }
             _ = Darwin.close(fd)
         }
@@ -94,8 +112,11 @@ struct DeviceHardwareProfile: Equatable, Codable, Sendable {
         }
 
         let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
-        let maxFPS = max(60, UIScreen.main.maximumFramesPerSecond)
-        let screenScale = max(1.0, UIScreen.main.scale)
+        let activeScreen = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?.screen
+        let maxFPS = max(60, activeScreen?.maximumFramesPerSecond ?? 60)
+        let screenScale = max(1.0, activeScreen?.scale ?? 2.0)
         let isAirM3 = machine.hasPrefix("iPad15,3")
             || machine.hasPrefix("iPad15,4")
             || machine.hasPrefix("iPad15,5")
@@ -265,7 +286,7 @@ private final class DiagnosticsSharedCore: @unchecked Sendable {
     private let archiveTimestampFormatter: DateFormatter = {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyyMMdd_HHmmss"
+        df.dateFormat = "yyyyMMdd_HHmmss_SSS"
         return df
     }()
 
@@ -330,7 +351,8 @@ private final class DiagnosticsSharedCore: @unchecked Sendable {
             return
         }
         let stamp = lock.withLock { archiveTimestampFormatter.string(from: Date()) }
-        let archiveURL = logsDir.appendingPathComponent("inknote_\(stamp).log")
+        let suffix = String(UUID().uuidString.prefix(4))
+        let archiveURL = logsDir.appendingPathComponent("inknote_\(stamp)_\(suffix).log")
         try? fm.moveItem(at: currentLogURL, to: archiveURL)
         pruneArchives(fm: fm)
     }
@@ -343,7 +365,9 @@ private final class DiagnosticsSharedCore: @unchecked Sendable {
         ) else { return }
         let archives = files.filter { url in
             let name = url.lastPathComponent
-            return name.hasPrefix("inknote_") && name.hasSuffix(".log") && name != "inknote_current.log"
+            let isRotated = name.hasPrefix("inknote_") && name.hasSuffix(".log") && name != "inknote_current.log"
+            let isArchivedCrash = name.hasPrefix("archived_") && name.hasSuffix(".log")
+            return isRotated || isArchivedCrash
         }.sorted { lhs, rhs in
             let d1 = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             let d2 = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
@@ -422,7 +446,7 @@ private final class DiagnosticsSharedCore: @unchecked Sendable {
             guard let files = try? fm.contentsOfDirectory(at: logsDir, includingPropertiesForKeys: nil) else { return }
             for file in files {
                 let name = file.lastPathComponent
-                if name.hasPrefix("inknote_") && name.hasSuffix(".log") {
+                if (name.hasPrefix("inknote_") || name.hasPrefix("archived_")) && name.hasSuffix(".log") {
                     try? fm.removeItem(at: file)
                 }
             }
@@ -453,6 +477,23 @@ private final class DisplayLinkProxy: NSObject {
 
     @objc func handleTick(_ link: CADisplayLink) {
         owner?.processDisplayLinkTick(link)
+    }
+}
+
+// MARK: - Lightweight Power Saving State (Isolates Root & Canvas Views from High-Frequency Telemetry Re-Renders)
+
+@MainActor
+final class PowerSavingState: ObservableObject {
+    static let shared = PowerSavingState()
+
+    @Published private(set) var isActive: Bool = false
+
+    private init() {}
+
+    func update(_ active: Bool) {
+        if isActive != active {
+            isActive = active
+        }
     }
 }
 
@@ -497,15 +538,16 @@ final class DiagnosticsService: ObservableObject {
 
     // Battery session tracking
     private var sessionStartBatteryPercent: Int? = nil
+    private var lastObservedBatteryState: UIDevice.BatteryState = .unknown
     private var activeAccumulatedSeconds: TimeInterval = 0
     private var activeResumedAt: Date? = Date()
 
-    // DisplayLink hitch detector state
+    // Low-overhead DisplayLink hitch detector state (20Hz polling preserves ProMotion idle power)
     private var displayLink: CADisplayLink? = nil
     private var displayLinkProxy: DisplayLinkProxy? = nil
     private var lastFrameTimestamp: CFTimeInterval = 0
     private var fpsWindowStart: CFTimeInterval = 0
-    private var fpsFrameCounter: Int = 0
+    private var worstDeltaInWindow: CFTimeInterval = 0
     private var lastHitchLogUptime: CFTimeInterval = 0
 
     // Periodic telemetry timer
@@ -821,6 +863,11 @@ final class DiagnosticsService: ObservableObject {
         if gCrashSignalPath == nil {
             gCrashSignalPath = Darwin.strdup(core.signalCrashURL.path)
         }
+        if gCrashSignalPrefix == nil {
+            let prefix = "FATAL_SIGNAL="
+            gCrashSignalPrefix = Darwin.strdup(prefix)
+            gCrashSignalPrefixLen = prefix.utf8.count
+        }
         if gCrashExceptionPath == nil {
             gCrashExceptionPath = Darwin.strdup(core.exceptionCrashURL.path)
         }
@@ -828,14 +875,22 @@ final class DiagnosticsService: ObservableObject {
         gPreviousExceptionHandler = NSGetUncaughtExceptionHandler()
         NSSetUncaughtExceptionHandler(inkNoteUncaughtExceptionHandler)
 
+        #if DEBUG
+        let signalsToCatch: [Int32] = [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE]
+        #else
         let signalsToCatch: [Int32] = [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP]
+        #endif
         for sig in signalsToCatch {
-            Darwin.signal(sig, inkNoteSignalHandler)
+            var action = sigaction()
+            action.__sigaction_u.__sa_handler = inkNoteSignalHandler
+            sigemptyset(&action.sa_mask)
+            action.sa_flags = SA_ONSTACK | SA_RESETHAND
+            _ = sigaction(sig, &action, nil)
         }
     }
 
     private func writeActiveSessionSnapshot() {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.2.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.6.0"
         let snap = ActiveSessionSnapshot(
             sessionId: sessionId,
             startedAt: sessionStartDate,
@@ -879,9 +934,11 @@ final class DiagnosticsService: ObservableObject {
         guard displayLink == nil else { return }
         lastFrameTimestamp = 0
         fpsWindowStart = 0
-        fpsFrameCounter = 0
+        worstDeltaInWindow = 0
         let proxy = DisplayLinkProxy(owner: self)
         let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.handleTick(_:)))
+        // 20Hz low-overhead cadence avoids forcing 120Hz ProMotion awake while still catching every >=180ms main-thread hitch
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 20, preferred: 20)
         link.add(to: .main, forMode: .common)
         self.displayLinkProxy = proxy
         self.displayLink = link
@@ -893,7 +950,7 @@ final class DiagnosticsService: ObservableObject {
         displayLinkProxy = nil
         lastFrameTimestamp = 0
         fpsWindowStart = 0
-        fpsFrameCounter = 0
+        worstDeltaInWindow = 0
     }
 
     fileprivate func processDisplayLinkTick(_ link: CADisplayLink) {
@@ -901,28 +958,34 @@ final class DiagnosticsService: ObservableObject {
         if lastFrameTimestamp == 0 {
             lastFrameTimestamp = now
             fpsWindowStart = now
-            fpsFrameCounter = 0
+            worstDeltaInWindow = 0
             return
         }
 
         let delta = now - lastFrameTimestamp
         lastFrameTimestamp = now
-        fpsFrameCounter += 1
-
-        // Update estimatedFPS at most once every 2 seconds to avoid SwiftUI re-render overhead
-        let windowElapsed = now - fpsWindowStart
-        if windowElapsed >= 2.0 {
-            let rawFPS = Int((Double(fpsFrameCounter) / windowElapsed).rounded())
-            let clamped = max(1, min(hardware.maxFPS, rawFPS))
-            if abs(clamped - estimatedFPS) >= 2 {
-                estimatedFPS = clamped
-            }
-            fpsWindowStart = now
-            fpsFrameCounter = 0
+        if delta > worstDeltaInWindow {
+            worstDeltaInWindow = delta
         }
 
-        let expectedInterval = 1.0 / Double(max(60, hardware.maxFPS))
-        guard delta >= max(0.18, expectedInterval * 10.0) else { return }
+        // Update estimatedFPS at most once every 2 seconds without waking SwiftUI every frame
+        let windowElapsed = now - fpsWindowStart
+        if windowElapsed >= 2.0 {
+            let nominalTick: CFTimeInterval = 0.085
+            let effectiveFPS: Int
+            if worstDeltaInWindow <= nominalTick {
+                effectiveFPS = hardware.maxFPS
+            } else {
+                effectiveFPS = max(1, min(hardware.maxFPS, Int((1.0 / worstDeltaInWindow).rounded())))
+            }
+            if abs(effectiveFPS - estimatedFPS) >= 2 {
+                estimatedFPS = effectiveFPS
+            }
+            fpsWindowStart = now
+            worstDeltaInWindow = 0
+        }
+
+        guard delta >= 0.18 else { return }
 
         let hitchMs = Int((delta * 1000.0).rounded())
         hitchCount += 1
@@ -1052,13 +1115,25 @@ final class DiagnosticsService: ObservableObject {
         batteryPercent = pct
         DiagnosticsSharedCore.shared.cachedBatteryPercent = pct
 
-        switch device.batteryState {
+        let newState = device.batteryState
+        switch newState {
         case .unplugged: batteryStateLabel = "使用电池"
         case .charging: batteryStateLabel = "充电中"
         case .full: batteryStateLabel = "已充满"
         case .unknown: batteryStateLabel = "未知"
         @unknown default: batteryStateLabel = "未知"
         }
+
+        // Reset drain baseline cleanly when transitioning from plugged-in to battery discharge
+        if (lastObservedBatteryState == .charging || lastObservedBatteryState == .full),
+           newState == .unplugged, pct >= 0 {
+            sessionStartBatteryPercent = pct
+            activeAccumulatedSeconds = 0
+            activeResumedAt = isForegroundActive ? Date() : nil
+            sessionBatteryDropPercent = 0
+            estimatedDrainPerHour = nil
+        }
+        lastObservedBatteryState = newState
 
         if captureBaselineIfNeeded, sessionStartBatteryPercent == nil, pct >= 0 {
             sessionStartBatteryPercent = pct
@@ -1073,7 +1148,7 @@ final class DiagnosticsService: ObservableObject {
                 totalActive += max(0, Date().timeIntervalSince(resumed))
             }
             // iPadOS quantizes UIDevice.batteryLevel in coarse steps; require >= 15 min active foreground usage AND >= 2% drop while discharging
-            if device.batteryState == .unplugged, totalActive >= 900, drop >= 2 {
+            if newState == .unplugged, totalActive >= 900, drop >= 2 {
                 let hours = totalActive / 3600.0
                 estimatedDrainPerHour = Double(drop) / hours
             } else {
@@ -1088,13 +1163,14 @@ final class DiagnosticsService: ObservableObject {
             shouldSave = true
         } else if autoThermalThrottle {
             let thermalHot = (thermalState == .serious || thermalState == .critical)
-            let lowBat = (batteryPercent > 0 && batteryPercent <= 15)
+            let lowBat = (batteryPercent >= 0 && batteryPercent <= 15)
             shouldSave = thermalHot || isLowPowerMode || lowBat
         } else {
             shouldSave = false
         }
 
         DiagnosticsSharedCore.shared.isPowerSavingActive = shouldSave
+        PowerSavingState.shared.update(shouldSave)
         if isPowerSavingActive != shouldSave {
             isPowerSavingActive = shouldSave
             if logTransition {
@@ -1164,8 +1240,8 @@ final class DiagnosticsService: ObservableObject {
 
     private func makeReportSnapshot(settings: AppSettings, draftCount: Int) -> ReportExportSnapshot {
         refreshLiveTelemetry(writeSessionSnapshot: false)
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.5.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "29"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.6.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "30"
         return ReportExportSnapshot(
             version: version,
             build: build,
@@ -1263,7 +1339,11 @@ final class DiagnosticsService: ObservableObject {
         \(core.readCurrentLogTail())
         """
 
-        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("InkNote-Diagnostics-\(nowStr).txt")
+        let exportDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("InkNoteExports", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        let fileURL = exportDir.appendingPathComponent("InkNote-Diagnostics-\(nowStr).txt")
         do {
             try report.write(to: fileURL, atomically: true, encoding: .utf8)
             Self.log(.feature, level: .info, source: "Diagnostics", "已导出完整诊断报告: \(fileURL.lastPathComponent)")

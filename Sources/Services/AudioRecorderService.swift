@@ -15,34 +15,77 @@ final class AudioRecorderService: NSObject, ObservableObject {
     private var player: AVAudioPlayer?
     private var timer: Timer?
     private var activeFileName: String?
+    private var pendingRecordRequestId: UUID?
+    private var observerTokens: [NSObjectProtocol] = []
 
-    func startRecording(targetURL: URL, fileName: String) {
-        stopPlayback(deactivateSession: false)
-        lastError = nil
+    override init() {
+        super.init()
+        installSessionObservers()
+    }
 
-        #if compiler(>=5.9)
-        if #available(iOS 17.0, *) {
-            AVAudioApplication.requestRecordPermission { [weak self] granted in
-                Task { @MainActor in
-                    self?.beginRecordingAfterPermission(
-                        granted: granted,
-                        targetURL: targetURL,
-                        fileName: fileName
-                    )
+    deinit {
+        timer?.invalidate()
+        timer = nil
+        recorder?.stop()
+        player?.stop()
+        for token in observerTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    private func installSessionObservers() {
+        let nc = NotificationCenter.default
+        let t1 = nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            Task { @MainActor in
+                guard let self, let typeRaw, let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+                if type == .began {
+                    if self.isRecording {
+                        self.lastError = "系统音频中断，已自动暂停录音"
+                        _ = self.stopRecording()
+                    } else if self.playingRecordingId != nil {
+                        self.stopPlayback()
+                    }
                 }
             }
         }
-        #else
-        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+        let t2 = nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+            let reasonRaw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             Task { @MainActor in
-                self?.beginRecordingAfterPermission(
+                guard let self, let reasonRaw,
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
+                      reason == .oldDeviceUnavailable,
+                      self.playingRecordingId != nil else { return }
+                self.stopPlayback()
+            }
+        }
+        observerTokens = [t1, t2]
+    }
+
+    func startRecording(targetURL: URL, fileName: String) {
+        guard !isRecording else { return }
+        stopPlayback(deactivateSession: false)
+        lastError = nil
+        let requestId = UUID()
+        pendingRecordRequestId = requestId
+
+        let onPermissionResult: @Sendable (Bool) -> Void = { [weak self] granted in
+            Task { @MainActor in
+                guard let self, self.pendingRecordRequestId == requestId else { return }
+                self.pendingRecordRequestId = nil
+                self.beginRecordingAfterPermission(
                     granted: granted,
                     targetURL: targetURL,
                     fileName: fileName
                 )
             }
         }
-        #endif
+
+        if #available(iOS 17.0, *) {
+            AVAudioApplication.requestRecordPermission(completionHandler: onPermissionResult)
+        } else {
+            AVAudioSession.sharedInstance().requestRecordPermission(onPermissionResult)
+        }
     }
 
     private func beginRecordingAfterPermission(granted: Bool, targetURL: URL, fileName: String) {
@@ -70,8 +113,12 @@ final class AudioRecorderService: NSObject, ObservableObject {
             ]
 
             let rec = try AVAudioRecorder(url: targetURL, settings: settings)
-            rec.prepareToRecord()
-            rec.record()
+            guard rec.prepareToRecord(), rec.record() else {
+                self.lastError = "音频引擎未能启动录音，请稍后重试。"
+                DiagnosticsService.log(.error, level: .error, source: "AudioRecorder", "AVAudioRecorder.record() 返回 false")
+                self.deactivateAudioSessionIfIdle()
+                return
+            }
 
             self.recorder = rec
             self.activeFileName = fileName
@@ -87,6 +134,7 @@ final class AudioRecorderService: NSObject, ObservableObject {
     }
 
     func stopRecording() -> AudioRecordingItem? {
+        pendingRecordRequestId = nil
         guard isRecording, let rec = recorder, let fileName = activeFileName else { return nil }
         let duration = max(rec.currentTime, recordingElapsed)
         rec.stop()
@@ -108,6 +156,10 @@ final class AudioRecorderService: NSObject, ObservableObject {
     }
 
     func togglePlayback(recording: AudioRecordingItem, fileURL: URL) {
+        if isRecording {
+            lastError = "正在录音中，请先停止录音后再播放回放。"
+            return
+        }
         if playingRecordingId == recording.id {
             stopPlayback()
             return
@@ -124,8 +176,12 @@ final class AudioRecorderService: NSObject, ObservableObject {
             let p = try AVAudioPlayer(contentsOf: fileURL)
             p.enableRate = true
             p.rate = playbackRate
-            p.prepareToPlay()
-            p.play()
+            guard p.prepareToPlay(), p.play() else {
+                self.lastError = "音频文件无法播放或已损坏。"
+                DiagnosticsService.log(.error, level: .error, source: "AudioRecorder", "AVAudioPlayer.play() 返回 false")
+                deactivateAudioSessionIfIdle()
+                return
+            }
 
             self.player = p
             self.playingRecordingId = recording.id
@@ -169,9 +225,12 @@ final class AudioRecorderService: NSObject, ObservableObject {
 
     private func startTickTimer() {
         stopTickTimer()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] activeTimer in
+            guard let self else {
+                activeTimer.invalidate()
+                return
+            }
             Task { @MainActor in
-                guard let self else { return }
                 if self.isRecording, let rec = self.recorder {
                     self.recordingElapsed = rec.currentTime
                 } else if let p = self.player {
@@ -183,6 +242,8 @@ final class AudioRecorderService: NSObject, ObservableObject {
                 }
             }
         }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     private func stopTickTimer() {
@@ -192,8 +253,12 @@ final class AudioRecorderService: NSObject, ObservableObject {
 
     static func formatDuration(_ seconds: TimeInterval) -> String {
         let total = max(0, Int(seconds.rounded()))
-        let mins = total / 60
+        let hours = total / 3600
+        let mins = (total % 3600) / 60
         let secs = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, mins, secs)
+        }
         return String(format: "%02d:%02d", mins, secs)
     }
 }

@@ -24,12 +24,24 @@ private struct EmbeddedWKWebView: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.stopLoading()
+        webView.pauseAllMediaPlayback()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.loadHTMLString("", baseURL: nil)
+    }
+
     private func loadRequest(into webView: WKWebView) {
         var clean = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !clean.lowercased().hasPrefix("http://") && !clean.lowercased().hasPrefix("https://") {
+        guard !clean.isEmpty else { return }
+        let lower = clean.lowercased()
+        if !lower.hasPrefix("http://") && !lower.hasPrefix("https://") {
             clean = "https://" + clean
         }
-        guard let url = URL(string: clean) else { return }
+        guard let url = URL(string: clean),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return }
         webView.load(URLRequest(url: url))
     }
 
@@ -58,11 +70,13 @@ struct CanvasWebCardView: View {
     @FocusState private var isURLFocused: Bool
     @State private var urlDraft: String = ""
     @State private var reloadToken: Int = 0
+    @GestureState private var isDragGestureActive = false
+    @GestureState private var isResizeGestureActive = false
 
     private let handlePad: CGFloat = 34
     private var effectiveW: CGFloat { max(300, min(1400, CGFloat(item.width) + liveRectDelta.width)) }
     private var effectiveH: CGFloat { max(220, min(1400, CGFloat(item.height) + liveRectDelta.height)) }
-    private var handleScale: CGFloat { max(0.85, min(1.85, 1.0 / max(0.4, canvasZoomScale))) }
+    private var handleScale: CGFloat { max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale))) }
     private var isTransforming: Bool { isDragging || isResizing }
 
     private func normalizedURLString(_ raw: String) -> String {
@@ -115,6 +129,18 @@ struct CanvasWebCardView: View {
             if !sel {
                 isEditingURL = false
                 isURLFocused = false
+            }
+        }
+        .onChange(of: isDragGestureActive) { _, active in
+            if !active && (isDragging || dragOffset != .zero) {
+                isDragging = false
+                dragOffset = .zero
+            }
+        }
+        .onChange(of: isResizeGestureActive) { _, active in
+            if !active && (isResizing || liveRectDelta != .zero) {
+                isResizing = false
+                liveRectDelta = .zero
             }
         }
     }
@@ -172,42 +198,41 @@ struct CanvasWebCardView: View {
 
         return ZStack {
             VStack(spacing: 0) {
-                if editingActive {
-                    // Zero tap/drag gesture hijack over URL TextField & "载入" button while editing
-                    webHeaderBar
-                } else {
-                    webHeaderBar
-                        .contentShape(Rectangle())
-                        .onTapGesture(count: 2) {
-                            guard isInteractive else { return }
-                            onSelect()
-                            urlDraft = item.urlString
-                            isEditingURL = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isURLFocused = true }
-                        }
-                        .onTapGesture(count: 1) {
-                            guard isInteractive else { return }
-                            withAnimation(InkMotion.popover) { onSelect() }
-                        }
-                        .gesture(
-                            DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                                .onChanged { val in
-                                    guard isInteractive && !isEditingURL else { return }
-                                    if !isSelected { onSelect() }
-                                    isDragging = true
-                                    dragOffset = val.translation
-                                }
-                                .onEnded { val in
-                                    guard isInteractive && !isEditingURL else { return }
-                                    isDragging = false
-                                    var copy = item
-                                    copy.x += Double(val.translation.width)
-                                    copy.y += Double(val.translation.height)
-                                    onUpdate(copy)
-                                    dragOffset = .zero
-                                }
-                        )
-                }
+                webHeaderBar
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        guard isInteractive && !editingActive else { return }
+                        onSelect()
+                        urlDraft = item.urlString
+                        isEditingURL = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isURLFocused = true }
+                    }
+                    .onTapGesture(count: 1) {
+                        guard isInteractive && !editingActive else { return }
+                        withAnimation(InkMotion.popover) { onSelect() }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
+                            .updating($isDragGestureActive) { _, state, _ in
+                                state = true
+                            }
+                            .onChanged { val in
+                                guard isInteractive && !editingActive else { return }
+                                if !isSelected { onSelect() }
+                                isDragging = true
+                                dragOffset = val.translation
+                            }
+                            .onEnded { val in
+                                guard isInteractive && !editingActive else { return }
+                                isDragging = false
+                                var copy = item
+                                copy.x += Double(val.translation.width)
+                                copy.y += Double(val.translation.height)
+                                onUpdate(copy)
+                                dragOffset = .zero
+                            },
+                        including: editingActive ? .subviews : .all
+                    )
 
                 Divider()
 
@@ -240,7 +265,7 @@ struct CanvasWebCardView: View {
     @ViewBuilder
     private var webFloatingTopBar: some View {
         if isInteractive && isSelected && !isTransforming {
-            let barScale = max(0.45, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
+            let barScale = max(0.32, min(1.75, 1.0 / max(0.35, canvasZoomScale)))
             let offsetY = -(effectiveH * 0.5 + 24 + 16 * barScale)
 
             HStack(spacing: 2) {
@@ -285,6 +310,9 @@ struct CanvasWebCardView: View {
             .contentShape(Circle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
+                    .updating($isResizeGestureActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { val in
                         isResizing = true
                         let newW = max(300, min(1400, CGFloat(item.width) + val.translation.width * signX))

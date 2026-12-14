@@ -13,69 +13,77 @@ enum PerfectShapeRecognizer {
         let shapeName: String
     }
 
-    static func recognizeAndSnap(stroke: PKStroke) -> SnapResult? {
+    private struct StrokeMetrics {
+        let size: CGSize
+        let opacity: CGFloat
+        let force: CGFloat
+        let altitude: CGFloat
+    }
+
+    static func recognizeAndSnap(stroke: PKStroke, zoomScale: CGFloat = 1.0) -> SnapResult? {
         let rawPoints = samplePoints(from: stroke)
         guard rawPoints.count >= 6 else { return nil }
 
+        let invScale = 1.0 / max(0.2, min(5.0, zoomScale))
         let bbox = boundingBox(of: rawPoints)
         let diag = hypot(bbox.width, bbox.height)
-        guard diag >= 26 else { return nil }
+        guard diag >= 26.0 * invScale else { return nil }
 
         let pathLen = polylineLength(rawPoints)
-        guard pathLen >= 28 else { return nil }
+        guard pathLen >= 28.0 * invScale else { return nil }
 
-        let avgSize = averagePointSize(of: stroke)
+        let metrics = averageMetrics(of: stroke)
+        let interpStep = max(1.2, min(6.0, 4.0 * invScale))
         let startPt = rawPoints.first!
         let endPt = rawPoints.last!
         let endGap = hypot(endPt.x - startPt.x, endPt.y - startPt.y)
 
         // 1. Check Arrow (open stroke with a straight shaft + sharp barb at the end)
-        if endGap > diag * 0.25, let arrowPoints = detectArrow(points: rawPoints, diag: diag) {
+        if endGap > diag * 0.25, let arrowPoints = detectArrow(points: rawPoints, invScale: invScale, step: interpStep) {
             return SnapResult(
-                stroke: buildPKStroke(points: arrowPoints, ink: stroke.ink, pointSize: avgSize),
+                stroke: buildPKStroke(points: arrowPoints, ink: stroke.ink, metrics: metrics),
                 shapeName: "箭头"
             )
         }
 
         // 2. Check Straight Line (very low max deviation from segment start->end)
         let lineDev = maxPerpendicularDistance(points: rawPoints, a: startPt, b: endPt)
-        if endGap > diag * 0.65 && lineDev <= max(10.0, diag * 0.085) {
+        if endGap > diag * 0.65 && lineDev <= max(10.0 * invScale, diag * 0.085) {
             let snappedEnd = snapLineAngle(from: startPt, to: endPt)
-            let dense = interpolatePolyline([startPt, snappedEnd], step: 4.0)
+            let dense = interpolatePolyline([startPt, snappedEnd], step: interpStep)
             return SnapResult(
-                stroke: buildPKStroke(points: dense, ink: stroke.ink, pointSize: avgSize),
+                stroke: buildPKStroke(points: dense, ink: stroke.ink, metrics: metrics),
                 shapeName: "直线"
             )
         }
 
         // 3. Closed shapes (start and end reasonably close, or path loops around centroid)
-        let isClosed = endGap <= max(32.0, diag * 0.34)
+        let isClosed = endGap <= max(32.0 * invScale, diag * 0.34)
         if isClosed {
-            let simplified = rdpSimplify(points: rawPoints + [startPt], epsilon: max(8.0, diag * 0.065))
-            let corners = dedupeClosedCorners(simplified, minDist: max(18.0, diag * 0.14))
+            let simplified = rdpSimplify(points: rawPoints + [startPt], epsilon: max(8.0 * invScale, diag * 0.065))
+            let corners = dedupeClosedCorners(simplified, minDist: max(18.0 * invScale, diag * 0.14))
 
             // 3a. Check Circle / Ellipse first by radial fit
             let center = CGPoint(x: bbox.midX, y: bbox.midY)
-            let rx = max(8.0, bbox.width * 0.5)
-            let ry = max(8.0, bbox.height * 0.5)
+            let rx = max(8.0 * invScale, bbox.width * 0.5)
+            let ry = max(8.0 * invScale, bbox.height * 0.5)
             let ellipseErr = normalizedEllipseError(points: rawPoints, center: center, rx: rx, ry: ry)
 
             // 3b. Polygon corner count
             if corners.count == 3 && ellipseErr > 0.11 {
-                let tri = interpolatePolyline([corners[0], corners[1], corners[2], corners[0]], step: 4.0)
+                let tri = interpolatePolyline([corners[0], corners[1], corners[2], corners[0]], step: interpStep)
                 return SnapResult(
-                    stroke: buildPKStroke(points: tri, ink: stroke.ink, pointSize: avgSize),
+                    stroke: buildPKStroke(points: tri, ink: stroke.ink, metrics: metrics),
                     shapeName: "三角形"
                 )
             }
 
             if corners.count == 4 && ellipseErr > 0.10 {
-                let rectCorners = snapRectangle(from: bbox, corners: corners)
-                let isSquare = abs(bbox.width - bbox.height) / max(1, max(bbox.width, bbox.height)) < 0.14
-                let poly = interpolatePolyline(rectCorners + [rectCorners[0]], step: 4.0)
+                let (rectCorners, shapeLabel) = snapQuadOrRectangle(from: bbox, corners: corners)
+                let poly = interpolatePolyline(rectCorners + [rectCorners[0]], step: interpStep)
                 return SnapResult(
-                    stroke: buildPKStroke(points: poly, ink: stroke.ink, pointSize: avgSize),
-                    shapeName: isSquare ? "正方形" : "矩形"
+                    stroke: buildPKStroke(points: poly, ink: stroke.ink, metrics: metrics),
+                    shapeName: shapeLabel
                 )
             }
 
@@ -86,41 +94,45 @@ enum PerfectShapeRecognizer {
                 let finalRy = isCircle ? (rx + ry) * 0.5 : ry
                 let pts = buildEllipsePoints(center: center, rx: finalRx, ry: finalRy, segments: 96)
                 return SnapResult(
-                    stroke: buildPKStroke(points: pts, ink: stroke.ink, pointSize: avgSize),
+                    stroke: buildPKStroke(points: pts, ink: stroke.ink, metrics: metrics),
                     shapeName: isCircle ? "正圆" : "椭圆"
                 )
             }
 
             // Fallback closed polygon (3..5 vertices)
             if corners.count >= 3 && corners.count <= 5 {
-                let poly = interpolatePolyline(corners + [corners[0]], step: 4.0)
+                let poly = interpolatePolyline(corners + [corners[0]], step: interpStep)
                 let name = corners.count == 3 ? "三角形" : (corners.count == 4 ? "四边形" : "多边形")
                 return SnapResult(
-                    stroke: buildPKStroke(points: poly, ink: stroke.ink, pointSize: avgSize),
+                    stroke: buildPKStroke(points: poly, ink: stroke.ink, metrics: metrics),
                     shapeName: name
                 )
             }
         }
 
         // 4. Open 2-segment crisp angle / polyline (e.g., L-shape or V-shape)
-        let openCorners = rdpSimplify(points: rawPoints, epsilon: max(9.0, diag * 0.075))
+        let openCorners = rdpSimplify(points: rawPoints, epsilon: max(9.0 * invScale, diag * 0.075))
         if openCorners.count == 3 {
-            let dense = interpolatePolyline(openCorners, step: 4.0)
+            let dense = interpolatePolyline(openCorners, step: interpStep)
             return SnapResult(
-                stroke: buildPKStroke(points: dense, ink: stroke.ink, pointSize: avgSize),
+                stroke: buildPKStroke(points: dense, ink: stroke.ink, metrics: metrics),
                 shapeName: "折线"
             )
         }
 
-        // 5. Smooth quadratic Bézier arc fallback when user explicitly held at stroke end
+        // 5. Smooth quadratic Bézier arc ONLY if the arc genuinely fits the stroke (never flatten S-curves or handwriting!)
         let midPt = rawPoints[rawPoints.count / 2]
         let control = CGPoint(
             x: 2 * midPt.x - 0.5 * (startPt.x + endPt.x),
             y: 2 * midPt.y - 0.5 * (startPt.y + endPt.y)
         )
         let arcPts = buildQuadraticBezier(p0: startPt, p1: control, p2: endPt, steps: 64)
+        let maxArcErr = maxCurveDeviation(source: rawPoints, curve: arcPts)
+        guard maxArcErr <= max(16.0 * invScale, diag * 0.14) else {
+            return nil
+        }
         return SnapResult(
-            stroke: buildPKStroke(points: arcPts, ink: stroke.ink, pointSize: avgSize),
+            stroke: buildPKStroke(points: arcPts, ink: stroke.ink, metrics: metrics),
             shapeName: "平滑曲线"
         )
     }
@@ -146,21 +158,36 @@ enum PerfectShapeRecognizer {
         return pts
     }
 
-    private static func averagePointSize(of stroke: PKStroke) -> CGSize {
+    private static func averageMetrics(of stroke: PKStroke) -> StrokeMetrics {
         let path = stroke.path
-        guard path.count > 0 else { return CGSize(width: 4, height: 4) }
+        guard path.count > 0 else {
+            return StrokeMetrics(size: CGSize(width: 4, height: 4), opacity: 1.0, force: 1.0, altitude: .pi / 2)
+        }
         var sumW: CGFloat = 0
         var sumH: CGFloat = 0
+        var sumOpacity: CGFloat = 0
+        var sumForce: CGFloat = 0
+        var sumAltitude: CGFloat = 0
         let step = max(1, path.count / 24)
         var n: CGFloat = 0
         var i = 0
         while i < path.count {
-            sumW += path[i].size.width
-            sumH += path[i].size.height
+            let pt = path[i]
+            sumW += pt.size.width
+            sumH += pt.size.height
+            sumOpacity += pt.opacity
+            sumForce += pt.force
+            sumAltitude += pt.altitude
             n += 1
             i += step
         }
-        return CGSize(width: max(1.5, sumW / max(1, n)), height: max(1.5, sumH / max(1, n)))
+        let denom = max(1, n)
+        return StrokeMetrics(
+            size: CGSize(width: max(1.5, sumW / denom), height: max(1.5, sumH / denom)),
+            opacity: max(0.08, min(1.0, sumOpacity / denom)),
+            force: max(0.1, min(4.0, sumForce / denom)),
+            altitude: max(0.15, min(.pi / 2, sumAltitude / denom))
+        )
     }
 
     private static func boundingBox(of points: [CGPoint]) -> CGRect {
@@ -216,7 +243,7 @@ enum PerfectShapeRecognizer {
     }
 
     /// Detects a single-stroke arrow: straight shaft from start -> tip, followed by a sharp return barb near the tip.
-    private static func detectArrow(points: [CGPoint], diag: CGFloat) -> [CGPoint]? {
+    private static func detectArrow(points: [CGPoint], invScale: CGFloat, step: CGFloat) -> [CGPoint]? {
         guard points.count >= 12 else { return nil }
         let start = points[0]
         // Find point farthest from start as candidate tip
@@ -232,16 +259,16 @@ enum PerfectShapeRecognizer {
         guard tipIdx >= points.count * 55 / 100 && tipIdx < points.count - 3 else { return nil }
         let tip = points[tipIdx]
         let tailLen = polylineLength(Array(points[tipIdx...]))
-        guard maxDist >= 48 && tailLen >= 14 && tailLen <= maxDist * 0.52 else { return nil }
+        guard maxDist >= 48.0 * invScale && tailLen >= 14.0 * invScale && tailLen <= maxDist * 0.52 else { return nil }
 
         // Shaft must be reasonably straight
         let shaft = Array(points[0...tipIdx])
         let shaftDev = maxPerpendicularDistance(points: shaft, a: start, b: tip)
-        guard shaftDev <= max(12.0, maxDist * 0.09) else { return nil }
+        guard shaftDev <= max(12.0 * invScale, maxDist * 0.09) else { return nil }
 
         let snappedTip = snapLineAngle(from: start, to: tip)
         let angle = atan2(snappedTip.y - start.y, snappedTip.x - start.x)
-        let headLen = max(16.0, min(34.0, maxDist * 0.16))
+        let headLen = max(16.0 * invScale, min(34.0 * invScale, maxDist * 0.16))
         let spread: CGFloat = 28.0 * .pi / 180.0
         let leftWing = CGPoint(
             x: snappedTip.x - cos(angle - spread) * headLen,
@@ -253,7 +280,7 @@ enum PerfectShapeRecognizer {
         )
 
         // Single continuous polyline: start -> tip -> leftWing -> tip -> rightWing
-        return interpolatePolyline([start, snappedTip, leftWing, snappedTip, rightWing], step: 3.5)
+        return interpolatePolyline([start, snappedTip, leftWing, snappedTip, rightWing], step: max(1.0, step * 0.9))
     }
 
     private static func normalizedEllipseError(points: [CGPoint], center: CGPoint, rx: CGFloat, ry: CGFloat) -> CGFloat {
@@ -304,18 +331,60 @@ enum PerfectShapeRecognizer {
         return result
     }
 
-    private static func snapRectangle(from bbox: CGRect, corners: [CGPoint]) -> [CGPoint] {
-        // Snap cleanly to axis-aligned rectangle/square if roughly horizontal/vertical
-        let isSquare = abs(bbox.width - bbox.height) / max(1, max(bbox.width, bbox.height)) < 0.14
-        let w = isSquare ? (bbox.width + bbox.height) * 0.5 : bbox.width
-        let h = isSquare ? w : bbox.height
-        let rect = CGRect(x: bbox.midX - w * 0.5, y: bbox.midY - h * 0.5, width: w, height: h)
-        return [
-            CGPoint(x: rect.minX, y: rect.minY),
-            CGPoint(x: rect.maxX, y: rect.minY),
-            CGPoint(x: rect.maxX, y: rect.maxY),
-            CGPoint(x: rect.minX, y: rect.maxY)
-        ]
+    private static func snapQuadOrRectangle(from bbox: CGRect, corners: [CGPoint]) -> ([CGPoint], String) {
+        guard corners.count == 4 else { return (corners, "四边形") }
+
+        // Measure edge angles against horizontal/vertical axes; only axis-align when edges are roughly orthogonal to axes
+        var axisAlignedEdges = 0
+        for i in 0..<4 {
+            let a = corners[i]
+            let b = corners[(i + 1) % 4]
+            let angle = atan2(b.y - a.y, b.x - a.x)
+            let quarter = CGFloat.pi * 0.5
+            let nearest = (angle / quarter).rounded() * quarter
+            if abs(angle - nearest) <= (14.0 * .pi / 180.0) {
+                axisAlignedEdges += 1
+            }
+        }
+
+        if axisAlignedEdges >= 3 {
+            let isSquare = abs(bbox.width - bbox.height) / max(1, max(bbox.width, bbox.height)) < 0.14
+            let w = isSquare ? (bbox.width + bbox.height) * 0.5 : bbox.width
+            let h = isSquare ? w : bbox.height
+            let rect = CGRect(x: bbox.midX - w * 0.5, y: bbox.midY - h * 0.5, width: w, height: h)
+            let snapped = [
+                CGPoint(x: rect.minX, y: rect.minY),
+                CGPoint(x: rect.maxX, y: rect.minY),
+                CGPoint(x: rect.maxX, y: rect.maxY),
+                CGPoint(x: rect.minX, y: rect.maxY)
+            ]
+            return (snapped, isSquare ? "正方形" : "矩形")
+        }
+
+        // Preserve rotated rectangles, diamonds, and parallelograms cleanly using their detected corners
+        let e0 = hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y)
+        let e1 = hypot(corners[2].x - corners[1].x, corners[2].y - corners[1].y)
+        let e2 = hypot(corners[3].x - corners[2].x, corners[3].y - corners[2].y)
+        let e3 = hypot(corners[0].x - corners[3].x, corners[0].y - corners[3].y)
+        let avgEdge = (e0 + e1 + e2 + e3) * 0.25
+        let isDiamond = avgEdge > 1 && [e0, e1, e2, e3].allSatisfy { abs($0 - avgEdge) / avgEdge < 0.20 }
+        return (corners, isDiamond ? "菱形" : "四边形")
+    }
+
+    private static func maxCurveDeviation(source: [CGPoint], curve: [CGPoint]) -> CGFloat {
+        guard !source.isEmpty, !curve.isEmpty else { return .greatestFiniteMagnitude }
+        var maxDistSq: CGFloat = 0
+        for sp in source {
+            var bestSq = CGFloat.greatestFiniteMagnitude
+            for cp in curve {
+                let dx = sp.x - cp.x
+                let dy = sp.y - cp.y
+                let dSq = dx * dx + dy * dy
+                if dSq < bestSq { bestSq = dSq }
+            }
+            if bestSq > maxDistSq { maxDistSq = bestSq }
+        }
+        return sqrt(maxDistSq)
     }
 
     private static func buildEllipsePoints(center: CGPoint, rx: CGFloat, ry: CGFloat, segments: Int) -> [CGPoint] {
@@ -358,7 +427,7 @@ enum PerfectShapeRecognizer {
         return out
     }
 
-    private static func buildPKStroke(points: [CGPoint], ink: PKInk, pointSize: CGSize) -> PKStroke {
+    private static func buildPKStroke(points: [CGPoint], ink: PKInk, metrics: StrokeMetrics) -> PKStroke {
         let now = Date()
         var controlPoints: [PKStrokePoint] = []
         controlPoints.reserveCapacity(points.count)
@@ -367,11 +436,11 @@ enum PerfectShapeRecognizer {
                 PKStrokePoint(
                     location: pt,
                     timeOffset: TimeInterval(idx) * 0.004,
-                    size: pointSize,
-                    opacity: 1.0,
-                    force: 1.0,
+                    size: metrics.size,
+                    opacity: metrics.opacity,
+                    force: metrics.force,
                     azimuth: 0,
-                    altitude: .pi / 2
+                    altitude: metrics.altitude
                 )
             )
         }

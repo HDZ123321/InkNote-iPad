@@ -1,13 +1,198 @@
+import Combine
 import SwiftUI
 import PDFKit
 import PencilKit
 import UIKit
+
+// MARK: - Asynchronous PDF Render & Thumbnail Cache (Zero Main-Thread Rasterization Stutter)
+
+private final class PDFBackgroundRenderer: @unchecked Sendable {
+    private let pageQueue = DispatchQueue(label: "com.inknote.pdf.pageRender", qos: .userInitiated)
+    private let thumbQueue = DispatchQueue(label: "com.inknote.pdf.thumbRender", qos: .utility)
+    private var pageLoadedURL: URL? = nil
+    private var pageDocument: PDFDocument? = nil
+    private var thumbLoadedURL: URL? = nil
+    private var thumbDocument: PDFDocument? = nil
+
+    func configure(url: URL?) {
+        pageQueue.async { [weak self] in
+            guard let self else { return }
+            if self.pageLoadedURL != url {
+                self.pageLoadedURL = url
+                self.pageDocument = url.flatMap { PDFDocument(url: $0) }
+            }
+        }
+        thumbQueue.async { [weak self] in
+            guard let self else { return }
+            if self.thumbLoadedURL != url {
+                self.thumbLoadedURL = url
+                self.thumbDocument = url.flatMap { PDFDocument(url: $0) }
+            }
+        }
+    }
+
+    func renderThumbnail(pageIndex: Int, size: CGSize) async -> UIImage? {
+        if Task.isCancelled { return nil }
+        return await withCheckedContinuation { continuation in
+            thumbQueue.async { [weak self] in
+                guard let self, let page = self.thumbDocument?.page(at: pageIndex) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let img: UIImage = autoreleasepool {
+                    page.thumbnail(of: size, for: .cropBox)
+                }
+                continuation.resume(returning: img)
+            }
+        }
+    }
+
+    func renderPage(pageIndex: Int, targetWidth: CGFloat) async -> UIImage? {
+        if Task.isCancelled { return nil }
+        return await withCheckedContinuation { continuation in
+            pageQueue.async { [weak self] in
+                guard let self, let page = self.pageDocument?.page(at: pageIndex) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let img = PDFDocumentService.renderPage(page, targetWidth: targetWidth)
+                continuation.resume(returning: img)
+            }
+        }
+    }
+}
+
+@MainActor
+private final class PDFPageRenderCache: ObservableObject {
+    private let renderer = PDFBackgroundRenderer()
+    private let thumbCache: NSCache<NSNumber, UIImage> = {
+        let c = NSCache<NSNumber, UIImage>()
+        c.countLimit = 80
+        c.totalCostLimit = 24 * 1024 * 1024
+        return c
+    }()
+    private let pageCache: NSCache<NSNumber, UIImage> = {
+        let c = NSCache<NSNumber, UIImage>()
+        c.countLimit = 6
+        c.totalCostLimit = 64 * 1024 * 1024
+        return c
+    }()
+    private var configuredURL: URL? = nil
+    private var memoryWarningCancellable: AnyCancellable? = nil
+
+    init() {
+        memoryWarningCancellable = NotificationCenter.default
+            .publisher(for: UIApplication.didReceiveMemoryWarningNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.clearAll()
+            }
+    }
+
+    func configure(pdfURL: URL?) {
+        guard configuredURL != pdfURL else { return }
+        configuredURL = pdfURL
+        clearAll()
+        renderer.configure(url: pdfURL)
+    }
+
+    func clearAll() {
+        thumbCache.removeAllObjects()
+        pageCache.removeAllObjects()
+    }
+
+    func cachedThumbnail(for pdfIndex: Int) -> UIImage? {
+        thumbCache.object(forKey: NSNumber(value: pdfIndex))
+    }
+
+    func cachedPageImage(for pdfIndex: Int) -> UIImage? {
+        pageCache.object(forKey: NSNumber(value: pdfIndex))
+    }
+
+    func loadThumbnail(for pdfIndex: Int) async -> UIImage? {
+        if let cached = cachedThumbnail(for: pdfIndex) {
+            return cached
+        }
+        let targetURL = configuredURL
+        guard targetURL != nil else { return nil }
+        guard let img = await renderer.renderThumbnail(pageIndex: pdfIndex, size: CGSize(width: 160, height: 200)) else {
+            return nil
+        }
+        if configuredURL == targetURL {
+            thumbCache.setObject(img, forKey: NSNumber(value: pdfIndex), cost: decodedByteCost(img))
+        }
+        return img
+    }
+
+    func loadPageImage(for pdfIndex: Int, targetWidth: CGFloat = 1200) async -> UIImage? {
+        if let cached = cachedPageImage(for: pdfIndex) {
+            return cached
+        }
+        let targetURL = configuredURL
+        guard targetURL != nil else { return nil }
+        guard let img = await renderer.renderPage(pageIndex: pdfIndex, targetWidth: targetWidth) else {
+            return nil
+        }
+        if configuredURL == targetURL {
+            pageCache.setObject(img, forKey: NSNumber(value: pdfIndex), cost: decodedByteCost(img))
+        }
+        return img
+    }
+
+    private func decodedByteCost(_ image: UIImage) -> Int {
+        if let cg = image.cgImage {
+            return max(1, cg.bytesPerRow * cg.height)
+        }
+        let w = max(1, image.size.width * image.scale)
+        let h = max(1, image.size.height * image.scale)
+        return max(1, Int(w * h * 4))
+    }
+}
+
+private struct PDFSidebarThumbnailCell: View {
+    let pdfIndex: Int
+    let pdfCacheToken: String
+    let renderCache: PDFPageRenderCache
+
+    @State private var thumbnail: UIImage? = nil
+
+    var body: some View {
+        Group {
+            if let img = thumbnail ?? renderCache.cachedThumbnail(for: pdfIndex) {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else {
+                VStack(spacing: 4) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("P\(pdfIndex + 1)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .task(id: "\(pdfCacheToken)#\(pdfIndex)") {
+            guard !pdfCacheToken.isEmpty else { return }
+            if let cached = renderCache.cachedThumbnail(for: pdfIndex) {
+                thumbnail = cached
+                return
+            }
+            let rendered = await renderCache.loadThumbnail(for: pdfIndex)
+            if !Task.isCancelled {
+                thumbnail = rendered
+            }
+        }
+    }
+}
 
 // MARK: - Single Zoomable Page (PDF or Paper + PencilKit Overlay)
 
 @MainActor
 private final class PagedCanvasController: ObservableObject {
     weak var pkCanvas: PKCanvasView?
+    var activePageId: UUID? = nil
     @Published var canUndo = false
     @Published var canRedo = false
 
@@ -40,6 +225,7 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
     let drawingRevision: Int
     let pageSize: CGSize
     let pdfImage: UIImage?
+    let canvasTheme: CanvasTheme
     let paperStyle: PaperStyle
     let rotationDegrees: Int
     @Binding var drawing: PKDrawing
@@ -51,7 +237,7 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
     let eraserWidth: CGFloat
     let showNativeToolPicker: Bool
     let controller: PagedCanvasController
-    let onDrawingChanged: (PKDrawing) -> Void
+    let onDrawingChanged: (UUID, PKDrawing) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -71,18 +257,32 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         scroll.backgroundColor = UIColor.secondarySystemBackground
         scroll.onBoundsSizeChanged = { [weak c, weak scroll] in
             guard let c, let sv = scroll else { return }
-            c.centerPageIfNeeded(in: sv)
+            if !c.hasFittedInitialPage {
+                c.fitAndCenterPage(in: sv, pageSize: c.parent.pageSize)
+            } else {
+                c.centerPageIfNeeded(in: sv)
+                c.syncPKFromScroll()
+            }
+        }
+        host.onLayoutChanged = { [weak c, weak scroll] in
+            guard let c, let sv = scroll else { return }
+            if !c.hasFittedInitialPage {
+                c.fitAndCenterPage(in: sv, pageSize: c.parent.pageSize)
+            } else {
+                c.centerPageIfNeeded(in: sv)
+                c.syncPKFromScroll()
+            }
         }
 
         let container = UIView(frame: CGRect(origin: .zero, size: pageSize))
-        container.backgroundColor = .white
+        container.backgroundColor = (pdfImage == nil) ? canvasTheme.uiColor : .white
         container.layer.shadowColor = UIColor.black.cgColor
         container.layer.shadowOpacity = 0.14
         container.layer.shadowRadius = 12
         container.layer.shadowOffset = CGSize(width: 0, height: 4)
 
         let bgPattern = CanvasBackgroundUIView(frame: container.bounds)
-        bgPattern.theme = .pureWhite
+        bgPattern.theme = (pdfImage == nil) ? canvasTheme : .pureWhite
         bgPattern.paperStyle = (pdfImage == nil) ? paperStyle : .blank
         container.addSubview(bgPattern)
 
@@ -95,6 +295,7 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         scroll.contentSize = pageSize
 
         // Native-zoom PKCanvasView overlay so PDF annotations stay 100% vector razor-sharp at 450% zoom!
+        let isAppleOnly = (stylusMode == .applePencilOnly)
         pk.minimumZoomScale = 0.4
         pk.maximumZoomScale = 4.5
         pk.contentSize = pageSize
@@ -102,7 +303,9 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         pk.delegate = c
         pk.stylusMode = stylusMode
         pk.installPalmRejectionProxyIfNeeded()
-        pk.drawingPolicy = (stylusMode == .applePencilOnly) ? .pencilOnly : .anyInput
+        pk.drawingPolicy = isAppleOnly ? .pencilOnly : .anyInput
+        scroll.panGestureRecognizer.minimumNumberOfTouches = isAppleOnly ? 1 : 2
+        pk.panGestureRecognizer.minimumNumberOfTouches = isAppleOnly ? 1 : 2
         c.isUpdatingFromModel = true
         pk.drawing = drawing
         c.isUpdatingFromModel = false
@@ -116,6 +319,7 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         c.loadedRevision = drawingRevision
         c.toolPicker.addObserver(pk)
         controller.pkCanvas = pk
+        controller.activePageId = pageId
         applyTool(to: pk)
 
         DispatchQueue.main.async {
@@ -131,6 +335,7 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         let c = context.coordinator
         c.parent = self
 
+        let pageChanged = (c.loadedPageId != pageId)
         if let container = c.container, container.bounds.size != pageSize {
             let scale = max(0.1, scroll.zoomScale)
             c.isSyncing = true
@@ -150,17 +355,23 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
             c.isSyncing = false
         }
 
+        c.container?.backgroundColor = (pdfImage == nil) ? canvasTheme.uiColor : .white
+        c.bgPattern?.theme = (pdfImage == nil) ? canvasTheme : .pureWhite
         c.bgPattern?.paperStyle = (pdfImage == nil) ? paperStyle : .blank
         c.imageView?.image = pdfImage
 
         controller.pkCanvas = pk
-        if c.loadedPageId != pageId || c.loadedRevision != drawingRevision {
+        if pageChanged || c.loadedRevision != drawingRevision {
             c.loadedPageId = pageId
             c.loadedRevision = drawingRevision
+            controller.activePageId = pageId
             c.isUpdatingFromModel = true
             pk.drawing = drawing
             pk.undoManager?.removeAllActions()
             c.isUpdatingFromModel = false
+            if pageChanged {
+                c.fitAndCenterPage(in: scroll, pageSize: pageSize)
+            }
             DispatchQueue.main.async {
                 controller.refresh()
             }
@@ -230,6 +441,7 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         let toolPicker = PKToolPicker()
         var loadedPageId: UUID?
         var loadedRevision: Int = -1
+        var hasFittedInitialPage = false
         var isUpdatingFromModel = false
         var lastNativePicker = false
         var isSyncing = false
@@ -306,11 +518,13 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         func fitAndCenterPage(in scrollView: UIScrollView, pageSize: CGSize) {
             let boundsSize = scrollView.bounds.size
             guard boundsSize.width > 80 && boundsSize.height > 80 else { return }
+            hasFittedInitialPage = true
             let fit = min((boundsSize.width - 64) / max(1, pageSize.width), (boundsSize.height - 150) / max(1, pageSize.height))
             let clamped = max(scrollView.minimumZoomScale, min(1.0, fit))
             isSyncing = true
             scrollView.setZoomScale(clamped, animated: false)
             centerPageIfNeeded(in: scrollView)
+            scrollView.contentOffset = CGPoint(x: -scrollView.contentInset.left, y: -scrollView.contentInset.top)
             syncPKFromScroll()
             isSyncing = false
         }
@@ -318,9 +532,13 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
             guard !isUpdatingFromModel else { return }
             let d = canvasView.drawing
-            DispatchQueue.main.async {
-                self.parent.drawing = d
-                self.parent.onDrawingChanged(d)
+            let sourcePageId = loadedPageId ?? parent.pageId
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.loadedPageId == sourcePageId {
+                    self.parent.drawing = d
+                }
+                self.parent.onDrawingChanged(sourcePageId, d)
                 self.parent.controller.refresh()
             }
         }
@@ -339,8 +557,15 @@ struct PagedPDFEditorView: View {
     @State private var currentDrawing: PKDrawing = PKDrawing()
     @State private var drawingRevision: Int = 0
     @StateObject private var pageController = PagedCanvasController()
+    @StateObject private var renderCache = PDFPageRenderCache()
     @State private var pdfDocument: PDFDocument? = nil
+    @State private var pdfCacheToken: String = ""
     @State private var renderedPageImage: UIImage? = nil
+    @State private var pageRenderTask: Task<Void, Never>? = nil
+    @State private var searchTask: Task<Void, Never>? = nil
+    @State private var exportTask: Task<Void, Never>? = nil
+    @State private var isExportingPDF = false
+    @State private var isSearchingPDF = false
 
     @State private var activeTool: CanvasToolKind = .pen
     @State private var selectedColorHex: String = "#FF3B30"
@@ -350,6 +575,8 @@ struct PagedPDFEditorView: View {
     @State private var showSearchPopover = false
     @State private var searchQuery = ""
     @State private var searchMatches: [PDFSearchMatch] = []
+    @State private var hasExecutedSearch = false
+    @State private var pendingDeletePageIndex: Int? = nil
     @State private var shareFile: ShareableFile?
     @State private var alertMessage: String?
 
@@ -384,6 +611,7 @@ struct PagedPDFEditorView: View {
                     drawingRevision: drawingRevision,
                     pageSize: currentPageSize(),
                     pdfImage: renderedPageImage,
+                    canvasTheme: draft.canvasTheme,
                     paperStyle: activePage.paperStyle,
                     rotationDegrees: activePage.rotationDegrees,
                     drawing: $currentDrawing,
@@ -395,8 +623,8 @@ struct PagedPDFEditorView: View {
                     eraserWidth: CGFloat(store.settings.eraserWidth),
                     showNativeToolPicker: showNativePicker,
                     controller: pageController,
-                    onDrawingChanged: { updated in
-                        store.savePageDrawing(updated, draftId: draftId, pageId: activePage.id)
+                    onDrawingChanged: { sourcePageId, updated in
+                        store.savePageDrawing(updated, draftId: draftId, pageId: sourcePageId)
                     }
                 )
                 .ignoresSafeArea(edges: .bottom)
@@ -404,10 +632,13 @@ struct PagedPDFEditorView: View {
                 // Top floating Liquid Glass toolbar
                 VStack {
                     LiquidGlassContainer(spacing: 12) {
-                        HStack(spacing: 12) {
-                            leftToolsBar
-                            Spacer()
+                        HStack(spacing: 10) {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                leftToolsBar
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             rightNavBar
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -467,23 +698,55 @@ struct PagedPDFEditorView: View {
         .onAppear {
             DiagnosticsService.shared.setActiveContext("PDF:\(draft.displayTitle)")
             if let pdfName = draft.pdfFileName {
+                let url = store.pdfURL(named: pdfName)
                 pdfDocument = store.loadPDFDocument(named: pdfName)
+                renderCache.configure(pdfURL: url)
+                pdfCacheToken = pdfName
+            } else {
+                renderCache.configure(pdfURL: nil)
+                pdfCacheToken = ""
             }
             if draft.pages.isEmpty {
-                var copy = draft
-                copy.pages = [DraftPage(paperStyle: draft.paperStyle)]
-                store.updateDraft(copy, bumpDate: false)
+                store.mutateDraft(id: draftId, bumpDate: false) { copy in
+                    if copy.pages.isEmpty {
+                        copy.pages = [DraftPage(paperStyle: copy.paperStyle)]
+                    }
+                }
             }
             loadPage(at: 0)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .inactive || phase == .background {
-                saveCurrentPageDrawing()
+                saveCurrentPageDrawing(flushSync: true)
             }
         }
         .onDisappear {
-            saveCurrentPageDrawing()
+            pageRenderTask?.cancel()
+            searchTask?.cancel()
+            exportTask?.cancel()
+            saveCurrentPageDrawing(flushSync: true)
+            renderCache.clearAll()
             DiagnosticsService.shared.setActiveContext("首页")
+        }
+        .confirmationDialog(
+            "确定删除第 \((pendingDeletePageIndex ?? 0) + 1) 页及其批注吗？",
+            isPresented: Binding(
+                get: { pendingDeletePageIndex != nil },
+                set: { if !$0 { pendingDeletePageIndex = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let idx = pendingDeletePageIndex {
+                Button("删除该页", role: .destructive) {
+                    pendingDeletePageIndex = nil
+                    deletePage(at: idx)
+                }
+            }
+            Button("取消", role: .cancel) {
+                pendingDeletePageIndex = nil
+            }
+        } message: {
+            Text("删除后该页的手写批注将同时移除。")
         }
         .sheet(item: $shareFile) { file in
             ActivityShareSheet(url: file.url)
@@ -503,7 +766,7 @@ struct PagedPDFEditorView: View {
     private var leftToolsBar: some View {
         HStack(spacing: 2) {
             Button {
-                saveCurrentPageDrawing()
+                saveCurrentPageDrawing(flushSync: true)
                 onBack()
             } label: {
                 Image(systemName: "chevron.left")
@@ -636,15 +899,25 @@ struct PagedPDFEditorView: View {
             Button {
                 exportAnnotatedPDF()
             } label: {
-                Label("导出 PDF", systemImage: "square.and.arrow.up")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 36)
-                    .background(Color.accentColor, in: Capsule())
-                    .contentShape(Capsule())
+                HStack(spacing: 6) {
+                    if isExportingPDF {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    Text(isExportingPDF ? "导出中..." : "导出 PDF")
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 36)
+                .background(Color.accentColor, in: Capsule())
+                .contentShape(Capsule())
             }
             .buttonStyle(.liquidGlassPress(material: .tinted))
+            .disabled(isExportingPDF)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
@@ -667,21 +940,21 @@ struct PagedPDFEditorView: View {
             ScrollView {
                 LazyVStack(spacing: 12) {
                     ForEach(Array(pages.enumerated()), id: \.element.id) { idx, page in
-                        Button {
-                            goToPage(idx)
-                        } label: {
-                            VStack(spacing: 6) {
+                        VStack(spacing: 6) {
+                            Button {
+                                goToPage(idx)
+                            } label: {
                                 ZStack(alignment: .topTrailing) {
                                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(Color.white)
+                                        .fill(page.pdfPageIndex != nil ? Color.white : draft.canvasTheme.color)
                                         .frame(height: 120)
                                         .overlay {
-                                            if let pdfIdx = page.pdfPageIndex,
-                                               let thumb = pdfDocument?.page(at: pdfIdx)?.thumbnail(of: CGSize(width: 160, height: 200), for: .mediaBox) {
-                                                Image(uiImage: thumb)
-                                                    .resizable()
-                                                    .scaledToFit()
-                                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            if let pdfIdx = page.pdfPageIndex {
+                                                PDFSidebarThumbnailCell(
+                                                    pdfIndex: pdfIdx,
+                                                    pdfCacheToken: pdfCacheToken,
+                                                    renderCache: renderCache
+                                                )
                                             } else {
                                                 VStack(spacing: 4) {
                                                     Image(systemName: page.paperStyle.systemImage)
@@ -705,27 +978,34 @@ struct PagedPDFEditorView: View {
                                             .padding(6)
                                     }
                                 }
+                            }
+                            .buttonStyle(.plain)
 
-                                HStack {
+                            HStack {
+                                Button {
+                                    goToPage(idx)
+                                } label: {
                                     Text("第 \(idx + 1) 页")
                                         .font(.caption.weight(idx == currentPageIndex ? .bold : .regular))
                                         .foregroundStyle(idx == currentPageIndex ? Color.accentColor : .secondary)
-                                    Spacer()
-                                    if pages.count > 1 {
-                                        Button(role: .destructive) {
-                                            deletePage(at: idx)
-                                        } label: {
-                                            Image(systemName: "trash")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .buttonStyle(.plain)
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
+                                if pages.count > 1 {
+                                    Button(role: .destructive) {
+                                        pendingDeletePageIndex = idx
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 26, height: 24)
+                                            .contentShape(Rectangle())
                                     }
+                                    .buttonStyle(.plain)
                                 }
                             }
-                            .padding(.horizontal, 12)
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 12)
                     }
                 }
                 .padding(.vertical, 6)
@@ -754,23 +1034,27 @@ struct PagedPDFEditorView: View {
                 TextField("输入关键词...", text: $searchQuery)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { runPDFSearch() }
-                Button("搜索") { runPDFSearch() }
+                Button(isSearchingPDF ? "搜索中..." : "搜索") { runPDFSearch() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .disabled(isSearchingPDF)
             }
 
             if !searchMatches.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(searchMatches) { m in
+                            let mappedIndex = pages.firstIndex(where: { $0.pdfPageIndex == m.pageIndex })
                             Button {
-                                goToPage(m.pageIndex)
+                                if let mappedIndex {
+                                    goToPage(mappedIndex)
+                                }
                                 showSearchPopover = false
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("第 \(m.pageIndex + 1) 页")
+                                    Text(mappedIndex != nil ? "第 \((mappedIndex ?? m.pageIndex) + 1) 页（原 PDF P\(m.pageIndex + 1)）" : "原 PDF 第 \(m.pageIndex + 1) 页（已删除）")
                                         .font(.caption.bold())
-                                        .foregroundStyle(Color.accentColor)
+                                        .foregroundStyle(mappedIndex != nil ? Color.accentColor : .secondary)
                                     Text("...\(m.snippet)...")
                                         .font(.caption)
                                         .foregroundStyle(.primary)
@@ -781,10 +1065,17 @@ struct PagedPDFEditorView: View {
                                 .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
                             }
                             .buttonStyle(.plain)
+                            .disabled(mappedIndex == nil)
                         }
                     }
                 }
                 .frame(maxHeight: 240)
+            } else if hasExecutedSearch && !isSearchingPDF {
+                Text("未在 PDF 原文中找到匹配内容")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 8)
             }
         }
         .padding(16)
@@ -796,17 +1087,27 @@ struct PagedPDFEditorView: View {
 
     private func currentPageSize() -> CGSize {
         if let pdfIdx = activePage.pdfPageIndex,
-           let bounds = pdfDocument?.page(at: pdfIdx)?.bounds(for: .mediaBox) {
-            let scale = 920.0 / max(bounds.width, 1)
-            return CGSize(width: 920, height: max(600, bounds.height * scale))
+           let page = pdfDocument?.page(at: pdfIdx) {
+            return PDFDocumentService.editorCanvasSize(for: page)
         }
-        return CGSize(width: 820, height: 1160)
+        return PDFDocumentService.editorCanvasSize(for: nil)
     }
 
-    private func saveCurrentPageDrawing() {
+    private func saveCurrentPageDrawing(flushSync: Bool = false) {
         let safePages = pages
         guard currentPageIndex >= 0 && currentPageIndex < safePages.count else { return }
-        store.savePageDrawing(currentDrawing, draftId: draftId, pageId: safePages[currentPageIndex].id)
+        let targetPageId = safePages[currentPageIndex].id
+        let latestDrawing: PKDrawing
+        if let livePK = pageController.pkCanvas, pageController.activePageId == targetPageId {
+            latestDrawing = livePK.drawing
+            currentDrawing = latestDrawing
+        } else {
+            latestDrawing = currentDrawing
+        }
+        store.savePageDrawing(latestDrawing, draftId: draftId, pageId: targetPageId)
+        if flushSync {
+            store.flushPageDrawingSaves(for: draftId, synchronous: true)
+        }
     }
 
     private func goToPage(_ index: Int) {
@@ -818,56 +1119,126 @@ struct PagedPDFEditorView: View {
     }
 
     private func loadPage(at index: Int) {
-        currentPageIndex = index
-        let page = pages[index]
+        pageRenderTask?.cancel()
+        let safePages = pages
+        guard !safePages.isEmpty else { return }
+        let clamped = max(0, min(index, safePages.count - 1))
+        currentPageIndex = clamped
+        let page = safePages[clamped]
         currentDrawing = store.loadPageDrawing(draftId: draftId, pageId: page.id)
         drawingRevision += 1
-        if let pdfIdx = page.pdfPageIndex, let pdfPage = pdfDocument?.page(at: pdfIdx) {
-            renderedPageImage = PDFDocumentService.renderPage(pdfPage, targetWidth: 1200)
+        if let pdfIdx = page.pdfPageIndex {
+            if let cached = renderCache.cachedPageImage(for: pdfIdx) {
+                renderedPageImage = cached
+            } else {
+                // Show cached sidebar thumbnail immediately while full-res page renders off the main thread
+                renderedPageImage = renderCache.cachedThumbnail(for: pdfIdx)
+                let targetPageId = page.id
+                pageRenderTask = Task {
+                    let fullImage = await renderCache.loadPageImage(for: pdfIdx, targetWidth: 1200)
+                    guard !Task.isCancelled else { return }
+                    if self.currentPageIndex == clamped && self.activePage.id == targetPageId {
+                        self.renderedPageImage = fullImage
+                    }
+                }
+            }
         } else {
             renderedPageImage = nil
         }
     }
 
     private func insertBlankPage(style: PaperStyle) {
-        var copy = draft
+        saveCurrentPageDrawing()
         let newPage = DraftPage(paperStyle: style)
-        let insertAt = min(currentPageIndex + 1, copy.pages.count)
-        copy.pages.insert(newPage, at: insertAt)
-        store.updateDraft(copy)
+        var insertAt = 0
+        store.mutateDraft(id: draftId) { copy in
+            insertAt = min(currentPageIndex + 1, copy.pages.count)
+            copy.pages.insert(newPage, at: insertAt)
+        }
         loadPage(at: insertAt)
     }
 
     private func deletePage(at index: Int) {
-        var copy = draft
-        guard copy.pages.count > 1, index < copy.pages.count else { return }
-        copy.pages.remove(at: index)
-        store.updateDraft(copy)
-        loadPage(at: max(0, min(currentPageIndex, copy.pages.count - 1)))
+        saveCurrentPageDrawing()
+        var removedPageId: UUID? = nil
+        var remainingCount = pages.count
+        store.mutateDraft(id: draftId) { copy in
+            guard copy.pages.count > 1, index >= 0, index < copy.pages.count else { return }
+            removedPageId = copy.pages.remove(at: index).id
+            remainingCount = copy.pages.count
+        }
+        guard let removedPageId else { return }
+        store.deletePageDrawing(draftId: draftId, pageId: removedPageId)
+        let nextIndex: Int
+        if index < currentPageIndex {
+            nextIndex = max(0, currentPageIndex - 1)
+        } else {
+            nextIndex = max(0, min(currentPageIndex, remainingCount - 1))
+        }
+        loadPage(at: nextIndex)
     }
 
     private func toggleCurrentPageBookmark() {
-        var copy = draft
-        guard currentPageIndex < copy.pages.count else { return }
-        copy.pages[currentPageIndex].isBookmarked.toggle()
-        store.updateDraft(copy, bumpDate: false)
+        store.mutateDraft(id: draftId, bumpDate: false) { copy in
+            guard currentPageIndex >= 0 && currentPageIndex < copy.pages.count else { return }
+            copy.pages[currentPageIndex].isBookmarked.toggle()
+        }
     }
 
     private func runPDFSearch() {
-        guard let doc = pdfDocument else { return }
-        searchMatches = PDFDocumentService.searchText(in: doc, query: searchQuery)
+        searchTask?.cancel()
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let pdfName = draft.pdfFileName, !trimmed.isEmpty else {
+            searchMatches = []
+            hasExecutedSearch = false
+            isSearchingPDF = false
+            return
+        }
+        let pdfURL = store.pdfURL(named: pdfName)
+        isSearchingPDF = true
+        hasExecutedSearch = false
+        searchTask = Task {
+            let matches = await PDFDocumentService.searchTextAsync(pdfURL: pdfURL, query: trimmed)
+            guard !Task.isCancelled else { return }
+            self.searchMatches = matches
+            self.hasExecutedSearch = true
+            self.isSearchingPDF = false
+        }
     }
 
     private func exportAnnotatedPDF() {
-        do {
-            let url = try PDFDocumentService.exportAnnotatedPDF(
-                draft: draft,
-                sourceDocument: pdfDocument,
-                loadPageDrawing: { store.loadPageDrawing(draftId: draftId, pageId: $0) }
+        guard !isExportingPDF else { return }
+        saveCurrentPageDrawing()
+        isExportingPDF = true
+
+        let title = draft.displayTitle
+        let sourceURL = draft.pdfFileName.map { store.pdfURL(named: $0) }
+        let specs: [PDFDocumentService.ExportPageSpec] = pages.map { pageItem in
+            PDFDocumentService.ExportPageSpec(
+                id: pageItem.id,
+                pdfPageIndex: pageItem.pdfPageIndex,
+                paperStyle: pageItem.paperStyle,
+                drawingURL: store.pageDrawingFileURL(draftId: draftId, pageId: pageItem.id),
+                pendingDrawingData: store.pendingPageDrawingData(draftId: draftId, pageId: pageItem.id)
             )
-            shareFile = ShareableFile(url: url)
-        } catch {
-            alertMessage = "导出 PDF 失败：\(error.localizedDescription)"
+        }
+
+        exportTask?.cancel()
+        exportTask = Task {
+            do {
+                let url = try await PDFDocumentService.exportAnnotatedPDFAsync(
+                    displayTitle: title,
+                    sourcePDFURL: sourceURL,
+                    pages: specs
+                )
+                guard !Task.isCancelled else { return }
+                self.isExportingPDF = false
+                self.shareFile = ShareableFile(url: url)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.isExportingPDF = false
+                self.alertMessage = "导出 PDF 失败：\(error.localizedDescription)"
+            }
         }
     }
 }

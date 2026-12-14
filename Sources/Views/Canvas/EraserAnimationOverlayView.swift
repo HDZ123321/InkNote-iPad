@@ -40,17 +40,29 @@ final class EraserAnimationController: ObservableObject {
     @Published var holdSnapPoint: CGPoint? = nil
     @Published var holdSnapTimestamp: TimeInterval = 0
 
+    private var lastCrumbTime: TimeInterval = 0
+    private var pruneWorkItem: DispatchWorkItem? = nil
+    private var holdSnapClearWorkItem: DispatchWorkItem? = nil
+
     func showHoldSnapHalo(at point: CGPoint) {
         holdSnapPoint = point
         holdSnapTimestamp = Date.timeIntervalSinceReferenceDate
+        holdSnapClearWorkItem?.cancel()
+        let clearItem = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.holdSnapPoint = nil
+            }
+        }
+        holdSnapClearWorkItem = clearItem
+        // Auto-clear safety net so an interrupted stroke never leaves the 60fps pulse running forever
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: clearItem)
     }
 
     func clearHoldSnapHalo() {
+        holdSnapClearWorkItem?.cancel()
+        holdSnapClearWorkItem = nil
         holdSnapPoint = nil
     }
-
-    private var lastCrumbTime: TimeInterval = 0
-    private var pruneWorkItem: DispatchWorkItem? = nil
 
     private func scheduleCleanup() {
         pruneWorkItem?.cancel()
@@ -59,7 +71,7 @@ final class EraserAnimationController: ObservableObject {
                 guard let self else { return }
                 let now = Date.timeIntervalSinceReferenceDate
                 self.prune(now: now)
-                if !self.isActive && (!self.trailPoints.isEmpty || !self.particles.isEmpty || !self.ghosts.isEmpty) {
+                if !self.isActive && (!self.trailPoints.isEmpty || !self.particles.isEmpty || !self.ghosts.isEmpty || self.holdSnapPoint != nil) {
                     self.scheduleCleanup()
                 }
             }
@@ -176,6 +188,15 @@ final class EraserAnimationController: ObservableObject {
         trailPoints.removeAll { now - $0.createdAt > 0.32 }
         particles.removeAll { now - $0.createdAt > $0.lifetime }
         ghosts.removeAll { now - $0.createdAt > $0.duration }
+        if particles.count > 160 {
+            particles.removeFirst(particles.count - 160)
+        }
+        if ghosts.count > 24 {
+            ghosts.removeFirst(ghosts.count - 24)
+        }
+        if holdSnapPoint != nil && now - holdSnapTimestamp > 3.0 {
+            holdSnapPoint = nil
+        }
     }
 }
 

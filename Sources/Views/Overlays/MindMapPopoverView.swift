@@ -17,6 +17,14 @@ struct MindMapPopoverView: View {
     - 分支三
     """
     @State private var isPickingFile = false
+    @State private var importErrorText: String? = nil
+
+    private var allowedMarkdownTypes: [UTType] {
+        var types: [UTType] = [.plainText, .utf8PlainText]
+        if let md = UTType(filenameExtension: "md"), !types.contains(md) { types.append(md) }
+        if let markdown = UTType(filenameExtension: "markdown"), !types.contains(markdown) { types.append(markdown) }
+        return types
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -37,12 +45,14 @@ struct MindMapPopoverView: View {
                     Spacer()
                 }
                 .foregroundStyle(.primary)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             Divider()
 
             Button {
+                importErrorText = nil
                 isShowingMarkdownSheet = true
             } label: {
                 HStack(spacing: 10) {
@@ -54,6 +64,7 @@ struct MindMapPopoverView: View {
                     Spacer()
                 }
                 .foregroundStyle(.primary)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
@@ -71,6 +82,12 @@ struct MindMapPopoverView: View {
                         .font(.system(.body, design: .monospaced))
                         .padding(8)
                         .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+
+                    if let importErrorText {
+                        Text(importErrorText)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
 
                     HStack {
                         Button {
@@ -90,27 +107,46 @@ struct MindMapPopoverView: View {
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("生成导图") {
-                            onImportMarkdownText(markdownInput)
+                            let clean = markdownInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !clean.isEmpty else { return }
+                            onImportMarkdownText(clean)
                             isShowingMarkdownSheet = false
                             onClose()
                         }
                         .bold()
+                        .disabled(markdownInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
             }
             .fileImporter(
                 isPresented: $isPickingFile,
-                allowedContentTypes: [.plainText, .utf8PlainText],
+                allowedContentTypes: allowedMarkdownTypes,
                 allowsMultipleSelection: false
             ) { result in
-                if case .success(let urls) = result, let url = urls.first {
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
                     let accessing = url.startAccessingSecurityScopedResource()
                     defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                    if let content = try? String(contentsOf: url, encoding: .utf8) {
+                    if let content = Self.decodeText(from: url) {
                         markdownInput = content
+                        importErrorText = nil
+                    } else {
+                        importErrorText = "无法识别所选文件的文本编码，请确认是 UTF-8/GBK 文本文件。"
                     }
+                case .failure(let err):
+                    importErrorText = "读取文件失败：\(err.localizedDescription)"
                 }
             }
         }
+    }
+
+    private static func decodeText(from url: URL) -> String? {
+        if let utf8 = try? String(contentsOf: url, encoding: .utf8) { return utf8 }
+        if let utf16 = try? String(contentsOf: url, encoding: .utf16) { return utf16 }
+        let gbk = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        if let decoded = try? String(contentsOf: url, encoding: gbk) { return decoded }
+        var used: String.Encoding = .utf8
+        return try? String(contentsOf: url, usedEncoding: &used)
     }
 }

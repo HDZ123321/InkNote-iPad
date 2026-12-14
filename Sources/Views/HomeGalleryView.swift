@@ -22,6 +22,9 @@ struct HomeGalleryView: View {
     @State private var backupShareFile: ShareableFile?
     @State private var toastMessage: String?
     @State private var trashActionDraft: Draft? = nil
+    @State private var permanentDeleteDraft: Draft? = nil
+    @State private var isConfirmingEmptyTrash = false
+    @State private var isConfirmingBatchPermanentDelete = false
     @State private var isImportingDocument = false
     @State private var pendingImportURL: URL? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -37,6 +40,7 @@ struct HomeGalleryView: View {
                 .ignoresSafeArea()
 
             // Main scrollable content passing beneath the floating Liquid Glass header
+            let displayedDrafts = store.filteredDrafts
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     // Spacer for floating top glass bar
@@ -55,7 +59,7 @@ struct HomeGalleryView: View {
                                 if store.homeTab == .trash {
                                     if store.trashCount > 0 {
                                         Button(role: .destructive) {
-                                            store.emptyTrash()
+                                            isConfirmingEmptyTrash = true
                                         } label: {
                                             Label("清空废纸篓", systemImage: "trash")
                                                 .font(.subheadline.weight(.semibold))
@@ -167,15 +171,15 @@ struct HomeGalleryView: View {
                                 .disabled(selectedIds.isEmpty)
                             }
                             Button(store.homeTab == .trash ? "永久删除" : "移到废纸篓", role: .destructive) {
-                                for id in selectedIds {
-                                    if store.homeTab == .trash {
-                                        store.permanentlyDeleteDraft(draftId: id)
-                                    } else {
+                                if store.homeTab == .trash {
+                                    isConfirmingBatchPermanentDelete = true
+                                } else {
+                                    for id in selectedIds {
                                         store.moveToTrash(draftId: id)
                                     }
+                                    selectedIds.removeAll()
+                                    isSelectMode = false
                                 }
-                                selectedIds.removeAll()
-                                isSelectMode = false
                             }
                             .disabled(selectedIds.isEmpty)
 
@@ -193,7 +197,7 @@ struct HomeGalleryView: View {
                     }
 
                     // Drafts grid or list
-                    if store.filteredDrafts.isEmpty {
+                    if displayedDrafts.isEmpty {
                         VStack(spacing: 16) {
                             ContentUnavailableView {
                                 Label(
@@ -221,10 +225,11 @@ struct HomeGalleryView: View {
                         .padding(.top, 90)
                     } else if isGridView {
                         LazyVGrid(columns: columns, alignment: .leading, spacing: 26) {
-                            ForEach(store.filteredDrafts) { draft in
+                            ForEach(displayedDrafts) { draft in
                                 DraftGridCard(
                                     draft: draft,
-                                    thumbnail: store.thumbnailImage(for: draft.id),
+                                    cachedThumbnail: store.cachedThumbnailImage(for: draft.id),
+                                    loadThumbnailAsync: { await store.loadThumbnailImageAsync(for: draft.id) },
                                     thumbVersion: store.thumbnailVersion[draft.id] ?? 0,
                                     isSelectMode: isSelectMode,
                                     isSelected: selectedIds.contains(draft.id),
@@ -248,44 +253,58 @@ struct HomeGalleryView: View {
                         .padding(.bottom, 40)
                     } else {
                         LazyVStack(spacing: 12) {
-                            ForEach(store.filteredDrafts) { draft in
-                                Button {
-                                    if isSelectMode {
-                                        toggleSelection(draft.id)
-                                    } else if draft.isTrashed {
-                                        trashActionDraft = draft
-                                    } else {
-                                        onOpenDraft(draft.id)
-                                    }
-                                } label: {
-                                    HStack(spacing: 14) {
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(draft.canvasTheme.color)
-                                            .frame(width: 50, height: 50)
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 12)
-                                                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                                            )
-
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            HStack(spacing: 6) {
-                                                Text(draft.displayTitle)
-                                                    .font(.headline)
-                                                    .foregroundStyle(.primary)
-                                                Text(draft.kind.shortName)
-                                                    .font(.caption2.bold())
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
-                                                    .foregroundStyle(Color.accentColor)
-                                            }
-                                            Text(Self.formatCardDate(draft.updatedAt))
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
+                            ForEach(displayedDrafts) { draft in
+                                let isRowSelected = selectedIds.contains(draft.id)
+                                HStack(spacing: 12) {
+                                    Button {
+                                        if isSelectMode {
+                                            toggleSelection(draft.id)
+                                        } else if draft.isTrashed {
+                                            trashActionDraft = draft
+                                        } else {
+                                            onOpenDraft(draft.id)
                                         }
+                                    } label: {
+                                        HStack(spacing: 14) {
+                                            if isSelectMode {
+                                                Image(systemName: isRowSelected ? "checkmark.circle.fill" : "circle")
+                                                    .font(.title3)
+                                                    .foregroundStyle(isRowSelected ? Color.accentColor : .secondary)
+                                            }
 
-                                        Spacer()
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .fill(draft.canvasTheme.color)
+                                                .frame(width: 50, height: 50)
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 12)
+                                                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                                                )
 
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                HStack(spacing: 6) {
+                                                    Text(draft.displayTitle)
+                                                        .font(.headline)
+                                                        .foregroundStyle(.primary)
+                                                        .lineLimit(1)
+                                                    Text(draft.kind.shortName)
+                                                        .font(.caption2.bold())
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                                        .foregroundStyle(Color.accentColor)
+                                                }
+                                                Text(Self.formatCardDate(draft.updatedAt))
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+
+                                            Spacer(minLength: 4)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    if !isSelectMode && !draft.isTrashed {
                                         Button {
                                             store.toggleFavorite(draftId: draft.id)
                                         } label: {
@@ -302,11 +321,14 @@ struct HomeGalleryView: View {
                                         }
                                         .buttonStyle(.tactile(0.90))
                                     }
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 12)
-                                    .plainSurfacePanel(cornerRadius: 20)
                                 }
-                                .buttonStyle(.tactile(0.98))
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+                                .plainSurfacePanel(cornerRadius: 20)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                        .strokeBorder(isRowSelected ? Color.accentColor : Color.clear, lineWidth: 2)
+                                )
                                 .contextMenu { draftContextMenu(for: draft) }
                             }
                         }
@@ -368,11 +390,14 @@ struct HomeGalleryView: View {
                         pendingImportURL = nil
                         if !asPagedPDF {
                             store.settings.scanLayoutDirection = direction
-                            if setAsDefault {
-                                store.settings.askImportLayoutDirection = false
-                            }
-                            store.saveSettings()
                         }
+                        if setAsDefault {
+                            store.settings.askImportLayoutDirection = false
+                            if importURL.pathExtension.lowercased() == "pdf" {
+                                store.settings.defaultPDFImportAsCanvas = !asPagedPDF
+                            }
+                        }
+                        store.saveSettings()
                         executeImportFile(importURL, layoutDirection: direction, importPDFAsCanvas: !asPagedPDF)
                     },
                     onCancel: {
@@ -406,6 +431,51 @@ struct HomeGalleryView: View {
                 }
             }
             Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "确定清空废纸篓中的所有 \(store.trashCount) 份草稿吗？",
+            isPresented: $isConfirmingEmptyTrash,
+            titleVisibility: .visible
+        ) {
+            Button("永久清空废纸篓", role: .destructive) {
+                store.emptyTrash()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("此操作不可撤销，所有已删除草稿的笔迹与附件将被永久清除。")
+        }
+        .confirmationDialog(
+            "确定永久删除选中的 \(selectedIds.count) 份草稿吗？",
+            isPresented: $isConfirmingBatchPermanentDelete,
+            titleVisibility: .visible
+        ) {
+            Button("永久删除 \(selectedIds.count) 项", role: .destructive) {
+                for id in selectedIds {
+                    store.permanentlyDeleteDraft(draftId: id)
+                }
+                selectedIds.removeAll()
+                isSelectMode = false
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("永久删除后无法恢复。")
+        }
+        .confirmationDialog(
+            "确定永久删除「\(permanentDeleteDraft?.displayTitle ?? "")」吗？",
+            isPresented: Binding(
+                get: { permanentDeleteDraft != nil },
+                set: { if !$0 { permanentDeleteDraft = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = permanentDeleteDraft {
+                Button("永久删除", role: .destructive) {
+                    store.permanentlyDeleteDraft(draftId: target.id)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("永久删除后无法恢复。")
         }
         .background {
             Color.clear
@@ -507,6 +577,7 @@ struct HomeGalleryView: View {
                     Button { isShowingImporter = true } label: {
                         Label("导入 PDF / 备份 / Markdown / 图片", systemImage: "square.and.arrow.down")
                     }
+                    .disabled(isImportingDocument)
                     Divider()
                     Button {
                         newFolderName = ""
@@ -566,6 +637,8 @@ struct HomeGalleryView: View {
                             .liquidGlassPill(interactive: false)
                     }
                     .buttonStyle(.liquidGlassPress)
+                    .disabled(isImportingDocument)
+                    .opacity(isImportingDocument ? 0.55 : 1.0)
 
                     Menu {
                         Button {
@@ -616,6 +689,7 @@ struct HomeGalleryView: View {
                             Button { isShowingImporter = true } label: {
                                 Label("导入 PDF / Word / 图片...", systemImage: "square.and.arrow.down")
                             }
+                            .disabled(isImportingDocument)
                         }
                     } label: {
                         Image(systemName: "plus")
@@ -672,7 +746,7 @@ struct HomeGalleryView: View {
         executeImportFile(
             url,
             layoutDirection: store.settings.scanLayoutDirection,
-            importPDFAsCanvas: ext == "pdf" ? false : true
+            importPDFAsCanvas: ext == "pdf" ? store.settings.defaultPDFImportAsCanvas : true
         )
     }
 
@@ -741,7 +815,7 @@ struct HomeGalleryView: View {
             }
 
             Button(role: .destructive) {
-                store.permanentlyDeleteDraft(draftId: draft.id)
+                permanentDeleteDraft = draft
             } label: {
                 Label("永久删除", systemImage: "trash.slash")
             }
@@ -768,15 +842,15 @@ struct HomeGalleryView: View {
             if !store.folders.isEmpty {
                 Menu("移动到分类") {
                     Button("未分类") {
-                        var copy = draft
-                        copy.folderId = nil
-                        store.updateDraft(copy, bumpDate: false)
+                        store.mutateDraft(id: draft.id, bumpDate: false) { copy in
+                            copy.folderId = nil
+                        }
                     }
                     ForEach(store.folders) { folder in
                         Button(folder.name) {
-                            var copy = draft
-                            copy.folderId = folder.id
-                            store.updateDraft(copy, bumpDate: false)
+                            store.mutateDraft(id: draft.id, bumpDate: false) { copy in
+                                copy.folderId = folder.id
+                            }
                         }
                     }
                 }
@@ -792,15 +866,24 @@ struct HomeGalleryView: View {
         }
     }
 
-    static func formatCardDate(_ date: Date) -> String {
-        let cal = Calendar.current
+    private static let todayDateFormatter: DateFormatter = {
         let df = DateFormatter()
-        if cal.isDateInToday(date) {
-            df.dateFormat = "'今天' HH:mm"
+        df.dateFormat = "'今天' HH:mm"
+        return df
+    }()
+
+    private static let fullDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy/M/d HH:mm"
+        return df
+    }()
+
+    static func formatCardDate(_ date: Date) -> String {
+        if Calendar.current.isDateInToday(date) {
+            return todayDateFormatter.string(from: date)
         } else {
-            df.dateFormat = "yyyy/M/d HH:mm"
+            return fullDateFormatter.string(from: date)
         }
-        return df.string(from: date)
     }
 }
 
@@ -808,7 +891,8 @@ struct HomeGalleryView: View {
 
 private struct DraftGridCard: View {
     let draft: Draft
-    let thumbnail: UIImage?
+    let cachedThumbnail: UIImage?
+    let loadThumbnailAsync: () async -> UIImage?
     let thumbVersion: Int
     let isSelectMode: Bool
     let isSelected: Bool
@@ -816,16 +900,18 @@ private struct DraftGridCard: View {
     let onToggleFavorite: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var loadedThumbnail: UIImage? = nil
 
     var body: some View {
+        let activeThumbnail = loadedThumbnail ?? cachedThumbnail
         VStack(spacing: 10) {
             // Thumbnail with independent top-right badge & bottom-right favorite button (no hardcoded vertical padding)
             ZStack(alignment: .bottomTrailing) {
                 Button(action: onTap) {
                     ZStack(alignment: .bottomTrailing) {
                         Group {
-                            if let thumbnail {
-                                Image(uiImage: thumbnail)
+                            if let activeThumbnail {
+                                Image(uiImage: activeThumbnail)
                                     .resizable()
                                     .scaledToFill()
                             } else {
@@ -931,6 +1017,11 @@ private struct DraftGridCard: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+        }
+        .task(id: "\(draft.id.uuidString)-\(thumbVersion)") {
+            if let img = await loadThumbnailAsync(), !Task.isCancelled {
+                loadedThumbnail = img
+            }
         }
     }
 }
