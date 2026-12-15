@@ -1231,7 +1231,7 @@ struct ProdraftsTextStickyCard: View {
     }
 
     private func boxCornerResizeHandle(signX: CGFloat, signY: CGFloat, dotColor: Color) -> some View {
-        let hitSide = min(48 * handleScale, max(26, min(effectiveWidth, effectiveHeight) * 0.40))
+        let hitSide = min(48 * handleScale, max(26, min(effectiveWidth, renderedBoxHeight) * 0.40))
         return ProdraftsSelectionDot(color: dotColor, size: 11 * min(1.3, handleScale))
             .frame(width: hitSide, height: hitSide)
             .contentShape(Circle())
