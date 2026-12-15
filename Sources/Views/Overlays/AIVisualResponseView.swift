@@ -1,0 +1,825 @@
+import SwiftUI
+import UIKit
+
+// MARK: - InkNote Structured Visual Learning Card Renderer (Shared by Doubao Web Backend & API Assistant)
+
+struct AIVisualResponseView: View {
+    let rawText: String
+    let isStreaming: Bool
+    var onInsertFormula: ((String) -> Void)? = nil
+    var onInsertTable: ((String, [[String]]) -> Void)? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var showPlainMarkdown: Bool = false
+    @State private var revealedFlashcardIndices: Set<Int> = []
+    @State private var copiedCodeKey: String? = nil
+
+    private enum SectionTheme {
+        case problem
+        case idea
+        case steps
+        case formula
+        case conclusion
+        case pitfall
+        case comparison
+        case flashcards
+        case general
+
+        static func detect(from heading: String) -> SectionTheme {
+            let h = heading.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if h.contains("易错") || h.contains("提醒") || h.contains("注意") || h.contains("避坑") || h.contains("陷阱") || h.contains("警示") {
+                return .pitfall
+            }
+            if h.contains("结论") || h.contains("答案") || h.contains("最终") || h.contains("要点") || h.contains("总结") || h.contains("小结") {
+                return .conclusion
+            }
+            if h.contains("公式") || h.contains("定理") || h.contains("方程") || h.contains("法则") {
+                return .formula
+            }
+            if h.contains("步骤") || h.contains("推导") || h.contains("解答") || h.contains("详解") || h.contains("证明") || h.contains("过程") || h.contains("计算") {
+                return .steps
+            }
+            if h.contains("思路") || h.contains("拆解") || h.contains("分析") || h.contains("原理") || h.contains("方法") || h.contains("策略") {
+                return .idea
+            }
+            if h.contains("对比") || h.contains("区别") || h.contains("异同") || h.contains("表格") || h.contains("比较") {
+                return .comparison
+            }
+            if h.contains("闪卡") || h.contains("抽背") || h.contains("自测") || h.contains("问答") {
+                return .flashcards
+            }
+            if h.contains("题目") || h.contains("识别") || h.contains("已知") || h.contains("概念") || h.contains("定义") || h.contains("题意") {
+                return .problem
+            }
+            return .general
+        }
+
+        var icon: String {
+            switch self {
+            case .problem: return "doc.text.magnifyingglass"
+            case .idea: return "lightbulb.fill"
+            case .steps: return "list.number"
+            case .formula: return "function"
+            case .conclusion: return "checkmark.seal.fill"
+            case .pitfall: return "exclamationmark.triangle.fill"
+            case .comparison: return "tablecells.fill"
+            case .flashcards: return "rectangle.on.rectangle.angled"
+            case .general: return "bookmark.fill"
+            }
+        }
+
+        var accent: Color {
+            switch self {
+            case .problem: return .blue
+            case .idea: return .indigo
+            case .steps: return .purple
+            case .formula: return .indigo
+            case .conclusion: return .green
+            case .pitfall: return .orange
+            case .comparison: return .teal
+            case .flashcards: return .purple
+            case .general: return .accentColor
+            }
+        }
+    }
+
+    private enum RichBlock {
+        case subHeading(String)
+        case formula(String)
+        case table(headers: [String], rows: [[String]])
+        case numberedStep(number: Int, text: String)
+        case bullet(indent: Int, text: String)
+        case callout(String)
+        case flashcard(index: Int, question: String, answer: String)
+        case code(language: String, code: String)
+        case paragraph(String)
+    }
+
+    private struct VisualSection {
+        let title: String?
+        let theme: SectionTheme
+        let blocks: [RichBlock]
+    }
+
+    var body: some View {
+        let sections = parseStructuredSections(rawText)
+        let hasRichStructure = sections.contains(where: { $0.title != nil })
+            || sections.flatMap(\.blocks).contains(where: { block in
+                switch block {
+                case .table, .flashcard, .formula, .numberedStep: return true
+                default: return false
+                }
+            })
+
+        VStack(alignment: .leading, spacing: 8) {
+            // Compact view-style toggle pill only when visual cards are active & reply finished
+            if hasRichStructure && !isStreaming {
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        Image(systemName: showPlainMarkdown ? "doc.plaintext" : "rectangle.3.group.fill")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text(showPlainMarkdown ? "原文视图" : "可视化学习卡片")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.indigo.opacity(0.85))
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            showPlainMarkdown.toggle()
+                        }
+                    } label: {
+                        Text(showPlainMarkdown ? "切回卡片" : "看原文")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.bottom, 1)
+            }
+
+            if showPlainMarkdown {
+                Text(rawText)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ForEach(Array(sections.enumerated()), id: \.offset) { _, section in
+                    if let title = section.title {
+                        sectionCardView(title: title, theme: section.theme, blocks: section.blocks)
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(section.blocks.enumerated()), id: \.offset) { idx, block in
+                                renderBlock(block, accent: .accentColor, keyPrefix: "lead-\(idx)")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if isStreaming {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 6, height: 6)
+                    Text("生成中")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .textSelection(.enabled)
+    }
+
+    // MARK: - Section Card Container
+
+    private func sectionCardView(title: String, theme: SectionTheme, blocks: [RichBlock]) -> some View {
+        let cardFill = colorScheme == .dark
+            ? theme.accent.opacity(0.11)
+            : theme.accent.opacity(0.065)
+        let strokeColor = theme.accent.opacity(colorScheme == .dark ? 0.28 : 0.20)
+
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: theme.icon)
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(theme.accent)
+                    .frame(width: 20, height: 20)
+                    .background(theme.accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                inlineMarkdownText(title)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.primary)
+
+                Spacer(minLength: 0)
+            }
+
+            if !blocks.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
+                        renderBlock(block, accent: theme.accent, keyPrefix: "\(title)-\(idx)")
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(cardFill)
+        )
+        .overlay(
+            HStack(spacing: 0) {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(theme.accent.opacity(0.75))
+                    .frame(width: 3)
+                    .padding(.vertical, 7)
+                    .padding(.leading, 3)
+                Spacer()
+            }
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(strokeColor, lineWidth: 0.75)
+        )
+    }
+
+    // MARK: - Individual Block Views
+
+    @ViewBuilder
+    private func renderBlock(_ block: RichBlock, accent: Color, keyPrefix: String) -> some View {
+        switch block {
+        case .subHeading(let text):
+            inlineMarkdownText(text)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(accent)
+                .padding(.top, 2)
+
+        case .formula(let latex):
+            let pretty = AIFormulaExtractor.prettifyLaTeX(latex)
+            HStack(alignment: .center, spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(pretty)
+                        .font(.system(size: 15.5, weight: .medium, design: .serif))
+                        .foregroundStyle(colorScheme == .dark ? Color.indigo.opacity(0.95) : Color(red: 0.16, green: 0.18, blue: 0.56))
+                        .textSelection(.enabled)
+                        .padding(.vertical, 2)
+                }
+                if let onInsertFormula, !isStreaming {
+                    Button {
+                        onInsertFormula(pretty)
+                    } label: {
+                        Image(systemName: "plus.rectangle.on.rectangle")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(Color.indigo)
+                            .frame(width: 24, height: 24)
+                            .background(Color.indigo.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("将此公式插入为画布公式卡片")
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(colorScheme == .dark ? Color.indigo.opacity(0.16) : Color.white.opacity(0.78))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.indigo.opacity(0.24), lineWidth: 0.8)
+            )
+
+        case .table(let headers, let rows):
+            visualTableView(headers: headers, rows: rows)
+
+        case .numberedStep(let number, let text):
+            HStack(alignment: .top, spacing: 8) {
+                Text("\(number)")
+                    .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .frame(width: 19, height: 19)
+                    .background(accent.gradient, in: Circle())
+                    .padding(.top, 1)
+
+                inlineMarkdownText(text)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.vertical, 1)
+
+        case .bullet(let indent, let text):
+            HStack(alignment: .top, spacing: 6) {
+                Circle()
+                    .fill(indent == 0 ? accent : accent.opacity(0.55))
+                    .frame(width: indent == 0 ? 5.5 : 4.5, height: indent == 0 ? 5.5 : 4.5)
+                    .padding(.top, 7)
+
+                inlineMarkdownText(text)
+                    .font(indent == 0 ? .subheadline : .caption)
+                    .foregroundStyle(indent == 0 ? .primary : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, CGFloat(min(indent, 3)) * 12)
+
+        case .callout(let text):
+            HStack(alignment: .top, spacing: 8) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(accent.opacity(0.65))
+                    .frame(width: 3)
+                inlineMarkdownText(text)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+        case .flashcard(let idx, let question, let answer):
+            let isRevealed = revealedFlashcardIndices.contains(idx)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 6) {
+                    Text("Q\(idx + 1)")
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.purple.gradient, in: Capsule())
+
+                    inlineMarkdownText(question)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: isRevealed ? "eye.fill" : "eye.slash")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.purple)
+                }
+
+                if isRevealed {
+                    Divider().opacity(0.35)
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("答")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+
+                        inlineMarkdownText(answer)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                } else {
+                    Text("轻触此卡揭晓答案")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(colorScheme == .dark ? Color.purple.opacity(0.14) : Color.white.opacity(0.75))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Color.purple.opacity(0.24), lineWidth: 0.8)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .onTapGesture {
+                withAnimation(.snappy(duration: 0.22)) {
+                    if isRevealed {
+                        revealedFlashcardIndices.remove(idx)
+                    } else {
+                        revealedFlashcardIndices.insert(idx)
+                    }
+                }
+            }
+
+        case .code(let lang, let code):
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(lang.isEmpty ? "CODE" : lang.uppercased())
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        UIPasteboard.general.string = code
+                        copiedCodeKey = keyPrefix
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 1_400_000_000)
+                            if copiedCodeKey == keyPrefix { copiedCodeKey = nil }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: copiedCodeKey == keyPrefix ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(copiedCodeKey == keyPrefix ? "已复制" : "复制")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(code)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+        case .paragraph(let text):
+            inlineMarkdownText(text)
+                .font(.subheadline)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func visualTableView(headers: [String], rows: [[String]]) -> some View {
+        let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
+        return VStack(alignment: .leading, spacing: 4) {
+            if let onInsertTable, !isStreaming {
+                HStack {
+                    Text("对比表格 · \(rows.count) 行")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.teal)
+                    Spacer()
+                    Button {
+                        let allRows = [headers] + rows
+                        onInsertTable("AI 对比表格", allRows)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "plus.rectangle.on.rectangle")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("转画布表格")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        .foregroundStyle(.teal)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.teal.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 0) {
+                    // Header row
+                    HStack(spacing: 0) {
+                        ForEach(0..<colCount, id: \.self) { c in
+                            let cellText = c < headers.count ? headers[c] : ""
+                            inlineMarkdownText(cellText)
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.primary)
+                                .frame(minWidth: 78, maxWidth: 160, alignment: .leading)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                        }
+                    }
+                    .background(Color.teal.opacity(colorScheme == .dark ? 0.22 : 0.14))
+
+                    ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
+                        Divider().opacity(0.35)
+                        HStack(alignment: .top, spacing: 0) {
+                            ForEach(0..<colCount, id: \.self) { c in
+                                let cellText = c < row.count ? row[c] : ""
+                                inlineMarkdownText(cellText)
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                                    .frame(minWidth: 78, maxWidth: 160, alignment: .leading)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                            }
+                        }
+                        .background(rIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.03))
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.teal.opacity(0.26), lineWidth: 0.8)
+            )
+        }
+    }
+
+    // MARK: - Inline Markdown & Inline LaTeX Prettification
+
+    private func inlineMarkdownText(_ source: String) -> Text {
+        let normalized = prettifyInlineLaTeX(source)
+        if let attr = try? AttributedString(
+            markdown: normalized,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attr)
+        }
+        return Text(normalized)
+    }
+
+    private static let inlineDollarMathRegex = try? NSRegularExpression(pattern: #"(?<!\$)\$([^$\n]{1,140})\$(?!\$)"#)
+    private static let inlineParenMathRegex = try? NSRegularExpression(pattern: #"\\\(([^\n]{1,140})\\\)"#)
+
+    private func prettifyInlineLaTeX(_ input: String) -> String {
+        var out = input
+        if out.contains("\\("), let parenRegex = Self.inlineParenMathRegex {
+            let ns = out as NSString
+            let matches = parenRegex.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() where m.numberOfRanges >= 2 {
+                let inner = ns.substring(with: m.range(at: 1))
+                let pretty = AIFormulaExtractor.prettifyLaTeX(inner)
+                if let swiftRange = Range(m.range, in: out) {
+                    out.replaceSubrange(swiftRange, with: "**\(pretty)**")
+                }
+            }
+        }
+        if out.contains("$"), let dollarRegex = Self.inlineDollarMathRegex {
+            let ns = out as NSString
+            let matches = dollarRegex.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() where m.numberOfRanges >= 2 {
+                let inner = ns.substring(with: m.range(at: 1))
+                let pretty = AIFormulaExtractor.prettifyLaTeX(inner)
+                if let swiftRange = Range(m.range, in: out) {
+                    out.replaceSubrange(swiftRange, with: "**\(pretty)**")
+                }
+            }
+        }
+        // Also prettify bare superscripts/subscripts like x^{2} or x_{1} when outside $...$
+        if out.contains("^{") || out.contains("_{") {
+            out = AIFormulaExtractor.prettifyLaTeX(out)
+        }
+        return out
+    }
+
+    // MARK: - Structured Section & Rich Block Parser
+
+    private static let numberedStepRegex = try? NSRegularExpression(pattern: #"^(\d{1,2})[\.、\)]\s+(.+)$"#)
+
+    private func parseStructuredSections(_ input: String) -> [VisualSection] {
+        let lines = input.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var sections: [VisualSection] = []
+        var currentTitle: String? = nil
+        var currentBlocks: [RichBlock] = []
+        var paraBuffer: [String] = []
+        var inCode = false
+        var codeLang = ""
+        var codeLines: [String] = []
+        var inMathBlock = false
+        var mathLines: [String] = []
+        var flashcardCounter = 0
+
+        func flushPara() {
+            guard !paraBuffer.isEmpty else { return }
+            currentBlocks.append(.paragraph(paraBuffer.joined(separator: "\n")))
+            paraBuffer.removeAll()
+        }
+
+        func flushSection() {
+            flushPara()
+            if currentTitle != nil || !currentBlocks.isEmpty {
+                let theme = currentTitle.map(SectionTheme.detect(from:)) ?? .general
+                sections.append(VisualSection(title: currentTitle, theme: theme, blocks: currentBlocks))
+            }
+            currentTitle = nil
+            currentBlocks.removeAll()
+        }
+
+        func parsePipeRow(_ line: String) -> [String]? {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard t.contains("|") else { return nil }
+            let pipeCount = t.filter { $0 == "|" }.count
+            guard pipeCount >= 2 else { return nil }
+            var body = t
+            if body.hasPrefix("|") { body.removeFirst() }
+            if body.hasSuffix("|") { body.removeLast() }
+            let cells = body.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+            return cells.count >= 2 ? cells : nil
+        }
+
+        func isTableSeparator(_ line: String) -> Bool {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard t.contains("|") && t.contains("-") else { return false }
+            let stripped = t.replacingOccurrences(of: "|", with: "")
+                .replacingOccurrences(of: "-", with: "")
+                .replacingOccurrences(of: ":", with: "")
+                .replacingOccurrences(of: " ", with: "")
+            return stripped.isEmpty
+        }
+
+        var i = 0
+        while i < lines.count {
+            let rawLine = lines[i]
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+
+            if inCode {
+                if trimmed.hasPrefix("```") {
+                    currentBlocks.append(.code(language: codeLang, code: codeLines.joined(separator: "\n")))
+                    codeLines.removeAll()
+                    codeLang = ""
+                    inCode = false
+                } else {
+                    codeLines.append(rawLine)
+                }
+                i += 1
+                continue
+            }
+
+            if inMathBlock {
+                if trimmed == "$$" || trimmed == "\\]" {
+                    let body = mathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !body.isEmpty { currentBlocks.append(.formula(body)) }
+                    mathLines.removeAll()
+                    inMathBlock = false
+                } else {
+                    mathLines.append(rawLine)
+                }
+                i += 1
+                continue
+            }
+
+            if trimmed.hasPrefix("```") {
+                flushPara()
+                inCode = true
+                codeLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                i += 1
+                continue
+            }
+
+            if trimmed == "$$" || trimmed == "\\[" {
+                flushPara()
+                inMathBlock = true
+                i += 1
+                continue
+            }
+
+            if trimmed.hasPrefix("$$") && trimmed.hasSuffix("$$") && trimmed.count > 4 {
+                flushPara()
+                let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
+                if !inner.isEmpty { currentBlocks.append(.formula(inner)) }
+                i += 1
+                continue
+            }
+
+            if trimmed.isEmpty {
+                flushPara()
+                i += 1
+                continue
+            }
+
+            // Markdown Section Heading (# or ## starts a visual card!)
+            if trimmed.hasPrefix("## ") {
+                flushSection()
+                currentTitle = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                i += 1
+                continue
+            }
+            if trimmed.hasPrefix("# ") {
+                flushSection()
+                currentTitle = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                i += 1
+                continue
+            }
+            if trimmed.hasPrefix("### ") {
+                flushPara()
+                let sub = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                // If no section card yet and subheading matches a known semantic card, promote it to a card!
+                if currentTitle == nil && SectionTheme.detect(from: sub) != .general {
+                    flushSection()
+                    currentTitle = sub
+                } else {
+                    currentBlocks.append(.subHeading(sub))
+                }
+                i += 1
+                continue
+            }
+
+            // Markdown Table (consecutive pipe rows)
+            if let headerCells = parsePipeRow(trimmed), i + 1 < lines.count {
+                let nextTrim = lines[i + 1].trimmingCharacters(in: .whitespaces)
+                if isTableSeparator(nextTrim) || parsePipeRow(nextTrim) != nil {
+                    flushPara()
+                    var bodyRows: [[String]] = []
+                    var j = isTableSeparator(nextTrim) ? (i + 2) : (i + 1)
+                    while j < lines.count {
+                        let rTrim = lines[j].trimmingCharacters(in: .whitespaces)
+                        if isTableSeparator(rTrim) {
+                            j += 1
+                            continue
+                        }
+                        if let cells = parsePipeRow(rTrim) {
+                            bodyRows.append(cells)
+                            j += 1
+                        } else {
+                            break
+                        }
+                    }
+                    if !bodyRows.isEmpty {
+                        currentBlocks.append(.table(headers: headerCells, rows: bodyRows))
+                        i = j
+                        continue
+                    }
+                }
+            }
+
+            // Inline Q:/A: Flashcard pair
+            if (trimmed.hasPrefix("Q:") || trimmed.hasPrefix("Q：")) && i + 1 < lines.count {
+                let qText = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                var nextIdx = i + 1
+                while nextIdx < lines.count && lines[nextIdx].trimmingCharacters(in: .whitespaces).isEmpty {
+                    nextIdx += 1
+                }
+                if nextIdx < lines.count {
+                    let aTrim = lines[nextIdx].trimmingCharacters(in: .whitespaces)
+                    if aTrim.hasPrefix("A:") || aTrim.hasPrefix("A：") {
+                        flushPara()
+                        let aText = String(aTrim.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                        currentBlocks.append(.flashcard(index: flashcardCounter, question: qText, answer: aText))
+                        flashcardCounter += 1
+                        i = nextIdx + 1
+                        continue
+                    }
+                }
+            }
+
+            // Blockquote callout
+            if trimmed.hasPrefix("> ") || trimmed == ">" {
+                flushPara()
+                var quoteLines: [String] = []
+                var j = i
+                while j < lines.count {
+                    let qt = lines[j].trimmingCharacters(in: .whitespaces)
+                    if qt.hasPrefix("> ") {
+                        quoteLines.append(String(qt.dropFirst(2)))
+                        j += 1
+                    } else if qt == ">" {
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                if !quoteLines.isEmpty {
+                    currentBlocks.append(.callout(quoteLines.joined(separator: "\n")))
+                }
+                i = j
+                continue
+            }
+
+            // Numbered Step (1. / 2、 / 3))
+            if let regex = Self.numberedStepRegex {
+                let ns = trimmed as NSString
+                if let match = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
+                   match.numberOfRanges >= 3,
+                   let stepNum = Int(ns.substring(with: match.range(at: 1))) {
+                    flushPara()
+                    let stepBody = ns.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespaces)
+                    currentBlocks.append(.numberedStep(number: stepNum, text: stepBody))
+                    i += 1
+                    continue
+                }
+            }
+
+            // Bullet list with indent detection
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                flushPara()
+                let leadingSpaces = rawLine.prefix(while: { $0 == " " || $0 == "\t" }).count
+                let indentLevel = leadingSpaces / 2
+                let body = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                currentBlocks.append(.bullet(indent: indentLevel, text: body))
+                i += 1
+                continue
+            }
+
+            // Recognize bold standalone section headers OR bare exact semantic headers (e.g. "最终结论与易错点") as visual cards!
+            if trimmed.hasPrefix("**") && trimmed.hasSuffix("**") && trimmed.count > 4 && trimmed.count <= 26 {
+                let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
+                if !inner.contains("**") && SectionTheme.detect(from: inner) != .general {
+                    flushSection()
+                    currentTitle = inner
+                    i += 1
+                    continue
+                }
+            }
+            if trimmed.count >= 3 && trimmed.count <= 14
+                && !trimmed.contains("。") && !trimmed.contains("，") && !trimmed.contains("：") && !trimmed.contains(":")
+                && SectionTheme.detect(from: trimmed) != .general {
+                flushSection()
+                currentTitle = trimmed
+                i += 1
+                continue
+            }
+
+            paraBuffer.append(rawLine)
+            i += 1
+        }
+
+        if inCode && !codeLines.isEmpty {
+            currentBlocks.append(.code(language: codeLang, code: codeLines.joined(separator: "\n")))
+        }
+        if inMathBlock && !mathLines.isEmpty {
+            currentBlocks.append(.formula(mathLines.joined(separator: "\n")))
+        }
+        flushSection()
+        return sections
+    }
+}

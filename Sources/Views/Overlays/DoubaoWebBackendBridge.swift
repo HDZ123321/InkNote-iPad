@@ -243,37 +243,126 @@ extension DoubaoWebController {
                         el.remove();
                     });
 
-                    tmp.querySelectorAll('.katex-display').forEach(el => {
-                        if (!tmp.contains(el)) return;
-                        const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
-                        const tex = ann && ann.textContent ? ann.textContent.trim() : '';
-                        if (tex) {
-                            el.replaceWith(document.createTextNode('\\n\\n$$' + tex + '$$\\n\\n'));
-                        } else {
-                            el.querySelectorAll('.katex-mathml').forEach(m => m.remove());
+                    // Helper: Reconstruct clean LaTeX from MathML (<msup>, <msub>, <mfrac>, <msqrt>, etc.)
+                    // when Doubao strips <annotation encoding="application/x-tex"> so formulas NEVER break vertically!
+                    function mathmlNodeToLatex(node) {
+                        if (!node) return '';
+                        if (node.nodeType === 3) {
+                            return (node.textContent || '').replace(/\\s+/g, ' ').trim();
                         }
-                    });
-                    tmp.querySelectorAll('.katex').forEach(el => {
-                        if (!tmp.contains(el)) return;
-                        const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
-                        const tex = ann && ann.textContent ? ann.textContent.trim() : '';
-                        if (tex) {
-                            el.replaceWith(document.createTextNode('$' + tex + '$'));
-                        } else {
-                            el.querySelectorAll('.katex-mathml').forEach(m => m.remove());
+                        if (node.nodeType !== 1) return '';
+                        const tag = (node.localName || node.tagName || '').toLowerCase();
+                        if (tag === 'annotation' || tag === 'annotation-xml') return '';
+                        const childEls = Array.from(node.children || []);
+                        const joinChildren = () => Array.from(node.childNodes || []).map(mathmlNodeToLatex).join('');
+                        if (tag === 'msup' && childEls.length >= 2) {
+                            const base = mathmlNodeToLatex(childEls[0]);
+                            const sup = mathmlNodeToLatex(childEls[1]);
+                            return base + '^{' + sup + '}';
                         }
-                    });
-                    tmp.querySelectorAll('mjx-container, [data-latex], [data-formula], [data-tex], script[type*="math/tex"]').forEach(el => {
-                        let tex = (el.getAttribute('data-latex') || el.getAttribute('data-formula') || el.getAttribute('data-tex') || '').trim();
+                        if (tag === 'msub' && childEls.length >= 2) {
+                            const base = mathmlNodeToLatex(childEls[0]);
+                            const sub = mathmlNodeToLatex(childEls[1]);
+                            return base + '_{' + sub + '}';
+                        }
+                        if (tag === 'msubsup' && childEls.length >= 3) {
+                            const base = mathmlNodeToLatex(childEls[0]);
+                            const sub = mathmlNodeToLatex(childEls[1]);
+                            const sup = mathmlNodeToLatex(childEls[2]);
+                            return base + '_{' + sub + '}^{' + sup + '}';
+                        }
+                        if (tag === 'mfrac' && childEls.length >= 2) {
+                            return '\\\\frac{' + mathmlNodeToLatex(childEls[0]) + '}{' + mathmlNodeToLatex(childEls[1]) + '}';
+                        }
+                        if (tag === 'msqrt') {
+                            return '\\\\sqrt{' + joinChildren() + '}';
+                        }
+                        if (tag === 'mroot' && childEls.length >= 2) {
+                            return '\\\\sqrt[' + mathmlNodeToLatex(childEls[1]) + ']{' + mathmlNodeToLatex(childEls[0]) + '}';
+                        }
+                        if (tag === 'mover' && childEls.length >= 2) {
+                            const base = mathmlNodeToLatex(childEls[0]);
+                            const over = mathmlNodeToLatex(childEls[1]);
+                            if (over === '¯' || over === 'ˉ' || over === '-') return '\\\\overline{' + base + '}';
+                            if (over === '→' || over === '⃗') return '\\\\vec{' + base + '}';
+                            return base;
+                        }
+                        if (tag === 'mo') {
+                            const op = (node.textContent || '').trim();
+                            return (op === '=' || op === '+' || op === '-' || op === '±' || op === ',' || op === '≠' || op === '≈' || op === '≤' || op === '≥') ? (' ' + op + ' ') : op;
+                        }
+                        if (tag === 'mi' || tag === 'mn' || tag === 'mtext') {
+                            return (node.textContent || '').trim();
+                        }
+                        if (tag === 'semantics') {
+                            const ann = node.querySelector('annotation[encoding="application/x-tex"], annotation');
+                            if (ann && ann.textContent && ann.textContent.trim()) {
+                                return ann.textContent.trim();
+                            }
+                            return childEls.length > 0 ? mathmlNodeToLatex(childEls[0]) : joinChildren();
+                        }
+                        return joinChildren();
+                    }
+
+                    function extractTexFromMathContainer(el) {
+                        if (!el) return '';
+                        let tex = (el.getAttribute('data-latex') || el.getAttribute('data-formula') || el.getAttribute('data-tex') || el.getAttribute('data-math') || el.getAttribute('data-raw') || '').trim();
                         if (!tex) {
                             const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
                             if (ann && ann.textContent) tex = ann.textContent.trim();
                         }
-                        if (!tex && el.tagName === 'SCRIPT') tex = (el.textContent || '').trim();
+                        if (!tex) {
+                            const mathEl = el.tagName && el.tagName.toLowerCase() === 'math' ? el : el.querySelector('math');
+                            if (mathEl) {
+                                tex = mathmlNodeToLatex(mathEl).replace(/\\s{2,}/g, ' ').trim();
+                            }
+                        }
+                        if (!tex) {
+                            // Flatten visual KaTeX HTML cleanly into single line without vertical breaks
+                            const cloneVisual = el.cloneNode(true);
+                            cloneVisual.querySelectorAll('.katex-mathml').forEach(m => m.remove());
+                            tex = (cloneVisual.textContent || '').replace(/[\\r\\n]+/g, '').replace(/\\s{2,}/g, ' ').trim();
+                        }
+                        return tex;
+                    }
+
+                    tmp.querySelectorAll('.katex-display, [class*="math-display"], [class*="formula-block"]').forEach(el => {
+                        if (!tmp.contains(el)) return;
+                        const tex = extractTexFromMathContainer(el);
                         if (tex) {
-                            const isDisplay = el.getAttribute('display') === 'true' || (el.getAttribute('type') || '').includes('mode=display') || (typeof el.className === 'string' && el.className.includes('display'));
+                            el.replaceWith(document.createTextNode('\\n\\n$$' + tex + '$$\\n\\n'));
+                        } else {
+                            el.remove();
+                        }
+                    });
+                    tmp.querySelectorAll('.katex, [class*="math-inline"], [class*="inline-math"]').forEach(el => {
+                        if (!tmp.contains(el)) return;
+                        const tex = extractTexFromMathContainer(el);
+                        if (tex) {
+                            el.replaceWith(document.createTextNode('$' + tex + '$'));
+                        } else {
+                            el.remove();
+                        }
+                    });
+                    tmp.querySelectorAll('mjx-container, math, [data-latex], [data-formula], [data-tex], [data-math], script[type*="math/tex"]').forEach(el => {
+                        if (!tmp.contains(el)) return;
+                        let tex = (el.tagName === 'SCRIPT') ? (el.textContent || '').trim() : extractTexFromMathContainer(el);
+                        if (tex) {
+                            const isDisplay = el.getAttribute('display') === 'block' || el.getAttribute('display') === 'true' || (el.getAttribute('type') || '').includes('mode=display') || (typeof el.className === 'string' && el.className.includes('display'));
                             el.replaceWith(document.createTextNode(isDisplay ? ('\\n\\n$$' + tex + '$$\\n\\n') : ('$' + tex + '$')));
                         }
+                    });
+
+                    // Preserve HTML <sup> and <sub> inline (prevents x² or x₁ breaking into x + 2 or multi-line!)
+                    tmp.querySelectorAll('sup').forEach(sup => {
+                        if (!tmp.contains(sup)) return;
+                        const c = (sup.textContent || '').trim();
+                        if (c) sup.replaceWith(document.createTextNode('^{' + c + '}'));
+                    });
+                    tmp.querySelectorAll('sub').forEach(sub => {
+                        if (!tmp.contains(sub)) return;
+                        const c = (sub.textContent || '').trim();
+                        if (c) sub.replaceWith(document.createTextNode('_{' + c + '}'));
                     });
 
                     tmp.querySelectorAll('svg').forEach(el => el.remove());
@@ -285,6 +374,16 @@ extension DoubaoWebController {
                         const content = (h.textContent || '').trim();
                         if (content) {
                             h.replaceWith(document.createTextNode('\\n\\n' + '#'.repeat(level) + ' ' + content + '\\n\\n'));
+                        }
+                    });
+
+                    // Preserve inline emphasis so key conclusions and section titles stay structured
+                    Array.from(tmp.querySelectorAll('strong, b')).reverse().forEach(st => {
+                        if (!tmp.contains(st)) return;
+                        if (st.closest('pre, code, h1, h2, h3, h4, h5, h6')) return;
+                        const content = (st.textContent || '').trim();
+                        if (content && content.length <= 80 && !content.includes('\\n')) {
+                            st.replaceWith(document.createTextNode('**' + content + '**'));
                         }
                     });
 
@@ -318,20 +417,30 @@ extension DoubaoWebController {
                         }
                     });
 
+                    // Convert <li> innermost-first, preserving ordered-list numbers (1., 2., 3.) for step timelines!
                     const listItems = Array.from(tmp.querySelectorAll('li')).reverse();
                     listItems.forEach(li => {
                         if (!tmp.contains(li)) return;
                         li.querySelectorAll('p').forEach(lp => lp.append(document.createTextNode('\\n')));
                         const content = (li.textContent || '').trim();
                         if (content) {
+                            const parentList = li.parentElement;
+                            const isOrdered = parentList && parentList.tagName === 'OL';
                             let depth = 0;
-                            let p = li.parentElement;
+                            let p = parentList;
                             while (p && p !== tmp) {
                                 if (p.tagName === 'UL' || p.tagName === 'OL') depth++;
                                 p = p.parentElement;
                             }
                             const indent = '  '.repeat(Math.max(0, depth - 1));
-                            li.replaceWith(document.createTextNode('\\n' + indent + '- ' + content));
+                            let marker = '- ';
+                            if (isOrdered && depth <= 1) {
+                                const startNum = parseInt(parentList.getAttribute('start') || '1', 10) || 1;
+                                const siblings = Array.from(parentList.children).filter(c => c.tagName === 'LI');
+                                const idxInOl = siblings.indexOf(li);
+                                marker = String(startNum + Math.max(0, idxInOl)) + '. ';
+                            }
+                            li.replaceWith(document.createTextNode('\\n' + indent + marker + content));
                         }
                     });
 
@@ -579,90 +688,45 @@ extension DoubaoWebController {
                     }
                 }
 
-                // 3. Streaming / Generating detection (explicit stop buttons + streaming animations + SVG square stop icon near composer)
+                // 3. Strict Streaming / Generating detection (ONLY explicit stop buttons & aria-busy;
+                // intentionally avoids permanent container class names like "streaming" or idle microphone SVG <rect> icons!)
                 let isGenerating = false;
                 const stopSelectors = [
-                    '[data-testid*="stop"]',
+                    '[data-testid*="stop_btn"]',
+                    '[data-testid*="stop-btn"]',
+                    '[data-testid*="stop_generating"]',
+                    '[data-testid*="stop-generating"]',
                     '[data-testid*="abort"]',
-                    '[aria-label*="停止"]',
-                    '[title*="停止"]',
-                    '[aria-label*="终止"]',
+                    'button[aria-label*="停止"]',
+                    '[role="button"][aria-label*="停止"]',
+                    'button[title*="停止"]',
+                    'button[aria-label*="终止"]',
                     '[class*="stop-generating"]',
-                    '[class*="stop_generating"]',
-                    '[class*="stop-btn"]',
-                    'button[class*="stop"]'
+                    '[class*="stop_generating"]'
                 ];
                 for (const sel of stopSelectors) {
                     const list = Array.from(document.querySelectorAll(sel));
                     if (list.some(el => {
                         if (el.closest('nav, header, aside')) return false;
                         if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
-                        return isVisibleBox(el, 10, 10);
+                        const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || '')).toLowerCase();
+                        if (label.includes('语音') || label.includes('voice') || label.includes('mic') || label.includes('朗读') || label.includes('播报')) return false;
+                        return isVisibleBox(el, 12, 12);
                     })) {
                         isGenerating = true;
                         break;
                     }
                 }
                 if (!isGenerating) {
-                    const streamingSelectors = [
-                        '[class*="streaming"]',
-                        '[class*="typing"]',
-                        '[class*="loading-dots"]',
-                        '[class*="loading-dot"]',
-                        '[class*="generating"]',
-                        '[class*="cursor-blink"]',
-                        '[class*="thinking-icon"]',
-                        '[class*="think-loading"]',
-                        '[aria-busy="true"]'
-                    ];
-                    for (const sel of streamingSelectors) {
-                        const list = Array.from(document.querySelectorAll(sel));
-                        if (list.some(el => !el.closest('nav, header, aside') && isVisibleBox(el, 2, 2))) {
-                            isGenerating = true;
-                            break;
-                        }
-                    }
-                }
-                if (!isGenerating) {
                     const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
                     if (buttons.some(el => {
                         if (el.closest('nav, header, aside')) return false;
+                        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
                         if (!isVisibleBox(el, 14, 14)) return false;
-                        const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).toLowerCase();
-                        return label.includes('停止生成') || label.includes('停止回答') || label.includes('stop generating');
+                        const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || '')).toLowerCase();
+                        return label.includes('停止生成') || label.includes('停止回答') || label.includes('停止输出') || label.includes('stop generating');
                     })) {
                         isGenerating = true;
-                    }
-                }
-                // Check composer trailing square-rect SVG icon (Doubao replaces Send arrow with a square Stop icon while generating)
-                if (!isGenerating && composer) {
-                    const cRect = composer.getBoundingClientRect();
-                    let box = composer.parentElement;
-                    for (let d = 0; d < 4 && box && box !== document.body; d++) {
-                        if (box.getBoundingClientRect().height > 260) break;
-                        const trailingBtns = Array.from(box.querySelectorAll('button, [role="button"]')).filter(el => {
-                            if (el === composer || composer.contains(el)) return false;
-                            if (!isVisibleBox(el, 20, 20)) return false;
-                            const r = el.getBoundingClientRect();
-                            return r.right >= cRect.left + cRect.width * 0.55 && Math.abs(r.bottom - cRect.bottom) <= 95;
-                        });
-                        if (trailingBtns.length > 0) {
-                            const rightmost = trailingBtns.sort((a, b) => a.getBoundingClientRect().right - b.getBoundingClientRect().right)[trailingBtns.length - 1];
-                            const svg = rightmost.querySelector('svg');
-                            if (svg) {
-                                const rects = Array.from(svg.querySelectorAll('rect')).filter(rc => {
-                                    const rw = parseFloat(rc.getAttribute('width') || '0');
-                                    const rh = parseFloat(rc.getAttribute('height') || '0');
-                                    return rw >= 4 && rh >= 4 && Math.abs(rw - rh) <= 3;
-                                });
-                                const paths = svg.querySelectorAll('path');
-                                if (rects.length > 0 && paths.length <= 1) {
-                                    isGenerating = true;
-                                    break;
-                                }
-                            }
-                        }
-                        box = box.parentElement;
                     }
                 }
 
@@ -1068,7 +1132,8 @@ extension DoubaoWebController {
             let rawReasoning = ((dict["reasoning"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rawContent.isEmpty else { return nil }
             let hasImg = (dict["hasImg"] as? Bool) ?? ((dict["hasImg"] as? NSNumber)?.boolValue ?? false)
-            let formatted = isUser ? rawContent : AIFormulaExtractor.normalizeParagraphSpacing(rawContent)
+            let repaired = isUser ? rawContent : Self.repairBrokenMathLines(rawContent)
+            let formatted = isUser ? repaired : AIFormulaExtractor.normalizeParagraphSpacing(repaired)
             return AIMessage(
                 isUser: isUser,
                 content: formatted.isEmpty ? rawContent : formatted,
@@ -1115,6 +1180,106 @@ extension DoubaoWebController {
             "早上好", "中午好", "下午好", "晚上好", "谢谢", "多谢", "感谢", "好的", "收到", "明白", "测试", "test"
         ]
         return casualSet.contains(clean.lowercased())
+    }
+
+    /// Safety net for web math DOMs that split a single formula across multiple 1–6 char lines
+    /// (e.g. "x\n2\n=i\n2" -> "$$x^{2} = i^{2}$$" or "x\n1\n=i,x\n2\n=-i" -> "$$x_{1} = i, x_{2} = -i$$").
+    static func repairBrokenMathLines(_ input: String) -> String {
+        let lines = input.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var output: [String] = []
+        var idx = 0
+        var inCodeBlock = false
+        var inMathBlock = false
+
+        func isShortMathFragment(_ line: String) -> Bool {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard !t.isEmpty && t.count <= 14 else { return false }
+            if t.hasPrefix("#") || t.hasPrefix("-") || t.hasPrefix("*") || t.hasPrefix(">") || t.hasPrefix("|") || t.hasPrefix("```") || t.hasPrefix("$$") {
+                return false
+            }
+            // Reject numbered list items like "1." or "2."
+            if t.range(of: #"^\d+\.$"#, options: .regularExpression) != nil {
+                return false
+            }
+            // Must contain zero CJK characters and only math/ASCII identifier characters
+            for scalar in t.unicodeScalars {
+                if (0x4E00...0x9FFF).contains(scalar.value) || (0x3400...0x4DBF).contains(scalar.value) {
+                    return false
+                }
+            }
+            let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-=*/^_.,()[]{}±×÷≈≠≤≥<>√∞πθλΔαβγ ")
+            return t.unicodeScalars.allSatisfy { allowed.contains($0) }
+        }
+
+        while idx < lines.count {
+            let raw = lines[idx]
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+
+            if trimmed.hasPrefix("```") {
+                inCodeBlock.toggle()
+                output.append(raw)
+                idx += 1
+                continue
+            }
+            if !inCodeBlock && (trimmed == "$$" || trimmed == "\\[" || trimmed == "\\]") {
+                inMathBlock.toggle()
+                output.append(raw)
+                idx += 1
+                continue
+            }
+            if inCodeBlock || inMathBlock || !isShortMathFragment(trimmed) {
+                output.append(raw)
+                idx += 1
+                continue
+            }
+
+            // Collect contiguous run of short math-only fragments
+            var endIdx = idx
+            var run: [String] = []
+            while endIdx < lines.count && isShortMathFragment(lines[endIdx]) {
+                run.append(lines[endIdx].trimmingCharacters(in: .whitespaces))
+                endIdx += 1
+            }
+
+            let joinedProbe = run.joined()
+            let hasRelationOrOp = joinedProbe.contains("=") || joinedProbe.contains("±") || joinedProbe.contains("≈") || joinedProbe.contains("≠") || joinedProbe.contains("≤") || joinedProbe.contains("≥")
+            let hasSingleCharPiece = run.contains { $0.count <= 2 }
+
+            if run.count >= 2 && hasRelationOrOp && hasSingleCharPiece {
+                // Reconstruct smart superscripts / subscripts across broken token lines
+                let isIndexedPair = joinedProbe.contains(",") && run.contains("1") && run.contains("2")
+                var rebuilt = ""
+                for (k, token) in run.enumerated() {
+                    let isPureShortDigits = token.range(of: #"^\d{1,2}$"#, options: .regularExpression) != nil
+                    let prevEndsWithLetter = rebuilt.last.map { $0.isLetter } ?? false
+                    if k > 0 && isPureShortDigits && prevEndsWithLetter {
+                        if isIndexedPair && (token == "1" || token == "2" || token == "3") {
+                            rebuilt += "_{\(token)}"
+                        } else {
+                            rebuilt += "^{\(token)}"
+                        }
+                    } else if token.hasPrefix("=") || token.hasPrefix("+") || token.hasPrefix("-") {
+                        rebuilt += " " + token
+                    } else {
+                        rebuilt += token
+                    }
+                }
+                let cleanedFormula = rebuilt
+                    .replacingOccurrences(of: "=", with: " = ")
+                    .replacingOccurrences(of: ",", with: ", ")
+                    .replacingOccurrences(of: "  ", with: " ")
+                    .trimmingCharacters(in: .whitespaces)
+                output.append("$$" + cleanedFormula + "$$")
+                idx = endIdx
+            } else {
+                for j in idx..<endIdx {
+                    output.append(lines[j])
+                }
+                idx = endIdx
+            }
+        }
+
+        return output.joined(separator: "\n")
     }
 
     private func injectPromptAsync(
@@ -1292,9 +1457,9 @@ extension DoubaoWebController {
             "原生界面已向豆包网页发送提问 | 图片=\(attachedImage != nil) | 轻聊=\(isCasual) | 字符数=\(outgoingPayload.count) | 基线U=\(baselineUserCount)/A=\(baselineCount)"
         )
 
-        // Streaming scrape loop (320ms cadence, auto-extends up to 180s for deep-thinking replies)
+        // Streaming scrape loop (320ms cadence; hard inactivity convergence guarantees we NEVER hang after Doubao finishes!)
         let startTime = Date()
-        var idleDeadline = startTime.addingTimeInterval(36.0)
+        var idleDeadline = startTime.addingTimeInterval(38.0)
         let hardMaxDeadline = startTime.addingTimeInterval(180.0)
         var sawGenerating = false
         var sawNewReplyNode = false
@@ -1302,6 +1467,8 @@ extension DoubaoWebController {
         var lastRawFingerprint = baselineFingerprint
         var lastEmittedAnswer = ""
         var lastEmittedReasoning = ""
+        var lastAnswerGrowthTime = startTime
+        var lastAnyGrowthTime = startTime
         var stablePolls = 0
 
         while Date() < idleDeadline && Date() < hardMaxDeadline {
@@ -1332,7 +1499,10 @@ extension DoubaoWebController {
 
             if lightSnap.isGenerating || lightSnap.isThinkingOnly {
                 sawGenerating = true
-                idleDeadline = min(hardMaxDeadline, max(idleDeadline, Date().addingTimeInterval(30.0)))
+                // Only extend deadline while answer hasn't stalled yet (prevents permanent false-positive extension!)
+                if lastEmittedAnswer.isEmpty || Date().timeIntervalSince(lastAnswerGrowthTime) < 5.0 {
+                    idleDeadline = min(hardMaxDeadline, max(idleDeadline, Date().addingTimeInterval(26.0)))
+                }
             }
 
             if !sawGenerating && !isNewTurn && !didRetryEnter && Date().timeIntervalSince(startTime) > 7.0 && lightSnap.composerLength > 0 {
@@ -1362,7 +1532,7 @@ extension DoubaoWebController {
                     } else if (fullSnap.isThinkingOnly || (!rawReasoning.isEmpty && rawAnswer.isEmpty)) {
                         backendStatus = .generating(hint: "豆包正在深度思考，等待正式回复...")
                         onStatusHint("豆包正在深度思考，等待正式回复...")
-                    } else if fullSnap.isGenerating {
+                    } else if fullSnap.isGenerating && !fullSnap.hasActionBar {
                         backendStatus = .generating(hint: "豆包正在回复...")
                     }
 
@@ -1391,14 +1561,20 @@ extension DoubaoWebController {
                         if effectiveAnswer.isEmpty {
                             formattedAnswer = ""
                         } else {
-                            let norm = AIFormulaExtractor.normalizeParagraphSpacing(effectiveAnswer)
-                            formattedAnswer = norm.isEmpty ? effectiveAnswer : norm
+                            let repaired = Self.repairBrokenMathLines(effectiveAnswer)
+                            let norm = AIFormulaExtractor.normalizeParagraphSpacing(repaired)
+                            formattedAnswer = norm.isEmpty ? repaired : norm
                         }
                         if formattedAnswer != lastEmittedAnswer || effectiveReasoning != lastEmittedReasoning {
+                            let now = Date()
+                            if formattedAnswer != lastEmittedAnswer {
+                                lastAnswerGrowthTime = now
+                            }
+                            lastAnyGrowthTime = now
                             lastEmittedAnswer = formattedAnswer
                             lastEmittedReasoning = effectiveReasoning
                             stablePolls = 0
-                            idleDeadline = min(hardMaxDeadline, max(idleDeadline, Date().addingTimeInterval(26.0)))
+                            idleDeadline = min(hardMaxDeadline, max(idleDeadline, now.addingTimeInterval(24.0)))
                             onPartial(formattedAnswer, effectiveReasoning.isEmpty ? nil : effectiveReasoning)
                         }
                     }
@@ -1406,8 +1582,8 @@ extension DoubaoWebController {
                 continue
             }
 
-            // While generating OR while still in thinking-only phase (actual answer hasn't started yet), NEVER prematurely finalize!
-            if lightSnap.isGenerating || lightSnap.isThinkingOnly || lastEmittedAnswer.isEmpty {
+            // While still in thinking-only phase (actual answer hasn't started yet), NEVER prematurely finalize!
+            if lightSnap.isThinkingOnly || lastEmittedAnswer.isEmpty {
                 stablePolls = 0
                 if !lightSnap.latestStatusHint.isEmpty && lastEmittedAnswer.isEmpty {
                     let msg = "豆包深度思考：\(lightSnap.latestStatusHint)"
@@ -1417,23 +1593,25 @@ extension DoubaoWebController {
                 continue
             }
 
-            // Only finalize once REAL non-thinking answer text has arrived!
-            if sawNewReplyNode && !lastEmittedAnswer.isEmpty {
+            // Real non-thinking answer text has arrived: evaluate 3 rock-solid finish conditions!
+            let now = Date()
+            let answerQuietSeconds = now.timeIntervalSince(lastAnswerGrowthTime)
+            let anyQuietSeconds = now.timeIntervalSince(lastAnyGrowthTime)
+
+            let finishedByActionBar = lightSnap.hasActionBar && answerQuietSeconds >= 0.65
+            let finishedByIdle = !lightSnap.isGenerating && answerQuietSeconds >= 1.5
+            let finishedByHardQuiet = answerQuietSeconds >= 4.0 && anyQuietSeconds >= 4.0
+
+            if finishedByActionBar || finishedByIdle || finishedByHardQuiet {
                 stablePolls += 1
-                // If Doubao's bottom action bar (Copy/Like/Regenerate) is visible, 2 stable polls (~0.65s) is a rock-solid finish signal;
-                // otherwise require longer stability so mid-stream pauses never truncate replies!
-                let requiredStablePolls: Int
-                if lightSnap.hasActionBar {
-                    requiredStablePolls = 2
-                } else {
-                    requiredStablePolls = sawGenerating ? 5 : 7
-                }
-                if stablePolls >= requiredStablePolls {
+                let needPolls = (finishedByActionBar || finishedByHardQuiet) ? 1 : 2
+                if stablePolls >= needPolls {
                     if let finalSnap = await probeBackendSnapshot(includeFullText: true) {
                         let finalRaw = finalSnap.latestReplyText
                         if !finalRaw.isEmpty && !Self.isTransientThinkingOrPlaceholderReply(finalRaw) {
-                            let formatted = AIFormulaExtractor.normalizeParagraphSpacing(finalRaw)
-                            lastEmittedAnswer = formatted.isEmpty ? finalRaw : formatted
+                            let repaired = Self.repairBrokenMathLines(finalRaw)
+                            let formatted = AIFormulaExtractor.normalizeParagraphSpacing(repaired)
+                            lastEmittedAnswer = formatted.isEmpty ? repaired : formatted
                         }
                         if !finalSnap.latestReasoningText.isEmpty {
                             lastEmittedReasoning = finalSnap.latestReasoningText
@@ -1446,7 +1624,7 @@ extension DoubaoWebController {
                         .feature,
                         level: .info,
                         source: "DoubaoBridge",
-                        "豆包网页流式返回完成 | 正文 \(finalAnswer.count) 字 | 思考 \(finalReasoning?.count ?? 0) 字 | actionBar=\(lightSnap.hasActionBar)"
+                        "豆包网页流式返回完成 | 正文 \(finalAnswer.count) 字 | 思考 \(finalReasoning?.count ?? 0) 字 | actionBar=\(lightSnap.hasActionBar) | hardQuiet=\(finishedByHardQuiet)"
                     )
                     return AIStreamResult(
                         answer: finalAnswer,
@@ -1454,6 +1632,8 @@ extension DoubaoWebController {
                         didFallbackFromVision: false
                     )
                 }
+            } else {
+                stablePolls = 0
             }
         }
 

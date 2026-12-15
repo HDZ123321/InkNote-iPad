@@ -20,7 +20,7 @@ struct SettingsModalView: View {
     @State private var navigationPath: [SettingsDestination] = []
 
     private var appVersionDisplayString: String {
-        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.9.1"
+        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.10.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "33"
         return "\(marketing) (Build \(build))"
     }
@@ -1059,6 +1059,13 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.10.0 豆包流式秒结防卡死 · 公式防碎行 · 结构化可视化学习卡片") {
+                    Label("彻底修复豆包网页跑完但界面仍显示「回复中」：移除常驻 streaming 类名与空闲语音按钮 SVG 矩形误报，新增回复底部操作栏 0.65 秒秒结与 4 秒绝对静止保底，回复完毕立刻解锁底部画布操作栏", systemImage: "bolt.badge.checkmark.fill")
+                    Label("根治公式竖排碎裂（如 x / 2 / =i / 2）：新增 MathML 递归转标准 LaTeX 还原器、HTML 上下标内联保护与 Swift 端断行公式自动缝合，独立公式优雅居中排版并自带一键「贴公式」按钮", systemImage: "function")
+                    Label("全新 InkNote 结构化可视化学习卡片引擎（双引擎通用）：自动按「题目识别 / 思路拆解 / 关键步骤 / 核心公式 / 最终结论 / 易错提醒」渲染为彩色语义模块卡片，内置圆形序号步骤条、原生可横向滚动对比表格、气泡内可点翻面交互闪卡，并支持一键切换卡片/原文视图", systemImage: "rectangle.3.group.fill")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.9.1 修复豆包将思考过程误抓为正文的问题") {
                     Label("深度思考与正式正文精准分离：全面识别豆包混淆类名下的折叠思考卡片与阶段标题（如「分析用户输入意图」「已深度思考」「联网搜索」），拆离至上方可折叠「思考过程」栏，正式正文仅提取非思考回答块（修复原先 querySelector 仅取首个思考块的问题）", systemImage: "brain.head.profile")
                     Label("杜绝思考阶段提前结束：新增回复底部操作栏（复制/点赞/重新生成）与输入框方形停止图标检测，在正式回答尚未输出前绝不提前结束；支持把最后一条用户消息后的多段节点（独立思考卡 + 回答卡）合并解析", systemImage: "checkmark.circle.fill")

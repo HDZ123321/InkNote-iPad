@@ -881,7 +881,7 @@ struct AIAssistantPopoverView: View {
                         Button {
                             let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
                             let resolvedPrompt = q.isEmpty
-                                ? "请识别并详细讲解这张画布截图中的核心内容或题目，给出清晰步骤与公式推导。"
+                                ? "请识别并详细讲解这张画布截图中的核心内容或题目，严格按 `## 题目识别`、`## 思路拆解`、`## 关键步骤`（用 1. 2. 编号）、`## 最终结论`、`## 易错提醒` 分块输出，公式用标准 `$...$` / `$$...$$`。"
                                 : q
                             inputText = ""
                             sendPrompt(resolvedPrompt, isMindMap: false)
@@ -1108,7 +1108,9 @@ struct AIAssistantPopoverView: View {
 
                 Button {
                     let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let resolvedPrompt = q.isEmpty ? "请识别并详细讲解这张画布截图中的核心内容或题目，给出清晰步骤与公式推导。" : q
+                    let resolvedPrompt = q.isEmpty
+                        ? "请识别并详细讲解这张画布截图中的核心内容或题目，严格按 `## 题目识别`、`## 思路拆解`、`## 关键步骤`（用 1. 2. 编号）、`## 最终结论`、`## 易错提醒` 分块输出，公式用标准 `$...$` / `$$...$$`。"
+                        : q
                     inputText = ""
                     sendPrompt(resolvedPrompt, isMindMap: false)
                 } label: {
@@ -1417,7 +1419,22 @@ struct AIAssistantPopoverView: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else {
-                        AIMarkdownMessageBody(rawText: msg.content, isStreaming: isCurrentlyStreaming)
+                        AIVisualResponseView(
+                            rawText: msg.content,
+                            isStreaming: isCurrentlyStreaming,
+                            onInsertFormula: onInsertFormulaToCanvas.map { insertFormula in
+                                { formula in
+                                    insertFormula(formula)
+                                    showStatusToast("已将公式插入为画布公式卡片")
+                                }
+                            },
+                            onInsertTable: onInsertTableToCanvas.map { insertTable in
+                                { title, rows in
+                                    insertTable(title, rows)
+                                    showStatusToast("已将对比表格插入画布")
+                                }
+                            }
+                        )
                     }
                 }
                 .padding(.horizontal, 13)
@@ -1933,218 +1950,5 @@ struct AIAssistantPopoverView: View {
                 errorNeedsDoubaoWeb = (targetMode == .doubaoWeb)
             }
         }
-    }
-}
-
-// MARK: - Rich Markdown & Prettified Formula Message Renderer (Zero-Jank Lightweight SwiftUI Blocks)
-
-private struct AIMarkdownMessageBody: View {
-    let rawText: String
-    let isStreaming: Bool
-
-    private enum Block {
-        case heading(level: Int, text: String)
-        case code(language: String, code: String)
-        case formula(String)
-        case bullet(String)
-        case paragraph(String)
-    }
-
-    var body: some View {
-        let blocks = parseBlocks(rawText)
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                switch block {
-                case .heading(let level, let text):
-                    inlineMarkdownText(text)
-                        .font(level <= 2 ? .subheadline.weight(.bold) : .subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .padding(.top, 2)
-
-                case .code(let lang, let code):
-                    VStack(alignment: .leading, spacing: 4) {
-                        if !lang.isEmpty {
-                            Text(lang)
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            Text(code)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(.primary)
-                                .textSelection(.enabled)
-                        }
-                    }
-                    .padding(9)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                case .formula(let latex):
-                    Text(AIFormulaExtractor.prettifyLaTeX(latex))
-                        .font(.system(size: 15, weight: .medium, design: .serif))
-                        .foregroundStyle(Color.indigo)
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                case .bullet(let text):
-                    HStack(alignment: .top, spacing: 6) {
-                        Text("•")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(Color.accentColor)
-                        inlineMarkdownText(text)
-                            .font(.subheadline)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                case .paragraph(let text):
-                    inlineMarkdownText(text)
-                        .font(.subheadline)
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            if isStreaming {
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(Color.accentColor)
-                        .frame(width: 6, height: 6)
-                    Text("生成中")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.top, 2)
-            }
-        }
-        .textSelection(.enabled)
-    }
-
-    private func inlineMarkdownText(_ source: String) -> Text {
-        let normalized = prettifyInlineLaTeX(source)
-        if let attr = try? AttributedString(
-            markdown: normalized,
-            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return Text(attr)
-        }
-        return Text(normalized)
-    }
-
-    private static let inlineMathRegex = try? NSRegularExpression(pattern: #"(?<!\$)\$([^$\n]{1,120})\$(?!\$)"#)
-
-    private func prettifyInlineLaTeX(_ input: String) -> String {
-        guard input.contains("$") || input.contains("\\(") else { return input }
-        var out = input
-        if let regex = Self.inlineMathRegex {
-            let ns = out as NSString
-            let matches = regex.matches(in: out, range: NSRange(location: 0, length: ns.length))
-            for m in matches.reversed() where m.numberOfRanges >= 2 {
-                let inner = ns.substring(with: m.range(at: 1))
-                let pretty = AIFormulaExtractor.prettifyLaTeX(inner)
-                if let swiftRange = Range(m.range, in: out) {
-                    out.replaceSubrange(swiftRange, with: "`\(pretty)`")
-                }
-            }
-        }
-        return out
-    }
-
-    private func parseBlocks(_ input: String) -> [Block] {
-        let lines = input.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-        var blocks: [Block] = []
-        var paraBuffer: [String] = []
-        var inCode = false
-        var codeLang = ""
-        var codeLines: [String] = []
-        var inMathBlock = false
-        var mathLines: [String] = []
-
-        func flushPara() {
-            guard !paraBuffer.isEmpty else { return }
-            blocks.append(.paragraph(paraBuffer.joined(separator: "\n")))
-            paraBuffer.removeAll()
-        }
-
-        for rawLine in lines {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-
-            if inCode {
-                if trimmed.hasPrefix("```") {
-                    blocks.append(.code(language: codeLang, code: codeLines.joined(separator: "\n")))
-                    codeLines.removeAll()
-                    codeLang = ""
-                    inCode = false
-                } else {
-                    codeLines.append(rawLine)
-                }
-                continue
-            }
-
-            if inMathBlock {
-                if trimmed == "$$" || trimmed == "\\]" {
-                    let body = mathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !body.isEmpty { blocks.append(.formula(body)) }
-                    mathLines.removeAll()
-                    inMathBlock = false
-                } else {
-                    mathLines.append(rawLine)
-                }
-                continue
-            }
-
-            if trimmed.hasPrefix("```") {
-                flushPara()
-                inCode = true
-                codeLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                continue
-            }
-
-            if trimmed == "$$" || trimmed == "\\[" {
-                flushPara()
-                inMathBlock = true
-                continue
-            }
-
-            if trimmed.hasPrefix("$$") && trimmed.hasSuffix("$$") && trimmed.count > 4 {
-                flushPara()
-                let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
-                if !inner.isEmpty { blocks.append(.formula(inner)) }
-                continue
-            }
-
-            if trimmed.isEmpty {
-                flushPara()
-                continue
-            }
-
-            if trimmed.hasPrefix("### ") {
-                flushPara()
-                blocks.append(.heading(level: 3, text: String(trimmed.dropFirst(4))))
-            } else if trimmed.hasPrefix("## ") {
-                flushPara()
-                blocks.append(.heading(level: 2, text: String(trimmed.dropFirst(3))))
-            } else if trimmed.hasPrefix("# ") {
-                flushPara()
-                blocks.append(.heading(level: 1, text: String(trimmed.dropFirst(2))))
-            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
-                flushPara()
-                blocks.append(.bullet(String(trimmed.dropFirst(2))))
-            } else {
-                paraBuffer.append(rawLine)
-            }
-        }
-
-        if inCode && !codeLines.isEmpty {
-            blocks.append(.code(language: codeLang, code: codeLines.joined(separator: "\n")))
-        }
-        if inMathBlock && !mathLines.isEmpty {
-            blocks.append(.formula(mathLines.joined(separator: "\n")))
-        }
-        flushPara()
-        return blocks
     }
 }
