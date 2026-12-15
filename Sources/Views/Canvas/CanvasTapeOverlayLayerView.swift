@@ -185,38 +185,64 @@ private struct OpaqueReviewTapeCard: View {
                                 .strokeBorder(Color(hex: item.colorHex), style: StrokeStyle(lineWidth: 1.6, dash: [6, 4]))
                         )
                 } else {
-                    // 100% SOLID OPAQUE BASE (Zero bleed-through of handwriting strokes or text!)
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(hex: item.colorHex))
+                    // 100% SOLID OPAQUE WASHI TAPE BASE (Zero bleed-through of handwriting strokes or text!)
+                    let baseColor = Color(hex: item.colorHex)
+                    let isLightTape = ["#FFCC00", "#5AC8FA", "#34C759", "#FF9500"].contains(item.colorHex.uppercased())
+
+                    WashiTapeShape()
+                        .fill(baseColor)
                         .overlay(
+                            // Refined woven washi diagonal stripes + micro-dot accent pattern (100% opaque underneath)
                             Canvas { ctx, sz in
-                                var path = Path()
+                                var stripes = Path()
                                 var x: CGFloat = -sz.height
                                 while x < sz.width + sz.height {
-                                    path.move(to: CGPoint(x: x, y: sz.height))
-                                    path.addLine(to: CGPoint(x: x + sz.height, y: 0))
-                                    x += 16
+                                    stripes.move(to: CGPoint(x: x, y: sz.height))
+                                    stripes.addLine(to: CGPoint(x: x + sz.height, y: 0))
+                                    x += 15
                                 }
-                                ctx.stroke(path, with: .color(Color.white.opacity(0.18)), lineWidth: 3)
+                                ctx.stroke(stripes, with: .color(Color.white.opacity(isLightTape ? 0.28 : 0.16)), lineWidth: 3.2)
+
+                                var fine = Path()
+                                var fx: CGFloat = -sz.height + 7.5
+                                while fx < sz.width + sz.height {
+                                    fine.move(to: CGPoint(x: fx, y: sz.height))
+                                    fine.addLine(to: CGPoint(x: fx + sz.height, y: 0))
+                                    fx += 15
+                                }
+                                ctx.stroke(fine, with: .color(Color.black.opacity(0.05)), lineWidth: 1.0)
                             }
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .clipShape(WashiTapeShape())
                             .allowsHitTesting(false)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(Color.black.opacity(0.12), lineWidth: 1)
+                            // Soft top studio tape highlight edge
+                            WashiTapeShape()
+                                .stroke(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(0.55), Color.black.opacity(0.14)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    ),
+                                    lineWidth: 1.0
+                                )
                         )
-                        .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
+                        .shadow(color: .black.opacity(0.16), radius: 5, y: 2.5)
 
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Image(systemName: "eye.slash.fill")
                             .font(.caption2.bold())
                         Text(item.label)
                             .font(.caption.weight(.bold))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(Color.black.opacity(0.72))
+                    .foregroundStyle(isLightTape ? Color(white: 0.14) : Color.white)
                     .padding(.horizontal, 10)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        Capsule()
+                            .fill(isLightTape ? Color.white.opacity(0.45) : Color.black.opacity(0.24))
+                    )
                     .allowsHitTesting(false)
                 }
             }
@@ -384,5 +410,39 @@ private struct OpaqueReviewTapeCard: View {
         let dw = signX == 0 ? 0 : (clampedW - CGFloat(item.width))
         let dh = signY == 0 ? 0 : (clampedH - CGFloat(item.height))
         return CGRect(x: dw * 0.5 * signX, y: dh * 0.5 * signY, width: dw, height: dh)
+    }
+}
+
+/// Hand-torn stationery washi tape silhouette with crisp pinked/serrated left & right edges.
+private struct WashiTapeShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        let toothDepth: CGFloat = min(4.5, rect.width * 0.06)
+        let toothCount = max(3, min(14, Int((rect.height / 7.5).rounded())))
+        let stepY = rect.height / CGFloat(toothCount)
+
+        p.move(to: CGPoint(x: rect.minX + toothDepth, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX - toothDepth, y: rect.minY))
+
+        // Right serrated torn edge
+        for i in 0..<toothCount {
+            let yMid = rect.minY + (CGFloat(i) + 0.5) * stepY
+            let yEnd = rect.minY + CGFloat(i + 1) * stepY
+            p.addLine(to: CGPoint(x: rect.maxX, y: yMid))
+            p.addLine(to: CGPoint(x: rect.maxX - toothDepth, y: yEnd))
+        }
+
+        p.addLine(to: CGPoint(x: rect.minX + toothDepth, y: rect.maxY))
+
+        // Left serrated torn edge
+        for i in (0..<toothCount).reversed() {
+            let yMid = rect.minY + (CGFloat(i) + 0.5) * stepY
+            let yTop = rect.minY + CGFloat(i) * stepY
+            p.addLine(to: CGPoint(x: rect.minX, y: yMid))
+            p.addLine(to: CGPoint(x: rect.minX + toothDepth, y: yTop))
+        }
+
+        p.closeSubpath()
+        return p
     }
 }

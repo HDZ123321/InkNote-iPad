@@ -2063,7 +2063,7 @@ struct CanvasWorkspaceView: View {
                         ? ["#1C1C1E", "#007AFF", "#FF3B30", "#34C759"]
                         : Array(store.settings.favoriteInkColors.prefix(4)))
 
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     ForEach(quickColors, id: \.self) { hex in
                         let isSelectedColor = (selectedColorHex.uppercased() == hex.uppercased())
                         Button {
@@ -2075,18 +2075,13 @@ struct CanvasWorkspaceView: View {
                             selectTool(target)
                             triggerLightHaptic()
                         } label: {
-                            Circle()
-                                .fill(Color(hex: hex))
-                                .frame(width: isSelectedColor ? 20 : 17, height: isSelectedColor ? 20 : 17)
-                                .overlay(
-                                    Circle()
-                                        .stroke(
-                                            isSelectedColor ? Color.accentColor : Color.primary.opacity(0.22),
-                                            lineWidth: isSelectedColor ? 2.2 : 1.0
-                                        )
-                                )
-                                .frame(width: 26, height: btnSide)
-                                .contentShape(Circle())
+                            LiquidGlassInkBead(
+                                color: Color(hex: hex),
+                                size: isSelectedColor ? 19 : 16,
+                                isSelected: isSelectedColor
+                            )
+                            .frame(width: 26, height: btnSide)
+                            .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .help("一键切换常用笔色")
@@ -2095,7 +2090,7 @@ struct CanvasWorkspaceView: View {
                 .padding(.horizontal, 2)
             }
 
-            // Active Color Swatch Button
+            // Active Color Swatch Button (Crystal Glass Ink Bead)
             Button {
                 let target: CanvasToolKind = [.pen, .fountainPen, .pencil, .highlighter].contains(activeTool) ? activeTool : previousPenTool
                 selectTool(target)
@@ -2104,12 +2099,13 @@ struct CanvasWorkspaceView: View {
                     inspectingTool = (inspectingTool == target) ? nil : target
                 }
             } label: {
-                Circle()
-                    .fill(Color(hex: selectedColorHex))
-                    .frame(width: 22, height: 22)
-                    .overlay(Circle().stroke(Color.primary.opacity(0.25), lineWidth: 1.8))
-                    .frame(width: btnSide, height: btnSide)
-                    .contentShape(Circle())
+                LiquidGlassInkBead(
+                    color: Color(hex: selectedColorHex),
+                    size: 21,
+                    isSelected: inspectingTool != nil && inspectingTool != .eraser
+                )
+                .frame(width: btnSide, height: btnSide)
+                .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .help("调节笔墨颜色与粗细")
@@ -2181,15 +2177,51 @@ struct CanvasWorkspaceView: View {
                 selectTool(isNonInkMode ? previousPenTool : .select)
             }
 
-            // AI Assistant
-            capsuleIconButton(icon: "sparkles", isActive: showAIAssistant, size: btnSide, fontSize: iconFontSize, help: "AI 助手") {
+            // AI Assistant (Signature iridescent optical sparkle emblem)
+            Button {
                 withAnimation(.snappy) {
                     let target = !showAIAssistant
                     closeAllTopPopovers()
                     if target { lassoAIContextText = nil }
                     showAIAssistant = target
                 }
+            } label: {
+                Image(systemName: "sparkles")
+                    .font(.system(size: iconFontSize, weight: .bold))
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.12, green: 0.70, blue: 1.0),
+                                Color(red: 0.42, green: 0.36, blue: 0.98),
+                                Color(red: 0.84, green: 0.32, blue: 0.94)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: btnSide, height: btnSide)
+                    .contentShape(Circle())
+                    .background(
+                        Circle()
+                            .fill(
+                                showAIAssistant
+                                    ? LinearGradient(
+                                        colors: [Color.indigo.opacity(0.24), Color.cyan.opacity(0.18)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                    : LinearGradient(colors: [Color.clear, Color.clear], startPoint: .top, endPoint: .bottom)
+                            )
+                            .overlay(
+                                Circle().strokeBorder(
+                                    showAIAssistant ? Color.indigo.opacity(0.45) : Color.clear,
+                                    lineWidth: 0.95
+                                )
+                            )
+                    )
             }
+            .buttonStyle(.liquidGlassPress)
+            .help("AI 助手（API & 豆包）")
 
             // Floating Calculator
             capsuleIconButton(icon: "plus.forwardslash.minus", isActive: showCalculator, size: btnSide, fontSize: iconFontSize, help: "悬浮 AI 计算器") {
@@ -2639,10 +2671,28 @@ struct CanvasWorkspaceView: View {
                 .contentShape(Circle())
                 .background(
                     Circle()
-                        .fill(isActive ? Color.accentColor.opacity(0.16) : Color.clear)
-                        .overlay(
-                            Circle().strokeBorder(isActive ? Color.accentColor.opacity(0.28) : Color.clear, lineWidth: 0.85)
+                        .fill(
+                            isActive
+                                ? LinearGradient(
+                                    colors: [Color.accentColor.opacity(0.24), Color.accentColor.opacity(0.12)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                                : LinearGradient(colors: [Color.clear, Color.clear], startPoint: .top, endPoint: .bottom)
                         )
+                        .overlay(
+                            Circle().strokeBorder(
+                                LinearGradient(
+                                    colors: isActive
+                                        ? [Color.white.opacity(0.55), Color.accentColor.opacity(0.35)]
+                                        : [Color.clear, Color.clear],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 0.9
+                            )
+                        )
+                        .shadow(color: isActive ? Color.accentColor.opacity(0.22) : .clear, radius: 5, y: 1.5)
                 )
         }
         .buttonStyle(.liquidGlassPress)
@@ -3651,22 +3701,39 @@ struct CanvasWorkspaceView: View {
 
     private func longPressActionTile(icon: String, title: String, tint: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .frame(width: 34, height: 30)
+            VStack(spacing: 6) {
+                LiquidGlassIconBadge(
+                    systemName: icon,
+                    tint: tint,
+                    size: 32,
+                    iconScale: 0.46,
+                    cornerRadius: 9.5
+                )
                 Text(title)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 7)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color.primary.opacity(0.045))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.32), Color.primary.opacity(0.06)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.7
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
-        .buttonStyle(.liquidGlassPress(cornerRadius: 12))
+        .buttonStyle(.liquidGlassPress(cornerRadius: 14))
     }
 
     private func addPPTViewAtCurrentViewport(customName: String? = nil, customPoint: CGPoint? = nil) {

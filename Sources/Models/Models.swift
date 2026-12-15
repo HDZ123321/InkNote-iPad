@@ -1800,6 +1800,7 @@ struct AppSettings: Codable, Equatable {
     var liquidGlassStyle: LiquidGlassQualityMode = .balanced
     var glassChromaticRim: Bool = true
     var glassInteractivePhysics: Bool = true
+    var glassMotionTiltHighlight: Bool = true
 
     // 书写与工具
     var showNativePencilBar: Bool = false
@@ -1924,6 +1925,7 @@ struct AppSettings: Codable, Equatable {
         liquidGlassStyle = try c.decodeIfPresent(LiquidGlassQualityMode.self, forKey: .liquidGlassStyle) ?? d.liquidGlassStyle
         glassChromaticRim = try c.decodeIfPresent(Bool.self, forKey: .glassChromaticRim) ?? d.glassChromaticRim
         glassInteractivePhysics = try c.decodeIfPresent(Bool.self, forKey: .glassInteractivePhysics) ?? d.glassInteractivePhysics
+        glassMotionTiltHighlight = try c.decodeIfPresent(Bool.self, forKey: .glassMotionTiltHighlight) ?? d.glassMotionTiltHighlight
         showNativePencilBar = try c.decodeIfPresent(Bool.self, forKey: .showNativePencilBar) ?? d.showNativePencilBar
         perfectShapeEnabled = try c.decodeIfPresent(Bool.self, forKey: .perfectShapeEnabled) ?? d.perfectShapeEnabled
         handwritingBeautify = try c.decodeIfPresent(Bool.self, forKey: .handwritingBeautify) ?? d.handwritingBeautify

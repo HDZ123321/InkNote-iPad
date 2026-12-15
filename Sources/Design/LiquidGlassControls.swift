@@ -257,28 +257,60 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
                     }
                     .shadow(color: Color.black.opacity(darkLook ? 0.28 : 0.12), radius: 8, y: 3)
             } else {
-                // Crisp luminous resting pill over tinted recessed glass track
+                // Crisp luminous crystal resting pill over tinted recessed glass track
                 Capsule()
                     .fill(
-                        darkSurface
-                            ? Color.white.opacity(0.24)
-                            : (darkLook ? Color.white.opacity(0.20) : Color.white.opacity(0.94))
+                        LinearGradient(
+                            stops: [
+                                .init(
+                                    color: darkSurface
+                                        ? Color.white.opacity(0.30)
+                                        : (darkLook ? Color.white.opacity(0.26) : Color.white.opacity(0.98)),
+                                    location: 0.0
+                                ),
+                                .init(
+                                    color: darkSurface
+                                        ? Color.white.opacity(0.18)
+                                        : (darkLook ? Color.white.opacity(0.16) : Color(red: 0.95, green: 0.97, blue: 1.0).opacity(0.92)),
+                                    location: 1.0
+                                )
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .overlay(
+                        Capsule()
+                            .inset(by: 1.0)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(darkLook ? 0.28 : 0.72),
+                                        Color.clear
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.75
+                            )
                     )
                     .overlay(
                         Capsule()
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        Color.white.opacity(darkLook ? 0.42 : 0.98),
-                                        Color.white.opacity(darkLook ? 0.10 : 0.30)
+                                        Color.white.opacity(darkLook ? 0.48 : 1.0),
+                                        Color.black.opacity(darkLook ? 0.22 : 0.05),
+                                        Color.white.opacity(darkLook ? 0.14 : 0.45)
                                     ],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 ),
-                                lineWidth: 0.9
+                                lineWidth: 0.95
                             )
                     )
-                    .shadow(color: Color.black.opacity(darkLook ? 0.26 : 0.09), radius: 5, y: 2)
+                    .shadow(color: Color.black.opacity(darkLook ? 0.22 : 0.05), radius: 2, y: 1)
+                    .shadow(color: Color.black.opacity(darkLook ? 0.30 : 0.11), radius: 6, y: 2.5)
             }
 
             // Brief `GLOW_BRIEF` luminous landing flash
@@ -954,21 +986,30 @@ struct LiquidGlassSlideToConfirm: View {
             let fillW = min(w, max(trackHeight, currentCenterX + thumbRestW * 0.5))
 
             ZStack(alignment: .leading) {
-                // Recessed Frosted Track
+                // Recessed Frosted Track with Metal Optical Caustic Shimmer Cue
                 Capsule()
-                    .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
+                    .fill(colorScheme == .dark ? Color.white.opacity(0.085) : Color.black.opacity(0.055))
+                    .overlay {
+                        LiquidGlassShimmerBand(
+                            shape: Capsule(),
+                            duration: 2.9,
+                            strength: colorScheme == .dark ? 0.20 : 0.26,
+                            active: !isDragging && !isCompleted
+                        )
+                        .clipShape(Capsule())
+                    }
                     .overlay(
                         Capsule()
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        Color.white.opacity(colorScheme == .dark ? 0.22 : 0.72),
-                                        Color.black.opacity(colorScheme == .dark ? 0.30 : 0.08)
+                                        Color.white.opacity(colorScheme == .dark ? 0.26 : 0.78),
+                                        Color.black.opacity(colorScheme == .dark ? 0.32 : 0.09)
                                     ],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 ),
-                                lineWidth: 0.9
+                                lineWidth: 0.95
                             )
                     )
 
@@ -1153,15 +1194,15 @@ struct LiquidGlassToastPill: View {
                 ProgressView()
                     .controlSize(.small)
                     .tint(tint)
-            } else {
-                Image(systemName: icon)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(tint)
                     .frame(width: 24, height: 24)
-                    .background(tint.opacity(colorScheme == .dark ? 0.24 : 0.14), in: Circle())
-                    .overlay(
-                        Circle().strokeBorder(tint.opacity(0.32), lineWidth: 0.7)
-                    )
+            } else {
+                LiquidGlassIconBadge(
+                    systemName: icon,
+                    tint: tint,
+                    size: 24,
+                    iconScale: 0.50,
+                    cornerRadius: 12
+                )
             }
 
             Text(message)

@@ -33,12 +33,23 @@ struct PenInspectorPopoverView: View {
 
         VStack(alignment: .leading, spacing: 14) {
             // Header
-            HStack(spacing: 10) {
-                Image(systemName: tool.systemImage)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(headerTint)
-                    .frame(width: 30, height: 30)
-                    .background(headerTint.opacity(0.14), in: Circle())
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(headerTint.opacity(colorScheme == .dark ? 0.22 : 0.14))
+                        .overlay(
+                            Circle()
+                                .strokeBorder(headerTint.opacity(0.32), lineWidth: 0.9)
+                        )
+                    RealisticPenGraphicView(
+                        tool: tool,
+                        accentColor: Color(hex: colorHex),
+                        isSelected: false,
+                        sizeScale: 0.78,
+                        rotationDegrees: 22
+                    )
+                }
+                .frame(width: 40, height: 40)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text("\(tool.displayName)参数")
@@ -76,11 +87,28 @@ struct PenInspectorPopoverView: View {
 
     @ViewBuilder
     private var penInspectorContent: some View {
-        // Live S-curve Stroke Preview (dark backing when white ink is selected in light mode; clipped cleanly)
+        // Live S-curve Stroke Preview over subtle micro-dot paper stage
         ZStack {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(isLightInk && colorScheme == .light ? Color(white: 0.22) : Color.primary.opacity(0.05))
-                .frame(height: 58)
+                .fill(isLightInk && colorScheme == .light ? Color(white: 0.20) : Color.primary.opacity(0.045))
+                .overlay {
+                    Canvas { ctx, sz in
+                        let dotColor = (isLightInk && colorScheme == .light)
+                            ? Color.white.opacity(0.14)
+                            : Color.primary.opacity(0.08)
+                        for y in stride(from: 10.0, to: sz.height, by: 12.0) {
+                            for x in stride(from: 12.0, to: sz.width, by: 12.0) {
+                                ctx.fill(Path(ellipseIn: CGRect(x: x - 0.8, y: y - 0.8, width: 1.6, height: 1.6)), with: .color(dotColor))
+                            }
+                        }
+                    }
+                    .allowsHitTesting(false)
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                )
+                .frame(height: 60)
 
             StrokePreviewWave()
                 .stroke(
@@ -91,6 +119,7 @@ struct PenInspectorPopoverView: View {
                         lineJoin: .round
                     )
                 )
+                .shadow(color: Color(hex: colorHex).opacity(0.22), radius: 4, y: 1.5)
                 .frame(width: 220, height: 34)
         }
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -181,22 +210,16 @@ struct PenInspectorPopoverView: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 6), spacing: 10) {
                 ForEach(paletteHexes, id: \.self) { hex in
                     let isSelected = (colorHex.uppercased() == hex.uppercased())
-                    let isWhiteSwatch = hex.uppercased() == "#FFFFFF"
                     Button {
                         withAnimation(.snappy) { colorHex = hex }
                     } label: {
-                        Circle()
-                            .fill(Color(hex: hex))
-                            .frame(width: 32, height: 32)
-                            .overlay(
-                                Circle().stroke(
-                                    isSelected
-                                        ? Color.accentColor
-                                        : (isWhiteSwatch && colorScheme == .light ? Color.black.opacity(0.32) : Color.primary.opacity(0.18)),
-                                    lineWidth: isSelected ? 3 : (isWhiteSwatch ? 1.4 : 1)
-                                )
-                            )
-                            .scaleEffect(isSelected ? 1.1 : 1.0)
+                        LiquidGlassInkBead(
+                            color: Color(hex: hex),
+                            size: 30,
+                            isSelected: isSelected
+                        )
+                        .frame(width: 38, height: 38)
+                        .contentShape(Circle())
                     }
                     .buttonStyle(.liquidGlassPress)
                 }

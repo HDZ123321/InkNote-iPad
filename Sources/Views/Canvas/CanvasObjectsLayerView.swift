@@ -611,6 +611,8 @@ private struct CanvasStickerCard: View {
     @ViewBuilder
     private var stickerVisual: some View {
         if item.isBadge {
+            let baseColor = Color(hex: item.colorHex)
+            let isLightBadge = item.colorHex.uppercased() == "#FFCC00"
             HStack(spacing: 6 * effectiveScale) {
                 if let sym = item.symbolName, !sym.isEmpty {
                     Image(systemName: sym)
@@ -619,23 +621,49 @@ private struct CanvasStickerCard: View {
                 Text(item.text)
                     .font(.system(size: 15 * effectiveScale, weight: .bold))
             }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 14 * effectiveScale)
-            .padding(.vertical, 8 * effectiveScale)
+            .foregroundStyle(isLightBadge ? Color(white: 0.14) : .white)
+            .padding(.horizontal, 15 * effectiveScale)
+            .padding(.vertical, 8.5 * effectiveScale)
             .background(
-                LinearGradient(
-                    colors: [Color(hex: item.colorHex), Color(hex: item.colorHex).opacity(0.82)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                in: Capsule()
+                ZStack {
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [baseColor, baseColor.opacity(0.80)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    // Crystal resin glossy dome highlight
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Color.white.opacity(isLightBadge ? 0.52 : 0.38), location: 0.0),
+                                    .init(color: Color.white.opacity(0.08), location: 0.44),
+                                    .init(color: Color.clear, location: 0.58)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                }
             )
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 1))
-            .shadow(color: Color(hex: item.colorHex).opacity(0.32), radius: 8, y: 4)
+            .overlay(
+                Capsule().strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.72), Color.black.opacity(0.14)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.05
+                )
+            )
+            .shadow(color: baseColor.opacity(0.36), radius: 9, y: 4)
         } else {
             Text(item.text)
-                .font(.system(size: 40 * effectiveScale))
-                .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+                .font(.system(size: 40 * effectiveScale, weight: .medium, design: .serif))
+                .shadow(color: .black.opacity(0.14), radius: 4, y: 2)
         }
     }
 

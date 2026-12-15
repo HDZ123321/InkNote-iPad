@@ -20,8 +20,8 @@ struct SettingsModalView: View {
     @State private var navigationPath: [SettingsDestination] = []
 
     private var appVersionDisplayString: String {
-        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.7.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "31"
+        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.8.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "32"
         return "\(marketing) (Build \(build))"
     }
 
@@ -89,30 +89,30 @@ struct SettingsModalView: View {
                     // 使用体验
                     sectionHeader("使用体验")
                     VStack(spacing: 0) {
-                        settingsRow(icon: "sun.max.fill", tint: .orange, title: "外观与显示", destination: .appearance)
+                        settingsRow(icon: "sun.max.fill", tint: .orange, secondaryTint: .yellow, title: "外观与显示", destination: .appearance)
                         glassDivider
-                        settingsRow(icon: "pencil.tip.crop.circle.fill", tint: .blue, title: "书写与工具", destination: .writingTools)
+                        settingsRow(icon: "pencil.tip.crop.circle.fill", tint: .blue, secondaryTint: .cyan, title: "书写与工具", destination: .writingTools)
                         glassDivider
-                        settingsRow(icon: "hand.tap.fill", tint: .teal, title: "手势与操作", destination: .gestures)
+                        settingsRow(icon: "hand.tap.fill", tint: .teal, secondaryTint: .mint, title: "手势与操作", destination: .gestures)
                         glassDivider
-                        settingsRow(icon: "photo.stack.fill", tint: .purple, title: "编辑与媒体", destination: .media)
+                        settingsRow(icon: "photo.stack.fill", tint: .purple, secondaryTint: .pink, title: "编辑与媒体", destination: .media)
                     }
                     .settingsGlassSurface(colorScheme: colorScheme)
 
                     // AI 设置
                     VStack(spacing: 0) {
-                        settingsRow(icon: "sparkles", tint: .indigo, title: "AI 设置", destination: .ai)
+                        settingsRow(icon: "sparkles", tint: .indigo, secondaryTint: .cyan, title: "AI 设置", destination: .ai)
                     }
                     .settingsGlassSurface(colorScheme: colorScheme)
 
                     // 功能
                     sectionHeader("功能")
                     VStack(spacing: 0) {
-                        settingsRow(icon: "point.3.connected.trianglepath.dotted", tint: .green, title: "思维导图和流程图", destination: .mindMap)
+                        settingsRow(icon: "point.3.connected.trianglepath.dotted", tint: .green, secondaryTint: .teal, title: "思维导图和流程图", destination: .mindMap)
                         glassDivider
-                        settingsRow(icon: "text.viewfinder", tint: .cyan, title: "手写识别与搜索", destination: .handwritingOCR)
+                        settingsRow(icon: "text.viewfinder", tint: .cyan, secondaryTint: .blue, title: "手写识别与搜索", destination: .handwritingOCR)
                         glassDivider
-                        settingsRow(icon: "ruler.fill", tint: .orange, title: "其他辅助工具", destination: .utilities)
+                        settingsRow(icon: "ruler.fill", tint: .orange, secondaryTint: .red, title: "其他辅助工具", destination: .utilities)
                         glassDivider
                         diagnosticsSettingsRow
                     }
@@ -156,9 +156,9 @@ struct SettingsModalView: View {
 
                     // 新功能 & 关于
                     VStack(spacing: 0) {
-                        settingsRow(icon: "wand.and.stars", tint: .yellow, title: "新功能", destination: .whatsNew)
+                        settingsRow(icon: "wand.and.stars", tint: .orange, secondaryTint: .pink, title: "新功能", destination: .whatsNew)
                         glassDivider
-                        settingsRow(icon: "info.circle.fill", tint: .gray, title: "关于", destination: .about)
+                        settingsRow(icon: "info.circle.fill", tint: .blue, secondaryTint: .indigo, title: "关于", destination: .about)
                     }
                     .settingsGlassSurface(colorScheme: colorScheme)
                 }
@@ -206,14 +206,8 @@ struct SettingsModalView: View {
 
     private var settingsLiquidGlassBackdrop: some View {
         ZStack {
+            LiquidGlassAmbientMeshBackdrop(intensity: 0.78)
             Rectangle().fill(.ultraThinMaterial)
-            LinearGradient(
-                colors: colorScheme == .dark
-                    ? [Color.indigo.opacity(0.10), Color.white.opacity(0.03), Color.black.opacity(0.25)]
-                    : [Color.white.opacity(0.50), Color(red: 0.90, green: 0.96, blue: 0.94).opacity(0.28), Color.white.opacity(0.32)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
         }
         .ignoresSafeArea()
     }
@@ -241,20 +235,15 @@ struct SettingsModalView: View {
         .buttonStyle(.plain)
     }
 
-    private func settingsIconBadge(icon: String, tint: Color) -> some View {
-        Image(systemName: icon)
-            .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: 30, height: 30)
-            .background(
-                LinearGradient(
-                    colors: [tint.opacity(0.95), tint.opacity(0.75)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-            )
-            .shadow(color: tint.opacity(0.28), radius: 4, y: 1.5)
+    private func settingsIconBadge(icon: String, tint: Color, secondaryTint: Color? = nil) -> some View {
+        LiquidGlassIconBadge(
+            systemName: icon,
+            tint: tint,
+            secondaryTint: secondaryTint,
+            size: 32,
+            iconScale: 0.46,
+            cornerRadius: 9.5
+        )
     }
 
     private func settingBinding<T>(_ keyPath: WritableKeyPath<AppSettings, T>) -> Binding<T> {
@@ -342,10 +331,10 @@ struct SettingsModalView: View {
         .padding(.vertical, 2)
     }
 
-    private func settingsRow(icon: String, tint: Color, title: String, destination: SettingsDestination) -> some View {
+    private func settingsRow(icon: String, tint: Color, secondaryTint: Color? = nil, title: String, destination: SettingsDestination) -> some View {
         NavigationLink(value: destination) {
             HStack(spacing: 14) {
-                settingsIconBadge(icon: icon, tint: tint)
+                settingsIconBadge(icon: icon, tint: tint, secondaryTint: secondaryTint)
                 Text(title)
                     .font(.body.weight(.medium))
                     .foregroundStyle(.primary)
@@ -370,10 +359,19 @@ struct SettingsModalView: View {
         // 1. 外观与显示
         case .appearance:
             Form {
-                Section("液态玻璃 2.0 光学引擎") {
+                Section("液态玻璃 3.0 光学引擎（Metal 3 · 动态天光）") {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("光学折射质感")
-                            .font(.subheadline.weight(.semibold))
+                        HStack {
+                            Text("光学折射质感")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Label("Metal 3", systemImage: "cpu.fill")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.cyan)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.cyan.opacity(0.14), in: Capsule())
+                        }
                         LiquidGlassTravellingTabs(
                             items: LiquidGlassQualityMode.allCases,
                             selection: settingBinding(\.liquidGlassStyle),
@@ -389,9 +387,16 @@ struct SettingsModalView: View {
 
                     glassToggleRow(
                         "棱镜色散光边",
-                        subtitle: "在玻璃倒角边缘呈现细微的光学色散与双高光反射",
+                        subtitle: "在玻璃双层倒角边缘呈现细微的 RGB 棱镜色散与双高光反射",
                         isOn: settingBinding(\.glassChromaticRim),
                         tint: .cyan
+                    )
+
+                    glassToggleRow(
+                        "动态倾斜高光（陀螺仪光轴）",
+                        subtitle: "轻晃 iPad 时玻璃高光与彩虹色散随真实重力光轴丝滑流转（后台零耗电）",
+                        isOn: settingBinding(\.glassMotionTiltHighlight),
+                        tint: .indigo
                     )
 
                     glassToggleRow(
@@ -1052,6 +1057,14 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.8.0 液态玻璃 3.0 光学引擎 · 旗舰图标与全应用素材重铸") {
+                    Label("液态玻璃 3.0 Studio 光学引擎：内置原生 Metal 3 菲涅尔光学与流光着色器、双层水晶倒角高光、CoreMotion 15Hz 陀螺仪动态倾斜光轴（轻晃 iPad 时色散高光随光线流动）与双层悬浮阴影", systemImage: "sparkles.rectangle.stack.fill")
+                    Label("全新 iPadOS 26 旗舰三态软件图标：重绘浅色水晶蓝晶、深色黑曜流光、纯色光学浮雕三套 1024px 超清 AppIcon，并在首页与关于页呈现液态玻璃品牌徽章", systemImage: "app.badge.checkmark.fill")
+                    Label("工业设计级 3D 拟物笔具与菜单图标：重绘圆珠笔金属笔夹、三棱六角雪松木铅笔、晶透墨仓荧光笔、双肩铱金呼吸孔钢笔与双效纸套美术橡皮；全面升级 Apple Pencil Pro 轻捏轮盘、笔触检查器、琉璃墨珠色点与长按水晶菜单", systemImage: "pencil.tip.crop.circle.fill")
+                    Label("全套手账与学科素材精雕：贴纸库扩充至 5 大类（3D 滴胶学习勋章、手账打卡印记、30 枚学术衬线理工符号、精选表情与可换图标自定义贴纸）；纸张模板与新建画布全面实景微缩预览；遮挡胶带升级手撕锯齿和纸胶带质感", systemImage: "square.grid.2x2.fill")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.7.0 iPad 旗舰交互体验 · AI 多模态流式深度融合") {
                     Label("AI 实时流式输出与推理过程折叠：全面支持 SSE 打字机流式生成、随时中断保留已生成文本，以及 DeepSeek-R1 等推理模型的「思考过程」折叠展示，并按草稿独立持久化保存历史对话", systemImage: "bolt.horizontal.circle.fill")
                     Label("画布/套索/PDF 视觉识图直连 AI 与网页豆包：套索圈选题目或点击「拍视野 / 拍画布图」，自动合成高清无 UI 遮挡截屏（含底层 PDF + 手写笔迹），直发多模态 API 或自动注入豆包输入框（不支持识图模型自动回退 OCR）", systemImage: "camera.viewfinder")
@@ -1193,6 +1206,45 @@ struct SettingsModalView: View {
         case .about:
             Form {
                 Section {
+                    VStack(spacing: 14) {
+                        LiquidGlassBrandIconView(size: 88, showShimmer: true)
+                            .padding(.top, 6)
+
+                        VStack(spacing: 4) {
+                            Text("InkNote")
+                                .font(.system(size: 26, weight: .bold, design: .rounded))
+                                .tracking(-0.5)
+                            Text("iPadOS 26 液态玻璃 3.0 无限手写工作室")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Text("v\(appVersionDisplayString)")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.28), lineWidth: 0.8))
+
+                        HStack(spacing: 8) {
+                            ForEach(["Metal 3", "PencilKit", "PDFKit", "Vision OCR", "AI Vision"], id: \.self) { tech in
+                                Text(tech)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                            }
+                        }
+                        .padding(.bottom, 4)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                }
+                .listRowBackground(glassRowFill)
+
+                Section {
                     HStack {
                         Text("应用名称")
                         Spacer()
@@ -1201,10 +1253,15 @@ struct SettingsModalView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("\(appVersionDisplayString) · 全量深度体检旗舰版").foregroundStyle(.secondary)
+                        Text("\(appVersionDisplayString) · 液态玻璃 3.0 旗舰版").foregroundStyle(.secondary)
                     }
                     HStack {
-                        Text("核心引擎")
+                        Text("光学与图形引擎")
+                        Spacer()
+                        Text("iPadOS 26 Liquid Glass + Metal 3 + CoreMotion").foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Text("核心框架")
                         Spacer()
                         Text("SwiftUI + PencilKit + PDFKit + WebKit + Vision").foregroundStyle(.secondary)
                     }
@@ -1333,34 +1390,50 @@ private struct LiquidGlassLivePreviewStage: View {
         }
         .padding(14)
         .background {
-            // Vivid luminous mesh backdrop so clear glass optics & dispersion are unmistakably visible
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(
+            // Vivid luminous optical mesh backdrop so Liquid Glass 3.0 refraction, tilt prism & shimmer shine
+            let stageShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+            ZStack {
+                stageShape
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.10, green: 0.56, blue: 0.96),
+                                Color(red: 0.42, green: 0.30, blue: 0.94),
+                                Color(red: 0.94, green: 0.36, blue: 0.62)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Circle()
+                    .fill(Color.yellow.opacity(0.58))
+                    .frame(width: 120, height: 120)
+                    .blur(radius: 26)
+                    .offset(x: 92, y: -42)
+                Circle()
+                    .fill(Color.cyan.opacity(0.72))
+                    .frame(width: 132, height: 132)
+                    .blur(radius: 28)
+                    .offset(x: -96, y: 48)
+                Circle()
+                    .fill(Color.mint.opacity(0.45))
+                    .frame(width: 96, height: 96)
+                    .blur(radius: 22)
+                    .offset(x: 18, y: 54)
+                LiquidGlassShimmerBand(shape: stageShape, duration: 5.2, strength: 0.16, active: true)
+            }
+            .clipShape(stageShape)
+            .overlay(
+                stageShape.strokeBorder(
                     LinearGradient(
-                        colors: [
-                            Color(red: 0.18, green: 0.56, blue: 0.98),
-                            Color(red: 0.45, green: 0.34, blue: 0.94),
-                            Color(red: 0.96, green: 0.42, blue: 0.58)
-                        ],
+                        colors: [Color.white.opacity(0.55), Color.white.opacity(0.14)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
-                    )
+                    ),
+                    lineWidth: 1.0
                 )
-                .overlay(alignment: .topTrailing) {
-                    Circle()
-                        .fill(Color.yellow.opacity(0.55))
-                        .frame(width: 110, height: 110)
-                        .blur(radius: 24)
-                        .offset(x: 16, y: -24)
-                }
-                .overlay(alignment: .bottomLeading) {
-                    Circle()
-                        .fill(Color.cyan.opacity(0.65))
-                        .frame(width: 120, height: 120)
-                        .blur(radius: 26)
-                        .offset(x: -20, y: 24)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            )
+            .shadow(color: Color.indigo.opacity(0.24), radius: 12, y: 5)
         }
     }
 

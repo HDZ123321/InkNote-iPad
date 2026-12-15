@@ -80,42 +80,67 @@ struct PencilQuickWheelOverlayView: View {
                         }
                         .buttonStyle(.liquidGlassPress)
 
-                        // 6 Radial Tool Buttons
+                        // 6 Radial Tool Buttons (with 3D miniature RealisticPenGraphicView!)
                         ForEach(Array(wheelTools.enumerated()), id: \.element.id) { idx, tool in
                             let angle = (Double(idx) / Double(wheelTools.count)) * 2.0 * .pi - .pi / 2.0
                             let radius: CGFloat = 82
                             let x = cos(angle) * radius
                             let y = sin(angle) * radius
                             let isSelected = (activeTool == tool)
+                            let isRealisticTool = [.pen, .fountainPen, .pencil, .highlighter, .eraser].contains(tool)
 
                             Button {
                                 onSelectTool(tool)
                                 onDismiss()
                             } label: {
-                                VStack(spacing: 2) {
-                                    Image(systemName: tool.systemImage)
-                                        .font(.system(size: 18, weight: .semibold))
-                                        .symbolRenderingMode(.hierarchical)
+                                VStack(spacing: 1) {
+                                    if isRealisticTool {
+                                        RealisticPenGraphicView(
+                                            tool: tool,
+                                            accentColor: tool == .highlighter ? Color(hex: "#FFCC00") : Color(hex: activeColorHex),
+                                            isSelected: false,
+                                            sizeScale: 0.62,
+                                            rotationDegrees: 18
+                                        )
+                                        .frame(height: 28)
+                                    } else {
+                                        Image(systemName: tool.systemImage)
+                                            .font(.system(size: 18, weight: .semibold))
+                                            .symbolRenderingMode(.hierarchical)
+                                            .frame(height: 28)
+                                    }
                                     Text(shortLabel(for: tool))
                                         .font(.system(size: 9, weight: .semibold))
                                 }
                                 .foregroundStyle(isSelected ? .white : .primary)
-                                .frame(width: 54, height: 54)
+                                .frame(width: 58, height: 58)
                                 .contentShape(Circle())
                                 .background(
                                     Circle()
-                                        .fill(isSelected ? Color.accentColor.gradient : Color.primary.opacity(0.06).gradient)
+                                        .fill(
+                                            isSelected
+                                                ? AnyShapeStyle(Color.accentColor.gradient)
+                                                : AnyShapeStyle(Color.primary.opacity(0.065))
+                                        )
                                 )
                                 .overlay(
-                                    Circle().strokeBorder(Color.white.opacity(isSelected ? 0.55 : 0.25), lineWidth: 1)
+                                    Circle().strokeBorder(
+                                        LinearGradient(
+                                            colors: [Color.white.opacity(isSelected ? 0.72 : 0.42), Color.white.opacity(0.08)],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        ),
+                                        lineWidth: 1.0
+                                    )
                                 )
+                                .shadow(color: isSelected ? Color.accentColor.opacity(0.32) : .clear, radius: 6, y: 2)
                             }
                             .buttonStyle(.liquidGlassPress)
                             .offset(x: x, y: y)
                         }
                     }
 
-                    // Quick Color Pill directly below the radial wheel
+                    // Quick Color Pill directly below the radial wheel (Crystal Glass Ink Beads)
                     HStack(spacing: 10) {
                         ForEach(quickColors, id: \.self) { hex in
                             let selected = (activeColorHex.uppercased() == hex.uppercased())
@@ -123,17 +148,13 @@ struct PencilQuickWheelOverlayView: View {
                                 onSelectColor(hex)
                                 onDismiss()
                             } label: {
-                                Circle()
-                                    .fill(Color(hex: hex))
-                                    .frame(width: 28, height: 28)
-                                    .overlay(
-                                        Circle().stroke(
-                                            selected ? Color.accentColor : Color.white.opacity(0.65),
-                                            lineWidth: selected ? 3 : 1.5
-                                        )
-                                    )
-                                    .contentShape(Circle())
-                                    .scaleEffect(selected ? 1.12 : 1.0)
+                                LiquidGlassInkBead(
+                                    color: Color(hex: hex),
+                                    size: 26,
+                                    isSelected: selected
+                                )
+                                .frame(width: 34, height: 34)
+                                .contentShape(Circle())
                             }
                             .buttonStyle(.tactile(0.92))
                         }

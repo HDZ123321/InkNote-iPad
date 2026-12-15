@@ -31,7 +31,15 @@ struct NewDraftSheetView: View {
     var body: some View {
         VStack(spacing: 0) {
             // Header
-            HStack {
+            HStack(spacing: 12) {
+                LiquidGlassIconBadge(
+                    systemName: "plus.rectangle.on.rectangle",
+                    tint: .blue,
+                    secondaryTint: .cyan,
+                    size: 38,
+                    iconScale: 0.46,
+                    cornerRadius: 11
+                )
                 VStack(alignment: .leading, spacing: 2) {
                     Text("新建文稿")
                         .font(.title2.bold())
@@ -159,51 +167,59 @@ struct NewDraftSheetView: View {
                             )
                         }
 
-                        // Paper Style Pattern Picker
+                        // Paper Style Pattern Picker (Live miniature paper sheet previews!)
                         VStack(alignment: .leading, spacing: 10) {
                             Text("纸张模板")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                                 .padding(.leading, 4)
 
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 10)], spacing: 10) {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), spacing: 10)], spacing: 10) {
                                 ForEach(PaperStyle.allCases) { style in
                                     let active = (selectedPaper == style)
                                     Button {
                                         withAnimation(.snappy) { selectedPaper = style }
                                     } label: {
-                                        VStack(spacing: 5) {
-                                            Image(systemName: style.systemImage)
-                                                .font(.subheadline.weight(.semibold))
-                                                .symbolRenderingMode(.hierarchical)
-                                                .foregroundStyle(active ? Color.accentColor : .primary)
+                                        VStack(spacing: 6) {
+                                            PaperStyleMiniPreview(theme: selectedTheme, style: style)
+                                                .frame(height: 50)
+                                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                        .strokeBorder(active ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: active ? 2.2 : 0.8)
+                                                )
+                                                .shadow(color: active ? Color.accentColor.opacity(0.22) : Color.black.opacity(0.06), radius: active ? 5 : 2, y: 1.5)
+
                                             Text(style.displayName)
-                                                .font(.caption2.weight(active ? .semibold : .medium))
-                                                .foregroundStyle(active ? Color.accentColor : .secondary)
+                                                .font(.caption2.weight(active ? .bold : .medium))
+                                                .foregroundStyle(active ? Color.accentColor : .primary)
                                         }
                                         .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 10)
+                                        .padding(6)
                                         .background(
                                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                .fill(active ? Color.accentColor.opacity(0.16) : glassSectionFill)
+                                                .fill(active ? Color.accentColor.opacity(0.12) : glassSectionFill)
                                         )
                                         .overlay(
                                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                .strokeBorder(active ? Color.accentColor.opacity(0.6) : glassBorderColor, lineWidth: active ? 1.5 : 0.8)
+                                                .strokeBorder(active ? Color.accentColor.opacity(0.55) : glassBorderColor, lineWidth: active ? 1.4 : 0.8)
                                         )
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.liquidGlassPress(cornerRadius: 14))
                                 }
                             }
                         }
                     } else {
                         // Document info card
                         HStack(spacing: 14) {
-                            Image(systemName: "doc.richtext.fill")
-                                .font(.title2)
-                                .foregroundStyle(.white)
-                                .frame(width: 48, height: 48)
-                                .background(Color.indigo.gradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            LiquidGlassIconBadge(
+                                systemName: "doc.richtext.fill",
+                                tint: .indigo,
+                                secondaryTint: .purple,
+                                size: 48,
+                                iconScale: 0.48,
+                                cornerRadius: 14
+                            )
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Markdown 富文本文稿")
                                     .font(.headline)
@@ -297,40 +313,46 @@ struct NewDraftSheetView: View {
             VStack(spacing: 8) {
                 ZStack {
                     if preset == .infinite {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(selectedTheme.color)
+                        PaperStyleMiniPreview(theme: selectedTheme, style: selectedPaper)
                             .frame(width: previewW, height: previewH)
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .strokeBorder(style: StrokeStyle(lineWidth: 1.4, dash: [4, 3]))
-                                    .foregroundStyle(active ? Color.accentColor : Color.primary.opacity(0.28))
+                                    .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                                    .foregroundStyle(active ? Color.accentColor : Color.primary.opacity(0.32))
                             )
                             .overlay {
                                 Image(systemName: "infinity")
                                     .font(.headline.weight(.bold))
                                     .foregroundStyle(selectedTheme.isDark ? .white : Color.accentColor)
+                                    .padding(5)
+                                    .background(.ultraThinMaterial, in: Circle())
                             }
+                            .shadow(color: .black.opacity(0.10), radius: 4, y: 2)
                     } else if preset == .verticalInfinite {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(selectedTheme.color)
-                            .frame(width: 32, height: 48)
+                        PaperStyleMiniPreview(theme: selectedTheme, style: selectedPaper)
+                            .frame(width: 34, height: 50)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(active ? Color.accentColor : Color.primary.opacity(0.22), lineWidth: active ? 1.8 : 1)
+                                    .strokeBorder(active ? Color.accentColor : Color.primary.opacity(0.24), lineWidth: active ? 1.8 : 1)
                             )
                             .overlay {
                                 Image(systemName: "arrow.up.and.down")
-                                    .font(.caption.bold())
-                                    .foregroundStyle(selectedTheme.isDark ? .white : .secondary)
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(selectedTheme.isDark ? .white : Color.accentColor)
+                                    .padding(4)
+                                    .background(.ultraThinMaterial, in: Circle())
                             }
+                            .shadow(color: .black.opacity(0.10), radius: 4, y: 2)
                     } else {
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(selectedTheme.color)
+                        PaperStyleMiniPreview(theme: selectedTheme, style: selectedPaper)
                             .frame(width: previewW, height: previewH)
-                            .shadow(color: .black.opacity(0.12), radius: 3, y: 1.5)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .shadow(color: .black.opacity(0.14), radius: 4, y: 2)
                             .overlay(
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .strokeBorder(active ? Color.accentColor : Color.primary.opacity(0.18), lineWidth: active ? 2 : 1)
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(active ? Color.accentColor : Color.primary.opacity(0.20), lineWidth: active ? 2 : 0.9)
                             )
                     }
                 }

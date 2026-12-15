@@ -46,11 +46,19 @@ struct HomeGalleryView: View {
                     // Spacer for floating top glass bar
                     Color.clear.frame(height: 68)
 
-                    // Bold Title + Filter/Sort Liquid Glass Pills
+                    // Bold Brand Emblem + Title + Filter/Sort Liquid Glass Pills
                     HStack(alignment: .center) {
-                        Text("InkNote")
-                            .font(.system(size: 38, weight: .bold, design: .rounded))
-                            .tracking(-0.8)
+                        HStack(spacing: 13) {
+                            LiquidGlassBrandIconView(size: 44, showShimmer: false)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("InkNote")
+                                    .font(.system(size: 34, weight: .bold, design: .rounded))
+                                    .tracking(-0.8)
+                                Text(store.homeTab == .trash ? "最近删除的文稿" : (store.homeTab == .favorites ? "精选收藏笔记本" : "液态玻璃无限手写工作室"))
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
 
                         Spacer()
 
@@ -198,31 +206,80 @@ struct HomeGalleryView: View {
 
                     // Drafts grid or list
                     if displayedDrafts.isEmpty {
-                        VStack(spacing: 16) {
-                            ContentUnavailableView {
-                                Label(
-                                    store.searchText.isEmpty ? (store.homeTab == .trash ? "废纸篓为空" : "暂无草稿") : "未找到匹配草稿",
-                                    systemImage: store.searchText.isEmpty ? (store.homeTab == .trash ? "trash" : "scribble.variable") : "magnifyingglass"
+                        VStack(spacing: 18) {
+                            if store.searchText.isEmpty && store.homeTab != .trash {
+                                LiquidGlassBrandIconView(size: 78, showShimmer: true)
+                            } else {
+                                LiquidGlassIconBadge(
+                                    systemName: store.searchText.isEmpty ? "trash.fill" : "magnifyingglass",
+                                    tint: store.searchText.isEmpty ? .pink : .blue,
+                                    secondaryTint: store.searchText.isEmpty ? .red : .indigo,
+                                    size: 64,
+                                    iconScale: 0.44,
+                                    cornerRadius: 18
                                 )
-                            } description: {
-                                Text(store.searchText.isEmpty ? "点击右上角 + 创建一张新的无边草稿纸、PDF 批注或文本文稿" : "支持搜索标题、文本框、导图和已识别的手写内容")
-                            } actions: {
-                                if store.searchText.isEmpty && store.homeTab != .trash {
+                            }
+
+                            VStack(spacing: 6) {
+                                Text(
+                                    store.searchText.isEmpty
+                                        ? (store.homeTab == .trash ? "废纸篓为空" : (store.homeTab == .favorites ? "还没有收藏的草稿" : "开启一张新的灵感画布"))
+                                        : "未找到匹配草稿"
+                                )
+                                .font(.title3.bold())
+                                .foregroundStyle(.primary)
+
+                                Text(
+                                    store.searchText.isEmpty
+                                        ? (store.homeTab == .trash ? "移入废纸篓的文稿会暂时保留在这里，随时可以还原" : "支持无限无边画布、A4/B5 学科纸张、PDF 批注、Word 导入与 AI 深度联动")
+                                        : "支持搜索标题、文本框、思维导图和已识别的手写笔记内容"
+                                )
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 380)
+                            }
+
+                            if store.searchText.isEmpty && store.homeTab != .trash {
+                                HStack(spacing: 12) {
                                     Button {
                                         isShowingNewDraftSheet = true
                                     } label: {
-                                        Label("新建草稿", systemImage: "plus")
+                                        Label("新建画布 / 文稿", systemImage: "plus")
                                             .font(.subheadline.weight(.semibold))
-                                            .padding(.horizontal, 18)
-                                            .frame(height: 40)
-                                            .liquidGlassPill(interactive: false, tint: .accentColor)
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 20)
+                                            .frame(height: 44)
+                                            .background(Color.accentColor.gradient, in: Capsule())
+                                            .overlay(
+                                                Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.9)
+                                            )
+                                            .shadow(color: Color.accentColor.opacity(0.30), radius: 10, y: 4)
                                     }
                                     .buttonStyle(.liquidGlassPress)
+
+                                    Button {
+                                        isShowingImporter = true
+                                    } label: {
+                                        Label("导入 PDF / Word", systemImage: "square.and.arrow.down")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .padding(.horizontal, 18)
+                                            .frame(height: 44)
+                                            .liquidGlassPill(interactive: false)
+                                    }
+                                    .buttonStyle(.liquidGlassPress)
+                                    .disabled(isImportingDocument)
                                 }
+                                .padding(.top, 4)
                             }
                         }
+                        .padding(.horizontal, 36)
+                        .padding(.vertical, 34)
+                        .liquidGlassCard(cornerRadius: 32, interactive: false)
                         .frame(maxWidth: .infinity)
-                        .padding(.top, 90)
+                        .padding(.horizontal, 26)
+                        .padding(.top, 56)
                     } else if isGridView {
                         LazyVGrid(columns: columns, alignment: .leading, spacing: 26) {
                             ForEach(displayedDrafts) { draft in
@@ -541,17 +598,7 @@ struct HomeGalleryView: View {
     // MARK: - Ambient Backdrop
 
     private var ambientBackdrop: some View {
-        ZStack {
-            Color(uiColor: .systemBackground)
-
-            LinearGradient(
-                colors: colorScheme == .dark
-                    ? [Color.indigo.opacity(0.14), Color.teal.opacity(0.06), Color.clear]
-                    : [Color(red: 0.88, green: 0.96, blue: 0.92).opacity(0.45), Color(red: 0.90, green: 0.94, blue: 1.0).opacity(0.28), Color.clear],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        }
+        LiquidGlassAmbientMeshBackdrop(intensity: 1.0)
     }
 
     // MARK: - Top Floating Liquid Glass Navigation Bar
@@ -928,30 +975,44 @@ private struct DraftGridCard: View {
                                     ? AnyShapeStyle(Color.accentColor)
                                     : AnyShapeStyle(
                                         LinearGradient(
-                                            colors: [Color.white.opacity(0.7), Color.primary.opacity(0.08)],
+                                            stops: [
+                                                .init(color: Color.white.opacity(colorScheme == .dark ? 0.30 : 0.92), location: 0.0),
+                                                .init(color: Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), location: 0.55),
+                                                .init(color: Color.white.opacity(colorScheme == .dark ? 0.14 : 0.52), location: 1.0)
+                                            ],
                                             startPoint: .topLeading,
                                             endPoint: .bottomTrailing
                                         )
                                     ),
-                                    lineWidth: isSelected ? 3 : 1
+                                    lineWidth: isSelected ? 3 : 1.1
                                 )
                         )
-                        .shadow(color: .black.opacity(0.08), radius: 12, y: 5)
+                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.24 : 0.05), radius: 2.5, y: 1.5)
+                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.11), radius: 14, y: 6)
                         .overlay(alignment: .topTrailing) {
                             if draft.kind != .infinite {
-                                Text(draft.kind == .pagedPDF && draft.pdfFileName != nil ? "PDF" : draft.kind.shortName)
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(.primary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(.ultraThinMaterial, in: Capsule())
-                                    .overlay(
-                                        Capsule().strokeBorder(
-                                            colorScheme == .dark ? Color.white.opacity(0.18) : Color.black.opacity(0.10),
-                                            lineWidth: 0.65
-                                        )
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: draft.kind == .pagedPDF && draft.pdfFileName != nil ? "doc.richtext.fill" : draft.kind.systemImage)
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(draft.kind == .pagedPDF ? Color.red : Color.accentColor)
+                                    Text(draft.kind == .pagedPDF && draft.pdfFileName != nil ? "PDF" : draft.kind.shortName)
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.primary)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        LinearGradient(
+                                            colors: [Color.white.opacity(colorScheme == .dark ? 0.34 : 0.82), Color.primary.opacity(0.10)],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        ),
+                                        lineWidth: 0.75
                                     )
-                                    .padding(10)
+                                )
+                                .padding(10)
                             }
                         }
 
