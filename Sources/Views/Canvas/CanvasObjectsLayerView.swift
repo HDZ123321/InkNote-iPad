@@ -166,7 +166,8 @@ struct CanvasObjectsLayerView: View {
                 onPreview: onPreviewImage,
                 onConvertToMindMap: { onConvertImageToMindMap(item) },
                 onToast: onShowToast,
-                loadImageAsync: loadImageAsync
+                loadImageAsync: loadImageAsync,
+                hitTestRegistry: hitTestRegistry
             )
         }
 
@@ -210,7 +211,8 @@ struct CanvasObjectsLayerView: View {
                         d.fileCardItems.removeAll { $0.id == card.id }
                     }
                     onCleanupFileCard?(card.fileName)
-                }
+                },
+                hitTestRegistry: hitTestRegistry
             )
         }
     }
@@ -253,7 +255,8 @@ struct CanvasObjectsLayerView: View {
                     applyMutation { d in
                         d.shapeItems.removeAll { $0.id == shape.id }
                     }
-                }
+                },
+                hitTestRegistry: hitTestRegistry
             )
         }
 
@@ -295,7 +298,8 @@ struct CanvasObjectsLayerView: View {
                     applyMutation { d in
                         d.tableItems.removeAll { $0.id == table.id }
                     }
-                }
+                },
+                hitTestRegistry: hitTestRegistry
             )
         }
 
@@ -334,7 +338,8 @@ struct CanvasObjectsLayerView: View {
                     }
                 },
                 onAskAI: onAskAIWithText,
-                onToast: onShowToast
+                onToast: onShowToast,
+                hitTestRegistry: hitTestRegistry
             )
         }
 
@@ -433,7 +438,8 @@ struct CanvasObjectsLayerView: View {
                     applyMutation { d in
                         d.stickerItems.removeAll { $0.id == sticker.id }
                     }
-                }
+                },
+                hitTestRegistry: hitTestRegistry
             )
         }
 
@@ -471,7 +477,8 @@ struct CanvasObjectsLayerView: View {
                     applyMutation { d in
                         d.webCardItems.removeAll { $0.id == webCard.id }
                     }
-                }
+                },
+                hitTestRegistry: hitTestRegistry
             )
         }
 
@@ -513,7 +520,8 @@ struct CanvasObjectsLayerView: View {
                     applyMutation { d in
                         d.formulaItems.removeAll { $0.id == formula.id }
                     }
-                }
+                },
+                hitTestRegistry: hitTestRegistry
             )
         }
     }
@@ -530,13 +538,13 @@ private struct CanvasStickerCard: View {
     let onUpdate: (CanvasStickerItem) -> Void
     let onDuplicate: () -> Void
     let onDelete: () -> Void
+    var hitTestRegistry: CanvasHitTestRegistry? = nil
 
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
     @State private var liveScaleDelta: Double = 0
     @State private var isScaling = false
     @GestureState private var isDragGestureActive = false
-    @GestureState private var isScaleGestureActive = false
 
     private let handlePad: CGFloat = 28
     private var effectiveScale: CGFloat {
@@ -597,12 +605,6 @@ private struct CanvasStickerCard: View {
             if !active && (isDragging || dragOffset != .zero) {
                 isDragging = false
                 dragOffset = .zero
-            }
-        }
-        .onChange(of: isScaleGestureActive) { _, active in
-            if !active && (isScaling || liveScaleDelta != 0) {
-                isScaling = false
-                liveScaleDelta = 0
             }
         }
         .zIndex(isSelected ? 51 : 4)
@@ -668,7 +670,9 @@ private struct CanvasStickerCard: View {
     }
 
     private var stickerSelectionOverlay: some View {
-        let inset = handlePad - 22 * handleScale
+        let estHalf = max(32, 48 * CGFloat(item.scale))
+        let hitSide = min(44 * handleScale, max(24, estHalf * 0.72))
+        let inset = handlePad - hitSide * 0.5
         return ZStack {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(Color(hex: "#007AFF"), lineWidth: 1.5)
@@ -691,25 +695,58 @@ private struct CanvasStickerCard: View {
     }
 
     private func stickerCornerHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
-        ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
-            .frame(width: 44 * handleScale, height: 44 * handleScale)
-            .contentShape(Circle())
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
-                    .updating($isScaleGestureActive) { _, state, _ in
-                        state = true
-                    }
-                    .onChanged { val in
+        let baseScale = CGFloat(item.scale)
+        let estHalf = max(32, 48 * baseScale)
+        let hitSide = min(44 * handleScale, max(24, estHalf * 0.72))
+        let registry = hitTestRegistry
+
+        return ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
+            .frame(width: hitSide, height: hitSide)
+            .overlay(
+                CanvasWorldDragOverlay(
+                    worldViewProvider: { registry?.canvasWorldView },
+                    onBegan: { _ in
                         isScaling = true
-                        liveScaleDelta = Double((val.translation.width * signX + val.translation.height * signY) * 0.008)
-                    }
-                    .onEnded { _ in
+                        liveScaleDelta = 0
+                    },
+                    onChanged: { startWorld, currentWorld in
+                        isScaling = true
+                        let nextScale = CanvasResizeMath.monotonicUniformScale(
+                            baseScale: baseScale,
+                            baseHalfWidth: estHalf,
+                            baseHalfHeight: estHalf,
+                            signX: signX,
+                            signY: signY,
+                            startWorld: startWorld,
+                            currentWorld: currentWorld,
+                            minScale: 0.5,
+                            maxScale: 3.8
+                        )
+                        liveScaleDelta = Double(nextScale - baseScale)
+                    },
+                    onEnded: { startWorld, finalWorld in
+                        let finalScale = CanvasResizeMath.monotonicUniformScale(
+                            baseScale: baseScale,
+                            baseHalfWidth: estHalf,
+                            baseHalfHeight: estHalf,
+                            signX: signX,
+                            signY: signY,
+                            startWorld: startWorld,
+                            currentWorld: finalWorld,
+                            minScale: 0.5,
+                            maxScale: 3.8
+                        )
                         var copy = item
-                        copy.scale = Double(effectiveScale)
+                        copy.scale = Double(finalScale)
                         onUpdate(copy)
                         liveScaleDelta = 0
                         isScaling = false
+                    },
+                    onCancelled: {
+                        liveScaleDelta = 0
+                        isScaling = false
                     }
+                )
             )
     }
 
@@ -758,6 +795,7 @@ private struct CanvasFormulaCard: View {
     let onAskAI: (String) -> Void
     let onToast: (String) -> Void
     let onDelete: () -> Void
+    var hitTestRegistry: CanvasHitTestRegistry? = nil
 
     @State private var formulaText: String = ""
     @State private var isEditingFormula = false
@@ -770,7 +808,6 @@ private struct CanvasFormulaCard: View {
     @State private var isResizing = false
     @State private var showColorRow = false
     @GestureState private var isDragGestureActive = false
-    @GestureState private var isResizeGestureActive = false
 
     private let handlePad: CGFloat = 34
     private let accentPalette = ["#5856D6", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#1C1C1E"]
@@ -864,13 +901,6 @@ private struct CanvasFormulaCard: View {
             if !active && (isDragging || dragOffset != .zero) {
                 isDragging = false
                 dragOffset = .zero
-            }
-        }
-        .onChange(of: isResizeGestureActive) { _, active in
-            if !active && (isResizing || liveRectDelta != .zero || liveFontRatio != 1.0) {
-                isResizing = false
-                liveRectDelta = .zero
-                liveFontRatio = 1.0
             }
         }
         .onDisappear {
@@ -1079,48 +1109,89 @@ private struct CanvasFormulaCard: View {
     }
 
     private func formulaCornerHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
-        let hitSide = min(48 * handleScale, max(26, min(effectiveW, effectiveH) * 0.42))
+        let origW = baseW
+        let origH = baseH
+        let origCX = CGFloat(item.x)
+        let origCY = CGFloat(item.y)
+        let hitSide = min(48 * handleScale, max(24, min(origW, origH) * 0.42))
+        let registry = hitTestRegistry
+
         return ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
             .frame(width: hitSide, height: hitSide)
-            .contentShape(Circle())
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
-                    .updating($isResizeGestureActive) { _, state, _ in
-                        state = true
-                    }
-                    .onChanged { val in
+            .overlay(
+                CanvasWorldDragOverlay(
+                    worldViewProvider: { registry?.canvasWorldView },
+                    onBegan: { _ in
                         isEditingFormula = false
                         isFieldFocused = false
                         isResizing = true
-                        let anchorX = CGFloat(item.x) - signX * baseW * 0.5
-                        let anchorY = CGFloat(item.y) - signY * baseH * 0.5
-                        let cornerX = CGFloat(item.x) + signX * baseW * 0.5
-                        let cornerY = CGFloat(item.y) + signY * baseH * 0.5
-                        let desiredW = ((val.location.x + (cornerX - val.startLocation.x)) - anchorX) * signX
-                        let desiredH = ((val.location.y + (cornerY - val.startLocation.y)) - anchorY) * signY
-                        let newW = max(180, min(1100, desiredW))
-                        let newH = max(74, min(720, desiredH))
-                        let dw = newW - baseW
-                        let dh = newH - baseH
-                        liveRectDelta = CGRect(x: dw * 0.5 * signX, y: dh * 0.5 * signY, width: dw, height: dh)
-                        let widthRatio = newW / max(120, baseW)
-                        let heightRatio = newH / max(60, baseH)
+                        liveRectDelta = .zero
+                        liveFontRatio = 1.0
+                    },
+                    onChanged: { startWorld, currentWorld in
+                        isEditingFormula = false
+                        isFieldFocused = false
+                        isResizing = true
+                        let delta = CanvasResizeMath.monotonicCornerDelta(
+                            centerX: origCX,
+                            centerY: origCY,
+                            origWidth: origW,
+                            origHeight: origH,
+                            signX: signX,
+                            signY: signY,
+                            startWorld: startWorld,
+                            currentWorld: currentWorld,
+                            minWidth: 180,
+                            maxWidth: 1100,
+                            minHeight: 74,
+                            maxHeight: 720,
+                            aspectLocked: false
+                        )
+                        liveRectDelta = delta
+                        let newW = max(180, min(1100, origW + delta.width))
+                        let newH = max(74, min(720, origH + delta.height))
+                        let widthRatio = newW / max(120, origW)
+                        let heightRatio = newH / max(60, origH)
                         liveFontRatio = max(0.55, min(2.6, (widthRatio + heightRatio) * 0.5))
-                    }
-                    .onEnded { _ in
+                    },
+                    onEnded: { startWorld, finalWorld in
+                        let delta = CanvasResizeMath.monotonicCornerDelta(
+                            centerX: origCX,
+                            centerY: origCY,
+                            origWidth: origW,
+                            origHeight: origH,
+                            signX: signX,
+                            signY: signY,
+                            startWorld: startWorld,
+                            currentWorld: finalWorld,
+                            minWidth: 180,
+                            maxWidth: 1100,
+                            minHeight: 74,
+                            maxHeight: 720,
+                            aspectLocked: false
+                        )
                         var copy = item
-                        let newW = max(180, min(1100, Double(baseW + liveRectDelta.width)))
-                        let newH = max(74, min(720, Double(baseH + liveRectDelta.height)))
+                        let newW = max(180, min(1100, Double(origW + delta.width)))
+                        let newH = max(74, min(720, Double(origH + delta.height)))
+                        let widthRatio = CGFloat(newW) / max(120, origW)
+                        let heightRatio = CGFloat(newH) / max(60, origH)
+                        let finalRatio = max(0.55, min(2.6, (widthRatio + heightRatio) * 0.5))
                         copy.width = newW
                         copy.height = newH
-                        copy.x += Double(liveRectDelta.origin.x)
-                        copy.y += Double(liveRectDelta.origin.y)
-                        copy.fontSize = Double(effectiveFontSize.rounded())
+                        copy.x += Double(delta.origin.x)
+                        copy.y += Double(delta.origin.y)
+                        copy.fontSize = Double(max(14, min(76, CGFloat(item.fontSize) * finalRatio)).rounded())
                         onUpdate(copy)
                         liveRectDelta = .zero
                         liveFontRatio = 1.0
                         isResizing = false
+                    },
+                    onCancelled: {
+                        liveRectDelta = .zero
+                        liveFontRatio = 1.0
+                        isResizing = false
                     }
+                )
             )
     }
 
@@ -1236,6 +1307,7 @@ private struct CanvasShapeCard: View {
     let onUpdate: (CanvasShapeItem) -> Void
     let onDuplicate: () -> Void
     let onDelete: () -> Void
+    var hitTestRegistry: CanvasHitTestRegistry? = nil
 
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
@@ -1247,7 +1319,6 @@ private struct CanvasShapeCard: View {
     @State private var localLabel: String = ""
     @State private var showColorRow = false
     @GestureState private var isDragGestureActive = false
-    @GestureState private var isResizeGestureActive = false
 
     private let handlePad: CGFloat = 34
     private let strokePalette = ["#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE", "#1C1C1E"]
@@ -1314,12 +1385,6 @@ private struct CanvasShapeCard: View {
             if !active && (isDragging || dragOffset != .zero) {
                 isDragging = false
                 dragOffset = .zero
-            }
-        }
-        .onChange(of: isResizeGestureActive) { _, active in
-            if !active && (isResizing || liveRectDelta != .zero) {
-                isResizing = false
-                liveRectDelta = .zero
             }
         }
         .onDisappear {
@@ -1516,23 +1581,60 @@ private struct CanvasShapeCard: View {
     }
 
     private func shapeCornerHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
-        let hitSide = min(48 * handleScale, max(24, min(effectiveW, effectiveH) * 0.44))
+        let origW = CGFloat(item.width)
+        let origH = CGFloat(item.height)
+        let origCX = CGFloat(item.x) + origW * 0.5
+        let origCY = CGFloat(item.y) + origH * 0.5
+        let hitSide = min(48 * handleScale, max(24, min(origW, origH) * 0.44))
+        let registry = hitTestRegistry
+
         return ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
             .frame(width: hitSide, height: hitSide)
-            .contentShape(Circle())
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
-                    .updating($isResizeGestureActive) { _, state, _ in
-                        state = true
-                    }
-                    .onChanged { val in
+            .overlay(
+                CanvasWorldDragOverlay(
+                    worldViewProvider: { registry?.canvasWorldView },
+                    onBegan: { _ in
                         isEditingLabel = false
                         isLabelFocused = false
                         isResizing = true
-                        liveRectDelta = computeAnchoredDelta(signX: signX, signY: signY, value: val)
-                    }
-                    .onEnded { val in
-                        let delta = computeAnchoredDelta(signX: signX, signY: signY, value: val)
+                        liveRectDelta = .zero
+                    },
+                    onChanged: { startWorld, currentWorld in
+                        isEditingLabel = false
+                        isLabelFocused = false
+                        isResizing = true
+                        liveRectDelta = CanvasResizeMath.monotonicCornerDelta(
+                            centerX: origCX,
+                            centerY: origCY,
+                            origWidth: origW,
+                            origHeight: origH,
+                            signX: signX,
+                            signY: signY,
+                            startWorld: startWorld,
+                            currentWorld: currentWorld,
+                            minWidth: 48,
+                            maxWidth: 1600,
+                            minHeight: 36,
+                            maxHeight: 1400,
+                            aspectLocked: false
+                        )
+                    },
+                    onEnded: { startWorld, finalWorld in
+                        let delta = CanvasResizeMath.monotonicCornerDelta(
+                            centerX: origCX,
+                            centerY: origCY,
+                            origWidth: origW,
+                            origHeight: origH,
+                            signX: signX,
+                            signY: signY,
+                            startWorld: startWorld,
+                            currentWorld: finalWorld,
+                            minWidth: 48,
+                            maxWidth: 1600,
+                            minHeight: 36,
+                            maxHeight: 1400,
+                            aspectLocked: false
+                        )
                         var copy = item
                         let newW = max(48, min(1600, item.width + Double(delta.width)))
                         let newH = max(36, min(1400, item.height + Double(delta.height)))
@@ -1545,22 +1647,13 @@ private struct CanvasShapeCard: View {
                         onUpdate(copy)
                         liveRectDelta = .zero
                         isResizing = false
+                    },
+                    onCancelled: {
+                        liveRectDelta = .zero
+                        isResizing = false
                     }
+                )
             )
-    }
-
-    private func computeAnchoredDelta(signX: CGFloat, signY: CGFloat, value: DragGesture.Value) -> CGRect {
-        let anchorX = signX > 0 ? CGFloat(item.x) : CGFloat(item.x + item.width)
-        let anchorY = signY > 0 ? CGFloat(item.y) : CGFloat(item.y + item.height)
-        let cornerX = signX > 0 ? CGFloat(item.x + item.width) : CGFloat(item.x)
-        let cornerY = signY > 0 ? CGFloat(item.y + item.height) : CGFloat(item.y)
-        let desiredW = ((value.location.x + (cornerX - value.startLocation.x)) - anchorX) * signX
-        let desiredH = ((value.location.y + (cornerY - value.startLocation.y)) - anchorY) * signY
-        let clampedW = max(48, min(1600, desiredW))
-        let clampedH = max(36, min(1400, desiredH))
-        let dw = clampedW - CGFloat(item.width)
-        let dh = clampedH - CGFloat(item.height)
-        return CGRect(x: dw * 0.5 * signX, y: dh * 0.5 * signY, width: dw, height: dh)
     }
 
     @ViewBuilder
@@ -1636,6 +1729,7 @@ private struct CanvasTableCard: View {
     let onAskAI: (String) -> Void
     let onToast: (String) -> Void
     let onDelete: () -> Void
+    var hitTestRegistry: CanvasHitTestRegistry? = nil
 
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
@@ -1645,7 +1739,6 @@ private struct CanvasTableCard: View {
     @State private var isEditingCells = false
     @State private var isDeleted = false
     @GestureState private var isDragGestureActive = false
-    @GestureState private var isResizeGestureActive = false
 
     private let handlePad: CGFloat = 30
     private var colCount: Int { max(1, item.rows.first?.count ?? 3) }
@@ -1687,13 +1780,6 @@ private struct CanvasTableCard: View {
             if !active && (isDragging || dragOffset != .zero) {
                 isDragging = false
                 dragOffset = .zero
-            }
-        }
-        .onChange(of: isResizeGestureActive) { _, active in
-            if !active && (isResizing || liveColWidthDelta != 0 || liveRowHeightDelta != 0) {
-                isResizing = false
-                liveColWidthDelta = 0
-                liveRowHeightDelta = 0
             }
         }
     }
@@ -1802,54 +1888,84 @@ private struct CanvasTableCard: View {
                     including: editingActive ? .subviews : .all
                 )
 
-            // Right-edge blue column-width handle + bottom-right green W+H handle!
+            // Right-edge blue column-width handle + bottom-right green W+H handle (Native UIKit World Drag!)
             if showBlue && !isEditingCells {
+                let registry = hitTestRegistry
+                let hitSide = min(48 * handleScale, max(26, min(totalTableWidth, totalTableHeight) * 0.42))
                 ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11 * min(1.3, handleScale))
-                    .frame(width: 48 * handleScale, height: 48 * handleScale)
-                    .contentShape(Circle())
-                    .position(x: handlePad + totalTableWidth, y: handlePad + totalTableHeight * 0.5)
-                    .highPriorityGesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
-                            .updating($isResizeGestureActive) { _, state, _ in
-                                state = true
-                            }
-                            .onChanged { val in
+                    .frame(width: hitSide, height: hitSide)
+                    .overlay(
+                        CanvasWorldDragOverlay(
+                            worldViewProvider: { registry?.canvasWorldView },
+                            onBegan: { _ in
                                 isResizing = true
-                                liveColWidthDelta = Double(val.translation.width) / Double(colCount)
-                            }
-                            .onEnded { _ in
+                                liveColWidthDelta = 0
+                            },
+                            onChanged: { startWorld, currentWorld in
+                                isResizing = true
+                                let dx = Double(currentWorld.x - startWorld.x)
+                                let nextColW = max(84.0, min(360.0, item.columnWidth + dx / Double(colCount)))
+                                liveColWidthDelta = nextColW - item.columnWidth
+                            },
+                            onEnded: { startWorld, finalWorld in
+                                let dx = Double(finalWorld.x - startWorld.x)
+                                let nextColW = max(84.0, min(360.0, item.columnWidth + dx / Double(colCount)))
                                 var copy = item
-                                copy.columnWidth = Double(effectiveColWidth)
+                                copy.columnWidth = nextColW
                                 onUpdate(copy)
                                 liveColWidthDelta = 0
                                 isResizing = false
+                            },
+                            onCancelled: {
+                                liveColWidthDelta = 0
+                                isResizing = false
                             }
+                        )
                     )
+                    .position(x: handlePad + totalTableWidth, y: handlePad + totalTableHeight * 0.5)
 
                 ProdraftsSelectionDot(color: Color(hex: "#34C759"), size: 11 * min(1.3, handleScale))
-                    .frame(width: 48 * handleScale, height: 48 * handleScale)
-                    .contentShape(Circle())
-                    .position(x: handlePad + totalTableWidth, y: handlePad + totalTableHeight)
-                    .highPriorityGesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
-                            .updating($isResizeGestureActive) { _, state, _ in
-                                state = true
-                            }
-                            .onChanged { val in
+                    .frame(width: hitSide, height: hitSide)
+                    .overlay(
+                        CanvasWorldDragOverlay(
+                            worldViewProvider: { registry?.canvasWorldView },
+                            onBegan: { _ in
                                 isResizing = true
-                                liveColWidthDelta = Double(val.translation.width) / Double(colCount)
-                                liveRowHeightDelta = Double(val.translation.height) / Double(rowCount)
-                            }
-                            .onEnded { _ in
+                                liveColWidthDelta = 0
+                                liveRowHeightDelta = 0
+                            },
+                            onChanged: { startWorld, currentWorld in
+                                isResizing = true
+                                let baseRowH = item.rowHeight ?? 44.0
+                                let dx = Double(currentWorld.x - startWorld.x)
+                                let dy = Double(currentWorld.y - startWorld.y)
+                                let nextColW = max(84.0, min(360.0, item.columnWidth + dx / Double(colCount)))
+                                let nextRowH = max(36.0, min(140.0, baseRowH + dy / Double(rowCount)))
+                                liveColWidthDelta = nextColW - item.columnWidth
+                                liveRowHeightDelta = nextRowH - baseRowH
+                            },
+                            onEnded: { startWorld, finalWorld in
+                                let baseRowH = item.rowHeight ?? 44.0
+                                let dx = Double(finalWorld.x - startWorld.x)
+                                let dy = Double(finalWorld.y - startWorld.y)
+                                let nextColW = max(84.0, min(360.0, item.columnWidth + dx / Double(colCount)))
+                                let nextRowH = max(36.0, min(140.0, baseRowH + dy / Double(rowCount)))
                                 var copy = item
-                                copy.columnWidth = Double(effectiveColWidth)
-                                copy.rowHeight = Double(effectiveRowHeight)
+                                copy.columnWidth = nextColW
+                                copy.rowHeight = nextRowH
                                 onUpdate(copy)
                                 liveColWidthDelta = 0
                                 liveRowHeightDelta = 0
                                 isResizing = false
+                            },
+                            onCancelled: {
+                                liveColWidthDelta = 0
+                                liveRowHeightDelta = 0
+                                isResizing = false
                             }
+                        )
                     )
+                    .position(x: handlePad + totalTableWidth, y: handlePad + totalTableHeight)
             }
         }
         .frame(width: stageW, height: stageH)

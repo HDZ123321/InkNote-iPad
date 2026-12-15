@@ -9,6 +9,10 @@ final class CanvasHitTestRegistry {
     /// Measured bounding rects of dynamic canvas objects (e.g. Mind Maps & active toolbars) in unzoomed canvas coordinates.
     var measuredRects: [UUID: CGRect] = [:]
     var activeSelectedId: UUID? = nil
+    /// Immutable unzoomed canvas-world UIView (`containerView`) used by UIKit resize/rotate handles.
+    weak var canvasWorldView: UIView? = nil
+    /// Immutable unzoomed tape-world UIView (`tapeOverlay.stageView`) used by UIKit tape handles.
+    weak var tapeWorldView: UIView? = nil
 }
 
 // MARK: - Passive Stroke & Eraser Touch Observer (Zero Interference with PencilKit)
@@ -413,7 +417,7 @@ final class InfiniteCanvasHostView: UIView {
         pkCanvas.isOpaque = false
         pkCanvas.showsHorizontalScrollIndicator = false
         pkCanvas.showsVerticalScrollIndicator = false
-        pkCanvas.bouncesZoom = true
+        pkCanvas.bouncesZoom = false
         addSubview(pkCanvas)
 
         tapeOverlay.frame = bounds
@@ -1371,6 +1375,8 @@ struct InfiniteCanvasView: UIViewRepresentable {
         coord.hostView = hostView
         coord.scrollView = scrollView
         coord.containerView = container
+        coord.hitTestRegistry.canvasWorldView = container
+        coord.hitTestRegistry.tapeWorldView = hostView.tapeOverlay.stageView
         coord.bgView = bgView
         coord.objectsHost = hosting
         coord.tapeHost = tapeHosting
@@ -1448,11 +1454,22 @@ struct InfiniteCanvasView: UIViewRepresentable {
         coord.parent = self
 
         let minZoom: CGFloat = 0.15
+        let isLiveZooming = scrollView.isZooming || pkCanvas.isZooming
         scrollView.backgroundColor = deskBackgroundColor
-        scrollView.minimumZoomScale = minZoom
-        scrollView.bouncesZoom = false
-        pkCanvas.minimumZoomScale = minZoom
-        pkCanvas.bouncesZoom = false
+        if !isLiveZooming {
+            if abs(scrollView.minimumZoomScale - minZoom) > 0.0001 {
+                scrollView.minimumZoomScale = minZoom
+            }
+            if scrollView.bouncesZoom {
+                scrollView.bouncesZoom = false
+            }
+            if abs(pkCanvas.minimumZoomScale - minZoom) > 0.0001 {
+                pkCanvas.minimumZoomScale = minZoom
+            }
+            if pkCanvas.bouncesZoom {
+                pkCanvas.bouncesZoom = false
+            }
+        }
         let decel: UIScrollView.DecelerationRate = (settings.scrollSensitivity == .slow) ? .normal : .fast
         scrollView.decelerationRate = decel
         pkCanvas.decelerationRate = decel
@@ -1506,7 +1523,9 @@ struct InfiniteCanvasView: UIViewRepresentable {
             CATransaction.commit()
             coord.isSyncingScroll = false
         } else if coord.hasAppliedInitialViewport {
-            coord.applyCanvasInsetsIfNeeded(in: scrollView)
+            if !isLiveZooming {
+                coord.applyCanvasInsetsIfNeeded(in: scrollView)
+            }
         } else {
             coord.applyInitialViewportIfNeeded(in: scrollView)
         }
@@ -1976,11 +1995,18 @@ struct InfiniteCanvasView: UIViewRepresentable {
             // 2. Check all known canvas items with generous handle + floating toolbar padding
             for img in d.imageItems {
                 let isSel = (hitTestRegistry.activeSelectedId == img.id)
-                let base = CGRect(x: img.x, y: img.y, width: img.width, height: img.height)
+                let rad = img.rotationDegrees * .pi / 180.0
+                let c = abs(cos(rad))
+                let s = abs(sin(rad))
+                let rotW = img.width * c + img.height * s
+                let rotH = img.width * s + img.height * c
+                let cx = img.x + img.width * 0.5
+                let cy = img.y + img.height * 0.5
+                let base = CGRect(x: cx - rotW * 0.5, y: cy - rotH * 0.5, width: rotW, height: rotH)
                 let expanded = CGRect(
                     x: base.minX - handlePad,
                     y: base.minY - (isSel ? toolbarTopPad : handlePad),
-                    width: base.width + handlePad * 2 + (isSel ? 44 / zoomScale : 0),
+                    width: base.width + handlePad * 2 + (isSel ? 54 / zoomScale : 0),
                     height: base.height + handlePad + (isSel ? toolbarTopPad : handlePad)
                 )
                 if expanded.contains(pt) { return true }
@@ -2310,10 +2336,11 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 newInset = .zero
             }
 
-            if scrollView.contentInset != newInset {
+            // Never mutate contentInset on whichever UIScrollView is actively mid-pinch
+            if !scrollView.isZooming && scrollView.contentInset != newInset {
                 scrollView.contentInset = newInset
             }
-            if let pk = pkCanvas, pk.contentInset != newInset {
+            if let pk = pkCanvas, !pk.isZooming && pk.contentInset != newInset {
                 pk.contentInset = newInset
             }
 

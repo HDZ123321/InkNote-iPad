@@ -509,10 +509,10 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
             let insetX = max(24, (boundsSize.width - contentSize.width) * 0.5)
             let insetY = max(76, (boundsSize.height - contentSize.height) * 0.5)
             let newInset = UIEdgeInsets(top: insetY, left: insetX, bottom: max(76, insetY), right: insetX)
-            if scrollView.contentInset != newInset {
+            if !scrollView.isZooming && scrollView.contentInset != newInset {
                 scrollView.contentInset = newInset
             }
-            if let pk = pkCanvas, pk.contentInset != newInset {
+            if let pk = pkCanvas, !pk.isZooming && pk.contentInset != newInset {
                 pk.contentInset = newInset
             }
         }

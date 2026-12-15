@@ -20,7 +20,7 @@ struct SettingsModalView: View {
     @State private var navigationPath: [SettingsDestination] = []
 
     private var appVersionDisplayString: String {
-        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.8.1"
+        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.8.2"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "33"
         return "\(marketing) (Build \(build))"
     }
@@ -1057,6 +1057,13 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.8.2 原生 UIKit 世界坐标拖拽缩放 · 彻底终结缩小反放大") {
+                    Label("彻底绕过 SwiftUI CoordinateSpace 在缩放画布内的坐标漂移与反馈环：全部画布对象（图片、导入 PDF 页、文档卡片、文本框、便利贴、形状、公式、贴纸、思维导图、网页卡片、遮挡胶带）的四角缩放手柄重构为原生 UIKit 即时世界坐标手势（直接读取静止画布容器坐标）", systemImage: "arrow.down.right.and.arrow.up.left")
+                    Label("几何级单调防反转算法：等比缩放升级为全域连续几何平均公式，任意角度往里缩小到或越过对边时平滑锁定在最小尺寸，手不松开也绝不会反向变大；同时锁定拖拽期间手柄热区与旋转手柄避让，杜绝手势跳变", systemImage: "lock.square.stack.fill")
+                    Label("双指缩放无冲突加固：画布与分页 PDF 在双指捏合过程中禁止重复改写 contentInset 与 minimumZoomScale，并修复旋转图片后的单指命中区计算", systemImage: "hand.pinch.fill")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.8.1 图片/PDF 缩放反放大根治 · 套索高清纯图直发 AI") {
                     Label("彻底修复图片、导入 PDF 页与全画布框体缩到一定程度反而放大的根因：全卡片升级为固定对角锚点 + 单调等比对角线投影缩放（绝不翻号或裁切变形），同步防抓手重叠，并修复双指缩小画布与分页 PDF 时的弹性反弹放大", systemImage: "arrow.down.right.and.arrow.up.left")
                     Label("套索问 AI 全面升级为「高清选区原图直发」：不再将易错本地 OCR 乱码塞给 AI；支持圈选手写笔迹或直接圈选 PDF/图片题目区域，最高 1800px 高清无 UI 遮挡原图直发多模态 API 助手或一键注入网页豆包", systemImage: "camera.viewfinder")

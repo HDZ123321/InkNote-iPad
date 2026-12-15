@@ -41,7 +41,6 @@ struct ProdraftsMindMapCard: View {
     @State private var isScalingNodeFont = false
     @State private var activeNodePanel: NodeSubPanel? = nil
     @GestureState private var isMoveGestureActive = false
-    @GestureState private var isScaleMapGestureActive = false
     @GestureState private var isScaleNodeFontGestureActive = false
 
     private enum NodeSubPanel { case color, fontSize, style }
@@ -114,12 +113,6 @@ struct ProdraftsMindMapCard: View {
             if !active && (isDraggingMap || moveOffset != .zero) {
                 isDraggingMap = false
                 moveOffset = .zero
-            }
-        }
-        .onChange(of: isScaleMapGestureActive) { _, active in
-            if !active && (isScalingMap || liveScaleDelta != 0) {
-                isScalingMap = false
-                liveScaleDelta = 0
             }
         }
         .onChange(of: isScaleNodeFontGestureActive) { _, active in
@@ -196,7 +189,12 @@ struct ProdraftsMindMapCard: View {
     }
 
     private var wholeMapSelectionOverlay: some View {
-        let inset = wholeBoxHandlePad - 24 * handleScale
+        let baseScale = CGFloat(map.scale)
+        let measured = hitTestRegistry?.measuredRects[map.id]
+        let baseHalfW = max(90, (measured?.width ?? (360 * baseScale)) * 0.5)
+        let baseHalfH = max(70, (measured?.height ?? (220 * baseScale)) * 0.5)
+        let hitSide = min(48 * handleScale, max(26, min(baseHalfW, baseHalfH) * 0.72))
+        let inset = wholeBoxHandlePad - hitSide * 0.5
         return ZStack {
             Rectangle()
                 .stroke(Color(hex: "#007AFF"), lineWidth: 1.5)
@@ -915,29 +913,63 @@ struct ProdraftsMindMapCard: View {
         }
     }
 
-    // MARK: - Whole-Map Corner Scale Handle (High-Priority CanvasObjectsSpace Drag!)
+    // MARK: - Whole-Map Corner Scale Handle (Native UIKit Canvas-World Drag!)
 
     private func wholeMapCornerHandle(signX: CGFloat, signY: CGFloat) -> some View {
-        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11 * min(1.3, handleScale))
-            .frame(width: 48 * handleScale, height: 48 * handleScale)
-            .contentShape(Circle())
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
-                    .updating($isScaleMapGestureActive) { _, state, _ in
-                        state = true
-                    }
-                    .onChanged { val in
+        let baseScale = CGFloat(map.scale)
+        let measured = hitTestRegistry?.measuredRects[map.id]
+        let baseHalfW = max(90, (measured?.width ?? (360 * baseScale)) * 0.5)
+        let baseHalfH = max(70, (measured?.height ?? (220 * baseScale)) * 0.5)
+        let hitSide = min(48 * handleScale, max(26, min(baseHalfW, baseHalfH) * 0.72))
+        let registry = hitTestRegistry
+
+        return ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11 * min(1.3, handleScale))
+            .frame(width: hitSide, height: hitSide)
+            .overlay(
+                CanvasWorldDragOverlay(
+                    worldViewProvider: { registry?.canvasWorldView },
+                    onBegan: { _ in
                         isScalingMap = true
-                        let proj = (val.translation.width * signX + val.translation.height * signY) * 0.0034
-                        liveScaleDelta = proj
-                    }
-                    .onEnded { _ in
+                        liveScaleDelta = 0
+                    },
+                    onChanged: { startWorld, currentWorld in
+                        isScalingMap = true
+                        let nextScale = CanvasResizeMath.monotonicUniformScale(
+                            baseScale: baseScale,
+                            baseHalfWidth: baseHalfW,
+                            baseHalfHeight: baseHalfH,
+                            signX: signX,
+                            signY: signY,
+                            startWorld: startWorld,
+                            currentWorld: currentWorld,
+                            minScale: 0.55,
+                            maxScale: 2.6
+                        )
+                        liveScaleDelta = nextScale - baseScale
+                    },
+                    onEnded: { startWorld, finalWorld in
+                        let finalScale = CanvasResizeMath.monotonicUniformScale(
+                            baseScale: baseScale,
+                            baseHalfWidth: baseHalfW,
+                            baseHalfHeight: baseHalfH,
+                            signX: signX,
+                            signY: signY,
+                            startWorld: startWorld,
+                            currentWorld: finalWorld,
+                            minScale: 0.55,
+                            maxScale: 2.6
+                        )
                         var copy = map
-                        copy.scale = Double(effectiveScale)
+                        copy.scale = Double(finalScale)
                         onUpdateMap(copy)
                         liveScaleDelta = 0
                         isScalingMap = false
+                    },
+                    onCancelled: {
+                        liveScaleDelta = 0
+                        isScalingMap = false
                     }
+                )
             )
     }
 

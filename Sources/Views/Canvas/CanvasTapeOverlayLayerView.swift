@@ -82,7 +82,8 @@ struct CanvasTapeOverlayLayerView: View {
                         applyMutation { d in
                             d.tapeItems.removeAll { $0.id == tape.id }
                         }
-                    }
+                    },
+                    hitTestRegistry: hitTestRegistry
                 )
             }
         }
@@ -124,13 +125,13 @@ private struct OpaqueReviewTapeCard: View {
     let onUpdate: (CanvasTapeItem) -> Void
     let onDuplicate: () -> Void
     let onDelete: () -> Void
+    var hitTestRegistry: CanvasHitTestRegistry? = nil
 
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
     @State private var liveRectDelta: CGRect = .zero
     @State private var isResizing = false
     @GestureState private var isDragGestureActive = false
-    @GestureState private var isResizeGestureActive = false
 
     private let handlePad: CGFloat = 34
     private let tapePalette = ["#FFCC00", "#34C759", "#5AC8FA", "#FF9500", "#AF52DE", "#FF6B81"]
@@ -159,12 +160,6 @@ private struct OpaqueReviewTapeCard: View {
             if !active && (isDragging || dragOffset != .zero) {
                 isDragging = false
                 dragOffset = .zero
-            }
-        }
-        .onChange(of: isResizeGestureActive) { _, active in
-            if !active && (isResizing || liveRectDelta != .zero) {
-                isResizing = false
-                liveRectDelta = .zero
             }
         }
         .zIndex(isSelected ? 60 : 5)
@@ -374,21 +369,56 @@ private struct OpaqueReviewTapeCard: View {
     }
 
     private func tapeHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
-        let hitSide = min(46 * handleScale, max(24, min(effectiveW, effectiveH) * 0.44))
+        let origW = CGFloat(item.width)
+        let origH = CGFloat(item.height)
+        let origCX = CGFloat(item.x) + origW * 0.5
+        let origCY = CGFloat(item.y) + origH * 0.5
+        let hitSide = min(46 * handleScale, max(24, min(origW, origH) * 0.44))
+        let registry = hitTestRegistry
+
         return ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
             .frame(width: hitSide, height: hitSide)
-            .contentShape(Circle())
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasTapeSpace"))
-                    .updating($isResizeGestureActive) { _, state, _ in
-                        state = true
-                    }
-                    .onChanged { val in
+            .overlay(
+                CanvasWorldDragOverlay(
+                    worldViewProvider: { registry?.tapeWorldView },
+                    onBegan: { _ in
                         isResizing = true
-                        liveRectDelta = computeAnchoredDelta(signX: signX, signY: signY, value: val)
-                    }
-                    .onEnded { val in
-                        let delta = computeAnchoredDelta(signX: signX, signY: signY, value: val)
+                        liveRectDelta = .zero
+                    },
+                    onChanged: { startWorld, currentWorld in
+                        isResizing = true
+                        liveRectDelta = CanvasResizeMath.monotonicCornerDelta(
+                            centerX: origCX,
+                            centerY: origCY,
+                            origWidth: origW,
+                            origHeight: origH,
+                            signX: signX,
+                            signY: signY,
+                            startWorld: startWorld,
+                            currentWorld: currentWorld,
+                            minWidth: 64,
+                            maxWidth: 1600,
+                            minHeight: 28,
+                            maxHeight: 600,
+                            aspectLocked: false
+                        )
+                    },
+                    onEnded: { startWorld, finalWorld in
+                        let delta = CanvasResizeMath.monotonicCornerDelta(
+                            centerX: origCX,
+                            centerY: origCY,
+                            origWidth: origW,
+                            origHeight: origH,
+                            signX: signX,
+                            signY: signY,
+                            startWorld: startWorld,
+                            currentWorld: finalWorld,
+                            minWidth: 64,
+                            maxWidth: 1600,
+                            minHeight: 28,
+                            maxHeight: 600,
+                            aspectLocked: false
+                        )
                         var copy = item
                         let newW = max(64, min(1600, item.width + Double(delta.width)))
                         let newH = max(28, min(600, item.height + Double(delta.height)))
@@ -401,22 +431,13 @@ private struct OpaqueReviewTapeCard: View {
                         onUpdate(copy)
                         liveRectDelta = .zero
                         isResizing = false
+                    },
+                    onCancelled: {
+                        liveRectDelta = .zero
+                        isResizing = false
                     }
+                )
             )
-    }
-
-    private func computeAnchoredDelta(signX: CGFloat, signY: CGFloat, value: DragGesture.Value) -> CGRect {
-        let anchorX = signX > 0 ? CGFloat(item.x) : CGFloat(item.x + item.width)
-        let anchorY = signY > 0 ? CGFloat(item.y) : CGFloat(item.y + item.height)
-        let cornerX = signX > 0 ? CGFloat(item.x + item.width) : CGFloat(item.x)
-        let cornerY = signY > 0 ? CGFloat(item.y + item.height) : CGFloat(item.y)
-        let desiredW = signX == 0 ? CGFloat(item.width) : ((value.location.x + (cornerX - value.startLocation.x)) - anchorX) * signX
-        let desiredH = signY == 0 ? CGFloat(item.height) : ((value.location.y + (cornerY - value.startLocation.y)) - anchorY) * signY
-        let clampedW = max(64, min(1600, desiredW))
-        let clampedH = max(28, min(600, desiredH))
-        let dw = signX == 0 ? 0 : (clampedW - CGFloat(item.width))
-        let dh = signY == 0 ? 0 : (clampedH - CGFloat(item.height))
-        return CGRect(x: dw * 0.5 * signX, y: dh * 0.5 * signY, width: dw, height: dh)
     }
 }
 

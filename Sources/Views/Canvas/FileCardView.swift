@@ -15,6 +15,7 @@ struct CanvasFileCard: View {
     let onDuplicate: () -> Void
     let onRasterizeToImages: () -> Void
     let onDelete: () -> Void
+    var hitTestRegistry: CanvasHitTestRegistry? = nil
 
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
@@ -23,13 +24,12 @@ struct CanvasFileCard: View {
     @State private var isRasterizing = false
     @State private var quickLookURL: URL? = nil
     @GestureState private var isDragGestureActive = false
-    @GestureState private var isResizeGestureActive = false
 
     private let handlePad: CGFloat = 34
     private var effectiveW: CGFloat { max(180, min(1600, CGFloat(item.width) + liveRectDelta.width)) }
     private var effectiveH: CGFloat { max(220, min(2000, CGFloat(item.height) + liveRectDelta.height)) }
     private var handleScale: CGFloat { max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale))) }
-    private var cornerHitSide: CGFloat { min(48 * handleScale, max(28, min(effectiveW, effectiveH) * 0.42)) }
+    private var cornerHitSide: CGFloat { min(48 * handleScale, max(28, min(CGFloat(item.width), CGFloat(item.height)) * 0.42)) }
     private var isTransforming: Bool { isDragging || isResizing }
     private var fileExists: Bool { FileManager.default.fileExists(atPath: fileURL.path) }
 
@@ -70,12 +70,6 @@ struct CanvasFileCard: View {
             if !active && (isDragging || dragOffset != .zero) {
                 isDragging = false
                 dragOffset = .zero
-            }
-        }
-        .onChange(of: isResizeGestureActive) { _, active in
-            if !active && (isResizing || liveRectDelta != .zero) {
-                isResizing = false
-                liveRectDelta = .zero
             }
         }
         .quickLookPreview($quickLookURL)
@@ -251,34 +245,60 @@ struct CanvasFileCard: View {
     }
 
     private func fileCornerHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
-        ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
+        let origW = CGFloat(item.width)
+        let origH = CGFloat(item.height)
+        let origCX = CGFloat(item.x) + origW * 0.5
+        let origCY = CGFloat(item.y) + origH * 0.5
+        let registry = hitTestRegistry
+
+        return ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
             .frame(width: cornerHitSide, height: cornerHitSide)
-            .contentShape(Circle())
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
-                    .updating($isResizeGestureActive) { _, state, _ in
-                        state = true
-                    }
-                    .onChanged { val in
+            .overlay(
+                CanvasWorldDragOverlay(
+                    worldViewProvider: { registry?.canvasWorldView },
+                    onBegan: { _ in
                         isResizing = true
-                        let anchorX = signX > 0 ? CGFloat(item.x) : CGFloat(item.x + item.width)
-                        let anchorY = signY > 0 ? CGFloat(item.y) : CGFloat(item.y + item.height)
-                        let cornerX = signX > 0 ? CGFloat(item.x + item.width) : CGFloat(item.x)
-                        let cornerY = signY > 0 ? CGFloat(item.y + item.height) : CGFloat(item.y)
-                        let desiredW = ((val.location.x + (cornerX - val.startLocation.x)) - anchorX) * signX
-                        let desiredH = ((val.location.y + (cornerY - val.startLocation.y)) - anchorY) * signY
-                        let newW = max(180, min(1600, desiredW))
-                        let newH = max(220, min(2000, desiredH))
-                        let dw = newW - CGFloat(item.width)
-                        let dh = newH - CGFloat(item.height)
-                        liveRectDelta = CGRect(x: dw * 0.5 * signX, y: dh * 0.5 * signY, width: dw, height: dh)
-                    }
-                    .onEnded { _ in
+                        liveRectDelta = .zero
+                    },
+                    onChanged: { startWorld, currentWorld in
+                        isResizing = true
+                        liveRectDelta = CanvasResizeMath.monotonicCornerDelta(
+                            centerX: origCX,
+                            centerY: origCY,
+                            origWidth: origW,
+                            origHeight: origH,
+                            signX: signX,
+                            signY: signY,
+                            startWorld: startWorld,
+                            currentWorld: currentWorld,
+                            minWidth: 180,
+                            maxWidth: 1600,
+                            minHeight: 220,
+                            maxHeight: 2000,
+                            aspectLocked: false
+                        )
+                    },
+                    onEnded: { startWorld, finalWorld in
+                        let delta = CanvasResizeMath.monotonicCornerDelta(
+                            centerX: origCX,
+                            centerY: origCY,
+                            origWidth: origW,
+                            origHeight: origH,
+                            signX: signX,
+                            signY: signY,
+                            startWorld: startWorld,
+                            currentWorld: finalWorld,
+                            minWidth: 180,
+                            maxWidth: 1600,
+                            minHeight: 220,
+                            maxHeight: 2000,
+                            aspectLocked: false
+                        )
                         var copy = item
-                        let newW = max(180, min(1600, item.width + Double(liveRectDelta.width)))
-                        let newH = max(220, min(2000, item.height + Double(liveRectDelta.height)))
-                        let newCX = item.x + item.width * 0.5 + Double(liveRectDelta.origin.x)
-                        let newCY = item.y + item.height * 0.5 + Double(liveRectDelta.origin.y)
+                        let newW = max(180, min(1600, item.width + Double(delta.width)))
+                        let newH = max(220, min(2000, item.height + Double(delta.height)))
+                        let newCX = item.x + item.width * 0.5 + Double(delta.origin.x)
+                        let newCY = item.y + item.height * 0.5 + Double(delta.origin.y)
                         copy.width = newW
                         copy.height = newH
                         copy.x = newCX - newW * 0.5
@@ -286,7 +306,12 @@ struct CanvasFileCard: View {
                         onUpdate(copy)
                         liveRectDelta = .zero
                         isResizing = false
+                    },
+                    onCancelled: {
+                        liveRectDelta = .zero
+                        isResizing = false
                     }
+                )
             )
     }
 }
