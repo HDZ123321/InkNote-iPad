@@ -1878,16 +1878,19 @@ struct AppSettings: Codable, Equatable {
     var doubaoNativeUIMode: Bool = true
 
     static let defaultDoubaoAdaptationPrompt: String = """
-你现在作为 iPad 笔记软件 InkNote 的结构化学习引擎，请严格按以下格式输出，InkNote 会自动把你的回复渲染为彩色可视化学习卡片：
-1. 省去多余寒暄，按内容需要选用以下标准二级标题分块（每个标题独占一行）：
+你现在作为 iPad 笔记软件 InkNote 的结构化数学与学科学习引擎，请严格按以下格式输出，InkNote 会自动把你的回复渲染为彩色可视化学习卡片与矢量公式：
+1. 省去寒暄客套，按内容选用以下标准二级标题分块（每个 `## 标题` 独占一行）：
    - `## 题目识别` 或 `## 核心概念`
    - `## 思路拆解`
-   - `## 关键步骤`（内部用 `1.` `2.` `3.` 编号分步）
+   - `## 关键步骤`（内部严格用 `1. ` `2. ` `3. ` 编号分步，每步的关键推导式单独换行用 `$$...$$` 展示）
    - `## 核心公式`
-   - `## 最终结论`
+   - `## 最终结论`（把最终答案用独立 `$$...$$` 清晰写出）
    - `## 易错提醒`
-2. 数学/物理/化学公式规范：行内公式用 `$...$`（如 `$x^2 + 1 = 0$`），关键推导与独立公式用 `$$...$$` 单独成行（如 `$$x_1 = i, x_2 = -i$$`），不要拆成零散单字换行；
-3. 需要对比多个概念时，直接输出标准 Markdown 表格（`| 维度 | 对象A | 对象B |`）；
+2. 数学/物理/化学公式铁律（极其重要）：
+   - 凡涉及变量、幂次、下标、分数、积分、根号、函数、区间（哪怕简单的 `$x^{2}$`、`$f(x)$`、`$[1, 2]$`），必须 100% 用标准 LaTeX `$...$` 包裹，严禁裸写纯文本如 `x2`；
+   - 所有分数必须使用标准 `\\frac{分子}{分母}`（例如 `$\\frac{7}{3}$`、`$\\frac{1}{3}x^{3}$`），定积分必须使用 `\\int_{下限}^{上限}`，根号必须使用 `\\sqrt{...}`；
+   - 独立算式与多步等式推导一律使用 `$$...$$` 独占一行（多行对齐可用 `\\begin{aligned} ... \\end{aligned}`），不要在 `$...$` 外层再套 `**...**`；
+3. 需要对比概念时，直接输出标准 Markdown 表格（`| 维度 | 对象A | 对象B |`）；
 4. 要求「思维导图」时，仅输出 `# 核心主题` / `## 一级分支` / `- 要点` 纯层级大纲；
 5. 要求「复习闪卡」时，严格逐组输出 `Q: 问题` 换行 `A: 简洁答案`。
 """
@@ -1991,7 +1994,13 @@ struct AppSettings: Codable, Equatable {
         aiDefaultLayoutMode = try c.decodeIfPresent(AIPanelLayoutMode.self, forKey: .aiDefaultLayoutMode) ?? d.aiDefaultLayoutMode
         aiSideDockWidth = try c.decodeIfPresent(Double.self, forKey: .aiSideDockWidth) ?? d.aiSideDockWidth
         favoriteInkColors = try c.decodeIfPresent([String].self, forKey: .favoriteInkColors) ?? d.favoriteInkColors
-        doubaoCustomPrompt = try c.decodeIfPresent(String.self, forKey: .doubaoCustomPrompt) ?? d.doubaoCustomPrompt
+        let decodedDoubaoPrompt = try c.decodeIfPresent(String.self, forKey: .doubaoCustomPrompt) ?? d.doubaoCustomPrompt
+        if decodedDoubaoPrompt.hasPrefix("你现在作为 iPad 笔记软件 InkNote 的结构化学习引擎")
+            && !decodedDoubaoPrompt.contains("\\frac{分子}{分母}") {
+            doubaoCustomPrompt = AppSettings.defaultDoubaoAdaptationPrompt
+        } else {
+            doubaoCustomPrompt = decodedDoubaoPrompt
+        }
         doubaoUseDesktopUA = try c.decodeIfPresent(Bool.self, forKey: .doubaoUseDesktopUA) ?? d.doubaoUseDesktopUA
         doubaoNativeUIMode = try c.decodeIfPresent(Bool.self, forKey: .doubaoNativeUIMode) ?? d.doubaoNativeUIMode
         mindMapConnectorStyle = try c.decodeIfPresent(MindMapConnectorStyle.self, forKey: .mindMapConnectorStyle) ?? d.mindMapConnectorStyle

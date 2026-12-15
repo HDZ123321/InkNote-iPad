@@ -25,6 +25,23 @@ struct AIVisualResponseView: View {
     @State private var showPlainMarkdown: Bool = false
     @State private var revealedFlashcardIndices: Set<Int> = []
     @State private var copiedCodeKey: String? = nil
+    @State private var copiedFormulaKey: String? = nil
+
+    private var inlineMathInk: Color {
+        colorScheme == .dark
+            ? Color(red: 0.62, green: 0.72, blue: 1.0)
+            : Color(red: 0.14, green: 0.20, blue: 0.56)
+    }
+
+    /// Returns true when the AI reply contains structured titled sections (`## 题目识别`, `## 思路拆解`, etc.)
+    /// so outer chat bubbles can drop redundant gray wrappers and render sleek full-width color cards.
+    static func hasStructuredCards(_ rawText: String) -> Bool {
+        let sections = parseStructuredSectionsStatic(rawText)
+        return sections.contains { sec in
+            guard let t = sec.title?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+            return !t.isEmpty
+        }
+    }
 
     private enum SectionTheme {
         case problem
@@ -240,22 +257,45 @@ struct AIVisualResponseView: View {
     private func sectionCardView(section: VisualSection, title: String) -> some View {
         let theme = section.theme
         let blocks = section.blocks
+        let isConclusion = (theme == .conclusion)
         let cardFill = colorScheme == .dark
-            ? theme.accent.opacity(0.11)
-            : theme.accent.opacity(0.065)
-        let strokeColor = theme.accent.opacity(colorScheme == .dark ? 0.28 : 0.20)
+            ? theme.accent.opacity(isConclusion ? 0.15 : 0.11)
+            : theme.accent.opacity(isConclusion ? 0.095 : 0.068)
+        let strokeColor = theme.accent.opacity(
+            isConclusion
+            ? (colorScheme == .dark ? 0.42 : 0.34)
+            : (colorScheme == .dark ? 0.28 : 0.20)
+        )
 
-        return VStack(alignment: .leading, spacing: 7) {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: theme.icon)
                     .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(theme.accent)
-                    .frame(width: 20, height: 20)
-                    .background(theme.accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .foregroundStyle(isConclusion ? Color.white : theme.accent)
+                    .frame(width: 21, height: 21)
+                    .background(
+                        isConclusion
+                        ? AnyShapeStyle(theme.accent.gradient)
+                        : AnyShapeStyle(theme.accent.opacity(0.15)),
+                        in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    )
 
-                inlineMarkdownText(title)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(.primary)
+                InlineMathRichTextView(
+                    text: title,
+                    fontSize: 14.5,
+                    baseWeight: .bold,
+                    textColor: .primary,
+                    mathColor: theme.accent
+                )
+
+                if isConclusion {
+                    Text("答案")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(theme.accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(theme.accent.opacity(0.15), in: Capsule())
+                }
 
                 Spacer(minLength: 4)
 
@@ -279,8 +319,8 @@ struct AIVisualResponseView: View {
                                 .lineLimit(1)
                         }
                         .foregroundStyle(theme.accent)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 3.5)
                         .background(theme.accent.opacity(0.13), in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -289,82 +329,117 @@ struct AIVisualResponseView: View {
             }
 
             if !blocks.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 7) {
                     ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
-                        renderBlock(block, accent: theme.accent, keyPrefix: "\(title)-\(idx)")
+                        let hasFollowingStep: Bool = {
+                            if case .numberedStep = block, idx + 1 < blocks.count {
+                                for k in (idx + 1)..<blocks.count {
+                                    if case .numberedStep = blocks[k] { return true }
+                                }
+                            }
+                            return false
+                        }()
+                        renderBlock(block, accent: theme.accent, keyPrefix: "\(title)-\(idx)", connectStepTimeline: hasFollowingStep)
                     }
                 }
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 9)
+        .padding(.leading, 14)
+        .padding(.trailing, 11)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(cardFill)
         )
         .overlay(
             HStack(spacing: 0) {
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(theme.accent.opacity(0.75))
-                    .frame(width: 3)
-                    .padding(.vertical, 7)
-                    .padding(.leading, 3)
+                    .fill(theme.accent.opacity(isConclusion ? 0.92 : 0.78))
+                    .frame(width: isConclusion ? 3.5 : 3)
+                    .padding(.vertical, 8)
+                    .padding(.leading, 4)
                 Spacer()
             }
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(strokeColor, lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(strokeColor, lineWidth: isConclusion ? 1.0 : 0.75)
         )
     }
 
     // MARK: - Individual Block Views
 
     @ViewBuilder
-    private func renderBlock(_ block: RichBlock, accent: Color, keyPrefix: String) -> some View {
+    private func renderBlock(_ block: RichBlock, accent: Color, keyPrefix: String, connectStepTimeline: Bool = false) -> some View {
         switch block {
         case .subHeading(let text):
-            inlineMarkdownText(text)
-                .font(.caption.weight(.bold))
-                .foregroundStyle(accent)
-                .padding(.top, 2)
+            InlineMathRichTextView(
+                text: text,
+                fontSize: 13,
+                baseWeight: .bold,
+                textColor: accent,
+                mathColor: accent
+            )
+            .padding(.top, 2)
 
         case .formula(let latex):
-            let mathInk = colorScheme == .dark ? Color.indigo.opacity(0.95) : Color(red: 0.16, green: 0.18, blue: 0.56)
-            HStack(alignment: .center, spacing: 8) {
+            let mathInk = colorScheme == .dark ? Color(red: 0.68, green: 0.76, blue: 1.0) : Color(red: 0.14, green: 0.18, blue: 0.54)
+            HStack(alignment: .center, spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     NativeMathFormulaView(
                         formula: latex,
-                        fontSize: 16.5,
+                        fontSize: 17.5,
                         textColor: mathInk
                     )
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 4)
                 }
-                if let onInsertFormula, !isStreaming {
-                    Button {
-                        onInsertFormula(latex)
-                    } label: {
-                        Image(systemName: "plus.rectangle.on.rectangle")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundStyle(Color.indigo)
-                            .frame(width: 24, height: 24)
-                            .background(Color.indigo.opacity(0.14), in: Circle())
+
+                if !isStreaming {
+                    HStack(spacing: 4) {
+                        Button {
+                            UIPasteboard.general.string = latex
+                            copiedFormulaKey = keyPrefix
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 1_400_000_000)
+                                if copiedFormulaKey == keyPrefix { copiedFormulaKey = nil }
+                            }
+                        } label: {
+                            Image(systemName: copiedFormulaKey == keyPrefix ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(copiedFormulaKey == keyPrefix ? Color.green : Color.secondary)
+                                .frame(width: 24, height: 24)
+                                .background(Color.primary.opacity(0.06), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("复制此公式 LaTeX")
+
+                        if let onInsertFormula {
+                            Button {
+                                onInsertFormula(latex)
+                            } label: {
+                                Image(systemName: "plus.rectangle.on.rectangle")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundStyle(Color.indigo)
+                                    .frame(width: 24, height: 24)
+                                    .background(Color.indigo.opacity(0.14), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("将此矢量公式插入为画布公式卡片")
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .help("将此矢量公式插入为画布公式卡片")
                 }
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(colorScheme == .dark ? Color.indigo.opacity(0.16) : Color.white.opacity(0.84))
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(colorScheme == .dark ? Color.indigo.opacity(0.16) : Color.white.opacity(0.88))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.indigo.opacity(0.24), lineWidth: 0.8)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Color.indigo.opacity(0.24), lineWidth: 0.85)
             )
 
         case .table(let headers, let rows):
@@ -372,17 +447,26 @@ struct AIVisualResponseView: View {
 
         case .numberedStep(let number, let text):
             HStack(alignment: .top, spacing: 8) {
-                Text("\(number)")
-                    .font(.system(size: 10.5, weight: .bold).monospacedDigit())
-                    .foregroundStyle(.white)
-                    .frame(width: 19, height: 19)
-                    .background(accent.gradient, in: Circle())
-                    .padding(.top, 1)
+                VStack(spacing: 2) {
+                    Text("\(number)")
+                        .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .frame(width: 20, height: 20)
+                        .background(accent.gradient, in: Circle())
+                    if connectStepTimeline {
+                        RoundedRectangle(cornerRadius: 1)
+                            .fill(accent.opacity(0.24))
+                            .frame(width: 1.5, minHeight: 8)
+                    }
+                }
+                .padding(.top, 1)
 
-                inlineMarkdownText(text)
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
+                InlineMathRichTextView(
+                    text: text,
+                    fontSize: 14.5,
+                    textColor: .primary,
+                    mathColor: inlineMathInk
+                )
             }
             .padding(.vertical, 1)
 
@@ -391,12 +475,14 @@ struct AIVisualResponseView: View {
                 Circle()
                     .fill(indent == 0 ? accent : accent.opacity(0.55))
                     .frame(width: indent == 0 ? 5.5 : 4.5, height: indent == 0 ? 5.5 : 4.5)
-                    .padding(.top, 7)
+                    .padding(.top, 7.5)
 
-                inlineMarkdownText(text)
-                    .font(indent == 0 ? .subheadline : .caption)
-                    .foregroundStyle(indent == 0 ? .primary : .secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                InlineMathRichTextView(
+                    text: text,
+                    fontSize: indent == 0 ? 14.5 : 13,
+                    textColor: indent == 0 ? .primary : .secondary,
+                    mathColor: inlineMathInk
+                )
             }
             .padding(.leading, CGFloat(min(indent, 3)) * 12)
 
@@ -405,10 +491,12 @@ struct AIVisualResponseView: View {
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(accent.opacity(0.65))
                     .frame(width: 3)
-                inlineMarkdownText(text)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                InlineMathRichTextView(
+                    text: text,
+                    fontSize: 13,
+                    textColor: .secondary,
+                    mathColor: inlineMathInk
+                )
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 6)
@@ -426,10 +514,13 @@ struct AIVisualResponseView: View {
                         .padding(.vertical, 2)
                         .background(Color.purple.gradient, in: Capsule())
 
-                    inlineMarkdownText(question)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    InlineMathRichTextView(
+                        text: question,
+                        fontSize: 14.5,
+                        baseWeight: .semibold,
+                        textColor: .primary,
+                        mathColor: inlineMathInk
+                    )
 
                     Spacer(minLength: 4)
 
@@ -448,10 +539,12 @@ struct AIVisualResponseView: View {
                             .padding(.vertical, 1.5)
                             .background(Color.green.opacity(0.14), in: Capsule())
 
-                        inlineMarkdownText(answer)
-                            .font(.subheadline)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        InlineMathRichTextView(
+                            text: answer,
+                            fontSize: 14.5,
+                            textColor: .primary,
+                            mathColor: inlineMathInk
+                        )
                     }
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 } else {
@@ -518,10 +611,12 @@ struct AIVisualResponseView: View {
             .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
         case .paragraph(let text):
-            inlineMarkdownText(text)
-                .font(.subheadline)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
+            InlineMathRichTextView(
+                text: text,
+                fontSize: 14.5,
+                textColor: .primary,
+                mathColor: inlineMathInk
+            )
         }
     }
 
@@ -559,12 +654,16 @@ struct AIVisualResponseView: View {
                     HStack(spacing: 0) {
                         ForEach(0..<colCount, id: \.self) { c in
                             let cellText = c < headers.count ? headers[c] : ""
-                            inlineMarkdownText(cellText)
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.primary)
-                                .frame(minWidth: 78, maxWidth: 160, alignment: .leading)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
+                            InlineMathRichTextView(
+                                text: cellText,
+                                fontSize: 12,
+                                baseWeight: .bold,
+                                textColor: .primary,
+                                mathColor: inlineMathInk
+                            )
+                            .frame(minWidth: 78, maxWidth: 160, alignment: .leading)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
                         }
                     }
                     .background(Color.teal.opacity(colorScheme == .dark ? 0.22 : 0.14))
@@ -574,12 +673,15 @@ struct AIVisualResponseView: View {
                         HStack(alignment: .top, spacing: 0) {
                             ForEach(0..<colCount, id: \.self) { c in
                                 let cellText = c < row.count ? row[c] : ""
-                                inlineMarkdownText(cellText)
-                                    .font(.caption)
-                                    .foregroundStyle(.primary)
-                                    .frame(minWidth: 78, maxWidth: 160, alignment: .leading)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 6)
+                                InlineMathRichTextView(
+                                    text: cellText,
+                                    fontSize: 12,
+                                    textColor: .primary,
+                                    mathColor: inlineMathInk
+                                )
+                                .frame(minWidth: 78, maxWidth: 160, alignment: .leading)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
                             }
                         }
                         .background(rIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.03))
@@ -594,51 +696,35 @@ struct AIVisualResponseView: View {
         }
     }
 
-    // MARK: - Inline Markdown & Inline LaTeX Prettification
+    // MARK: - Standalone Single-Line Formula Detection
 
-    private func inlineMarkdownText(_ source: String) -> Text {
-        let normalized = prettifyInlineLaTeX(source)
-        if let attr = try? AttributedString(
-            markdown: normalized,
-            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return Text(attr)
+    /// Promotes a standalone single-line `$...$`, `\(...\)`, or `\[...\]` line (even when optionally wrapped in `**...**`)
+    /// directly into a dedicated vector `.formula` block instead of degrading it into plain prose.
+    private static func extractStandaloneSingleLineFormula(_ rawTrimmed: String) -> String? {
+        var t = rawTrimmed.trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("**") && t.hasSuffix("**") && t.count > 4 {
+            t = String(t.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
         }
-        return Text(normalized)
-    }
-
-    private static let inlineDollarMathRegex = try? NSRegularExpression(pattern: #"(?<!\$)\$([^$\n]{1,140})\$(?!\$)"#)
-    private static let inlineParenMathRegex = try? NSRegularExpression(pattern: #"\\\(([^\n]{1,140})\\\)"#)
-
-    private func prettifyInlineLaTeX(_ input: String) -> String {
-        var out = input
-        if out.contains("\\("), let parenRegex = Self.inlineParenMathRegex {
-            let ns = out as NSString
-            let matches = parenRegex.matches(in: out, range: NSRange(location: 0, length: ns.length))
-            for m in matches.reversed() where m.numberOfRanges >= 2 {
-                let inner = ns.substring(with: m.range(at: 1))
-                let pretty = AIFormulaExtractor.prettifyLaTeX(inner)
-                if let swiftRange = Range(m.range, in: out) {
-                    out.replaceSubrange(swiftRange, with: "**\(pretty)**")
-                }
+        if t.hasPrefix("$$") && t.hasSuffix("$$") && t.count > 4 {
+            let inner = String(t.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
+            return inner.isEmpty ? nil : inner
+        }
+        if t.hasPrefix("\\[") && t.hasSuffix("\\]") && t.count > 4 {
+            let inner = String(t.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
+            return inner.isEmpty ? nil : inner
+        }
+        if t.hasPrefix("\\(") && t.hasSuffix("\\)") && t.count > 4 {
+            let inner = String(t.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
+            return (!inner.isEmpty && !inner.contains("\\(")) ? inner : nil
+        }
+        if t.hasPrefix("$") && t.hasSuffix("$") && t.count > 2 {
+            let inner = String(t.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+            // Ensure this line is genuinely a SINGLE formula (no inner `$` splitting prose between two inline formulas)
+            if !inner.isEmpty && !inner.contains("$") {
+                return inner
             }
         }
-        if out.contains("$"), let dollarRegex = Self.inlineDollarMathRegex {
-            let ns = out as NSString
-            let matches = dollarRegex.matches(in: out, range: NSRange(location: 0, length: ns.length))
-            for m in matches.reversed() where m.numberOfRanges >= 2 {
-                let inner = ns.substring(with: m.range(at: 1))
-                let pretty = AIFormulaExtractor.prettifyLaTeX(inner)
-                if let swiftRange = Range(m.range, in: out) {
-                    out.replaceSubrange(swiftRange, with: "**\(pretty)**")
-                }
-            }
-        }
-        // Also prettify bare superscripts/subscripts like x^{2} or x_{1} when outside $...$
-        if out.contains("^{") || out.contains("_{") {
-            out = AIFormulaExtractor.prettifyLaTeX(out)
-        }
-        return out
+        return nil
     }
 
     // MARK: - Structured Section & Rich Block Parser
@@ -750,10 +836,9 @@ struct AIVisualResponseView: View {
                 continue
             }
 
-            if trimmed.hasPrefix("$$") && trimmed.hasSuffix("$$") && trimmed.count > 4 {
+            if let standaloneFormula = extractStandaloneSingleLineFormula(trimmed) {
                 flushPara()
-                let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
-                if !inner.isEmpty { currentBlocks.append(.formula(inner)) }
+                currentBlocks.append(.formula(standaloneFormula))
                 i += 1
                 continue
             }

@@ -18,6 +18,8 @@ indirect enum MathASTNode: Equatable {
     case accent(kind: AccentKind, body: MathASTNode)
     case delimited(left: String, right: String, body: MathASTNode)
     case matrix(left: String, right: String, rows: [[MathASTNode]])
+    case alignedRows([[MathASTNode]])
+    case tallBar
 
     enum AccentKind: Equatable {
         case vec
@@ -56,6 +58,8 @@ enum NativeMathParser {
         "angle": "∠", "perp": "⊥", "parallel": "∥", "triangle": "△", "circ": "∘", "degree": "°",
         "therefore": "∴", "because": "∵", "prime": "′", "star": "⋆", "ast": "∗", "oplus": "⊕", "otimes": "⊗",
         "langle": "⟨", "rangle": "⟩", "lceil": "⌈", "rceil": "⌉", "lfloor": "⌊", "rfloor": "⌋",
+        "mid": "|", "vert": "|", "lvert": "|", "rvert": "|", "Vert": "‖", "lVert": "‖", "rVert": "‖",
+        "colon": ":", "complement": "∁",
         "Re": "Re", "Im": "Im"
     ]
 
@@ -575,8 +579,18 @@ enum NativeMathParser {
                 return .space(12)
             case "qquad":
                 return .space(20)
-            case "limits", "nolimits", "displaystyle", "textstyle", "scriptstyle", "big", "Big", "bigg", "Bigg":
+            case "limits", "nolimits", "displaystyle", "textstyle", "scriptstyle":
                 return parseBaseAtom()
+
+            case "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr", "Biggl", "Biggr", "bigm", "Bigm", "middle":
+                let delim = readDelimiterToken()
+                if delim == "|" || delim == "∣" {
+                    return .tallBar
+                }
+                if delim.isEmpty || delim == "." {
+                    return parseBaseAtom()
+                }
+                return .text(delim, italic: false, bold: false)
 
             case "left":
                 let leftDelim = readDelimiterToken()
@@ -678,6 +692,8 @@ enum NativeMathParser {
             case "vmatrix": return .matrix(left: "|", right: "|", rows: rows)
             case "Vmatrix": return .matrix(left: "‖", right: "‖", rows: rows)
             case "cases": return .matrix(left: "{", right: "", rows: rows)
+            case "aligned", "align", "align*", "split", "gather", "gathered":
+                return .alignedRows(rows)
             default: return .matrix(left: "", right: "", rows: rows)
             }
         }
@@ -691,6 +707,7 @@ struct NativeMathFormulaView: View {
     var fontSize: CGFloat = 18
     var textColor: Color = .primary
     var alignment: HorizontalAlignment = .leading
+    var isInline: Bool = false
 
     var body: some View {
         let lines = NativeMathParser.parseLines(formula)
@@ -699,9 +716,9 @@ struct NativeMathFormulaView: View {
                 .font(.system(size: fontSize, weight: .medium, design: .serif))
                 .foregroundStyle(textColor)
         } else {
-            VStack(alignment: alignment, spacing: max(6, fontSize * 0.34)) {
+            VStack(alignment: alignment, spacing: isInline ? max(3, fontSize * 0.20) : max(6, fontSize * 0.34)) {
                 ForEach(Array(lines.enumerated()), id: \.offset) { _, node in
-                    MathNodeRenderer(node: node, fontSize: fontSize, textColor: textColor)
+                    MathNodeRenderer(node: node, fontSize: fontSize, textColor: textColor, isInline: isInline)
                 }
             }
         }
@@ -712,9 +729,21 @@ private struct MathNodeRenderer: View {
     let node: MathASTNode
     let fontSize: CGFloat
     let textColor: Color
+    var isInline: Bool = false
 
     var body: some View {
         render(node, size: fontSize)
+    }
+
+    private func isTallScriptBase(_ base: MathASTNode) -> Bool {
+        switch base {
+        case .delimited, .tallBar, .matrix, .fraction:
+            return true
+        case .text(let s, _, _):
+            return s == "|" || s == "‖" || s == "]" || s == ")"
+        default:
+            return false
+        }
     }
 
     private func render(_ node: MathASTNode, size: CGFloat) -> AnyView {
@@ -739,7 +768,7 @@ private struct MathNodeRenderer: View {
                 Text(sym)
                     .font(.system(size: size, weight: .medium, design: .serif))
                     .foregroundStyle(textColor)
-                    .padding(.horizontal, max(2.2, size * 0.16))
+                    .padding(.horizontal, isInline ? max(1.5, size * 0.10) : max(2.2, size * 0.16))
                     .fixedSize()
             )
 
@@ -747,20 +776,20 @@ private struct MathNodeRenderer: View {
             return AnyView(Color.clear.frame(width: max(0, width * (size / 18.0)), height: 1))
 
         case .fraction(let numerator, let denominator):
-            let childSize = max(10, size * 0.80)
+            let childSize = max(9.5, size * (isInline ? 0.76 : 0.82))
             let ruleThickness = max(1.0, size * 0.062)
             return AnyView(
-                VStack(spacing: max(2.0, size * 0.11)) {
+                VStack(spacing: isInline ? max(1.4, size * 0.08) : max(2.0, size * 0.11)) {
                     render(numerator, size: childSize)
-                        .padding(.horizontal, max(3.5, size * 0.20))
+                        .padding(.horizontal, isInline ? max(2.5, size * 0.14) : max(3.5, size * 0.20))
                     Rectangle()
                         .fill(textColor.opacity(0.92))
                         .frame(height: ruleThickness)
                     render(denominator, size: childSize)
-                        .padding(.horizontal, max(3.5, size * 0.20))
+                        .padding(.horizontal, isInline ? max(2.5, size * 0.14) : max(3.5, size * 0.20))
                 }
                 .fixedSize(horizontal: true, vertical: true)
-                .padding(.horizontal, 2)
+                .padding(.horizontal, isInline ? 1.5 : 2)
             )
 
         case .sqrt(let index, let body):
@@ -795,31 +824,32 @@ private struct MathNodeRenderer: View {
             )
 
         case .script(let base, let sub, let sup):
-            let scriptSize = max(9.5, size * 0.64)
+            let scriptSize = max(9.0, size * (isInline ? 0.62 : 0.64))
+            let tallBase = isTallScriptBase(base)
             return AnyView(
-                HStack(alignment: .center, spacing: 0.5) {
+                HStack(alignment: .center, spacing: tallBase ? 1.5 : 0.5) {
                     render(base, size: size)
                     if let sub, let sup {
-                        VStack(alignment: .leading, spacing: max(1, size * 0.06)) {
+                        VStack(alignment: .leading, spacing: tallBase ? max(7, size * 0.52) : max(1, size * 0.06)) {
                             render(sup, size: scriptSize)
                             render(sub, size: scriptSize)
                         }
-                        .offset(y: -size * 0.04)
+                        .offset(y: tallBase ? 0 : -size * 0.04)
                     } else if let sup {
                         render(sup, size: scriptSize)
-                            .offset(y: -size * 0.34)
+                            .offset(y: tallBase ? -size * 0.52 : -size * 0.34)
                     } else if let sub {
                         render(sub, size: scriptSize)
-                            .offset(y: size * 0.26)
+                            .offset(y: tallBase ? size * 0.44 : size * 0.26)
                     }
                 }
                 .fixedSize()
             )
 
         case .bigOp(let symbol, let sub, let sup, let aboveBelow):
-            let opFontSize = symbol == "lim" ? size : size * 1.42
-            let limitSize = max(9.5, size * 0.60)
-            if aboveBelow {
+            let opFontSize = symbol == "lim" ? size : size * (isInline ? 1.22 : 1.42)
+            let limitSize = max(9.0, size * (isInline ? 0.56 : 0.60))
+            if aboveBelow && !isInline {
                 return AnyView(
                     VStack(spacing: 0.5) {
                         if let sup {
@@ -839,25 +869,25 @@ private struct MathNodeRenderer: View {
                 return AnyView(
                     HStack(alignment: .center, spacing: 1) {
                         Text(symbol)
-                            .font(.system(size: opFontSize * 1.08, weight: .light, design: .serif))
+                            .font(.system(size: symbol == "lim" ? size : opFontSize * 1.08, weight: .light, design: .serif))
                             .foregroundStyle(textColor)
                             .fixedSize()
                         if sub != nil || sup != nil {
-                            VStack(alignment: .leading, spacing: max(4, size * 0.32)) {
+                            VStack(alignment: .leading, spacing: isInline ? max(2, size * 0.16) : max(4, size * 0.32)) {
                                 if let sup {
                                     render(sup, size: limitSize)
                                 } else {
-                                    Color.clear.frame(width: 1, height: limitSize * 0.7)
+                                    Color.clear.frame(width: 1, height: limitSize * 0.65)
                                 }
                                 if let sub {
                                     render(sub, size: limitSize)
                                 } else {
-                                    Color.clear.frame(width: 1, height: limitSize * 0.7)
+                                    Color.clear.frame(width: 1, height: limitSize * 0.65)
                                 }
                             }
                         }
                     }
-                    .padding(.horizontal, max(2, size * 0.12))
+                    .padding(.horizontal, isInline ? max(1.2, size * 0.08) : max(2, size * 0.12))
                 )
             }
 
@@ -913,6 +943,34 @@ private struct MathNodeRenderer: View {
                                 .frame(width: rightW)
                         }
                     }
+            )
+
+        case .alignedRows(let rows):
+            let colCount = rows.map(\.count).max() ?? 0
+            return AnyView(
+                Grid(alignment: .leading, horizontalSpacing: 2, verticalSpacing: max(6, size * 0.36)) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        GridRow {
+                            ForEach(0..<colCount, id: \.self) { cIdx in
+                                if cIdx < row.count {
+                                    render(row[cIdx], size: size)
+                                        .gridColumnAlignment(cIdx.isMultiple(of: 2) ? .trailing : .leading)
+                                } else {
+                                    Color.clear.frame(width: 2, height: 2)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            )
+
+        case .tallBar:
+            return AnyView(
+                Rectangle()
+                    .fill(textColor.opacity(0.92))
+                    .frame(width: max(1.2, size * 0.068), height: size * 1.55)
+                    .padding(.horizontal, 2)
             )
 
         case .matrix(let left, let right, let rows):
@@ -1085,3 +1143,413 @@ private struct BracePathShape: Shape {
         return p
     }
 }
+
+// MARK: - Inline Vector Math + Zero-Artifact CJK Markdown Rich Text Engine
+// Renders flowing prose with embedded vector fractions (\frac), radicals (\sqrt), integrals (\int_a^b),
+// and CJK-safe **bold** / `code` spans (fixing CommonMark's `为**[1,2]**` flanking-punctuation bug).
+
+struct InlineMathRichTextView: View {
+    let text: String
+    var fontSize: CGFloat = 14.5
+    var baseWeight: Font.Weight = .regular
+    var fontDesign: Font.Design = .default
+    var textColor: Color = .primary
+    var mathColor: Color? = nil
+
+    private enum InlinePiece: Identifiable {
+        case word(id: Int, text: String, bold: Bool, code: Bool)
+        case math(id: Int, latex: String)
+        case lineBreak(id: Int)
+
+        var id: Int {
+            switch self {
+            case .word(let id, _, _, _): return id
+            case .math(let id, _): return id
+            case .lineBreak(let id): return id
+            }
+        }
+    }
+
+    private var resolvedMathColor: Color {
+        mathColor ?? textColor
+    }
+
+    var body: some View {
+        let normalized = Self.sanitizeSource(text)
+        let segments = Self.splitIntoMathAndTextSegments(normalized)
+        let hasAnyMath = segments.contains { if case .math = $0 { return true } else { return false } }
+
+        if !hasAnyMath {
+            Self.buildPureStyledText(
+                normalized,
+                fontSize: fontSize,
+                baseWeight: baseWeight,
+                fontDesign: fontDesign,
+                textColor: textColor
+            )
+            .fixedSize(horizontal: false, vertical: true)
+        } else {
+            let pieces = Self.tokenizeForFlow(segments)
+            InlineMathFlowLayout(horizontalSpacing: 0, verticalSpacing: max(4, fontSize * 0.28)) {
+                ForEach(pieces) { piece in
+                    switch piece {
+                    case .word(_, let str, let isBold, let isCode):
+                        if isCode {
+                            Text(str)
+                                .font(.system(size: max(11, fontSize * 0.88), weight: .semibold, design: .monospaced))
+                                .foregroundStyle(textColor)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(textColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                .fixedSize()
+                        } else {
+                            Text(str)
+                                .font(.system(size: fontSize, weight: isBold ? .bold : baseWeight, design: fontDesign))
+                                .foregroundStyle(textColor)
+                                .fixedSize()
+                        }
+
+                    case .math(_, let latex):
+                        NativeMathFormulaView(
+                            formula: latex,
+                            fontSize: fontSize * 1.02,
+                            textColor: resolvedMathColor,
+                            isInline: true
+                        )
+                        .padding(.horizontal, 3)
+                        .padding(.vertical, 1)
+
+                    case .lineBreak:
+                        Color.clear
+                            .frame(width: 0.1, height: 0.1)
+                            .layoutValue(key: InlineFlowLineBreakKey.self, value: true)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Sanitizer & Segment Parsers
+
+    private enum RawSegment {
+        case text(String)
+        case math(String)
+    }
+
+    /// Cleans redundant bold wrappers around math delimiters (e.g. `**$[1,2]$**` -> `$[1,2]$`)
+    /// and repairs accidental `****...****` double-bold sequences.
+    static func sanitizeSource(_ input: String) -> String {
+        var s = input.replacingOccurrences(of: "\r\n", with: "\n")
+        if s.contains("**$") {
+            if let rx = try? NSRegularExpression(pattern: #"\*\*\s*(\$[^$\n]{1,220}\$)\s*\*\*"#) {
+                let ns = s as NSString
+                s = rx.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: ns.length), withTemplate: "$1")
+            }
+        }
+        if s.contains("****") {
+            s = s.replacingOccurrences(of: "****", with: "**")
+        }
+        return s
+    }
+
+    private static let inlineMathScannerRegex = try? NSRegularExpression(
+        pattern: #"(?<!\$)\$(?!\$)([^$\n]{1,220}?)(?<!\$)\$(?!\$)|\\\(([^\n]{1,220}?)\\\)"#
+    )
+
+    private static func splitIntoMathAndTextSegments(_ source: String) -> [RawSegment] {
+        guard (source.contains("$") || source.contains("\\(")),
+              let rx = inlineMathScannerRegex else {
+            return [.text(source)]
+        }
+        let ns = source as NSString
+        let matches = rx.matches(in: source, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return [.text(source)] }
+
+        var result: [RawSegment] = []
+        var cursor = 0
+        for m in matches {
+            let fullRange = m.range
+            if fullRange.location > cursor {
+                let prefix = ns.substring(with: NSRange(location: cursor, length: fullRange.location - cursor))
+                if !prefix.isEmpty { result.append(.text(prefix)) }
+            }
+            var inner = ""
+            if m.numberOfRanges >= 2 && m.range(at: 1).location != NSNotFound {
+                inner = ns.substring(with: m.range(at: 1))
+            } else if m.numberOfRanges >= 3 && m.range(at: 2).location != NSNotFound {
+                inner = ns.substring(with: m.range(at: 2))
+            }
+            let trimmedInner = inner.trimmingCharacters(in: .whitespaces)
+            if trimmedInner.isEmpty {
+                result.append(.text(ns.substring(with: fullRange)))
+            } else {
+                result.append(.math(trimmedInner))
+            }
+            cursor = fullRange.location + fullRange.length
+        }
+        if cursor < ns.length {
+            let suffix = ns.substring(with: NSRange(location: cursor, length: ns.length - cursor))
+            if !suffix.isEmpty { result.append(.text(suffix)) }
+        }
+        return result
+    }
+
+    private struct StyledRun {
+        let text: String
+        let bold: Bool
+        let code: Bool
+    }
+
+    /// CJK-safe inline markdown parser for `**bold**` and `` `code` `` that NEVER leaks `**` next to punctuation like `为**[1,2]**`.
+    private static func parseInlineMarkdownRuns(_ source: String) -> [StyledRun] {
+        var runs: [StyledRun] = []
+        let chars = Array(source)
+        var i = 0
+        var buf = ""
+
+        func flushBuf() {
+            if !buf.isEmpty {
+                runs.append(StyledRun(text: buf, bold: false, code: false))
+                buf = ""
+            }
+        }
+
+        while i < chars.count {
+            // Bold: **...**
+            if chars[i] == "*" && i + 1 < chars.count && chars[i + 1] == "*" {
+                var j = i + 2
+                var foundEnd = -1
+                while j + 1 < chars.count {
+                    if chars[j] == "\n" { break }
+                    if chars[j] == "*" && chars[j + 1] == "*" {
+                        foundEnd = j
+                        break
+                    }
+                    j += 1
+                }
+                if foundEnd > i + 2 {
+                    flushBuf()
+                    let inner = String(chars[(i + 2)..<foundEnd])
+                    runs.append(StyledRun(text: inner, bold: true, code: false))
+                    i = foundEnd + 2
+                    continue
+                }
+            }
+
+            // Inline code: `...`
+            if chars[i] == "`" {
+                var j = i + 1
+                var foundEnd = -1
+                while j < chars.count {
+                    if chars[j] == "\n" { break }
+                    if chars[j] == "`" {
+                        foundEnd = j
+                        break
+                    }
+                    j += 1
+                }
+                if foundEnd > i + 1 {
+                    flushBuf()
+                    let inner = String(chars[(i + 1)..<foundEnd])
+                    runs.append(StyledRun(text: inner, bold: false, code: true))
+                    i = foundEnd + 1
+                    continue
+                }
+            }
+
+            buf.append(chars[i])
+            i += 1
+        }
+        flushBuf()
+        return runs
+    }
+
+    static func buildPureStyledText(
+        _ source: String,
+        fontSize: CGFloat,
+        baseWeight: Font.Weight,
+        fontDesign: Font.Design,
+        textColor: Color
+    ) -> Text {
+        let runs = parseInlineMarkdownRuns(source)
+        guard !runs.isEmpty else {
+            return Text(source)
+                .font(.system(size: fontSize, weight: baseWeight, design: fontDesign))
+                .foregroundStyle(textColor)
+        }
+        var combined = Text("")
+        for run in runs {
+            let piece: Text
+            if run.code {
+                piece = Text(run.text)
+                    .font(.system(size: max(11, fontSize * 0.90), weight: .semibold, design: .monospaced))
+                    .foregroundStyle(textColor)
+            } else {
+                piece = Text(run.text)
+                    .font(.system(size: fontSize, weight: run.bold ? .bold : baseWeight, design: fontDesign))
+                    .foregroundStyle(textColor)
+            }
+            combined = combined + piece
+        }
+        return combined
+    }
+
+    /// Breaks prose runs into crisp wrappable tokens (CJK characters + trailing punctuation stay glued, ASCII words stay intact)
+    /// so `InlineMathFlowLayout` wraps cleanly around embedded vector math expressions.
+    private static func tokenizeForFlow(_ segments: [RawSegment]) -> [InlinePiece] {
+        var out: [InlinePiece] = []
+        var nextId = 0
+
+        let noBreakBefore: Set<Character> = ["，", "。", "、", "；", "：", "！", "？", "）", "】", "》", "”", "’", ",", ".", ";", ":", "!", "?", ")", "]", "}"]
+
+        func isCJK(_ c: Character) -> Bool {
+            guard let scalar = c.unicodeScalars.first else { return false }
+            let v = scalar.value
+            return (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) || (0x3000...0x303F).contains(v) || (0xFF00...0xFFEF).contains(v)
+        }
+
+        for seg in segments {
+            switch seg {
+            case .math(let latex):
+                out.append(.math(id: nextId, latex: latex))
+                nextId += 1
+
+            case .text(let str):
+                let lines = str.components(separatedBy: "\n")
+                for (lIdx, line) in lines.enumerated() {
+                    if lIdx > 0 {
+                        out.append(.lineBreak(id: nextId))
+                        nextId += 1
+                    }
+                    let runs = parseInlineMarkdownRuns(line)
+                    for run in runs {
+                        if run.code {
+                            out.append(.word(id: nextId, text: run.text, bold: false, code: true))
+                            nextId += 1
+                            continue
+                        }
+                        let chars = Array(run.text)
+                        var idx = 0
+                        while idx < chars.count {
+                            let ch = chars[idx]
+                            if isCJK(ch) {
+                                var token = String(ch)
+                                idx += 1
+                                // Glue trailing CJK punctuation so a line never starts with `，` or `。`
+                                while idx < chars.count && noBreakBefore.contains(chars[idx]) {
+                                    token.append(chars[idx])
+                                    idx += 1
+                                }
+                                out.append(.word(id: nextId, text: token, bold: run.bold, code: false))
+                                nextId += 1
+                            } else if ch == " " || ch == "\t" {
+                                var spaces = ""
+                                while idx < chars.count && (chars[idx] == " " || chars[idx] == "\t") {
+                                    spaces.append(" ")
+                                    idx += 1
+                                }
+                                out.append(.word(id: nextId, text: spaces, bold: false, code: false))
+                                nextId += 1
+                            } else {
+                                var word = ""
+                                while idx < chars.count && !isCJK(chars[idx]) && chars[idx] != " " && chars[idx] != "\t" {
+                                    word.append(chars[idx])
+                                    idx += 1
+                                }
+                                out.append(.word(id: nextId, text: word, bold: run.bold, code: false))
+                                nextId += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+}
+
+private struct InlineFlowLineBreakKey: LayoutValueKey {
+    static let defaultValue: Bool = false
+}
+
+/// Custom SwiftUI Layout that flows text tokens & embedded vector `NativeMathFormulaView` formulas across lines
+/// with optical vertical-center alignment on each row and zero horizontal clipping.
+private struct InlineMathFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 0
+    var verticalSpacing: CGFloat = 4
+
+    struct RowLayout {
+        var indices: [Int]
+        var sizes: [CGSize]
+        var width: CGFloat
+        var height: CGFloat
+    }
+
+    private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> [RowLayout] {
+        let limitW = maxWidth.isFinite && maxWidth > 20 ? maxWidth : 10000
+        var rows: [RowLayout] = []
+        var curIndices: [Int] = []
+        var curSizes: [CGSize] = []
+        var curW: CGFloat = 0
+        var curH: CGFloat = 0
+
+        func flushRow() {
+            if !curIndices.isEmpty {
+                rows.append(RowLayout(indices: curIndices, sizes: curSizes, width: curW, height: curH))
+                curIndices.removeAll()
+                curSizes.removeAll()
+                curW = 0
+                curH = 0
+            }
+        }
+
+        for (i, sub) in subviews.enumerated() {
+            if sub[InlineFlowLineBreakKey.self] {
+                flushRow()
+                continue
+            }
+            let measured = sub.sizeThatFits(ProposedViewSize(width: limitW, height: nil))
+            let clampedSize = CGSize(width: min(measured.width, limitW), height: measured.height)
+            let gap = curIndices.isEmpty ? 0 : horizontalSpacing
+            if !curIndices.isEmpty && curW + gap + clampedSize.width > limitW + 0.5 {
+                flushRow()
+            }
+            let actualGap = curIndices.isEmpty ? 0 : horizontalSpacing
+            curIndices.append(i)
+            curSizes.append(clampedSize)
+            curW += actualGap + clampedSize.width
+            curH = max(curH, clampedSize.height)
+        }
+        flushRow()
+        return rows
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxW = proposal.width ?? 10000
+        let rows = computeRows(maxWidth: maxW, subviews: subviews)
+        guard !rows.isEmpty else { return .zero }
+        let totalH = rows.reduce(CGFloat(0)) { $0 + $1.height } + CGFloat(max(0, rows.count - 1)) * verticalSpacing
+        let usedW = rows.map(\.width).max() ?? 0
+        return CGSize(width: min(usedW, maxW), height: totalH)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = computeRows(maxWidth: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        for row in rows {
+            var x = bounds.minX
+            for (pos, subIdx) in row.indices.enumerated() {
+                let sz = row.sizes[pos]
+                let itemY = y + (row.height - sz.height) * 0.5
+                subviews[subIdx].place(
+                    at: CGPoint(x: x, y: itemY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: sz.width, height: sz.height)
+                )
+                x += sz.width + horizontalSpacing
+            }
+            y += row.height + verticalSpacing
+        }
+    }
+}
+

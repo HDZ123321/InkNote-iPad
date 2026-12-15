@@ -20,8 +20,8 @@ struct SettingsModalView: View {
     @State private var navigationPath: [SettingsDestination] = []
 
     private var appVersionDisplayString: String {
-        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "33"
+        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.1"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "40"
         return "\(marketing) (Build \(build))"
     }
 
@@ -1059,6 +1059,13 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 5.0.1 真分数与定积分四层无损提取 · 行内矢量混排 · 学习卡片前端重构") {
+                    Label("彻底根治分数与积分粘连（如 7/3 变 73、∫12x2dx）：豆包网页引擎升级四层无损提取——真实 DOM React Fiber 源码直取、完整 MathML (<munderover>/<munder>/<mfrac>)、以及纯视觉 .katex-html 按 CSS top 物理坐标逆向 AST 还原器，分数、上下标、根号与矩阵 100% 精准还原为标准 LaTeX", systemImage: "function")
+                    Label("行内图文 + 矢量真分数流式混排（InlineMathRichTextView）：无论独立公式行（单 $ 与双 $$ 自动识别）还是嵌入步骤文字中的行内分数、定积分求值竖线（\\Big|_1^2）与多行对齐推导（aligned），均以出版级上下横线矢量分数渲染，并彻底修复中文紧贴标点导致 **[1,2]** 星号裸露的问题", systemImage: "text.badge.checkmark")
+                    Label("AI 前端面板视觉质感大升级：彩色学习卡片移除外层冗余灰底套娃（横向阅读空间立增 26pt），豆包顶部引擎栏收拢为清爽单行胶囊释放更多视野，增强关键步骤时间轴导引线、最终结论翡翠绿高亮徽章与每轮强约束 LaTeX 输出护栏", systemImage: "rectangle.3.group.fill")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 5.0.0 原生矢量数学排版 · AI 彩色学习卡片贴画布 · 豆包深度闭环") {
                     Label("出版级原生矢量数学排版引擎（NativeMathFormulaView）：纯 SwiftUI 递归 LaTeX 引擎，零 WebView 内存负担、放大 500% 全矢量无锯齿；支持真水平分数线（\\frac）、矢量根号盖帽（\\sqrt[n]）、大积分/求和/极限上下限堆栈、任意字母上下标、矩阵与分段函数括号，全面覆盖画布公式卡片、公式录入实时预览与 AI 气泡公式", systemImage: "function")
                     Label("AI 视觉学习卡片单卡 / 整套彩色直贴画布：每张视觉卡片右上角新增一键「贴画布」，多卡回复底部提供「整套卡片贴画布(N)」，按语义配色（蓝/靛/紫/绿/橙/青）自动双列排布在套索题目正下方或视口中央，卡片内同步原生矢量公式排版与编号步骤", systemImage: "rectangle.3.group.fill")

@@ -61,7 +61,7 @@ enum AIQuickAction: String, CaseIterable, Identifiable {
         case .summarize:
             return "请帮我提炼并分点总结当前画布中的笔记要点（适合直接贴回画布复习）："
         case .solveProblem:
-            return "请一步一步详细讲解我画布中的这道题目，按「思路拆解 → 关键推导步骤 → 最终结论与易错点」清晰排版，所有公式使用标准 LaTeX（`$...$` / `$$...$$`）："
+            return "请一步一步详细讲解我画布中的这道题目，严格按 `## 题目识别`、`## 思路拆解`、`## 关键步骤`（1. 2. 分步）、`## 最终结论`、`## 易错提醒` 分块排版；所有公式、分数（必须用 \\frac{分子}{分母}）、上下标与积分限一律用标准 LaTeX `$...$` 或独立行 `$$...$$` 输出："
         case .dictation:
             return "请根据我的笔记内容，生成 5 道适合背诵检查的填空/默写题，并在最后附上参考答案："
         case .quiz:
@@ -351,7 +351,7 @@ enum AIService {
 
         let maxDepth = max(2, min(6, settings.aiOutlineMaxDepth))
         var systemSections: [String] = [
-            "你是 InkNote iPad 无边草稿笔记应用中的内置学习与效率 AI 助手。风格要求：\(settings.aiReplyStyle.systemInstruction) 适合在 iPad 侧边悬浮/分屏窗口阅读。数学公式优先用标准 LaTeX（`$...$` / `$$...$$`），对比表格使用标准 Markdown 表格，思维导图大纲使用 `# / ## / -` 层级且不超过 \(maxDepth) 级。"
+            "你是 InkNote iPad 无边草稿笔记应用中的内置学习与效率 AI 助手。风格要求：\(settings.aiReplyStyle.systemInstruction) 讲解题目或知识点时优先采用 `## 题目识别`、`## 思路拆解`、`## 关键步骤`、`## 最终结论`、`## 易错提醒` 分块输出（InkNote 会自动渲染为彩色学习卡片）。所有数学/物理/化学变量、上下标、根号、积分（`\\int_{a}^{b}`）与分数（必须用 `\\frac{分子}{分母}`）一律用标准 LaTeX `$...$` 或独立行 `$$...$$` 包裹，不要裸写 `x2` 也不要在 `$...$` 外套 `**`。对比表格用标准 Markdown 表格，思维导图大纲用 `# / ## / -` 层级且不超过 \(maxDepth) 级。"
         ]
 
         let trimmedContext = canvasContext.trimmingCharacters(in: .whitespacesAndNewlines)

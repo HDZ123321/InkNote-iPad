@@ -1382,6 +1382,25 @@ struct ProdraftsTextStickyCard: View {
                 if !inner.isEmpty { result.append(.formula(inner)) }
                 continue
             }
+            if trimmed.hasPrefix("\\[") && trimmed.hasSuffix("\\]") && trimmed.count > 4 {
+                let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
+                if !inner.isEmpty { result.append(.formula(inner)) }
+                continue
+            }
+            if trimmed.hasPrefix("\\(") && trimmed.hasSuffix("\\)") && trimmed.count > 4 {
+                let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
+                if !inner.isEmpty && !inner.contains("\\(") {
+                    result.append(.formula(inner))
+                    continue
+                }
+            }
+            if trimmed.hasPrefix("$") && trimmed.hasSuffix("$") && trimmed.count > 2 {
+                let inner = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                if !inner.isEmpty && !inner.contains("$") {
+                    result.append(.formula(inner))
+                    continue
+                }
+            }
             if trimmed.isEmpty { continue }
             if let rx = stepRegex {
                 let ns = trimmed as NSString
@@ -1404,30 +1423,6 @@ struct ProdraftsTextStickyCard: View {
         return result
     }
 
-    private func studyCardInlineText(_ raw: String, fontSize: CGFloat, inkColor: Color) -> Text {
-        var normalized = raw
-        if normalized.contains("$"),
-           let rx = try? NSRegularExpression(pattern: #"(?<!\$)\$([^$\n]{1,120})\$(?!\$)"#) {
-            let ns = normalized as NSString
-            let matches = rx.matches(in: normalized, range: NSRange(location: 0, length: ns.length))
-            for m in matches.reversed() where m.numberOfRanges >= 2 {
-                let inner = ns.substring(with: m.range(at: 1))
-                let pretty = AIFormulaExtractor.prettifyLaTeX(inner)
-                if let r = Range(m.range, in: normalized) {
-                    normalized.replaceSubrange(r, with: "**\(pretty)**")
-                }
-            }
-        }
-        let baseFont = Font.system(size: fontSize, weight: item.isBold ? .bold : .regular, design: fontDesign)
-        if let attr = try? AttributedString(
-            markdown: normalized,
-            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return Text(attr).font(baseFont).foregroundStyle(inkColor)
-        }
-        return Text(normalized).font(baseFont).foregroundStyle(inkColor)
-    }
-
     private func studyCardFormattedBody(bodyText: String, fontSize: CGFloat, inkColor: Color, accent: Color) -> some View {
         let parsed = parseStudyCardLines(bodyText)
         let bodyFontSize = max(13, fontSize * 0.86)
@@ -1438,7 +1433,7 @@ struct ProdraftsTextStickyCard: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         NativeMathFormulaView(
                             formula: latex,
-                            fontSize: max(15, bodyFontSize * 1.12),
+                            fontSize: max(15.5, bodyFontSize * 1.15),
                             textColor: accent
                         )
                         .padding(.vertical, 3)
@@ -1446,10 +1441,10 @@ struct ProdraftsTextStickyCard: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.white.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(Color.white.opacity(0.78), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(accent.opacity(0.22), lineWidth: 0.8)
+                            .strokeBorder(accent.opacity(0.24), lineWidth: 0.8)
                     )
 
                 case .step(let num, let content):
@@ -1460,8 +1455,14 @@ struct ProdraftsTextStickyCard: View {
                             .frame(width: max(18, bodyFontSize * 1.15), height: max(18, bodyFontSize * 1.15))
                             .background(accent.gradient, in: Circle())
                             .padding(.top, 2)
-                        studyCardInlineText(content, fontSize: bodyFontSize, inkColor: inkColor)
-                            .fixedSize(horizontal: false, vertical: true)
+                        InlineMathRichTextView(
+                            text: content,
+                            fontSize: bodyFontSize,
+                            baseWeight: item.isBold ? .bold : .regular,
+                            fontDesign: fontDesign,
+                            textColor: inkColor,
+                            mathColor: accent
+                        )
                     }
 
                 case .bullet(let content):
@@ -1469,14 +1470,26 @@ struct ProdraftsTextStickyCard: View {
                         Circle()
                             .fill(accent)
                             .frame(width: 5.5, height: 5.5)
-                            .padding(.top, bodyFontSize * 0.45)
-                        studyCardInlineText(content, fontSize: bodyFontSize, inkColor: inkColor)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, bodyFontSize * 0.48)
+                        InlineMathRichTextView(
+                            text: content,
+                            fontSize: bodyFontSize,
+                            baseWeight: item.isBold ? .bold : .regular,
+                            fontDesign: fontDesign,
+                            textColor: inkColor,
+                            mathColor: accent
+                        )
                     }
 
                 case .text(let content):
-                    studyCardInlineText(content, fontSize: bodyFontSize, inkColor: inkColor)
-                        .fixedSize(horizontal: false, vertical: true)
+                    InlineMathRichTextView(
+                        text: content,
+                        fontSize: bodyFontSize,
+                        baseWeight: item.isBold ? .bold : .regular,
+                        fontDesign: fontDesign,
+                        textColor: inkColor,
+                        mathColor: accent
+                    )
                 }
             }
         }

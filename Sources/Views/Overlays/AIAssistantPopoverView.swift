@@ -134,12 +134,12 @@ struct AIAssistantPopoverView: View {
         switch activeLayoutMode {
         case .floating:
             if isRawWeb {
-                let targetW = max(320, min(500, containerSize.width * 0.44))
-                let targetH = max(340, min(containerSize.height - 96, 720))
+                let targetW = max(320, min(512, containerSize.width * 0.45))
+                let targetH = max(340, min(containerSize.height - 86, 736))
                 return CGSize(width: min(maxW, targetW), height: min(maxH, targetH))
             } else {
-                let targetW = max(316, min(436, containerSize.width * 0.38))
-                let targetH = max(350, min(containerSize.height - 100, 646))
+                let targetW = max(336, min(484, containerSize.width * 0.42))
+                let targetH = max(360, min(containerSize.height - 82, 712))
                 return CGSize(width: min(maxW, targetW), height: min(maxH, targetH))
             }
         case .sideDock:
@@ -670,111 +670,151 @@ struct AIAssistantPopoverView: View {
             case .error: return .red
             }
         }()
+        let compactStatusText: String = {
+            switch status {
+            case .ready: return "已就绪"
+            case .loading: return "加载中"
+            case .idle: return "待连接"
+            case .sending: return "发送中"
+            case .generating: return "生成中"
+            case .loginRequired: return "需扫码登录"
+            case .captchaRequired: return "需安全验证"
+            case .error: return "连接异常"
+            }
+        }()
 
-        return VStack(spacing: 5) {
-            HStack(spacing: 6) {
-                HStack(spacing: 5) {
-                    switch status {
-                    case .loading, .sending, .generating:
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(dotColor)
-                    default:
+        return Group {
+            if needsIntervention {
+                VStack(spacing: 6) {
+                    HStack(spacing: 6) {
                         Circle()
                             .fill(dotColor)
                             .frame(width: 7, height: 7)
+                        Text(status.badgeText)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(dotColor)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button {
+                            openDoubaoRawWebView()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "qrcode.viewfinder")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text(status == .loginRequired ? "去扫码登录" : (status == .captchaRequired ? "去验证" : "打开网页"))
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .frame(height: 24)
+                            .background(Color.orange.gradient, in: Capsule())
+                        }
+                        .buttonStyle(.liquidGlassPress(material: .tinted))
                     }
-
-                    Text(status.badgeText)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(needsIntervention ? dotColor : .secondary)
-                        .lineLimit(1)
                 }
-
-                Spacer(minLength: 4)
-
-                Button {
-                    syncFromDoubaoWebIntoNative(showEmptyToast: true)
-                } label: {
-                    HStack(spacing: 3) {
-                        if isSyncingDoubaoWeb {
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.orange.opacity(0.09))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.24), lineWidth: 0.7)
+                )
+            } else {
+                // Sleek single-row status & Doubao feature control bar (frees ~30pt vertical space for study cards!)
+                HStack(spacing: 5) {
+                    HStack(spacing: 4) {
+                        switch status {
+                        case .loading, .sending, .generating:
                             ProgressView()
                                 .controlSize(.mini)
-                        } else {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                                .font(.system(size: 9.5, weight: .bold))
+                                .tint(dotColor)
+                        default:
+                            Circle()
+                                .fill(dotColor)
+                                .frame(width: 6.5, height: 6.5)
                         }
-                        Text("同步")
+                        Text(compactStatusText)
                             .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .frame(height: 24)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
-                }
-                .buttonStyle(.liquidGlassPress)
-                .disabled(isSyncingDoubaoWeb || isLoading)
-                .help("从豆包网页同步当前会话记录到原生界面")
+                    .padding(.trailing, 2)
 
-                Button {
-                    openDoubaoRawWebView()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: needsIntervention ? "qrcode.viewfinder" : "safari")
-                            .font(.system(size: 10, weight: .bold))
-                        Text(status == .loginRequired ? "去扫码登录" : (status == .captchaRequired ? "去验证" : "网页"))
-                            .font(.system(size: 10.5, weight: .bold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(needsIntervention ? Color.white : Color.indigo)
-                    .padding(.horizontal, 9)
-                    .frame(height: 24)
-                    .background(
-                        needsIntervention
-                        ? AnyShapeStyle(Color.orange.gradient)
-                        : AnyShapeStyle(Color.indigo.opacity(0.12)),
-                        in: Capsule()
+                    doubaoFeatureToggleChip(
+                        feature: .deepThink,
+                        icon: "brain.head.profile",
+                        isOn: doubaoController.isDeepThinkEnabled,
+                        tint: .indigo
                     )
-                }
-                .buttonStyle(.liquidGlassPress(material: .tinted))
-                .help("展开底层豆包网页（可用于扫码登录、切换模型或核对原文）")
-            }
+                    doubaoFeatureToggleChip(
+                        feature: .webSearch,
+                        icon: "globe",
+                        isOn: doubaoController.isWebSearchEnabled,
+                        tint: .teal
+                    )
 
-            // Native passthrough feature toggles for Doubao Deep Think & Web Search
-            HStack(spacing: 6) {
-                doubaoFeatureToggleChip(
-                    feature: .deepThink,
-                    icon: "brain.head.profile",
-                    isOn: doubaoController.isDeepThinkEnabled,
-                    tint: .indigo
-                )
-                doubaoFeatureToggleChip(
-                    feature: .webSearch,
-                    icon: "globe",
-                    isOn: doubaoController.isWebSearchEnabled,
-                    tint: .teal
-                )
-                Spacer(minLength: 4)
-                if !doubaoController.bridgeMessages.isEmpty {
-                    Text("已自动保存")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.tertiary)
+                    Spacer(minLength: 2)
+
+                    Button {
+                        syncFromDoubaoWebIntoNative(showEmptyToast: true)
+                    } label: {
+                        HStack(spacing: 2.5) {
+                            if isSyncingDoubaoWeb {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 9.5, weight: .bold))
+                            }
+                            Text("同步")
+                                .font(.system(size: 10, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .frame(height: 22)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.liquidGlassPress)
+                    .disabled(isSyncingDoubaoWeb || isLoading)
+                    .help("从豆包网页同步当前会话记录到原生界面")
+
+                    Button {
+                        openDoubaoRawWebView()
+                    } label: {
+                        HStack(spacing: 2.5) {
+                            Image(systemName: "safari")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("网页")
+                                .font(.system(size: 10, weight: .bold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color.indigo)
+                        .padding(.horizontal, 7.5)
+                        .frame(height: 22)
+                        .background(Color.indigo.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.liquidGlassPress(material: .tinted))
+                    .help("展开底层豆包网页（可用于扫码登录、切换模型或核对原文）")
                 }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.primary.opacity(0.04))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.7)
+                )
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 5)
-        .background(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(needsIntervention ? Color.orange.opacity(0.09) : Color.primary.opacity(0.04))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(needsIntervention ? Color.orange.opacity(0.24) : Color.primary.opacity(0.06), lineWidth: 0.7)
-        )
-        .padding(.horizontal, 14)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 13)
+        .padding(.bottom, 5)
     }
 
     private func doubaoFeatureToggleChip(
@@ -877,40 +917,45 @@ struct AIAssistantPopoverView: View {
     @ViewBuilder
     private var apiFollowUpChipsView: some View {
         if !activeMessages.isEmpty && !isLoading {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    apiQuickChip("总结要点", icon: "list.bullet.rectangle") {
-                        sendPrompt("请用简洁要点总结上面的核心内容，方便贴入画布笔记。", isMindMap: false)
-                    }
-                    apiQuickChip("转导图", icon: "point.3.connected.trianglepath.dotted") {
-                        sendPrompt("请将上述内容整理为纯 Markdown 思维导图（仅用 # / ## / - 层级）。", isMindMap: true)
-                    }
-                    if onInsertTableToCanvas != nil {
-                        apiQuickChip("转表格", icon: "tablecells") {
-                            sendPrompt("请把上述核心内容整理为一个标准 Markdown 对比表格（`| 维度 | ... |`，3–5 列），方便一键生成画布表格。", isMindMap: false)
+            VStack(spacing: 4) {
+                Divider()
+                    .opacity(0.28)
+                    .padding(.horizontal, 14)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        apiQuickChip("总结要点", icon: "list.bullet.rectangle") {
+                            sendPrompt("请用简洁要点总结上面的核心内容，方便贴入画布笔记。", isMindMap: false)
+                        }
+                        apiQuickChip("转导图", icon: "point.3.connected.trianglepath.dotted") {
+                            sendPrompt("请将上述内容整理为纯 Markdown 思维导图（仅用 # / ## / - 层级）。", isMindMap: true)
+                        }
+                        if onInsertTableToCanvas != nil {
+                            apiQuickChip("转表格", icon: "tablecells") {
+                                sendPrompt("请把上述核心内容整理为一个标准 Markdown 对比表格（`| 维度 | ... |`，3–5 列），方便一键生成画布表格。", isMindMap: false)
+                            }
+                        }
+                        apiQuickChip("出闪卡", icon: "rectangle.on.rectangle.angled") {
+                            sendPrompt("请根据上述内容生成 5 张复习抽背闪卡，严格按 Q: 问题 换行 A: 答案 格式输出。", isMindMap: false)
+                        }
+                        apiQuickChip("输出公式", icon: "function") {
+                            sendPrompt("请把上面的核心数学/物理/化学公式单独整理出来，使用标准 LaTeX（`$$...$$`，分数用 `\\frac{a}{b}`）逐条列出。", isMindMap: false)
+                        }
+                        apiQuickChip("通俗举例", icon: "lightbulb") {
+                            sendPrompt("请用一个通俗易懂的例子再解释一遍关键概念。", isMindMap: false)
+                        }
+                        if let lastUser = activeMessages.last(where: { $0.isUser }) {
+                            apiQuickChip("重新生成", icon: "arrow.clockwise") {
+                                let wasMindMap = (activeMessages.last?.isUser == false) ? (activeMessages.last?.canImportAsMindMap ?? false) : false
+                                removeLastActiveMessageIfAssistant()
+                                sendPrompt(lastUser.content, isMindMap: wasMindMap, appendUserBubble: false)
+                            }
                         }
                     }
-                    apiQuickChip("出闪卡", icon: "rectangle.on.rectangle.angled") {
-                        sendPrompt("请根据上述内容生成 5 张复习抽背闪卡，严格按 Q: 问题 换行 A: 答案 格式输出。", isMindMap: false)
-                    }
-                    apiQuickChip("输出公式", icon: "function") {
-                        sendPrompt("请把上面的核心数学/物理/化学公式单独整理出来，使用标准 LaTeX（`$$...$$`）逐条列出。", isMindMap: false)
-                    }
-                    apiQuickChip("通俗举例", icon: "lightbulb") {
-                        sendPrompt("请用一个通俗易懂的例子再解释一遍关键概念。", isMindMap: false)
-                    }
-                    if let lastUser = activeMessages.last(where: { $0.isUser }) {
-                        apiQuickChip("重新生成", icon: "arrow.clockwise") {
-                            let wasMindMap = (activeMessages.last?.isUser == false) ? (activeMessages.last?.canImportAsMindMap ?? false) : false
-                            removeLastActiveMessageIfAssistant()
-                            sendPrompt(lastUser.content, isMindMap: wasMindMap, appendUserBubble: false)
-                        }
-                    }
+                    .padding(.horizontal, 14)
                 }
-                .padding(.horizontal, 14)
+                .frame(height: 30)
             }
-            .frame(height: 30)
-            .padding(.bottom, 4)
+            .padding(.bottom, 5)
         }
     }
 
@@ -953,7 +998,7 @@ struct AIAssistantPopoverView: View {
                         Button {
                             let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
                             let resolvedPrompt = q.isEmpty
-                                ? "请识别并详细讲解这张画布截图中的核心内容或题目，严格按 `## 题目识别`、`## 思路拆解`、`## 关键步骤`（用 1. 2. 编号）、`## 最终结论`、`## 易错提醒` 分块输出，公式用标准 `$...$` / `$$...$$`。"
+                                ? "请识别并详细讲解这张画布截图中的核心内容或题目，严格按 `## 题目识别`、`## 思路拆解`、`## 关键步骤`（用 1. 2. 编号）、`## 最终结论`、`## 易错提醒` 分块输出；所有分数必须用 `\\frac{分子}{分母}`、定积分用 `\\int_{下限}^{上限}`、所有变量幂次公式用标准 LaTeX `$...$` 或独立行 `$$...$$` 包裹。"
                                 : q
                             inputText = ""
                             sendPrompt(resolvedPrompt, isMindMap: false)
@@ -1182,7 +1227,7 @@ struct AIAssistantPopoverView: View {
                 Button {
                     let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
                     let resolvedPrompt = q.isEmpty
-                        ? "请识别并详细讲解这张画布截图中的核心内容或题目，严格按 `## 题目识别`、`## 思路拆解`、`## 关键步骤`（用 1. 2. 编号）、`## 最终结论`、`## 易错提醒` 分块输出，公式用标准 `$...$` / `$$...$$`。"
+                        ? "请识别并详细讲解这张画布截图中的核心内容或题目，严格按 `## 题目识别`、`## 思路拆解`、`## 关键步骤`（用 1. 2. 编号）、`## 最终结论`、`## 易错提醒` 分块输出；所有分数必须用 `\\frac{分子}{分母}`、定积分用 `\\int_{下限}^{上限}`、所有变量幂次公式用标准 LaTeX `$...$` 或独立行 `$$...$$` 包裹。"
                         : q
                     inputText = ""
                     sendPrompt(resolvedPrompt, isMindMap: false)
@@ -1361,8 +1406,9 @@ struct AIAssistantPopoverView: View {
                         .frame(height: 1)
                         .id("chat-bottom-anchor")
                 }
-                .padding(.horizontal, 15)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 13)
+                .padding(.top, 10)
+                .padding(.bottom, 16)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onChange(of: activeMessages.count) { _, _ in
@@ -1468,6 +1514,8 @@ struct AIAssistantPopoverView: View {
                     .padding(.trailing, 4)
                 }
             } else {
+                let usesBorderlessCardDeck = !msg.content.isEmpty && AIVisualResponseView.hasStructuredCards(msg.content)
+
                 VStack(alignment: .leading, spacing: 8) {
                     // Collapsible Reasoning Process Pill (for DeepSeek-R1 / QwQ / Doubao Deep Think)
                     if let reasoning = msg.reasoningSummary, !reasoning.isEmpty {
@@ -1550,15 +1598,15 @@ struct AIAssistantPopoverView: View {
                         )
                     }
                 }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 10)
+                .padding(.horizontal, usesBorderlessCardDeck ? 0 : 13)
+                .padding(.vertical, usesBorderlessCardDeck ? 2 : 10)
                 .background(
                     RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .fill(bubbleFill)
+                        .fill(usesBorderlessCardDeck ? Color.clear : bubbleFill)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.7)
+                        .strokeBorder(usesBorderlessCardDeck ? Color.clear : Color.primary.opacity(0.06), lineWidth: 0.7)
                 )
             }
 

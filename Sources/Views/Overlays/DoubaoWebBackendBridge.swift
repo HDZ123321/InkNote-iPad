@@ -128,9 +128,9 @@ enum DoubaoBackendError: LocalizedError {
 
 extension DoubaoWebController {
 
-    /// Shared JS helper snippets embedded into both live probe & history sync scripts so
-    /// reasoning-chain stripping, KaTeX/MathJax LaTeX recovery, and Markdown formatting stay 100% consistent.
-    private static let sharedDomExtractionHelpersJS = """
+    /// Shared JS helper snippets embedded into live probe, history sync & manual web scrape scripts so
+    /// reasoning-chain stripping, 4-layer React-Fiber/MathML/KaTeX-HTML LaTeX recovery, and Markdown formatting stay 100% consistent.
+    static let sharedDomExtractionHelpersJS = """
                 function isVisibleBox(el, minW, minH) {
                     if (!el) return false;
                     const style = window.getComputedStyle(el);
@@ -248,6 +248,115 @@ extension DoubaoWebController {
                     return false;
                 }
 
+                function stripOuterMathDelimiters(raw) {
+                    let s = String(raw || '').trim();
+                    if (!s) return '';
+                    if (s.startsWith('$$') && s.endsWith('$$') && s.length > 4) {
+                        s = s.slice(2, -2).trim();
+                    } else if (s.startsWith('\\\\[') && s.endsWith('\\\\]') && s.length > 4) {
+                        s = s.slice(2, -2).trim();
+                    } else if (s.startsWith('\\\\(') && s.endsWith('\\\\)') && s.length > 4) {
+                        s = s.slice(2, -2).trim();
+                    } else if (s.startsWith('$') && s.endsWith('$') && s.length > 2 && !s.slice(1, -1).includes('$')) {
+                        s = s.slice(1, -1).trim();
+                    }
+                    return s;
+                }
+
+                function isLikelyRawLatexCandidate(val) {
+                    if (typeof val !== 'string') return false;
+                    const s = stripOuterMathDelimiters(val);
+                    if (!s || s.length > 1800) return false;
+                    if (/<\\/?(div|span|p|br|table|svg|button|section)\\b/i.test(s)) return false;
+                    // Reject huge Chinese prose paragraphs mistakenly read from an outer markdown container
+                    const cjk = (s.match(/[\\u4e00-\\u9fff]/g) || []).length;
+                    if (cjk > 24 && !s.includes('\\\\frac') && !s.includes('\\\\int') && !s.includes('\\\\begin')) return false;
+                    return true;
+                }
+
+                function extractLatexFromPropsObj(props) {
+                    if (!props || typeof props !== 'object') return '';
+                    const directKeys = ['math', 'latex', 'tex', 'formula', 'raw', 'code', 'value', 'expression', 'rawLatex', 'formulaText'];
+                    for (const k of directKeys) {
+                        if (typeof props[k] === 'string' && isLikelyRawLatexCandidate(props[k])) {
+                            return stripOuterMathDelimiters(props[k]);
+                        }
+                    }
+                    if (props.node && typeof props.node === 'object') {
+                        for (const k of ['value', 'math', 'latex', 'raw']) {
+                            if (typeof props.node[k] === 'string' && isLikelyRawLatexCandidate(props.node[k])) {
+                                return stripOuterMathDelimiters(props.node[k]);
+                            }
+                        }
+                    }
+                    return '';
+                }
+
+                function probeReactFiberLatex(liveEl, stopRoot) {
+                    if (!liveEl) return '';
+                    const baseLen = (liveEl.textContent || '').length;
+                    let cur = liveEl;
+                    for (let step = 0; step < 4 && cur; step++) {
+                        if (step > 0) {
+                            const mathCount = cur.querySelectorAll ? cur.querySelectorAll('.katex, mjx-container').length : 0;
+                            if (mathCount > 1) break;
+                            if ((cur.textContent || '').length > baseLen + 28) break;
+                        }
+                        try {
+                            const keys = Object.keys(cur);
+                            for (const key of keys) {
+                                if (key.startsWith('__reactProps$')) {
+                                    const found = extractLatexFromPropsObj(cur[key]);
+                                    if (found) return found;
+                                } else if (key.startsWith('__reactFiber$') || key.startsWith('__reactInternalInstance$')) {
+                                    let fiber = cur[key];
+                                    for (let f = 0; f < 4 && fiber; f++) {
+                                        const found = extractLatexFromPropsObj(fiber.memoizedProps || fiber.pendingProps);
+                                        if (found) return found;
+                                        fiber = fiber.return;
+                                    }
+                                }
+                            }
+                        } catch (e) {}
+                        if (cur === stopRoot) break;
+                        cur = cur.parentElement;
+                    }
+                    return '';
+                }
+
+                const inkNoteMathNodeSelector = '.katex-display, .katex, [class*="math-display"], [class*="math-inline"], [class*="inline-math"], [class*="formula-block"], mjx-container, math';
+
+                function cloneWithMathAnnotations(liveRoot) {
+                    const cloned = liveRoot.cloneNode(true);
+                    try {
+                        const liveMaths = Array.from(liveRoot.querySelectorAll(inkNoteMathNodeSelector));
+                        const clonedMaths = Array.from(cloned.querySelectorAll(inkNoteMathNodeSelector));
+                        const count = Math.min(liveMaths.length, clonedMaths.length);
+                        for (let i = 0; i < count; i++) {
+                            const liveM = liveMaths[i];
+                            const clonedM = clonedMaths[i];
+                            if (clonedM.getAttribute('data-inknote-tex')) continue;
+                            // Check attributes on live element or immediate single-formula parent wrapper first
+                            let attrTex = (liveM.getAttribute('data-latex') || liveM.getAttribute('data-formula') || liveM.getAttribute('data-tex') || liveM.getAttribute('data-math') || liveM.getAttribute('data-raw') || liveM.getAttribute('data-value') || '').trim();
+                            if (!attrTex && liveM.parentElement && liveM.parentElement !== liveRoot) {
+                                const p = liveM.parentElement;
+                                if (p.querySelectorAll('.katex, mjx-container').length <= 1) {
+                                    attrTex = (p.getAttribute('data-latex') || p.getAttribute('data-formula') || p.getAttribute('data-tex') || p.getAttribute('data-math') || p.getAttribute('data-raw') || '').trim();
+                                }
+                            }
+                            if (attrTex) {
+                                clonedM.setAttribute('data-inknote-tex', stripOuterMathDelimiters(attrTex));
+                                continue;
+                            }
+                            const fiberTex = probeReactFiberLatex(liveM, liveRoot);
+                            if (fiberTex) {
+                                clonedM.setAttribute('data-inknote-tex', fiberTex);
+                            }
+                        }
+                    } catch (e) {}
+                    return cloned;
+                }
+
                 function convertDomToCleanMarkdown(rootNode) {
                     const tmp = document.createElement('div');
                     tmp.style.cssText = 'position:fixed; left:-99999px; top:0; white-space:pre-wrap;';
@@ -257,12 +366,37 @@ extension DoubaoWebController {
                         el.remove();
                     });
 
-                    // Helper: Reconstruct clean LaTeX from MathML (<msup>, <msub>, <mfrac>, <msqrt>, etc.)
-                    // when Doubao strips <annotation encoding="application/x-tex"> so formulas NEVER break vertically!
+                    function normalizeMathGlyphs(str) {
+                        if (!str) return '';
+                        return str
+                            .replace(/[\\u200B-\\u200D\\uFEFF\\u2061\\u2062]/g, '')
+                            .replace(/\\u00A0/g, ' ')
+                            .replace(/∬/g, '\\\\iint ')
+                            .replace(/∭/g, '\\\\iiint ')
+                            .replace(/∮/g, '\\\\oint ')
+                            .replace(/∫/g, '\\\\int ')
+                            .replace(/∑/g, '\\\\sum ')
+                            .replace(/∏/g, '\\\\prod ')
+                            .replace(/∞/g, '\\\\infty ')
+                            .replace(/−/g, '-')
+                            .replace(/×/g, ' \\\\times ')
+                            .replace(/÷/g, ' \\\\div ')
+                            .replace(/±/g, ' \\\\pm ')
+                            .replace(/∓/g, ' \\\\mp ')
+                            .replace(/·/g, ' \\\\cdot ')
+                            .replace(/≤/g, ' \\\\leq ')
+                            .replace(/≥/g, ' \\\\geq ')
+                            .replace(/≠/g, ' \\\\neq ')
+                            .replace(/≈/g, ' \\\\approx ')
+                            .replace(/→/g, ' \\\\to ')
+                            .replace(/⇒/g, ' \\\\Rightarrow ');
+                    }
+
+                    // Layer 3: Full MathML -> LaTeX reconstructor (including <munder>, <munderover>, <mfrac>, <mtable>, <mfenced>)
                     function mathmlNodeToLatex(node) {
                         if (!node) return '';
                         if (node.nodeType === 3) {
-                            return (node.textContent || '').replace(/\\s+/g, ' ').trim();
+                            return normalizeMathGlyphs((node.textContent || '').replace(/\\s+/g, ' ').trim());
                         }
                         if (node.nodeType !== 1) return '';
                         const tag = (node.localName || node.tagName || '').toLowerCase();
@@ -270,20 +404,25 @@ extension DoubaoWebController {
                         const childEls = Array.from(node.children || []);
                         const joinChildren = () => Array.from(node.childNodes || []).map(mathmlNodeToLatex).join('');
                         if (tag === 'msup' && childEls.length >= 2) {
-                            const base = mathmlNodeToLatex(childEls[0]);
-                            const sup = mathmlNodeToLatex(childEls[1]);
-                            return base + '^{' + sup + '}';
+                            return mathmlNodeToLatex(childEls[0]) + '^{' + mathmlNodeToLatex(childEls[1]) + '}';
                         }
                         if (tag === 'msub' && childEls.length >= 2) {
-                            const base = mathmlNodeToLatex(childEls[0]);
-                            const sub = mathmlNodeToLatex(childEls[1]);
-                            return base + '_{' + sub + '}';
+                            return mathmlNodeToLatex(childEls[0]) + '_{' + mathmlNodeToLatex(childEls[1]) + '}';
                         }
                         if (tag === 'msubsup' && childEls.length >= 3) {
+                            return mathmlNodeToLatex(childEls[0]) + '_{' + mathmlNodeToLatex(childEls[1]) + '}^{' + mathmlNodeToLatex(childEls[2]) + '}';
+                        }
+                        if (tag === 'munder' && childEls.length >= 2) {
                             const base = mathmlNodeToLatex(childEls[0]);
-                            const sub = mathmlNodeToLatex(childEls[1]);
-                            const sup = mathmlNodeToLatex(childEls[2]);
-                            return base + '_{' + sub + '}^{' + sup + '}';
+                            const under = mathmlNodeToLatex(childEls[1]);
+                            if (under === '_' || under === '¯' || under === 'ˉ') return '\\\\underline{' + base + '}';
+                            return base + '_{' + under + '}';
+                        }
+                        if (tag === 'munderover' && childEls.length >= 3) {
+                            const base = mathmlNodeToLatex(childEls[0]);
+                            const under = mathmlNodeToLatex(childEls[1]);
+                            const over = mathmlNodeToLatex(childEls[2]);
+                            return base + '_{' + under + '}^{' + over + '}';
                         }
                         if (tag === 'mfrac' && childEls.length >= 2) {
                             return '\\\\frac{' + mathmlNodeToLatex(childEls[0]) + '}{' + mathmlNodeToLatex(childEls[1]) + '}';
@@ -296,48 +435,334 @@ extension DoubaoWebController {
                         }
                         if (tag === 'mover' && childEls.length >= 2) {
                             const base = mathmlNodeToLatex(childEls[0]);
-                            const over = mathmlNodeToLatex(childEls[1]);
+                            const over = (childEls[1].textContent || '').trim();
                             if (over === '¯' || over === 'ˉ' || over === '-') return '\\\\overline{' + base + '}';
                             if (over === '→' || over === '⃗') return '\\\\vec{' + base + '}';
-                            return base;
+                            if (over === '^' || over === 'ˆ') return '\\\\hat{' + base + '}';
+                            if (over === '~' || over === '˜') return '\\\\tilde{' + base + '}';
+                            if (over === '˙' || over === '.') return '\\\\dot{' + base + '}';
+                            return base + '^{' + mathmlNodeToLatex(childEls[1]) + '}';
+                        }
+                        if (tag === 'mfenced') {
+                            const open = node.getAttribute('open') !== null ? node.getAttribute('open') : '(';
+                            const close = node.getAttribute('close') !== null ? node.getAttribute('close') : ')';
+                            return open + joinChildren() + close;
+                        }
+                        if (tag === 'mtable') {
+                            const mrows = Array.from(node.querySelectorAll('mtr')).map(tr => {
+                                return Array.from(tr.querySelectorAll('mtd')).map(td => mathmlNodeToLatex(td)).join(' & ');
+                            }).filter(Boolean);
+                            return mrows.length > 0 ? ('\\\\begin{aligned} ' + mrows.join(' \\\\\\\\ ') + ' \\\\end{aligned}') : joinChildren();
                         }
                         if (tag === 'mo') {
-                            const op = (node.textContent || '').trim();
-                            return (op === '=' || op === '+' || op === '-' || op === '±' || op === ',' || op === '≠' || op === '≈' || op === '≤' || op === '≥') ? (' ' + op + ' ') : op;
+                            const rawOp = (node.textContent || '').trim();
+                            if (rawOp === '∫') return '\\\\int ';
+                            if (rawOp === '∬') return '\\\\iint ';
+                            if (rawOp === '∭') return '\\\\iiint ';
+                            if (rawOp === '∮') return '\\\\oint ';
+                            if (rawOp === '∑') return '\\\\sum ';
+                            if (rawOp === '∏') return '\\\\prod ';
+                            const op = normalizeMathGlyphs(rawOp);
+                            return (op === '=' || op === '+' || op === '-' || op === ',') ? (' ' + op + ' ') : op;
                         }
                         if (tag === 'mi' || tag === 'mn' || tag === 'mtext') {
-                            return (node.textContent || '').trim();
+                            return normalizeMathGlyphs((node.textContent || '').trim());
                         }
                         if (tag === 'semantics') {
                             const ann = node.querySelector('annotation[encoding="application/x-tex"], annotation');
                             if (ann && ann.textContent && ann.textContent.trim()) {
-                                return ann.textContent.trim();
+                                return stripOuterMathDelimiters(ann.textContent.trim());
                             }
                             return childEls.length > 0 ? mathmlNodeToLatex(childEls[0]) : joinChildren();
                         }
                         return joinChildren();
                     }
 
+                    // Layer 4: Visual .katex-html AST Reconstructor (handles Doubao KaTeX output:'html' with zero <math>/<annotation>!)
+                    // Uses CSS style.top physical ordering (smaller/more-negative top = physically higher = numerator/superscript;
+                    // larger/more-positive top = physically lower = denominator/subscript) so fractions & integral limits NEVER flatten or invert!
+                    function parseTopEm(el) {
+                        if (!el || !el.style || !el.style.top) return NaN;
+                        const m = String(el.style.top).match(/-?\\d+(?:\\.\\d+)?/);
+                        return m ? parseFloat(m[0]) : NaN;
+                    }
+
+                    function katexHtmlNodeToLatex(node) {
+                        if (!node) return '';
+                        if (node.nodeType === 3) {
+                            return normalizeMathGlyphs(node.textContent || '');
+                        }
+                        if (node.nodeType !== 1) return '';
+                        const tag = (node.tagName || '').toUpperCase();
+                        if (tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT') return '';
+                        const cl = node.classList;
+                        if (cl && (
+                            cl.contains('katex-mathml') ||
+                            cl.contains('strut') ||
+                            cl.contains('pstrut') ||
+                            cl.contains('vlist-s') ||
+                            cl.contains('frac-line') ||
+                            cl.contains('sqrt-line') ||
+                            cl.contains('hide-tail') ||
+                            cl.contains('nulldelimiter') ||
+                            cl.contains('fontsize-ensurer')
+                        )) {
+                            return '';
+                        }
+
+                        const childrenToLatex = (parent) => Array.from(parent.childNodes || []).map(katexHtmlNodeToLatex).join('');
+
+                        // 4a. Fractions (.mfrac): separate numerator & denominator around .frac-line using CSS style.top
+                        if (cl && cl.contains('mfrac')) {
+                            const vlist = node.querySelector('.vlist');
+                            if (vlist) {
+                                const rows = Array.from(vlist.children || []);
+                                let lineIdx = -1;
+                                const entries = [];
+                                rows.forEach((sp, idx) => {
+                                    if (sp.querySelector('.frac-line') || (sp.classList && sp.classList.contains('frac-line'))) {
+                                        lineIdx = idx;
+                                        return;
+                                    }
+                                    const tex = childrenToLatex(sp).trim();
+                                    if (tex) {
+                                        entries.push({ idx, top: parseTopEm(sp), tex });
+                                    }
+                                });
+                                if (entries.length >= 2) {
+                                    let num = '';
+                                    let den = '';
+                                    const allHaveTop = entries.every(e => !isNaN(e.top));
+                                    if (allHaveTop) {
+                                        entries.sort((a, b) => a.top - b.top);
+                                        num = entries[0].tex;
+                                        den = entries[entries.length - 1].tex;
+                                    } else if (lineIdx >= 0) {
+                                        // KaTeX makeVList emits [denom, frac-line, numer] bottom-to-top
+                                        const before = entries.filter(e => e.idx < lineIdx).map(e => e.tex).join('');
+                                        const after = entries.filter(e => e.idx > lineIdx).map(e => e.tex).join('');
+                                        num = after || entries[0].tex;
+                                        den = before || entries[entries.length - 1].tex;
+                                    } else {
+                                        num = entries[entries.length - 1].tex;
+                                        den = entries[0].tex;
+                                    }
+                                    if (num && den) {
+                                        return '\\\\frac{' + num + '}{' + den + '}';
+                                    }
+                                }
+                            }
+                        }
+
+                        // 4b. Radicals (.sqrt): optional .root index + radical body
+                        if (cl && cl.contains('sqrt')) {
+                            let idxTex = '';
+                            let bodyParts = [];
+                            for (const ch of Array.from(node.children || [])) {
+                                if (ch.classList && ch.classList.contains('root')) {
+                                    idxTex = childrenToLatex(ch).trim();
+                                } else if (ch.classList && ch.classList.contains('sqrt-sign')) {
+                                    continue;
+                                } else {
+                                    const part = katexHtmlNodeToLatex(ch).trim();
+                                    if (part && part !== '√') bodyParts.push(part);
+                                }
+                            }
+                            const body = bodyParts.join('').replace(/^√/, '').trim();
+                            if (body) {
+                                return idxTex ? ('\\\\sqrt[' + idxTex + ']{' + body + '}') : ('\\\\sqrt{' + body + '}');
+                            }
+                        }
+
+                        // 4c. Big operators with stacked limits (.mop.op-limits, e.g. display sum, int, lim)
+                        if (cl && cl.contains('mop') && cl.contains('op-limits')) {
+                            const vlist = node.querySelector('.vlist');
+                            if (vlist) {
+                                const rows = Array.from(vlist.children || []);
+                                const entries = rows.map(sp => {
+                                    const rawTxt = (sp.textContent || '').trim();
+                                    const isOp = !!sp.querySelector('.op-symbol') || /^(∫|∬|∭|∮|∑|∏|lim|max|min|sup|inf)$/.test(rawTxt);
+                                    return { top: parseTopEm(sp), isOp, tex: childrenToLatex(sp).trim() };
+                                }).filter(e => e.tex);
+                                const opEntry = entries.find(e => e.isOp);
+                                if (opEntry) {
+                                    let sup = '';
+                                    let sub = '';
+                                    for (const e of entries) {
+                                        if (e === opEntry) continue;
+                                        if (!isNaN(e.top) && !isNaN(opEntry.top)) {
+                                            if (e.top < opEntry.top) sup = sup ? (sup + ' ' + e.tex) : e.tex;
+                                            else sub = sub ? (sub + ' ' + e.tex) : e.tex;
+                                        }
+                                    }
+                                    return opEntry.tex.trim() + (sub ? ('_{' + sub + '}') : '') + (sup ? ('^{' + sup + '}') : '') + ' ';
+                                }
+                            }
+                        }
+
+                        // 4d. Side-placed scripts (.msupsub, e.g. x^2, x_1, int_1^2, F(x)|_1^2)
+                        if (cl && cl.contains('msupsub')) {
+                            const vt = node.querySelector('.vlist-t');
+                            const vlist = vt ? vt.querySelector('.vlist') : node.querySelector('.vlist');
+                            if (vlist) {
+                                const entries = Array.from(vlist.children || []).map(sp => ({
+                                    top: parseTopEm(sp),
+                                    tex: childrenToLatex(sp).trim()
+                                })).filter(e => e.tex);
+                                if (entries.length >= 2) {
+                                    if (entries.every(e => !isNaN(e.top))) {
+                                        entries.sort((a, b) => a.top - b.top);
+                                        const sup = entries[0].tex;
+                                        const sub = entries[entries.length - 1].tex;
+                                        return '_{' + sub + '}^{' + sup + '}';
+                                    } else {
+                                        // KaTeX bottom-to-top default: [sub, sup]
+                                        return '_{' + entries[0].tex + '}^{' + entries[entries.length - 1].tex + '}';
+                                    }
+                                } else if (entries.length === 1) {
+                                    const only = entries[0];
+                                    const hasDepthRow = !!(vt && vt.classList && vt.classList.contains('vlist-t2'));
+                                    const isSub = hasDepthRow || (!isNaN(only.top) && only.top > -0.15);
+                                    return isSub ? ('_{' + only.tex + '}') : ('^{' + only.tex + '}');
+                                }
+                            }
+                        }
+
+                        // 4e. Overline & Accents (.overline, .accent)
+                        if (cl && cl.contains('overline')) {
+                            const body = childrenToLatex(node).trim();
+                            if (body) return '\\\\overline{' + body + '}';
+                        }
+                        if (cl && cl.contains('accent')) {
+                            const vlist = node.querySelector('.vlist');
+                            if (vlist) {
+                                const hasArrowSvg = !!node.querySelector('.accent-body svg, svg');
+                                const entries = Array.from(vlist.children || []).map(sp => ({
+                                    top: parseTopEm(sp),
+                                    isAcc: !!sp.querySelector('.accent-body'),
+                                    raw: (sp.textContent || '').trim(),
+                                    tex: childrenToLatex(sp).trim()
+                                }));
+                                const baseEntry = entries.find(e => !e.isAcc && e.tex);
+                                const accEntry = entries.find(e => e.isAcc);
+                                if (baseEntry) {
+                                    const accSym = accEntry ? accEntry.raw : '';
+                                    if (hasArrowSvg || accSym.includes('→') || accSym.includes('⃗')) return '\\\\vec{' + baseEntry.tex + '}';
+                                    if (accSym.includes('^') || accSym.includes('ˆ')) return '\\\\hat{' + baseEntry.tex + '}';
+                                    if (accSym.includes('~') || accSym.includes('˜')) return '\\\\tilde{' + baseEntry.tex + '}';
+                                    if (accSym.includes('˙') || accSym.includes('.')) return '\\\\dot{' + baseEntry.tex + '}';
+                                    if (accSym.includes('¯') || accSym.includes('ˉ') || accSym.includes('-')) return '\\\\overline{' + baseEntry.tex + '}';
+                                    return baseEntry.tex;
+                                }
+                            }
+                        }
+
+                        // 4f. Matrices & aligned equation arrays (.mtable)
+                        if (cl && cl.contains('mtable')) {
+                            const cols = Array.from(node.children || []).filter(ch => {
+                                const c = typeof ch.className === 'string' ? ch.className : '';
+                                return c.includes('col-align');
+                            });
+                            if (cols.length > 0) {
+                                const colRows = cols.map(col => {
+                                    const vl = col.querySelector('.vlist');
+                                    if (!vl) return [];
+                                    return Array.from(vl.children || []).map(sp => ({
+                                        top: parseTopEm(sp),
+                                        tex: childrenToLatex(sp).trim()
+                                    })).filter(e => e.tex || !isNaN(e.top));
+                                });
+                                colRows.forEach(arr => {
+                                    if (arr.every(e => !isNaN(e.top))) arr.sort((a, b) => a.top - b.top);
+                                });
+                                const maxRows = colRows.reduce((m, a) => Math.max(m, a.length), 0);
+                                const outRows = [];
+                                for (let r = 0; r < maxRows; r++) {
+                                    const cells = colRows.map(col => (col[r] && col[r].tex) ? col[r].tex : '');
+                                    if (cells.some(Boolean)) outRows.push(cells.join(' & '));
+                                }
+                                if (outRows.length > 0) {
+                                    return '\\\\begin{aligned} ' + outRows.join(' \\\\\\\\ ') + ' \\\\end{aligned}';
+                                }
+                            }
+                        }
+
+                        // 4g. Relational / binary operators spacing
+                        if (cl && (cl.contains('mrel') || cl.contains('mbin'))) {
+                            const op = childrenToLatex(node).trim();
+                            return op ? (' ' + op + ' ') : '';
+                        }
+                        if (cl && cl.contains('mspace')) {
+                            return ' ';
+                        }
+
+                        return childrenToLatex(node);
+                    }
+
                     function extractTexFromMathContainer(el) {
                         if (!el) return '';
-                        let tex = (el.getAttribute('data-latex') || el.getAttribute('data-formula') || el.getAttribute('data-tex') || el.getAttribute('data-math') || el.getAttribute('data-raw') || '').trim();
+                        // Priority 1: Live-DOM captured React Fiber or parent-wrapper LaTeX
+                        let tex = stripOuterMathDelimiters(el.getAttribute('data-inknote-tex') || '');
+                        // Priority 2: Explicit data attributes on element or descendants
+                        if (!tex) {
+                            tex = stripOuterMathDelimiters(
+                                el.getAttribute('data-latex') ||
+                                el.getAttribute('data-formula') ||
+                                el.getAttribute('data-tex') ||
+                                el.getAttribute('data-math') ||
+                                el.getAttribute('data-raw') ||
+                                el.getAttribute('data-value') || ''
+                            );
+                        }
+                        if (!tex) {
+                            const attrChild = el.querySelector('[data-inknote-tex], [data-latex], [data-formula], [data-tex], [data-math]');
+                            if (attrChild) {
+                                tex = stripOuterMathDelimiters(
+                                    attrChild.getAttribute('data-inknote-tex') ||
+                                    attrChild.getAttribute('data-latex') ||
+                                    attrChild.getAttribute('data-formula') ||
+                                    attrChild.getAttribute('data-tex') ||
+                                    attrChild.getAttribute('data-math') || ''
+                                );
+                            }
+                        }
+                        // Priority 3: Standard KaTeX/MathJax <annotation encoding="application/x-tex">
                         if (!tex) {
                             const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
-                            if (ann && ann.textContent) tex = ann.textContent.trim();
+                            if (ann && ann.textContent) tex = stripOuterMathDelimiters(ann.textContent);
                         }
+                        // Priority 4: MathML <math> AST reconstruction (including <munderover>/<munder>/<mfrac>)
                         if (!tex) {
                             const mathEl = el.tagName && el.tagName.toLowerCase() === 'math' ? el : el.querySelector('math');
                             if (mathEl) {
                                 tex = mathmlNodeToLatex(mathEl).replace(/\\s{2,}/g, ' ').trim();
                             }
                         }
+                        // Priority 5: Pure visual .katex-html AST reconstruction (zero flattening of fractions or integral limits!)
                         if (!tex) {
-                            // Flatten visual KaTeX HTML cleanly into single line without vertical breaks
-                            const cloneVisual = el.cloneNode(true);
-                            cloneVisual.querySelectorAll('.katex-mathml').forEach(m => m.remove());
-                            tex = (cloneVisual.textContent || '').replace(/[\\r\\n]+/g, '').replace(/\\s{2,}/g, ' ').trim();
+                            const khtml = (el.classList && el.classList.contains('katex-html')) ? el : (el.querySelector('.katex-html') || el);
+                            tex = katexHtmlNodeToLatex(khtml).replace(/[\\r\\n]+/g, ' ').replace(/\\s{2,}/g, ' ').trim();
                         }
                         return tex;
+                    }
+
+                    function isSoleFormulaInBlock(el) {
+                        const parent = el.parentElement;
+                        if (!parent || parent === tmp) return false;
+                        const pTag = (parent.tagName || '').toUpperCase();
+                        if (pTag !== 'P' && pTag !== 'DIV' && pTag !== 'SECTION') return false;
+                        // Ensure parent holds no other significant text or second formula outside this node
+                        for (const sib of Array.from(parent.childNodes || [])) {
+                            if (sib === el) continue;
+                            if (sib.nodeType === 3) {
+                                if ((sib.textContent || '').trim().length > 0) return false;
+                            } else if (sib.nodeType === 1) {
+                                const st = (sib.tagName || '').toUpperCase();
+                                if (st === 'BR') continue;
+                                if ((sib.textContent || '').trim().length > 0) return false;
+                            }
+                        }
+                        return true;
                     }
 
                     tmp.querySelectorAll('.katex-display, [class*="math-display"], [class*="formula-block"]').forEach(el => {
@@ -353,16 +778,17 @@ extension DoubaoWebController {
                         if (!tmp.contains(el)) return;
                         const tex = extractTexFromMathContainer(el);
                         if (tex) {
-                            el.replaceWith(document.createTextNode('$' + tex + '$'));
+                            const promoteBlock = isSoleFormulaInBlock(el);
+                            el.replaceWith(document.createTextNode(promoteBlock ? ('\\n\\n$$' + tex + '$$\\n\\n') : ('$' + tex + '$')));
                         } else {
                             el.remove();
                         }
                     });
                     tmp.querySelectorAll('mjx-container, math, [data-latex], [data-formula], [data-tex], [data-math], script[type*="math/tex"]').forEach(el => {
                         if (!tmp.contains(el)) return;
-                        let tex = (el.tagName === 'SCRIPT') ? (el.textContent || '').trim() : extractTexFromMathContainer(el);
+                        let tex = (el.tagName === 'SCRIPT') ? stripOuterMathDelimiters(el.textContent || '') : extractTexFromMathContainer(el);
                         if (tex) {
-                            const isDisplay = el.getAttribute('display') === 'block' || el.getAttribute('display') === 'true' || (el.getAttribute('type') || '').includes('mode=display') || (typeof el.className === 'string' && el.className.includes('display'));
+                            const isDisplay = el.getAttribute('display') === 'block' || el.getAttribute('display') === 'true' || (el.getAttribute('type') || '').includes('mode=display') || (typeof el.className === 'string' && el.className.includes('display')) || isSoleFormulaInBlock(el);
                             el.replaceWith(document.createTextNode(isDisplay ? ('\\n\\n$$' + tex + '$$\\n\\n') : ('$' + tex + '$')));
                         }
                     });
@@ -523,7 +949,7 @@ extension DoubaoWebController {
                 // Robustly separates Doubao's reasoning/thinking card (even under hashed/obfuscated CSS class names)
                 // from the actual assistant answer across single or multiple content blocks.
                 function splitReasoningAndAnswer(liveNode) {
-                    const cloned = liveNode.cloneNode(true);
+                    const cloned = cloneWithMathAnnotations(liveNode);
                     const reasoningParts = [];
                     const seenReasoning = new Set();
                     let statusHint = '';
@@ -1201,7 +1627,7 @@ extension DoubaoWebController {
                 for (const entry of combined.slice(-30)) {
                     const hasImg = !!entry.el.querySelector('img[src^="http"], img[src^="blob:"], img[src^="data:"]');
                     if (entry.isUser) {
-                        const txt = convertDomToCleanMarkdown(entry.el.cloneNode(true));
+                        const txt = convertDomToCleanMarkdown(cloneWithMathAnnotations(entry.el));
                         if (!txt && !hasImg) continue;
                         items.push({
                             isUser: true,
@@ -1247,8 +1673,11 @@ extension DoubaoWebController {
 
         let parsed: [AIMessage] = rawItems.compactMap { dict in
             let isUser = (dict["isUser"] as? Bool) ?? ((dict["isUser"] as? NSNumber)?.boolValue ?? false)
-            let rawContent = ((dict["content"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var rawContent = ((dict["content"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let rawReasoning = ((dict["reasoning"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if isUser {
+                rawContent = Self.stripInjectedFormatWrappersFromUserPrompt(rawContent)
+            }
             guard !rawContent.isEmpty else { return nil }
             let hasImg = (dict["hasImg"] as? Bool) ?? ((dict["hasImg"] as? NSNumber)?.boolValue ?? false)
             let repaired = isUser ? rawContent : Self.repairBrokenMathLines(rawContent)
@@ -1262,6 +1691,24 @@ extension DoubaoWebController {
             )
         }
         return parsed
+    }
+
+    private static let formatGuardrailFooter = "【排版提醒】请按 `## 题目识别 / ## 思路拆解 / ## 关键步骤 / ## 最终结论 / ## 易错提醒` 分块输出；所有分数必须用 `\\frac{分子}{分母}`、定积分用 `\\int_{下限}^{上限}`、所有变量幂次下标必须用标准 LaTeX `$...$` 或独立行 `$$...$$` 包裹，切勿裸写 `x2` 或在 `$...$` 外套 `**`。"
+
+    private static func stripInjectedFormatWrappersFromUserPrompt(_ raw: String) -> String {
+        var out = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if out.hasPrefix("【InkNote 输出格式规范】"),
+           let sepRange = out.range(of: "\n\n---\n\n") {
+            out = String(out[sepRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let ctxRange = out.range(of: "【InkNote 画布内容】"),
+           let sepRange = out.range(of: "\n\n---\n\n", range: ctxRange.upperBound..<out.endIndex) {
+            out = String(out[sepRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let footRange = out.range(of: "\n\n【排版提醒】") {
+            out = String(out[..<footRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return out
     }
 
     private static func isTransientThinkingOrPlaceholderReply(_ text: String) -> Bool {
@@ -1304,11 +1751,25 @@ extension DoubaoWebController {
     /// Safety net for web math DOMs that split a single formula across multiple 1–6 char lines
     /// (e.g. "x\n2\n=i\n2" -> "$$x^{2} = i^{2}$$" or "x\n1\n=i,x\n2\n=-i" -> "$$x_{1} = i, x_{2} = -i$$").
     static func repairBrokenMathLines(_ input: String) -> String {
-        let lines = input.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var preCleaned = input.replacingOccurrences(of: "\r\n", with: "\n")
+        // Unwrap redundant bold markers around LaTeX delimiters (prevents **$[1,2]** -> ****[1,2]**** artifacts)
+        if preCleaned.contains("**$") {
+            if let rxBlock = try? NSRegularExpression(pattern: #"\*\*\s*(\$\$[^$]+\$\$)\s*\*\*"#) {
+                let ns = preCleaned as NSString
+                preCleaned = rxBlock.stringByReplacingMatches(in: preCleaned, range: NSRange(location: 0, length: ns.length), withTemplate: "$1")
+            }
+            if let rxInline = try? NSRegularExpression(pattern: #"\*\*\s*(\$[^$\n]+\$)\s*\*\*"#) {
+                let ns = preCleaned as NSString
+                preCleaned = rxInline.stringByReplacingMatches(in: preCleaned, range: NSRange(location: 0, length: ns.length), withTemplate: "$1")
+            }
+        }
+        let lines = preCleaned.components(separatedBy: "\n")
         var output: [String] = []
         var idx = 0
         var inCodeBlock = false
         var inMathBlock = false
+
+        let flattenedIntegralRegex = try? NSRegularExpression(pattern: #"^(?:\*\*)?\$?∫([0-9a-zA-Z])([0-9a-zA-Z])(.+?d[xytuvsθφ](?:.*)?)\$?(?:\*\*)?$"#)
 
         func isShortMathFragment(_ line: String) -> Bool {
             let t = line.trimmingCharacters(in: .whitespaces)
@@ -1345,6 +1806,23 @@ extension DoubaoWebController {
                 output.append(raw)
                 idx += 1
                 continue
+            }
+            if !inCodeBlock && !inMathBlock,
+               let intRx = flattenedIntegralRegex {
+                let nsLine = trimmed as NSString
+                if let m = intRx.firstMatch(in: trimmed, range: NSRange(location: 0, length: nsLine.length)),
+                   m.numberOfRanges >= 4 {
+                    let lo = nsLine.substring(with: m.range(at: 1))
+                    let hi = nsLine.substring(with: m.range(at: 2))
+                    var body = nsLine.substring(with: m.range(at: 3)).trimmingCharacters(in: .whitespaces)
+                    if let powRx = try? NSRegularExpression(pattern: #"([a-zA-Z])([2-9])(?=\s*(?:d[xytuv]|[\+\-\=\)]|$))"#) {
+                        let nsBody = body as NSString
+                        body = powRx.stringByReplacingMatches(in: body, range: NSRange(location: 0, length: nsBody.length), withTemplate: "$1^{$2}")
+                    }
+                    output.append("$$\\int_{\(lo)}^{\(hi)} \(body)$$")
+                    idx += 1
+                    continue
+                }
             }
             if inCodeBlock || inMathBlock || !isShortMathFragment(trimmed) {
                 output.append(raw)
@@ -1484,8 +1962,12 @@ extension DoubaoWebController {
         // Build clean outgoing payload sent to Doubao web (keep casual greetings lightweight!)
         let isCasual = (attachedImage == nil && !isMindMap && Self.isCasualShortPrompt(userPrompt))
         var payloadSections: [String] = []
-        let cleanAdapt = adaptationPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !isCasual && !hasSentSessionAdaptation && !cleanAdapt.isEmpty {
+        var cleanAdapt = adaptationPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanAdapt.hasPrefix("你现在作为 iPad 笔记软件 InkNote 的结构化学习引擎") && !cleanAdapt.contains("\\frac{分子}{分母}") {
+            cleanAdapt = AppSettings.defaultDoubaoAdaptationPrompt
+        }
+        let injectedFullAdapt = (!isCasual && !hasSentSessionAdaptation && !cleanAdapt.isEmpty)
+        if injectedFullAdapt {
             payloadSections.append("【InkNote 输出格式规范】\n\(cleanAdapt)")
         }
         let cleanContext = canvasContext.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1497,6 +1979,8 @@ extension DoubaoWebController {
         }
         if isMindMap {
             payloadSections.append("【要求】请仅输出标准 Markdown 思维导图层级（# 主题 / ## 分支 / - 要点），不要多余开场白或代码块围栏。\n\n\(userPrompt)")
+        } else if !isCasual && !injectedFullAdapt && !userPrompt.contains("\\frac{分子}{分母}") {
+            payloadSections.append("\(userPrompt)\n\n\(Self.formatGuardrailFooter)")
         } else {
             payloadSections.append(userPrompt)
         }

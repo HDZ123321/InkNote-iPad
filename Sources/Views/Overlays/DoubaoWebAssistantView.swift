@@ -1113,200 +1113,17 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         let js = """
         (function() {
             try {
+                \(Self.sharedDomExtractionHelpersJS)
+
                 function isVisible(el) {
-                    if (!el) return false;
-                    const style = window.getComputedStyle(el);
-                    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.05) return false;
-                    const r = el.getBoundingClientRect();
-                    return r.width > 20 && r.height > 8;
-                }
-
-                function isComposerOrChrome(el) {
-                    if (!el) return true;
-                    if (el.closest('textarea, input, [contenteditable="true"], [class*="input-box"], [class*="composer"], [class*="chat-input"], nav, header, footer, aside')) {
-                        return true;
-                    }
-                    if (el.querySelector('textarea, [contenteditable="true"]')) {
-                        return true;
-                    }
-                    return false;
-                }
-
-                function isUserMessageNode(el) {
-                    if (!el) return false;
-                    let cur = el;
-                    for (let i = 0; i < 4 && cur; i++) {
-                        const tid = (cur.getAttribute && (cur.getAttribute('data-testid') || '') || '').toLowerCase();
-                        const role = (cur.getAttribute && (cur.getAttribute('data-role') || '') || '').toLowerCase();
-                        const cls = (typeof cur.className === 'string' ? cur.className : '').toLowerCase();
-                        if (role === 'user' || tid.includes('send_message') || tid.includes('send-message') || tid.includes('user_message') || cls.includes('user-message') || cls.includes('self-message') || cls.includes('human-message')) {
-                            return true;
-                        }
-                        if (role === 'assistant' || tid.includes('receive_message') || cls.includes('bot-message') || cls.includes('ai-message')) {
-                            return false;
-                        }
-                        cur = cur.parentElement;
-                    }
-                    return false;
-                }
-
-                function extractCleanMathText(rootNode) {
-                    const tmp = document.createElement('div');
-                    tmp.style.cssText = 'position:fixed; left:-99999px; top:0; white-space:pre-wrap;';
-                    tmp.appendChild(rootNode);
-
-                    // Strip non-content UI controls inside message bubbles (copy/like/regenerate bars)
-                    tmp.querySelectorAll('button, [role="button"], [class*="action-bar"], [class*="message-action"], [class*="toolbar"], [class*="footer-action"], [class*="feedback"], style, script:not([type*="math/tex"])').forEach(el => {
-                        el.remove();
-                    });
-
-                    // 1. KaTeX display & inline math via <annotation encoding="application/x-tex"> (dedup fallback when annotation missing)
-                    tmp.querySelectorAll('.katex-display').forEach(el => {
-                        if (!tmp.contains(el)) return;
-                        const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
-                        const tex = ann && ann.textContent ? ann.textContent.trim() : '';
-                        if (tex) {
-                            el.replaceWith(document.createTextNode('\\n\\n$$' + tex + '$$\\n\\n'));
-                        } else {
-                            el.querySelectorAll('.katex-mathml').forEach(m => m.remove());
-                        }
-                    });
-                    tmp.querySelectorAll('.katex').forEach(el => {
-                        if (!tmp.contains(el)) return;
-                        const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
-                        const tex = ann && ann.textContent ? ann.textContent.trim() : '';
-                        if (tex) {
-                            el.replaceWith(document.createTextNode('$' + tex + '$'));
-                        } else {
-                            el.querySelectorAll('.katex-mathml').forEach(m => m.remove());
-                        }
-                    });
-
-                    // 2. MathJax / data-latex / data-formula / data-tex / math/tex scripts
-                    tmp.querySelectorAll('mjx-container, [data-latex], [data-formula], [data-tex], script[type*="math/tex"]').forEach(el => {
-                        let tex = (el.getAttribute('data-latex') || el.getAttribute('data-formula') || el.getAttribute('data-tex') || '').trim();
-                        if (!tex) {
-                            const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
-                            if (ann && ann.textContent) tex = ann.textContent.trim();
-                        }
-                        if (!tex && el.tagName === 'SCRIPT') {
-                            tex = (el.textContent || '').trim();
-                        }
-                        if (tex) {
-                            const isDisplay = el.getAttribute('display') === 'true' || (el.getAttribute('type') || '').includes('mode=display') || (typeof el.className === 'string' && el.className.includes('display'));
-                            el.replaceWith(document.createTextNode(isDisplay ? ('\\n\\n$$' + tex + '$$\\n\\n') : ('$' + tex + '$')));
-                        }
-                    });
-
-                    // Remove residual decorative SVG icons
-                    tmp.querySelectorAll('svg').forEach(el => el.remove());
-
-                    // 3. Preserve explicit line breaks and horizontal dividers
-                    tmp.querySelectorAll('br').forEach(br => br.replaceWith(document.createTextNode('\\n')));
-                    tmp.querySelectorAll('hr').forEach(hr => hr.replaceWith(document.createTextNode('\\n\\n---\\n\\n')));
-
-                    // 4. Preserve Markdown headings, code blocks, tables, blockquotes, lists, and paragraphs with clean \\n\\n boundaries
-                    tmp.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach(h => {
-                        const level = parseInt(h.tagName.substring(1), 10) || 2;
-                        const content = (h.textContent || '').trim();
-                        if (content) {
-                            h.replaceWith(document.createTextNode('\\n\\n' + '#'.repeat(level) + ' ' + content + '\\n\\n'));
-                        }
-                    });
-
-                    tmp.querySelectorAll('pre').forEach(pre => {
-                        const codeEl = pre.querySelector('code');
-                        let lang = '';
-                        if (codeEl && typeof codeEl.className === 'string') {
-                            const m = codeEl.className.match(/language-([A-Za-z0-9_+#-]+)/);
-                            if (m && m[1]) lang = m[1];
-                        }
-                        const code = (codeEl ? (codeEl.textContent || '') : (pre.textContent || '')).trim();
-                        if (code) {
-                            pre.replaceWith(document.createTextNode('\\n\\n```' + lang + '\\n' + code + '\\n```\\n\\n'));
-                        }
-                    });
-
-                    tmp.querySelectorAll('table').forEach(tbl => {
-                        const rows = Array.from(tbl.querySelectorAll('tr')).map(tr => {
-                            const cells = Array.from(tr.querySelectorAll('th, td')).map(c => (c.textContent || '').replace(/\\s+/g, ' ').trim());
-                            return cells.length ? ('| ' + cells.join(' | ') + ' |') : '';
-                        }).filter(Boolean);
-                        if (rows.length) {
-                            tbl.replaceWith(document.createTextNode('\\n\\n' + rows.join('\\n') + '\\n\\n'));
-                        }
-                    });
-
-                    // Convert <li> innermost-first so nested lists keep parent items and proper indentation
-                    const listItems = Array.from(tmp.querySelectorAll('li')).reverse();
-                    listItems.forEach(li => {
-                        if (!tmp.contains(li)) return;
-                        li.querySelectorAll('p').forEach(lp => lp.append(document.createTextNode('\\n')));
-                        const content = (li.textContent || '').trim();
-                        if (content) {
-                            let depth = 0;
-                            let p = li.parentElement;
-                            while (p && p !== tmp) {
-                                if (p.tagName === 'UL' || p.tagName === 'OL') depth++;
-                                p = p.parentElement;
-                            }
-                            const indent = '  '.repeat(Math.max(0, depth - 1));
-                            li.replaceWith(document.createTextNode('\\n' + indent + '- ' + content));
-                        }
-                    });
-
-                    // Wrap top-level lists with blank lines so lists stay separated from surrounding paragraphs
-                    Array.from(tmp.querySelectorAll('ul, ol')).forEach(list => {
-                        if (!tmp.contains(list)) return;
-                        if (list.parentElement && list.parentElement.closest('ul, ol')) return;
-                        const content = (list.textContent || '').trim();
-                        if (content) {
-                            list.replaceWith(document.createTextNode('\\n\\n' + content + '\\n\\n'));
-                        }
-                    });
-
-                    // Guarantee distinct <p> / paragraph blocks stay separated by \\n\\n instead of merging
-                    Array.from(tmp.querySelectorAll('p, [class*="paragraph"]')).reverse().forEach(p => {
-                        if (!tmp.contains(p)) return;
-                        if (p.querySelector('p, [class*="paragraph"], ul, ol, pre, table, blockquote, h1, h2, h3, h4, h5, h6')) return;
-                        const content = (p.textContent || '').trim();
-                        if (content) {
-                            p.replaceWith(document.createTextNode('\\n\\n' + content + '\\n\\n'));
-                        } else {
-                            p.remove();
-                        }
-                    });
-
-                    // Process blockquotes AFTER inner lists & paragraphs so multi-line quotes preserve structure
-                    Array.from(tmp.querySelectorAll('blockquote')).reverse().forEach(bq => {
-                        if (!tmp.contains(bq)) return;
-                        const rawQuote = (bq.textContent || '').trim();
-                        if (rawQuote) {
-                            const quoted = rawQuote.split(/\\r?\\n/).map(line => line.trim() ? ('> ' + line.trim()) : '>').join('\\n');
-                            bq.replaceWith(document.createTextNode('\\n\\n' + quoted + '\\n\\n'));
-                        }
-                    });
-
-                    document.body.appendChild(tmp);
-                    let text = '';
-                    try {
-                        text = (tmp.innerText || tmp.textContent || '').trim();
-                    } finally {
-                        tmp.remove();
-                    }
-                    return text
-                        .replace(/\\r\\n?/g, '\\n')
-                        .replace(/[ \\t]+\\n/g, '\\n')
-                        .replace(/\\n[ \\t]+(?=\\n)/g, '\\n')
-                        .replace(/\\n{3,}/g, '\\n\\n')
-                        .trim();
+                    return isVisibleBox(el, 20, 8);
                 }
 
                 // Priority 0: User highlighted selection
                 const sel = window.getSelection ? window.getSelection() : null;
                 const selText = (sel ? (sel.toString() || '') : '').trim();
                 if (selText.length >= 2 && sel && sel.rangeCount > 0) {
-                    const cleaned = extractCleanMathText(sel.getRangeAt(0).cloneContents());
+                    const cleaned = convertDomToCleanMarkdown(sel.getRangeAt(0).cloneContents());
                     return {
                         text: cleaned || selText.replace(/\\n{3,}/g, '\\n\\n'),
                         fromSelection: true,
@@ -1354,7 +1171,8 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                 }
 
                 if (bestNode) {
-                    const cleaned = extractCleanMathText(bestNode.cloneNode(true));
+                    const split = splitReasoningAndAnswer(bestNode);
+                    const cleaned = (split.answer || '').trim();
                     if (cleaned.length >= 2) {
                         return {
                             text: cleaned,
@@ -1365,7 +1183,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                     }
                 }
 
-                const isGenerating = !!document.querySelector('[data-testid*="stop"], [class*="generating"], [class*="typing"], [class*="loading-dot"]');
+                const isGenerating = !!document.querySelector('[data-testid*="stop_btn"], [data-testid*="stop-btn"], button[aria-label*="停止"]');
                 if (document.readyState !== 'complete' || isGenerating) {
                     return { text: '', fromSelection: false, reason: 'still_loading', selector: '' };
                 }
@@ -1384,8 +1202,9 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
             let selector = dict?["selector"] as? String
             Task { @MainActor in
                 if let raw, !raw.isEmpty {
-                    let formatted = AIFormulaExtractor.normalizeParagraphSpacing(raw)
-                    completion(ScrapeResult(text: formatted.isEmpty ? raw : formatted, fromSelection: fromSel, reason: reason, matchedSelector: selector))
+                    let repaired = Self.repairBrokenMathLines(raw)
+                    let formatted = AIFormulaExtractor.normalizeParagraphSpacing(repaired)
+                    completion(ScrapeResult(text: formatted.isEmpty ? repaired : formatted, fromSelection: fromSel, reason: reason, matchedSelector: selector))
                 } else {
                     completion(ScrapeResult(text: nil, fromSelection: false, reason: reason, matchedSelector: selector))
                 }
@@ -2111,7 +1930,7 @@ enum AIFormulaExtractor {
         for _ in 0..<5 {
             let prev = result
             result = replacingRegex(#"\\(?:text|mathrm|mathbf|operatorname|boldsymbol)\{([^{}]+)\}"#, in: result, with: "$1")
-            result = replacingRegex(#"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}"#, in: result, with: "($1)/($2)")
+            result = replaceBalancedFractions(in: result)
             result = replacingRegex(#"\\sqrt\[3\]\{([^{}]+)\}"#, in: result, with: "∛($1)")
             result = replacingRegex(#"\\sqrt\[4\]\{([^{}]+)\}"#, in: result, with: "∜($1)")
             result = replaceNthRoots(in: result)
@@ -2227,6 +2046,56 @@ enum AIFormulaExtractor {
         "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
         "n": "ₙ", "i": "ᵢ", "j": "ⱼ", "k": "ₖ", "+": "₊", "-": "₋"
     ]
+
+    private static func replaceBalancedFractions(in text: String) -> String {
+        guard text.contains("frac{") else { return text }
+        let chars = Array(text)
+        var out = ""
+        var i = 0
+        func readGroup(from start: Int) -> (content: String, next: Int)? {
+            var idx = start
+            while idx < chars.count && chars[idx] == " " { idx += 1 }
+            guard idx < chars.count && chars[idx] == "{" else { return nil }
+            idx += 1
+            var depth = 1
+            var buf = ""
+            while idx < chars.count && depth > 0 {
+                let c = chars[idx]
+                idx += 1
+                if c == "{" { depth += 1; buf.append(c) }
+                else if c == "}" { depth -= 1; if depth > 0 { buf.append(c) } }
+                else { buf.append(c) }
+            }
+            return depth == 0 ? (buf, idx) : nil
+        }
+        while i < chars.count {
+            if chars[i] == "\\" {
+                let prefixes = ["\\dfrac", "\\tfrac", "\\cfrac", "\\frac"]
+                var matchedLen = 0
+                for p in prefixes {
+                    let pa = Array(p)
+                    if i + pa.count <= chars.count && Array(chars[i..<(i + pa.count)]) == pa {
+                        matchedLen = pa.count
+                        break
+                    }
+                }
+                if matchedLen > 0,
+                   let g1 = readGroup(from: i + matchedLen),
+                   let g2 = readGroup(from: g1.next) {
+                    let n = g1.content.trimmingCharacters(in: .whitespaces)
+                    let d = g2.content.trimmingCharacters(in: .whitespaces)
+                    let wrapN = (n.count == 1 || n.allSatisfy { $0.isNumber || $0.isLetter }) ? n : "(\(n))"
+                    let wrapD = (d.count == 1 || d.allSatisfy { $0.isNumber || $0.isLetter }) ? d : "(\(d))"
+                    out += "\(wrapN)/\(wrapD)"
+                    i = g2.next
+                    continue
+                }
+            }
+            out.append(chars[i])
+            i += 1
+        }
+        return out
+    }
 
     private static func replaceNthRoots(in text: String) -> String {
         guard let regex = cachedRegex(#"\\sqrt\[([0-9A-Za-z+-]+)\]\{([^{}]+)\}"#) else { return text }
