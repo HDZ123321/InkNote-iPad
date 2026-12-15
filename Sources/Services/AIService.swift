@@ -213,6 +213,7 @@ enum AIServiceError: LocalizedError {
     case invalidURL
     case httpError(Int, String)
     case emptyResponse
+    case visionUnsupported(String)
 
     var errorDescription: String? {
         switch self {
@@ -224,6 +225,8 @@ enum AIServiceError: LocalizedError {
             return "请求失败 (HTTP \(code))：\(String(body.prefix(240)))"
         case .emptyResponse:
             return "AI 未返回有效内容，请稍后重试。"
+        case .visionUnsupported(let model):
+            return "当前配置的模型「\(model)」不支持图片视觉识图，无法读取套索截图。请在「AI 设置」中切换多模态识图模型（如 gpt-4o-mini / gpt-4o / gemini-2.5-flash / qwen-vl-max），或点击顶部切换至「网页豆包」直接发图！"
         }
     }
 }
@@ -266,7 +269,7 @@ enum AIService {
             || lower.contains("r1")
     }
 
-    static func encodeImageAsJPEGDataURL(_ image: UIImage, maxDimension: CGFloat = 1280, quality: CGFloat = 0.78) -> String? {
+    static func encodeImageAsJPEGDataURL(_ image: UIImage, maxDimension: CGFloat = 1600, quality: CGFloat = 0.86) -> String? {
         let rawSize = image.size
         guard rawSize.width > 4, rawSize.height > 4 else { return nil }
         let maxSide = max(rawSize.width, rawSize.height)
@@ -440,12 +443,12 @@ enum AIService {
         userPrompt: String,
         canvasContext: String,
         attachedImage: UIImage? = nil,
+        requireVision: Bool = false,
         settings: AppSettings,
         onPartial: @MainActor (String, String?) -> Void
     ) async throws -> AIStreamResult {
-        let encodedImageURL: String? = (attachedImage != nil && settings.aiVisionEnabled)
-            ? encodeImageAsJPEGDataURL(attachedImage!)
-            : nil
+        // When an explicit image (e.g. Lasso selection screenshot or canvas snapshot) is attached, ALWAYS send it as vision image!
+        let encodedImageURL: String? = attachedImage.flatMap { encodeImageAsJPEGDataURL($0) }
 
         do {
             let result = try await executeChatRequest(
@@ -459,6 +462,10 @@ enum AIService {
             )
             return AIStreamResult(answer: result.answer, reasoning: result.reasoning, didFallbackFromVision: false)
         } catch let AIServiceError.httpError(code, body) where encodedImageURL != nil && isVisionUnsupportedError(statusCode: code, body: body) {
+            if requireVision {
+                DiagnosticsService.log(.feature, level: .warn, source: "AI", "当前模型「\(settings.aiModel)」不支持套索图片识图 (HTTP \(code))，已中止回退防止误导")
+                throw AIServiceError.visionUnsupported(settings.aiModel)
+            }
             DiagnosticsService.log(.feature, level: .warn, source: "AI", "当前模型不支持图片视觉输入 (HTTP \(code))，已自动回退为纯文字上下文重试")
             let fallbackResult = try await executeChatRequest(
                 history: history,

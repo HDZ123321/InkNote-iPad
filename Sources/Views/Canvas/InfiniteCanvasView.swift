@@ -904,14 +904,14 @@ final class InfiniteCanvasController: ObservableObject {
         }
     }
 
-    /// Captures a composite image of a lassoed canvas region (preserving underlying PDFs/images/cards AND strokes).
+    /// Captures a high-clarity composite image of a lassoed canvas region (preserving underlying PDFs/images/cards AND strokes).
     /// Falls back cleanly to direct `PKDrawing` rasterization if the region is off-screen.
     func captureCanvasRegionImage(
         _ canvasRect: CGRect,
         fallbackDrawing: PKDrawing,
         backgroundColor: UIColor
     ) -> UIImage? {
-        let padded = canvasRect.insetBy(dx: -20, dy: -20)
+        let padded = canvasRect.insetBy(dx: -24, dy: -24)
         if let sv = scrollView,
            let host = sv.superview,
            host.bounds.width > 40,
@@ -925,9 +925,9 @@ final class InfiniteCanvasController: ObservableObject {
                 height: abs(bottomRight.y - topLeft.y)
             ).intersection(host.bounds)
 
-            if screenRect.width >= 36, screenRect.height >= 36 {
+            if screenRect.width >= 24, screenRect.height >= 24 {
                 let format = UIGraphicsImageRendererFormat()
-                format.scale = min(2.0, 1400.0 / max(screenRect.width, screenRect.height, 1.0))
+                format.scale = max(1.5, min(2.5, 1800.0 / max(screenRect.width, screenRect.height, 1.0)))
                 format.opaque = true
                 let renderer = UIGraphicsImageRenderer(size: screenRect.size, format: format)
                 return renderer.image { ctx in
@@ -942,7 +942,7 @@ final class InfiniteCanvasController: ObservableObject {
         guard padded.width > 8, padded.height > 8, padded.width.isFinite, padded.height.isFinite else {
             return nil
         }
-        let scale = max(1.0, min(2.0, 1280.0 / max(padded.width, padded.height, 1.0)))
+        let scale = max(1.5, min(2.5, 1600.0 / max(padded.width, padded.height, 1.0)))
         let strokeImg = fallbackDrawing.image(from: padded, scale: scale)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
@@ -1215,14 +1215,14 @@ struct InfiniteCanvasView: UIViewRepresentable {
         let pkCanvas = hostView.pkCanvas
         let coord = context.coordinator
 
-        let minZoom: CGFloat = draft.sizePreset == .infinite ? 0.15 : 0.25
+        let minZoom: CGFloat = 0.15
         let maxZoom: CGFloat = 5.0
 
         coord.scrollDelegateProxy.owner = coord
         scrollView.delegate = coord.scrollDelegateProxy
         scrollView.minimumZoomScale = minZoom
         scrollView.maximumZoomScale = maxZoom
-        scrollView.bouncesZoom = true
+        scrollView.bouncesZoom = false
         scrollView.delaysContentTouches = false
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
@@ -1297,6 +1297,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
         // 3. Native Screen-Sized Apple PencilKit Overlay (zooms its own PKTiledView natively for 500% vector sharpness!)
         pkCanvas.minimumZoomScale = minZoom
         pkCanvas.maximumZoomScale = maxZoom
+        pkCanvas.bouncesZoom = false
         pkCanvas.contentSize = canvasSize
         pkCanvas.contentInsetAdjustmentBehavior = .never
         pkCanvas.isScrollEnabled = !isCanvasLocked
@@ -1446,10 +1447,12 @@ struct InfiniteCanvasView: UIViewRepresentable {
         let coord = context.coordinator
         coord.parent = self
 
-        let minZoom: CGFloat = draft.sizePreset == .infinite ? 0.15 : 0.25
+        let minZoom: CGFloat = 0.15
         scrollView.backgroundColor = deskBackgroundColor
         scrollView.minimumZoomScale = minZoom
+        scrollView.bouncesZoom = false
         pkCanvas.minimumZoomScale = minZoom
+        pkCanvas.bouncesZoom = false
         let decel: UIScrollView.DecelerationRate = (settings.scrollSensitivity == .slow) ? .normal : .fast
         scrollView.decelerationRate = decel
         pkCanvas.decelerationRate = decel
@@ -2144,11 +2147,13 @@ struct InfiniteCanvasView: UIViewRepresentable {
             guard let sv = scrollView, let pk = pkCanvas else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            if abs(sv.zoomScale - pk.zoomScale) > 0.0005 {
-                sv.zoomScale = pk.zoomScale
+            let clampedScale = max(sv.minimumZoomScale, min(sv.maximumZoomScale, pk.zoomScale))
+            if abs(sv.zoomScale - clampedScale) > 0.0005 {
+                sv.zoomScale = clampedScale
             }
-            applyCanvasInsetsIfNeeded(in: sv)
-            if pk.contentInset != sv.contentInset {
+            applyCanvasInsetsIfNeeded(in: sv, keepHorizontalCentered: false)
+            // Never overwrite pkCanvas.zoomScale or contentOffset while pkCanvas itself is mid-pinch!
+            if !pk.isZooming && pk.contentInset != sv.contentInset {
                 pk.contentInset = sv.contentInset
             }
             if sv.contentOffset != pk.contentOffset {
@@ -2383,14 +2388,11 @@ struct InfiniteCanvasView: UIViewRepresentable {
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             guard scrollView === pkCanvas, !isSyncingScroll else { return }
             isSyncingScroll = true
+            // Strict one-way sync (PKCanvas -> ScrollView + Tape) during live pinch so PK's pinch anchor never rebounds!
             syncScrollViewFromPKCanvas()
-            if let sv = self.scrollView {
-                applyCanvasInsetsIfNeeded(in: sv, keepHorizontalCentered: false)
-                syncPKCanvasFromScrollView()
-            }
             isSyncingScroll = false
 
-            let scale = scrollView.zoomScale
+            let scale = max(scrollView.minimumZoomScale, min(scrollView.maximumZoomScale, scrollView.zoomScale))
             liveCanvasZoomScale = max(0.15, scale)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }

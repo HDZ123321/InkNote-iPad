@@ -20,8 +20,8 @@ struct SettingsModalView: View {
     @State private var navigationPath: [SettingsDestination] = []
 
     private var appVersionDisplayString: String {
-        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.8.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "32"
+        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.8.1"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "33"
         return "\(marketing) (Build \(build))"
     }
 
@@ -1057,6 +1057,12 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.8.1 图片/PDF 缩放反放大根治 · 套索高清纯图直发 AI") {
+                    Label("彻底修复图片、导入 PDF 页与全画布框体缩到一定程度反而放大的根因：全卡片升级为固定对角锚点 + 单调等比对角线投影缩放（绝不翻号或裁切变形），同步防抓手重叠，并修复双指缩小画布与分页 PDF 时的弹性反弹放大", systemImage: "arrow.down.right.and.arrow.up.left")
+                    Label("套索问 AI 全面升级为「高清选区原图直发」：不再将易错本地 OCR 乱码塞给 AI；支持圈选手写笔迹或直接圈选 PDF/图片题目区域，最高 1800px 高清无 UI 遮挡原图直发多模态 API 助手或一键注入网页豆包", systemImage: "camera.viewfinder")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.8.0 液态玻璃 3.0 光学引擎 · 旗舰图标与全应用素材重铸") {
                     Label("液态玻璃 3.0 Studio 光学引擎：内置原生 Metal 3 菲涅尔光学与流光着色器、双层水晶倒角高光、CoreMotion 15Hz 陀螺仪动态倾斜光轴（轻晃 iPad 时色散高光随光线流动）与双层悬浮阴影", systemImage: "sparkles.rectangle.stack.fill")
                     Label("全新 iPadOS 26 旗舰三态软件图标：重绘浅色水晶蓝晶、深色黑曜流光、纯色光学浮雕三套 1024px 超清 AppIcon，并在首页与关于页呈现液态玻璃品牌徽章", systemImage: "app.badge.checkmark.fill")

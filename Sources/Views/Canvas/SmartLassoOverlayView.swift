@@ -1,9 +1,10 @@
 import SwiftUI
 import PencilKit
 
-/// Custom Interactive Smart Freeform Lasso Overlay (智能手写套索 + 液态玻璃浮动菜单).
-/// Supports freeform circling of strokes, live drag-to-move, scale, instant recolor,
-/// handwriting-to-text OCR, send-to-AI, duplicate, rasterize-to-image, and animated dissolve delete.
+/// Custom Interactive Smart Freeform Lasso Overlay (智能手写与区域截图套索 + 液态玻璃浮动菜单).
+/// Supports freeform circling of handwriting strokes OR any canvas PDF/image/text region:
+/// - Sends crisp composite region screenshots directly to AI (no error-prone OCR distortion!)
+/// - Supports live drag-to-move, monotonic scale, instant recolor, handwriting-to-text, duplicate, rasterize-to-image, and dissolve delete.
 struct SmartLassoOverlayView: View {
     let drawing: PKDrawing
     @ObservedObject var canvasController: InfiniteCanvasController
@@ -20,6 +21,8 @@ struct SmartLassoOverlayView: View {
 
     @State private var lassoScreenPoints: [CGPoint] = []
     @State private var selectedIndices: Set<Int> = []
+    /// Canvas bounding box of the user's drawn lasso polygon so PDF/image/text regions can ALSO be lassoed and sent to AI as images!
+    @State private var regionSelectionCanvasBounds: CGRect? = nil
     @State private var showColorRow: Bool = false
 
     // Live drag / scale deltas in screen space
@@ -35,7 +38,7 @@ struct SmartLassoOverlayView: View {
         "#1C1C1E", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE", "#5AC8FA", "#FFFFFF"
     ]
 
-    private var selectedCanvasBounds: CGRect? {
+    private var strokeSelectionCanvasBounds: CGRect? {
         let strokes = drawing.strokes
         var unionRect: CGRect? = nil
         for idx in selectedIndices where idx < strokes.count {
@@ -45,19 +48,45 @@ struct SmartLassoOverlayView: View {
         return unionRect?.insetBy(dx: -10, dy: -10)
     }
 
+    /// Active selection bounds in canvas coordinates (either selected strokes or a pure canvas region lasso).
+    private var activeSelectionCanvasBounds: CGRect? {
+        strokeSelectionCanvasBounds ?? regionSelectionCanvasBounds
+    }
+
+    /// Bounds used when screenshotting the lassoed area for AI (unions strokes and user's drawn loop so underlying PDF/problem statement is never clipped!).
+    private var captureBoundsForAI: CGRect? {
+        switch (strokeSelectionCanvasBounds, regionSelectionCanvasBounds) {
+        case (let s?, let r?):
+            return s.union(r)
+        case (let s?, nil):
+            return s
+        case (nil, let r?):
+            return r
+        case (nil, nil):
+            return nil
+        }
+    }
+
+    private var hasAnySelection: Bool {
+        !selectedIndices.isEmpty || regionSelectionCanvasBounds != nil
+    }
+
+    private var isRegionOnlySelection: Bool {
+        selectedIndices.isEmpty && regionSelectionCanvasBounds != nil
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let screenRect = selectedCanvasBounds.map { canvasRectToScreen($0) }
+            let screenRect = activeSelectionCanvasBounds.map { canvasRectToScreen($0) }
 
             ZStack(alignment: .topLeading) {
                 // Fullscreen Lasso Capture Layer
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        if !selectedIndices.isEmpty || showColorRow {
+                        if hasAnySelection || showColorRow {
                             withAnimation(.snappy) {
-                                selectedIndices.removeAll()
-                                showColorRow = false
+                                clearSelection()
                             }
                         }
                     }
@@ -69,8 +98,7 @@ struct SmartLassoOverlayView: View {
                             .onChanged { value in
                                 if lassoScreenPoints.isEmpty {
                                     // Starting a new lasso clears previous selection
-                                    selectedIndices.removeAll()
-                                    showColorRow = false
+                                    clearSelection()
                                     lassoScreenPoints = [value.startLocation]
                                 }
                                 if let prev = lassoScreenPoints.last {
@@ -110,8 +138,8 @@ struct SmartLassoOverlayView: View {
                     }
                 }
 
-                // Selected Strokes Bounding Box + Drag / Scale Handles + Floating Liquid Glass Menu
-                if !selectedIndices.isEmpty, let box = screenRect, box.width > 4 && box.height > 4 {
+                // Selected Strokes / Region Bounding Box + Handles + Floating Liquid Glass Menu
+                if hasAnySelection, let box = screenRect, box.width > 4 && box.height > 4 {
                     let displayW = box.width * scaleFactor
                     let displayH = box.height * scaleFactor
                     let centerX = box.midX + moveDeltaScreen.width
@@ -119,48 +147,46 @@ struct SmartLassoOverlayView: View {
 
                     // Draggable glowing selection rectangle
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color.accentColor.opacity(isDraggingSelection ? 0.14 : 0.07))
+                        .fill((isRegionOnlySelection ? Color.indigo : Color.accentColor).opacity(isDraggingSelection ? 0.14 : 0.07))
                         .overlay(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 .strokeBorder(
-                                    Color.accentColor,
+                                    isRegionOnlySelection ? Color.indigo : Color.accentColor,
                                     style: StrokeStyle(lineWidth: 2.0, dash: [6, 4])
                                 )
                         )
                         .frame(width: max(48, displayW), height: max(48, displayH))
                         .overlay(alignment: .bottomTrailing) {
-                            // Scale handle
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.caption2.bold())
-                                .foregroundStyle(.white)
-                                .frame(width: 28, height: 28)
-                                .background(Color.accentColor.gradient, in: Circle())
-                                .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
-                                .frame(width: 40, height: 40)
-                                .contentShape(Circle())
-                                .offset(x: 12, y: 12)
-                                .highPriorityGesture(
-                                    DragGesture(minimumDistance: 2, coordinateSpace: .named("SmartLassoSpace"))
-                                        .updating($isScaleGestureActive) { _, state, _ in
-                                            state = true
-                                        }
-                                        .onChanged { val in
-                                            isScalingSelection = true
-                                            let baseDiag = max(40, hypot(box.width, box.height))
-                                            let delta = (val.translation.width + val.translation.height) * 0.7
-                                            scaleFactor = max(0.35, min(3.0, (baseDiag + delta) / baseDiag))
-                                        }
-                                        .onEnded { val in
-                                            isScalingSelection = false
-                                            let baseDiag = max(40, hypot(box.width, box.height))
-                                            let delta = (val.translation.width + val.translation.height) * 0.7
-                                            let finalScale = max(0.35, min(3.0, (baseDiag + delta) / baseDiag))
-                                            scaleFactor = 1.0
-                                            if let cb = selectedCanvasBounds, abs(finalScale - 1.0) > 0.02 {
-                                                onScaleStrokes(selectedIndices, finalScale, CGPoint(x: cb.midX, y: cb.midY))
+                            if !isRegionOnlySelection {
+                                // Monotonic center-anchored scale handle (never rebounds into enlargement when shrunk!)
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(.white)
+                                    .frame(width: 28, height: 28)
+                                    .background(Color.accentColor.gradient, in: Circle())
+                                    .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+                                    .frame(width: 40, height: 40)
+                                    .contentShape(Circle())
+                                    .offset(x: 12, y: 12)
+                                    .highPriorityGesture(
+                                        DragGesture(minimumDistance: 2, coordinateSpace: .named("SmartLassoSpace"))
+                                            .updating($isScaleGestureActive) { _, state, _ in
+                                                state = true
                                             }
-                                        }
-                                )
+                                            .onChanged { val in
+                                                isScalingSelection = true
+                                                scaleFactor = computeMonotonicScale(box: box, value: val)
+                                            }
+                                            .onEnded { val in
+                                                isScalingSelection = false
+                                                let finalScale = computeMonotonicScale(box: box, value: val)
+                                                scaleFactor = 1.0
+                                                if let cb = strokeSelectionCanvasBounds, abs(finalScale - 1.0) > 0.02 {
+                                                    onScaleStrokes(selectedIndices, finalScale, CGPoint(x: cb.midX, y: cb.midY))
+                                                }
+                                            }
+                                    )
+                            }
                         }
                         .position(x: centerX, y: centerY)
                         .transaction { txn in
@@ -172,10 +198,12 @@ struct SmartLassoOverlayView: View {
                                     state = true
                                 }
                                 .onChanged { val in
+                                    guard !isRegionOnlySelection else { return }
                                     isDraggingSelection = true
                                     moveDeltaScreen = val.translation
                                 }
                                 .onEnded { val in
+                                    guard !isRegionOnlySelection else { return }
                                     isDraggingSelection = false
                                     let scale = max(0.1, canvasController.zoomScale)
                                     let canvasDelta = CGSize(
@@ -197,7 +225,7 @@ struct SmartLassoOverlayView: View {
 
                     VStack(spacing: 8) {
                         smartActionPill
-                        if showColorRow {
+                        if showColorRow && !isRegionOnlySelection {
                             recolorSwatchesPill
                                 .transition(.inkMaterialize(anchor: .top))
                         }
@@ -207,13 +235,13 @@ struct SmartLassoOverlayView: View {
                 }
 
                 // Helpful subtle hint pill at bottom center when nothing is selected yet
-                if selectedIndices.isEmpty && lassoScreenPoints.isEmpty {
+                if !hasAnySelection && lassoScreenPoints.isEmpty {
                     VStack {
                         Spacer()
                         HStack(spacing: 8) {
                             Image(systemName: "lasso")
                                 .foregroundStyle(Color.accentColor)
-                            Text("圈选手写笔迹，可移动、改色、转文字或直接问 AI")
+                            Text("圈选手写笔迹或 PDF / 图片题目区域，直接以高清截图发给 AI")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.primary)
                         }
@@ -230,7 +258,6 @@ struct SmartLassoOverlayView: View {
         }
         .ignoresSafeArea()
         .onChange(of: drawing.strokes.count) { _, newCount in
-            // Prune out-of-range indices safely
             selectedIndices = selectedIndices.filter { $0 < newCount }
         }
         .onChange(of: isLassoDragActive) { _, active in
@@ -258,50 +285,86 @@ struct SmartLassoOverlayView: View {
         }
     }
 
+    private func clearSelection() {
+        selectedIndices.removeAll()
+        regionSelectionCanvasBounds = nil
+        showColorRow = false
+    }
+
+    private func computeMonotonicScale(box: CGRect, value: DragGesture.Value) -> CGFloat {
+        let halfW = max(20, box.width * 0.5)
+        let halfH = max(20, box.height * 0.5)
+        let diag = max(28, hypot(halfW, halfH))
+        let touchOffsetX = box.maxX - value.startLocation.x
+        let touchOffsetY = box.maxY - value.startLocation.y
+        let vx = (value.location.x + touchOffsetX) - box.midX
+        let vy = (value.location.y + touchOffsetY) - box.midY
+        // Signed projection along center -> bottomTrailing diagonal (never rebounds positive past center!)
+        let proj = vx * (halfW / diag) + vy * (halfH / diag)
+        return max(0.35, min(3.0, proj / diag))
+    }
+
     // MARK: - Smart Liquid Glass Action Bar
 
     private var smartActionPill: some View {
         HStack(spacing: 4) {
-            lassoButton(icon: "paintpalette.fill", title: "改色", tint: .blue, active: showColorRow) {
-                withAnimation(.snappy) { showColorRow.toggle() }
-            }
+            if isRegionOnlySelection {
+                lassoButton(icon: "camera.viewfinder", title: "截图问 AI", tint: .indigo, active: true) {
+                    guard let bounds = captureBoundsForAI else { return }
+                    clearSelection()
+                    onAskAI(PKDrawing(), bounds)
+                }
 
-            lassoButton(icon: "textformat.abc", title: "转文字", tint: .teal) {
-                guard let sub = selectedSubDrawing(), let bounds = selectedCanvasBounds else { return }
-                onConvertToText(sub, bounds, selectedIndices)
-                selectedIndices.removeAll()
-            }
+                lassoButton(icon: "photo.badge.plus", title: "存为贴纸", tint: .purple) {
+                    guard let bounds = captureBoundsForAI else { return }
+                    clearSelection()
+                    onRasterizeToImage(PKDrawing(), bounds)
+                }
+            } else {
+                lassoButton(icon: "camera.viewfinder", title: "图问 AI", tint: .indigo, active: true) {
+                    guard let bounds = captureBoundsForAI else { return }
+                    let sub = selectedSubDrawing() ?? PKDrawing()
+                    clearSelection()
+                    onAskAI(sub, bounds)
+                }
 
-            lassoButton(icon: "sparkles", title: "问 AI", tint: .indigo) {
-                guard let sub = selectedSubDrawing(), let bounds = selectedCanvasBounds else { return }
-                onAskAI(sub, bounds)
-            }
+                lassoButton(icon: "paintpalette.fill", title: "改色", tint: .blue, active: showColorRow) {
+                    withAnimation(.snappy) { showColorRow.toggle() }
+                }
 
-            lassoButton(icon: "plus.square.on.square", title: "复制", tint: .orange) {
-                onDuplicateStrokes(selectedIndices)
-                selectedIndices.removeAll()
-            }
+                lassoButton(icon: "textformat.abc", title: "转文字", tint: .teal) {
+                    guard let sub = selectedSubDrawing(), let bounds = strokeSelectionCanvasBounds else { return }
+                    let indices = selectedIndices
+                    clearSelection()
+                    onConvertToText(sub, bounds, indices)
+                }
 
-            lassoButton(icon: "photo.badge.plus", title: "转贴纸", tint: .purple) {
-                guard let sub = selectedSubDrawing(), let bounds = selectedCanvasBounds else { return }
-                onRasterizeToImage(sub, bounds)
-                selectedIndices.removeAll()
-            }
+                lassoButton(icon: "plus.square.on.square", title: "复制", tint: .orange) {
+                    let indices = selectedIndices
+                    clearSelection()
+                    onDuplicateStrokes(indices)
+                }
 
-            Divider()
-                .frame(height: 22)
-                .padding(.horizontal, 2)
+                lassoButton(icon: "photo.badge.plus", title: "转贴纸", tint: .purple) {
+                    guard let sub = selectedSubDrawing(), let bounds = captureBoundsForAI else { return }
+                    clearSelection()
+                    onRasterizeToImage(sub, bounds)
+                }
 
-            lassoButton(icon: "trash.fill", title: "删除", tint: .red) {
-                let toDelete = selectedIndices
-                selectedIndices.removeAll()
-                onDeleteStrokes(toDelete)
+                Divider()
+                    .frame(height: 22)
+                    .padding(.horizontal, 2)
+
+                lassoButton(icon: "trash.fill", title: "删除", tint: .red) {
+                    let toDelete = selectedIndices
+                    clearSelection()
+                    onDeleteStrokes(toDelete)
+                }
             }
 
             Button {
                 withAnimation(.snappy) {
-                    selectedIndices.removeAll()
-                    showColorRow = false
+                    clearSelection()
                 }
             } label: {
                 Image(systemName: "xmark")
@@ -324,10 +387,8 @@ struct SmartLassoOverlayView: View {
                     onRecolorStrokes(selectedIndices, hex)
                     withAnimation(.snappy) { showColorRow = false }
                 } label: {
-                    Circle()
-                        .fill(Color(hex: hex))
-                        .frame(width: 26, height: 26)
-                        .overlay(Circle().stroke(Color.primary.opacity(0.22), lineWidth: 1.5))
+                    LiquidGlassInkBead(color: Color(hex: hex), size: 24, isSelected: false)
+                        .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.plain)
             }
@@ -362,9 +423,9 @@ struct SmartLassoOverlayView: View {
         lassoScreenPoints.removeAll()
 
         let strokes = drawing.strokes
-        guard !strokes.isEmpty else { return }
-
         var matched = Set<Int>()
+        var drawnPolyBox: CGRect? = nil
+
         if polygonCanvas.count < 5 {
             // Tap-select nearby stroke
             let tapCanvas = canvasController.screenToCanvas(endPoint)
@@ -373,7 +434,7 @@ struct SmartLassoOverlayView: View {
                 matched.insert(idx)
             }
         } else {
-            // Freeform polygon selection: match strokes whose sampled points fall inside loop
+            // Freeform polygon selection: compute bounding box for BOTH stroke hit-testing & pure PDF/image region capture
             var minX = CGFloat.greatestFiniteMagnitude
             var minY = CGFloat.greatestFiniteMagnitude
             var maxX = -CGFloat.greatestFiniteMagnitude
@@ -385,6 +446,9 @@ struct SmartLassoOverlayView: View {
                 if p.y > maxY { maxY = p.y }
             }
             let polyBox = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+            if polyBox.width >= 24 && polyBox.height >= 24 && polyBox.width.isFinite && polyBox.height.isFinite {
+                drawnPolyBox = polyBox
+            }
 
             for (idx, stroke) in strokes.enumerated() {
                 guard stroke.renderBounds.intersects(polyBox) else { continue }
@@ -409,12 +473,13 @@ struct SmartLassoOverlayView: View {
             }
         }
 
-        if !matched.isEmpty {
+        if !matched.isEmpty || drawnPolyBox != nil {
             let gen = UIImpactFeedbackGenerator(style: .light)
             gen.impactOccurred()
         }
         withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
             selectedIndices = matched
+            regionSelectionCanvasBounds = drawnPolyBox
         }
     }
 

@@ -2586,6 +2586,58 @@ struct DoubaoWebAssistantView: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
+            // Direct Lasso-Image Quick-Send Strip (one tap sends the crisp lasso screenshot directly to Doubao!)
+            if let lassoImg = lassoSnapshotImage {
+                HStack(spacing: 6) {
+                    Button {
+                        sendCanvasSnapshotToDoubao(
+                            customPromptText: "请直接识别并详细讲解这张套索截图中的手写内容或题目，给出思路拆解、标准 LaTeX 公式推导和结论：",
+                            backfillTarget: .explain,
+                            autoSendOverride: autoSendEnabled
+                        )
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: isReadingCanvas ? "hourglass" : "camera.viewfinder")
+                                .font(.system(size: 11, weight: .bold))
+                            Text("一键发套索图给豆包")
+                                .font(.caption.weight(.bold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(
+                            LinearGradient(colors: [.indigo, .blue], startPoint: .leading, endPoint: .trailing),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.liquidGlassPress(material: .tinted))
+                    .disabled(isReadingCanvas)
+
+                    Button {
+                        UIPasteboard.general.image = lassoImg
+                        showStatus("已复制套索高清原图，在豆包输入框点击「粘贴」即可发图")
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("复制原图")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.indigo)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color.indigo.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.liquidGlassPress)
+
+                    Spacer(minLength: 2)
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 4)
+            }
+
             // Persistent WKWebView (82%+ vertical viewport area!)
             ZStack(alignment: .top) {
                 DoubaoWebViewContainer(webView: controller.webView)
@@ -2757,14 +2809,22 @@ struct DoubaoWebAssistantView: View {
                     }
                     .buttonStyle(.liquidGlassPress(material: autoSendEnabled ? .tinted : .clear))
 
-                    // One-Tap Immediate Send Chip (injects + sends canvas with adaptation prompt in 1 tap!)
+                    // One-Tap Immediate Send Chip (sends crisp lasso screenshot when lasso is active, else canvas text!)
                     Button {
-                        sendCanvasWithAdaptation(autoSendOverride: true)
+                        if lassoSnapshotImage != nil && contextScope != .fullCanvas {
+                            let adapt = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let imgPrompt = adapt.isEmpty
+                                ? "请直接识别并详细讲解这张套索截图中的手写内容或题目，给出清晰步骤与公式推导："
+                                : "\(adapt)\n\n请直接识别并分析我上传的这张套索选区截图："
+                            sendCanvasSnapshotToDoubao(customPromptText: imgPrompt, backfillTarget: .explain, autoSendOverride: true)
+                        } else {
+                            sendCanvasWithAdaptation(autoSendOverride: true)
+                        }
                     } label: {
                         HStack(spacing: 3) {
-                            Image(systemName: isReadingCanvas ? "hourglass" : "paperplane.fill")
+                            Image(systemName: isReadingCanvas ? "hourglass" : (lassoSnapshotImage != nil && contextScope != .fullCanvas ? "camera.viewfinder" : "paperplane.fill"))
                                 .font(.system(size: 9.5, weight: .bold))
-                            Text("一键发送")
+                            Text(lassoSnapshotImage != nil && contextScope != .fullCanvas ? "一键发选区图" : "一键发送")
                                 .font(.system(size: 10.5, weight: .bold))
                                 .lineLimit(1)
                         }
@@ -2888,8 +2948,8 @@ struct DoubaoWebAssistantView: View {
                     }
                 } label: {
                     compactCapsuleLabel(
-                        title: contextScope == .lassoOnly || (contextScope == .auto && selectionBanner != nil) ? "发选区" : "发画布",
-                        icon: isReadingCanvas ? "hourglass" : "arrow.up.doc.fill",
+                        title: (contextScope == .lassoOnly || (contextScope == .auto && (lassoSnapshotImage != nil || selectionBanner != nil))) ? "发选区图" : "发画布",
+                        icon: isReadingCanvas ? "hourglass" : ((lassoSnapshotImage != nil && contextScope != .fullCanvas) ? "camera.viewfinder" : "arrow.up.doc.fill"),
                         tint: .indigo,
                         prominent: false
                     )
@@ -3148,6 +3208,15 @@ struct DoubaoWebAssistantView: View {
         autoSendOverride: Bool? = nil,
         backfillTarget: DoubaoPendingBackfill? = nil
     ) {
+        // When a Lasso screenshot is active (and user didn't explicitly pick Full Canvas), ALWAYS send the crisp image directly instead of error-prone OCR text!
+        if lassoSnapshotImage != nil && contextScope != .fullCanvas {
+            sendCanvasSnapshotToDoubao(
+                customPromptText: prefix,
+                backfillTarget: backfillTarget ?? .explain,
+                autoSendOverride: autoSendOverride
+            )
+            return
+        }
         guard !isReadingCanvas else { return }
         isReadingCanvas = true
         let shouldAutoSend = autoSendOverride ?? autoSendEnabled
@@ -3236,10 +3305,14 @@ struct DoubaoWebAssistantView: View {
     }
 
     @MainActor
-    private func sendCanvasSnapshotToDoubao() {
+    private func sendCanvasSnapshotToDoubao(
+        customPromptText: String? = nil,
+        backfillTarget: DoubaoPendingBackfill = .explain,
+        autoSendOverride: Bool? = nil
+    ) {
         guard !isReadingCanvas else { return }
         isReadingCanvas = true
-        let shouldAutoSend = autoSendEnabled
+        let shouldAutoSend = autoSendOverride ?? autoSendEnabled
         activeActionTask?.cancel()
         controller.stopWatchingReplyCompletion()
         completedReplyLength = nil
@@ -3262,25 +3335,30 @@ struct DoubaoWebAssistantView: View {
                 showStatus("当前画布暂无可截取的图像内容")
                 return
             }
-            let prompt = isLasso
-                ? "请识别并详细讲解我圈选的这张 InkNote 手写/题目截图，给出思路拆解、标准 LaTeX 公式推导和结论："
-                : "请结合这张 InkNote 当前画布视野截图，帮我分析/讲解其中的核心题目或笔记要点："
+            let prompt: String
+            if let customPromptText, !customPromptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                prompt = customPromptText
+            } else {
+                prompt = isLasso
+                    ? "请直接识别并详细讲解我圈选的这张 InkNote 手写/题目截图，给出思路拆解、标准 LaTeX 公式推导和结论："
+                    : "请结合这张 InkNote 当前画布视野截图，帮我分析/讲解其中的核心题目或笔记要点："
+            }
             let baselineFingerprint = await controller.probeCurrentReplyFingerprint()
             guard !Task.isCancelled, isActive else { return }
             controller.injectImageIntoInput(image, promptText: prompt, autoSend: shouldAutoSend) { attached, injected, sent in
                 guard isActive else { return }
                 withAnimation(InkMotion.toast) {
-                    pendingBackfill = .explain
+                    pendingBackfill = backfillTarget
                 }
                 if attached || injected || sent {
                     startWatchingForReply(initialFingerprint: baselineFingerprint)
                 }
                 if attached && sent {
-                    showStatus(isLasso ? "已将套索截图与提问发送给豆包" : "已将画布截图与提问发送给豆包")
+                    showStatus(isLasso ? "已将套索高清原图与提问发送给豆包" : "已将画布截图与提问发送给豆包")
                 } else if attached {
-                    showStatus("已将截图与提问填入豆包（同时已复制图片），点发送即可")
+                    showStatus("已将选区原图与提问填入豆包（同时已复制图片），点发送即可")
                 } else {
-                    showStatus("已将画布截图复制到剪贴板！在豆包输入框点击「粘贴」即可发图")
+                    showStatus("已将选区原图复制到剪贴板！在豆包输入框点击「粘贴」即可发图")
                 }
             }
         }

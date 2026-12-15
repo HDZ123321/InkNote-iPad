@@ -573,6 +573,7 @@ struct CanvasWorkspaceView: View {
                     }
                 },
                 onAskAIWithText: { quoted in
+                    lassoAISnapshotImage = nil
                     lassoAIContextText = quoted.trimmingCharacters(in: .whitespacesAndNewlines)
                     withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
                         closeAllTopPopovers()
@@ -2182,7 +2183,10 @@ struct CanvasWorkspaceView: View {
                 withAnimation(.snappy) {
                     let target = !showAIAssistant
                     closeAllTopPopovers()
-                    if target { lassoAIContextText = nil }
+                    if target {
+                        lassoAIContextText = nil
+                        lassoAISnapshotImage = nil
+                    }
                     showAIAssistant = target
                 }
             } label: {
@@ -2921,17 +2925,12 @@ struct CanvasWorkspaceView: View {
             return
         }
         lassoAISnapshotImage = img
-        showHandwritingToast("已截取图片，正在识别内容发给 AI...")
-        let targetDraftId = draftId
-        trackWorkspaceTask {
-            let text = await HandwritingOCRService.recognizeText(from: img)
-            guard !Task.isCancelled, draftId == targetDraftId else { return }
-            let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            lassoAIContextText = clean.isEmpty ? "（已选中画布中的一张图片，请协助识图分析或整理要点）" : clean
-            withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
-                closeAllTopPopovers()
-                showAIAssistant = true
-            }
+        // Never pollute AI requests with inaccurate local OCR text — send the crisp image directly!
+        lassoAIContextText = nil
+        showHandwritingToast("已附带图片原图，可直接以图片发给 AI")
+        withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
+            closeAllTopPopovers()
+            showAIAssistant = true
         }
     }
 
@@ -2962,27 +2961,35 @@ struct CanvasWorkspaceView: View {
             fallbackDrawing: subDrawing,
             backgroundColor: currentDraft.canvasTheme.uiColor
         )
+        guard let compositeImg else {
+            showHandwritingToast("未能截取套索区域画面，请重新圈选")
+            return
+        }
+        // Pure image-first AI workflow: send the crisp lasso region screenshot directly without error-prone OCR text!
         lassoAISnapshotImage = compositeImg
-        showHandwritingToast(compositeImg != nil ? "已截取套索选区画面与笔迹，正在发送给 AI..." : "正在提取套索内容发送给 AI...")
-        let targetDraftId = draftId
-        let isDark = currentDraft.canvasTheme.isDark
-        trackWorkspaceTask {
-            let text = await HandwritingOCRService.recognizeText(from: subDrawing, darkCanvas: isDark)
-            guard !Task.isCancelled, draftId == targetDraftId else { return }
-            let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            lassoAIContextText = clean.isEmpty ? "（已圈选一处手写/图形内容，请结合选区截图分析讲解）" : clean
-            withAnimation(.snappy) {
-                closeAllTopPopovers()
-                showAIAssistant = true
-            }
+        lassoAIContextText = nil
+        showHandwritingToast("已截取套索区域高清原图，直接以图片发给 AI")
+        withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
+            closeAllTopPopovers()
+            showAIAssistant = true
         }
     }
 
     private func rasterizeLassoToImage(subDrawing: PKDrawing, bounds: CGRect) {
         let padded = bounds.insetBy(dx: -16, dy: -16)
         guard padded.width > 8 && padded.height > 8 && padded.width.isFinite && padded.height.isFinite else { return }
-        let safeScale = max(0.25, min(2.0, 2048.0 / max(padded.width, padded.height, 1.0)))
-        let img = subDrawing.image(from: padded, scale: safeScale)
+        let img: UIImage
+        if subDrawing.strokes.isEmpty,
+           let regionShot = canvasController.captureCanvasRegionImage(
+               bounds,
+               fallbackDrawing: subDrawing,
+               backgroundColor: currentDraft.canvasTheme.uiColor
+           ) {
+            img = regionShot
+        } else {
+            let safeScale = max(0.25, min(2.0, 2048.0 / max(padded.width, padded.height, 1.0)))
+            img = subDrawing.image(from: padded, scale: safeScale)
+        }
         guard let fileName = store.saveMediaImage(img, compressed: false) else { return }
         store.mutateDraft(id: draftId) { copy in
             copy.imageItems.append(
@@ -4238,10 +4245,13 @@ struct CanvasWorkspaceView: View {
     @MainActor
     private func buildCanvasContextForAI(ignoreLassoSelection: Bool = false) async -> String {
         let draftTitle = currentDraft.displayTitle
+        if !ignoreLassoSelection && lassoAISnapshotImage != nil {
+            return "用户已通过套索/选图附加了一张画布选区的高清原始截图（所属草稿：\(draftTitle)）。请直接以截图中的手写笔迹、印刷题目、公式与图文为准进行识别、推导与解答，切勿编造图片之外的文字。"
+        }
         if !ignoreLassoSelection,
            let selected = lassoAIContextText,
            !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "用户通过套索重点圈选的手写内容：\n\(selected)\n\n（所属草稿：\(draftTitle)）"
+            return "用户重点引用的内容：\n\(selected)\n\n（所属草稿：\(draftTitle)）"
         }
 
         let capturedDraftId = currentDraft.id

@@ -251,9 +251,9 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
 
         c.scrollProxy.owner = c
         scroll.delegate = c.scrollProxy
-        scroll.minimumZoomScale = 0.4
+        scroll.minimumZoomScale = 0.2
         scroll.maximumZoomScale = 4.5
-        scroll.bouncesZoom = true
+        scroll.bouncesZoom = false
         scroll.backgroundColor = UIColor.secondarySystemBackground
         scroll.onBoundsSizeChanged = { [weak c, weak scroll] in
             guard let c, let sv = scroll else { return }
@@ -296,8 +296,9 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
 
         // Native-zoom PKCanvasView overlay so PDF annotations stay 100% vector razor-sharp at 450% zoom!
         let isAppleOnly = (stylusMode == .applePencilOnly)
-        pk.minimumZoomScale = 0.4
+        pk.minimumZoomScale = 0.2
         pk.maximumZoomScale = 4.5
+        pk.bouncesZoom = false
         pk.contentSize = pageSize
         pk.isScrollEnabled = true
         pk.delegate = c
@@ -464,9 +465,10 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
             guard let sv = scrollView, let pk = pkCanvas else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            if abs(sv.zoomScale - pk.zoomScale) > 0.0005 { sv.zoomScale = pk.zoomScale }
+            let clamped = max(sv.minimumZoomScale, min(sv.maximumZoomScale, pk.zoomScale))
+            if abs(sv.zoomScale - clamped) > 0.0005 { sv.zoomScale = clamped }
             centerPageIfNeeded(in: sv)
-            if pk.contentInset != sv.contentInset { pk.contentInset = sv.contentInset }
+            if !pk.isZooming && pk.contentInset != sv.contentInset { pk.contentInset = sv.contentInset }
             if sv.contentOffset != pk.contentOffset { sv.contentOffset = pk.contentOffset }
             CATransaction.commit()
         }

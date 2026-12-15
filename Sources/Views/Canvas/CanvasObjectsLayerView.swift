@@ -1079,8 +1079,9 @@ private struct CanvasFormulaCard: View {
     }
 
     private func formulaCornerHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
-        ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
-            .frame(width: 48 * handleScale, height: 48 * handleScale)
+        let hitSide = min(48 * handleScale, max(26, min(effectiveW, effectiveH) * 0.42))
+        return ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
+            .frame(width: hitSide, height: hitSide)
             .contentShape(Circle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
@@ -1091,8 +1092,14 @@ private struct CanvasFormulaCard: View {
                         isEditingFormula = false
                         isFieldFocused = false
                         isResizing = true
-                        let newW = max(180, min(1100, baseW + val.translation.width * signX))
-                        let newH = max(74, min(720, baseH + val.translation.height * signY))
+                        let anchorX = CGFloat(item.x) - signX * baseW * 0.5
+                        let anchorY = CGFloat(item.y) - signY * baseH * 0.5
+                        let cornerX = CGFloat(item.x) + signX * baseW * 0.5
+                        let cornerY = CGFloat(item.y) + signY * baseH * 0.5
+                        let desiredW = ((val.location.x + (cornerX - val.startLocation.x)) - anchorX) * signX
+                        let desiredH = ((val.location.y + (cornerY - val.startLocation.y)) - anchorY) * signY
+                        let newW = max(180, min(1100, desiredW))
+                        let newH = max(74, min(720, desiredH))
                         let dw = newW - baseW
                         let dh = newH - baseH
                         liveRectDelta = CGRect(x: dw * 0.5 * signX, y: dh * 0.5 * signY, width: dw, height: dh)
@@ -1509,8 +1516,9 @@ private struct CanvasShapeCard: View {
     }
 
     private func shapeCornerHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
-        ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
-            .frame(width: 48 * handleScale, height: 48 * handleScale)
+        let hitSide = min(48 * handleScale, max(24, min(effectiveW, effectiveH) * 0.44))
+        return ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
+            .frame(width: hitSide, height: hitSide)
             .contentShape(Circle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
@@ -1521,13 +1529,13 @@ private struct CanvasShapeCard: View {
                         isEditingLabel = false
                         isLabelFocused = false
                         isResizing = true
-                        liveRectDelta = computeDelta(signX: signX, signY: signY, translation: val.translation)
+                        liveRectDelta = computeAnchoredDelta(signX: signX, signY: signY, value: val)
                     }
                     .onEnded { val in
-                        let delta = computeDelta(signX: signX, signY: signY, translation: val.translation)
+                        let delta = computeAnchoredDelta(signX: signX, signY: signY, value: val)
                         var copy = item
-                        let newW = max(56, min(1600, item.width + Double(delta.width)))
-                        let newH = max(40, min(1400, item.height + Double(delta.height)))
+                        let newW = max(48, min(1600, item.width + Double(delta.width)))
+                        let newH = max(36, min(1400, item.height + Double(delta.height)))
                         let newCX = item.x + item.width * 0.5 + Double(delta.origin.x)
                         let newCY = item.y + item.height * 0.5 + Double(delta.origin.y)
                         copy.width = newW
@@ -1541,9 +1549,15 @@ private struct CanvasShapeCard: View {
             )
     }
 
-    private func computeDelta(signX: CGFloat, signY: CGFloat, translation: CGSize) -> CGRect {
-        let clampedW = max(56, min(1600, CGFloat(item.width) + translation.width * signX))
-        let clampedH = max(40, min(1400, CGFloat(item.height) + translation.height * signY))
+    private func computeAnchoredDelta(signX: CGFloat, signY: CGFloat, value: DragGesture.Value) -> CGRect {
+        let anchorX = signX > 0 ? CGFloat(item.x) : CGFloat(item.x + item.width)
+        let anchorY = signY > 0 ? CGFloat(item.y) : CGFloat(item.y + item.height)
+        let cornerX = signX > 0 ? CGFloat(item.x + item.width) : CGFloat(item.x)
+        let cornerY = signY > 0 ? CGFloat(item.y + item.height) : CGFloat(item.y)
+        let desiredW = ((value.location.x + (cornerX - value.startLocation.x)) - anchorX) * signX
+        let desiredH = ((value.location.y + (cornerY - value.startLocation.y)) - anchorY) * signY
+        let clampedW = max(48, min(1600, desiredW))
+        let clampedH = max(36, min(1400, desiredH))
         let dw = clampedW - CGFloat(item.width)
         let dh = clampedH - CGFloat(item.height)
         return CGRect(x: dw * 0.5 * signX, y: dh * 0.5 * signY, width: dw, height: dh)

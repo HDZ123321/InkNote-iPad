@@ -63,6 +63,7 @@ struct ProdraftsImageCard: View {
     @State private var moveOffset: CGSize = .zero
     @State private var isDraggingMove = false
     @State private var liveRectDelta: CGRect = .zero
+    @State private var resizeStartCornerOffset: CGSize? = nil
     @State private var liveRotationDelta: Double = 0
     @State private var rotationStartAngle: Double? = nil
     @State private var isRotating = false
@@ -82,8 +83,11 @@ struct ProdraftsImageCard: View {
         max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale)))
     }
 
-    private var effectiveW: CGFloat { max(72, min(2200, CGFloat(item.width) + liveRectDelta.width)) }
-    private var effectiveH: CGFloat { max(72, min(2200, CGFloat(item.height) + liveRectDelta.height)) }
+    private var effectiveW: CGFloat { max(48, min(2400, CGFloat(item.width) + liveRectDelta.width)) }
+    private var effectiveH: CGFloat { max(48, min(2400, CGFloat(item.height) + liveRectDelta.height)) }
+    private var cornerHitSide: CGFloat {
+        min(48 * handleScale, max(26, min(effectiveW, effectiveH) * 0.44))
+    }
     private var effectiveRotation: Double { item.rotationDegrees + liveRotationDelta }
     private var effectiveRadius: CGFloat {
         globalRoundedCorners ? CGFloat(item.cornerRadius) : 0
@@ -112,9 +116,10 @@ struct ProdraftsImageCard: View {
             }
         }
         .onChange(of: isResizeGestureActive) { _, active in
-            if !active && (isResizing || liveRectDelta != .zero) {
+            if !active && (isResizing || liveRectDelta != .zero || resizeStartCornerOffset != nil) {
                 isResizing = false
                 liveRectDelta = .zero
+                resizeStartCornerOffset = nil
             }
         }
         .onChange(of: isRotateGestureActive) { _, active in
@@ -213,10 +218,16 @@ struct ProdraftsImageCard: View {
     private var imageBodyView: some View {
         Group {
             if let img = resolvedImage {
-                Image(uiImage: img)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFill()
+                if item.isAspectLocked {
+                    Image(uiImage: img)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                } else {
+                    Image(uiImage: img)
+                        .resizable()
+                        .interpolation(.high)
+                }
             } else {
                 ZStack {
                     Color.secondary.opacity(0.15)
@@ -440,8 +451,10 @@ struct ProdraftsImageCard: View {
     private enum ResizeCorner { case topLeading, topTrailing, bottomLeading, bottomTrailing }
 
     private func cornerHandle(corner: ResizeCorner) -> some View {
-        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11 * min(1.3, handleScale))
-            .frame(width: 48 * handleScale, height: 48 * handleScale)
+        let signX: CGFloat = (corner == .topTrailing || corner == .bottomTrailing) ? 1 : -1
+        let signY: CGFloat = (corner == .bottomLeading || corner == .bottomTrailing) ? 1 : -1
+        return ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11 * min(1.3, handleScale))
+            .frame(width: cornerHitSide, height: cornerHitSide)
             .contentShape(Circle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
@@ -450,13 +463,38 @@ struct ProdraftsImageCard: View {
                     }
                     .onChanged { val in
                         isResizing = true
-                        liveRectDelta = computeResizeDelta(corner: corner, canvasTranslation: val.translation)
+                        if resizeStartCornerOffset == nil {
+                            let initialCorner = worldCornerPoint(signX: signX, signY: signY)
+                            resizeStartCornerOffset = CGSize(
+                                width: initialCorner.x - val.startLocation.x,
+                                height: initialCorner.y - val.startLocation.y
+                            )
+                        }
+                        let offset = resizeStartCornerOffset ?? .zero
+                        let draggedCorner = CGPoint(
+                            x: val.location.x + offset.width,
+                            y: val.location.y + offset.height
+                        )
+                        liveRectDelta = computeMonotonicResizeDelta(
+                            signX: signX,
+                            signY: signY,
+                            draggedCornerWorld: draggedCorner
+                        )
                     }
                     .onEnded { val in
-                        let delta = computeResizeDelta(corner: corner, canvasTranslation: val.translation)
+                        let offset = resizeStartCornerOffset ?? .zero
+                        let draggedCorner = CGPoint(
+                            x: val.location.x + offset.width,
+                            y: val.location.y + offset.height
+                        )
+                        let delta = computeMonotonicResizeDelta(
+                            signX: signX,
+                            signY: signY,
+                            draggedCornerWorld: draggedCorner
+                        )
                         var copy = item
-                        let newW = max(72, min(2200, item.width + Double(delta.width)))
-                        let newH = max(72, min(2200, item.height + Double(delta.height)))
+                        let newW = max(48, min(2400, item.width + Double(delta.width)))
+                        let newH = max(48, min(2400, item.height + Double(delta.height)))
                         let newCenterX = item.x + item.width * 0.5 + Double(delta.origin.x)
                         let newCenterY = item.y + item.height * 0.5 + Double(delta.origin.y)
                         copy.width = newW
@@ -465,40 +503,75 @@ struct ProdraftsImageCard: View {
                         copy.y = newCenterY - newH * 0.5
                         onUpdate(copy)
                         liveRectDelta = .zero
+                        resizeStartCornerOffset = nil
                         isResizing = false
                     }
             )
     }
 
-    private func computeResizeDelta(corner: ResizeCorner, canvasTranslation: CGSize) -> CGRect {
-        // Rotate canvas translation into image's local unrotated axes so corner drags feel natural even when rotated!
-        let rad = -item.rotationDegrees * .pi / 180.0
-        let cosR = CGFloat(cos(rad))
-        let sinR = CGFloat(sin(rad))
-        let localDX = canvasTranslation.width * cosR - canvasTranslation.height * sinR
-        let localDY = canvasTranslation.width * sinR + canvasTranslation.height * cosR
+    private func worldCornerPoint(signX: CGFloat, signY: CGFloat) -> CGPoint {
+        let origCenterX = CGFloat(item.x) + CGFloat(item.width) * 0.5
+        let origCenterY = CGFloat(item.y) + CGFloat(item.height) * 0.5
+        let lx = signX * CGFloat(item.width) * 0.5
+        let ly = signY * CGFloat(item.height) * 0.5
+        let fwdRad = item.rotationDegrees * .pi / 180.0
+        let fCos = CGFloat(cos(fwdRad))
+        let fSin = CGFloat(sin(fwdRad))
+        return CGPoint(
+            x: origCenterX + lx * fCos - ly * fSin,
+            y: origCenterY + lx * fSin + ly * fCos
+        )
+    }
 
-        let signX: CGFloat = (corner == .topTrailing || corner == .bottomTrailing) ? 1 : -1
-        let signY: CGFloat = (corner == .bottomLeading || corner == .bottomTrailing) ? 1 : -1
+    /// Monotonic opposite-corner anchored resize:
+    /// Measures directly from the stationary opposite corner in `CanvasObjectsSpace` so shrinking past
+    /// minimum size or diagonally never flips sign or rebounds into enlargement, and strictly preserves
+    /// aspect ratio when locked.
+    private func computeMonotonicResizeDelta(
+        signX: CGFloat,
+        signY: CGFloat,
+        draggedCornerWorld: CGPoint
+    ) -> CGRect {
+        let origW = max(48, CGFloat(item.width))
+        let origH = max(48, CGFloat(item.height))
+        let anchorWorld = worldCornerPoint(signX: -signX, signY: -signY)
 
-        var dw = localDX * signX
-        var dh = localDY * signY
+        // Vector from stationary opposite corner to live dragged corner, rotated into unrotated local axes
+        let worldVX = draggedCornerWorld.x - anchorWorld.x
+        let worldVY = draggedCornerWorld.y - anchorWorld.y
+        let invRad = -item.rotationDegrees * .pi / 180.0
+        let cosR = CGFloat(cos(invRad))
+        let sinR = CGFloat(sin(invRad))
+        let localVX = worldVX * cosR - worldVY * sinR
+        let localVY = worldVX * sinR + worldVY * cosR
+
+        // Signed distance along outward corner axes (strictly negative if dragged past the anchor — never flips!)
+        let desiredW = localVX * signX
+        let desiredH = localVY * signY
+
+        let minSide: CGFloat = 48
+        let maxSide: CGFloat = 2400
+        let clampedW: CGFloat
+        let clampedH: CGFloat
 
         if item.isAspectLocked {
-            let aspect = CGFloat(item.width / max(1, item.height))
-            if abs(dw) >= abs(dh * aspect) {
-                dh = dw / max(0.2, aspect)
-            } else {
-                dw = dh * aspect
-            }
+            let diag = max(1, hypot(origW, origH))
+            let signedDiag = desiredW * (origW / diag) + desiredH * (origH / diag)
+            let rawScale = signedDiag / diag
+            let minScale = max(minSide / origW, minSide / origH)
+            let maxScale = min(maxSide / origW, maxSide / origH)
+            let safeScale = min(maxScale, max(minScale, rawScale))
+            clampedW = origW * safeScale
+            clampedH = origH * safeScale
+        } else {
+            clampedW = max(minSide, min(maxSide, desiredW))
+            clampedH = max(minSide, min(maxSide, desiredH))
         }
 
-        let clampedW = max(72, min(2200, CGFloat(item.width) + dw))
-        let clampedH = max(72, min(2200, CGFloat(item.height) + dh))
-        let actualDW = clampedW - CGFloat(item.width)
-        let actualDH = clampedH - CGFloat(item.height)
+        let actualDW = clampedW - origW
+        let actualDH = clampedH - origH
 
-        // Anchor the opposite corner in canvas space
+        // Anchor the stationary opposite corner in world space
         let localShiftX = actualDW * 0.5 * signX
         let localShiftY = actualDH * 0.5 * signY
         let fwdRad = item.rotationDegrees * .pi / 180.0
@@ -1116,8 +1189,10 @@ struct ProdraftsTextStickyCard: View {
     // MARK: - Zero-Ghosting High-Priority Resize Handles ("CanvasObjectsSpace")
 
     private func edgeWidthHandle(isRight: Bool) -> some View {
-        ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11 * min(1.3, handleScale))
-            .frame(width: 48 * handleScale, height: 48 * handleScale)
+        let sign: CGFloat = isRight ? 1 : -1
+        let hitSide = min(48 * handleScale, max(28, effectiveWidth * 0.36))
+        return ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11 * min(1.3, handleScale))
+            .frame(width: hitSide, height: hitSide)
             .contentShape(Circle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
@@ -1128,14 +1203,20 @@ struct ProdraftsTextStickyCard: View {
                         isEditingText = false
                         isTextFieldFocused = false
                         isResizing = true
-                        let sign: CGFloat = isRight ? 1 : -1
-                        let targetW = max(120, min(1100, CGFloat(item.width) + val.translation.width * sign))
+                        let anchorX = isRight ? CGFloat(item.x) : CGFloat(item.x + item.width)
+                        let edgeStartX = isRight ? CGFloat(item.x + item.width) : CGFloat(item.x)
+                        let touchOffsetX = edgeStartX - val.startLocation.x
+                        let desiredW = ((val.location.x + touchOffsetX) - anchorX) * sign
+                        let targetW = max(120, min(1100, desiredW))
                         liveWidthDelta = targetW - CGFloat(item.width)
                         liveCenterShiftX = liveWidthDelta * 0.5 * sign
                     }
                     .onEnded { val in
-                        let sign: CGFloat = isRight ? 1 : -1
-                        let targetW = max(120, min(1100, CGFloat(item.width) + val.translation.width * sign))
+                        let anchorX = isRight ? CGFloat(item.x) : CGFloat(item.x + item.width)
+                        let edgeStartX = isRight ? CGFloat(item.x + item.width) : CGFloat(item.x)
+                        let touchOffsetX = edgeStartX - val.startLocation.x
+                        let desiredW = ((val.location.x + touchOffsetX) - anchorX) * sign
+                        let targetW = max(120, min(1100, desiredW))
                         let dw = targetW - CGFloat(item.width)
                         var copy = item
                         let newCenterX = item.x + item.width * 0.5 + Double(dw * 0.5 * sign)
@@ -1150,8 +1231,9 @@ struct ProdraftsTextStickyCard: View {
     }
 
     private func boxCornerResizeHandle(signX: CGFloat, signY: CGFloat, dotColor: Color) -> some View {
-        ProdraftsSelectionDot(color: dotColor, size: 11 * min(1.3, handleScale))
-            .frame(width: 48 * handleScale, height: 48 * handleScale)
+        let hitSide = min(48 * handleScale, max(26, min(effectiveWidth, effectiveHeight) * 0.40))
+        return ProdraftsSelectionDot(color: dotColor, size: 11 * min(1.3, handleScale))
+            .frame(width: hitSide, height: hitSide)
             .contentShape(Circle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
@@ -1162,8 +1244,14 @@ struct ProdraftsTextStickyCard: View {
                         isEditingText = false
                         isTextFieldFocused = false
                         isResizing = true
-                        let targetW = max(120, min(1100, CGFloat(item.width) + val.translation.width * signX))
-                        let targetH = max(48, min(1100, baseHeight + val.translation.height * signY))
+                        let anchorX = signX > 0 ? CGFloat(item.x) : CGFloat(item.x + item.width)
+                        let anchorY = signY > 0 ? CGFloat(item.y) : CGFloat(item.y) + baseHeight
+                        let cornerX = signX > 0 ? CGFloat(item.x + item.width) : CGFloat(item.x)
+                        let cornerY = signY > 0 ? CGFloat(item.y) + baseHeight : CGFloat(item.y)
+                        let desiredW = ((val.location.x + (cornerX - val.startLocation.x)) - anchorX) * signX
+                        let desiredH = ((val.location.y + (cornerY - val.startLocation.y)) - anchorY) * signY
+                        let targetW = max(120, min(1100, desiredW))
+                        let targetH = max(48, min(1100, desiredH))
                         liveWidthDelta = targetW - CGFloat(item.width)
                         liveHeightDelta = targetH - baseHeight
                         liveCenterShiftX = liveWidthDelta * 0.5 * signX

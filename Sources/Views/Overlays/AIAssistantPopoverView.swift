@@ -101,10 +101,8 @@ struct AIAssistantPopoverView: View {
             return (manual, manualAttachedImageHint ?? "当前画布视野截图", true)
         }
         if !dismissAutoLassoImage,
-           settings.aiVisionEnabled,
-           settings.aiLassoReferenceMode == .selectionImage,
            let lassoImg = lassoSnapshotImage {
-            return (lassoImg, "套索选区截图", false)
+            return (lassoImg, "套索选区高清原图", false)
         }
         return nil
     }
@@ -517,24 +515,60 @@ struct AIAssistantPopoverView: View {
 
     @ViewBuilder
     private var selectionBannerView: some View {
-        if let selectionText = selectionBanner, !selectionText.isEmpty {
-            HStack(spacing: 8) {
-                if let img = lassoSnapshotImage {
-                    Image(uiImage: img)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 30, height: 30)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(Color.indigo.opacity(0.35), lineWidth: 0.8)
-                        )
-                } else {
-                    Image(systemName: "lasso")
-                        .font(.caption.bold())
-                        .foregroundStyle(Color.indigo)
+        if let img = lassoSnapshotImage, !dismissAutoLassoImage {
+            HStack(spacing: 10) {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 48, height: 34)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.indigo.opacity(0.42), lineWidth: 1.0)
+                    )
+                    .shadow(color: Color.black.opacity(0.10), radius: 3, y: 1)
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("已截取套索选区高清原图")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(isDoubaoMode ? "点击下方任意发图/讲解按钮将以原图直发豆包" : "发送或点快捷指令将直接以高清图片发给 AI")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                Text("已引用套索选区：\(selectionText)")
+
+                Spacer(minLength: 4)
+
+                Button {
+                    if let onClearSelection {
+                        onClearSelection()
+                    } else {
+                        withAnimation(.snappy) { dismissAutoLassoImage = true }
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color.indigo.opacity(0.11), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(Color.indigo.opacity(0.22), lineWidth: 0.75)
+            )
+            .padding(.horizontal, 14)
+            .padding(.bottom, 6)
+        } else if let selectionText = selectionBanner, !selectionText.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "lasso")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.indigo)
+                Text("已引用选区：\(selectionText)")
                     .font(.caption)
                     .foregroundStyle(.primary)
                     .lineLimit(2)
@@ -781,7 +815,7 @@ struct AIAssistantPopoverView: View {
                 apiContextScopeToggleButton
             }
 
-            if canvasSnapshotProvider != nil && settings.aiVisionEnabled {
+            if canvasSnapshotProvider != nil {
                 apiAttachSnapshotButton
             }
 
@@ -1455,11 +1489,13 @@ struct AIAssistantPopoverView: View {
             guard !Task.isCancelled, capturedEpoch == sessionEpoch else { return }
 
             do {
+                let isLassoImageOnly = (attachment != nil && attachment?.isManual == false)
                 let result = try await AIService.streamChat(
                     history: historySnapshot,
                     userPrompt: prompt,
                     canvasContext: context,
                     attachedImage: attachedImage,
+                    requireVision: isLassoImageOnly,
                     settings: capturedSettings,
                     onPartial: { partialAnswer, partialReasoning in
                         guard capturedEpoch == sessionEpoch else { return }

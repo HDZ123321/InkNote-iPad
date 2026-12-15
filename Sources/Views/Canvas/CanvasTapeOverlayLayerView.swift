@@ -374,8 +374,9 @@ private struct OpaqueReviewTapeCard: View {
     }
 
     private func tapeHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
-        ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
-            .frame(width: 46 * handleScale, height: 46 * handleScale)
+        let hitSide = min(46 * handleScale, max(24, min(effectiveW, effectiveH) * 0.44))
+        return ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
+            .frame(width: hitSide, height: hitSide)
             .contentShape(Circle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasTapeSpace"))
@@ -384,10 +385,10 @@ private struct OpaqueReviewTapeCard: View {
                     }
                     .onChanged { val in
                         isResizing = true
-                        liveRectDelta = computeDelta(signX: signX, signY: signY, translation: val.translation)
+                        liveRectDelta = computeAnchoredDelta(signX: signX, signY: signY, value: val)
                     }
                     .onEnded { val in
-                        let delta = computeDelta(signX: signX, signY: signY, translation: val.translation)
+                        let delta = computeAnchoredDelta(signX: signX, signY: signY, value: val)
                         var copy = item
                         let newW = max(64, min(1600, item.width + Double(delta.width)))
                         let newH = max(28, min(600, item.height + Double(delta.height)))
@@ -404,9 +405,15 @@ private struct OpaqueReviewTapeCard: View {
             )
     }
 
-    private func computeDelta(signX: CGFloat, signY: CGFloat, translation: CGSize) -> CGRect {
-        let clampedW = max(64, min(1600, CGFloat(item.width) + translation.width * signX))
-        let clampedH = max(28, min(600, CGFloat(item.height) + translation.height * signY))
+    private func computeAnchoredDelta(signX: CGFloat, signY: CGFloat, value: DragGesture.Value) -> CGRect {
+        let anchorX = signX > 0 ? CGFloat(item.x) : CGFloat(item.x + item.width)
+        let anchorY = signY > 0 ? CGFloat(item.y) : CGFloat(item.y + item.height)
+        let cornerX = signX > 0 ? CGFloat(item.x + item.width) : CGFloat(item.x)
+        let cornerY = signY > 0 ? CGFloat(item.y + item.height) : CGFloat(item.y)
+        let desiredW = signX == 0 ? CGFloat(item.width) : ((value.location.x + (cornerX - value.startLocation.x)) - anchorX) * signX
+        let desiredH = signY == 0 ? CGFloat(item.height) : ((value.location.y + (cornerY - value.startLocation.y)) - anchorY) * signY
+        let clampedW = max(64, min(1600, desiredW))
+        let clampedH = max(28, min(600, desiredH))
         let dw = signX == 0 ? 0 : (clampedW - CGFloat(item.width))
         let dh = signY == 0 ? 0 : (clampedH - CGFloat(item.height))
         return CGRect(x: dw * 0.5 * signX, y: dh * 0.5 * signY, width: dw, height: dh)

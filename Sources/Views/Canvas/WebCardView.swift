@@ -74,8 +74,8 @@ struct CanvasWebCardView: View {
     @GestureState private var isResizeGestureActive = false
 
     private let handlePad: CGFloat = 34
-    private var effectiveW: CGFloat { max(300, min(1400, CGFloat(item.width) + liveRectDelta.width)) }
-    private var effectiveH: CGFloat { max(220, min(1400, CGFloat(item.height) + liveRectDelta.height)) }
+    private var effectiveW: CGFloat { max(240, min(1400, CGFloat(item.width) + liveRectDelta.width)) }
+    private var effectiveH: CGFloat { max(180, min(1400, CGFloat(item.height) + liveRectDelta.height)) }
     private var handleScale: CGFloat { max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale))) }
     private var isTransforming: Bool { isDragging || isResizing }
 
@@ -305,8 +305,9 @@ struct CanvasWebCardView: View {
     }
 
     private func webCornerHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
-        ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
-            .frame(width: 48 * handleScale, height: 48 * handleScale)
+        let hitSide = min(48 * handleScale, max(28, min(effectiveW, effectiveH) * 0.42))
+        return ProdraftsSelectionDot(color: color, size: 11 * min(1.3, handleScale))
+            .frame(width: hitSide, height: hitSide)
             .contentShape(Circle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
@@ -315,16 +316,22 @@ struct CanvasWebCardView: View {
                     }
                     .onChanged { val in
                         isResizing = true
-                        let newW = max(300, min(1400, CGFloat(item.width) + val.translation.width * signX))
-                        let newH = max(220, min(1400, CGFloat(item.height) + val.translation.height * signY))
+                        let anchorX = signX > 0 ? CGFloat(item.x) : CGFloat(item.x + item.width)
+                        let anchorY = signY > 0 ? CGFloat(item.y) : CGFloat(item.y + item.height)
+                        let cornerX = signX > 0 ? CGFloat(item.x + item.width) : CGFloat(item.x)
+                        let cornerY = signY > 0 ? CGFloat(item.y + item.height) : CGFloat(item.y)
+                        let desiredW = ((val.location.x + (cornerX - val.startLocation.x)) - anchorX) * signX
+                        let desiredH = ((val.location.y + (cornerY - val.startLocation.y)) - anchorY) * signY
+                        let newW = max(240, min(1400, desiredW))
+                        let newH = max(180, min(1400, desiredH))
                         let dw = newW - CGFloat(item.width)
                         let dh = newH - CGFloat(item.height)
                         liveRectDelta = CGRect(x: dw * 0.5 * signX, y: dh * 0.5 * signY, width: dw, height: dh)
                     }
                     .onEnded { _ in
                         var copy = item
-                        let newW = max(300, min(1400, item.width + Double(liveRectDelta.width)))
-                        let newH = max(220, min(1400, item.height + Double(liveRectDelta.height)))
+                        let newW = max(240, min(1400, item.width + Double(liveRectDelta.width)))
+                        let newH = max(180, min(1400, item.height + Double(liveRectDelta.height)))
                         let newCX = item.x + item.width * 0.5 + Double(liveRectDelta.origin.x)
                         let newCY = item.y + item.height * 0.5 + Double(liveRectDelta.origin.y)
                         copy.width = newW
