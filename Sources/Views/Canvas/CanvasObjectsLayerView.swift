@@ -803,7 +803,7 @@ private struct CanvasFormulaCard: View {
     @FocusState private var isFieldFocused: Bool
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
-    @State private var liveRectDelta: CGRect = .zero
+    @State private var liveRectDelta: CanvasResizeDelta = .zero
     @State private var liveFontRatio: CGFloat = 1.0
     @State private var isResizing = false
     @State private var showColorRow = false
@@ -825,8 +825,8 @@ private struct CanvasFormulaCard: View {
 
     private var baseW: CGFloat { CGFloat(item.width ?? 360) }
     private var baseH: CGFloat { CGFloat(item.height ?? 124) }
-    private var effectiveW: CGFloat { max(180, min(1100, baseW + liveRectDelta.width)) }
-    private var effectiveH: CGFloat { max(74, min(720, baseH + liveRectDelta.height)) }
+    private var effectiveW: CGFloat { max(180, min(1100, baseW + liveRectDelta.widthDelta)) }
+    private var effectiveH: CGFloat { max(74, min(720, baseH + liveRectDelta.heightDelta)) }
     private var editModeW: CGFloat { max(effectiveW, 380) }
     private var editModeH: CGFloat { max(effectiveH, 232) }
     private var displayW: CGFloat { isEditingFormula ? editModeW : effectiveW }
@@ -864,8 +864,8 @@ private struct CanvasFormulaCard: View {
     }
 
     var body: some View {
-        let centerX = CGFloat(item.x) + dragOffset.width + liveRectDelta.origin.x
-        let centerY = CGFloat(item.y) + dragOffset.height + liveRectDelta.origin.y
+        let centerX = CGFloat(item.x) + dragOffset.width + liveRectDelta.centerShiftX
+        let centerY = CGFloat(item.y) + dragOffset.height + liveRectDelta.centerShiftY
 
         ZStack {
             formulaStage
@@ -1148,8 +1148,8 @@ private struct CanvasFormulaCard: View {
                             aspectLocked: false
                         )
                         liveRectDelta = delta
-                        let newW = max(180, min(1100, origW + delta.width))
-                        let newH = max(74, min(720, origH + delta.height))
+                        let newW = max(180, min(1100, origW + delta.widthDelta))
+                        let newH = max(74, min(720, origH + delta.heightDelta))
                         let widthRatio = newW / max(120, origW)
                         let heightRatio = newH / max(60, origH)
                         liveFontRatio = max(0.55, min(2.6, (widthRatio + heightRatio) * 0.5))
@@ -1171,15 +1171,15 @@ private struct CanvasFormulaCard: View {
                             aspectLocked: false
                         )
                         var copy = item
-                        let newW = max(180, min(1100, Double(origW + delta.width)))
-                        let newH = max(74, min(720, Double(origH + delta.height)))
+                        let newW = max(180, min(1100, Double(origW + delta.widthDelta)))
+                        let newH = max(74, min(720, Double(origH + delta.heightDelta)))
                         let widthRatio = CGFloat(newW) / max(120, origW)
                         let heightRatio = CGFloat(newH) / max(60, origH)
                         let finalRatio = max(0.55, min(2.6, (widthRatio + heightRatio) * 0.5))
                         copy.width = newW
                         copy.height = newH
-                        copy.x += Double(delta.origin.x)
-                        copy.y += Double(delta.origin.y)
+                        copy.x += Double(delta.centerShiftX)
+                        copy.y += Double(delta.centerShiftY)
                         copy.fontSize = Double(max(14, min(76, CGFloat(item.fontSize) * finalRatio)).rounded())
                         onUpdate(copy)
                         liveRectDelta = .zero
@@ -1311,7 +1311,7 @@ private struct CanvasShapeCard: View {
 
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
-    @State private var liveRectDelta: CGRect = .zero
+    @State private var liveRectDelta: CanvasResizeDelta = .zero
     @State private var isResizing = false
     @State private var isEditingLabel = false
     @State private var isDeleted = false
@@ -1323,8 +1323,8 @@ private struct CanvasShapeCard: View {
     private let handlePad: CGFloat = 34
     private let strokePalette = ["#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE", "#1C1C1E"]
 
-    private var effectiveW: CGFloat { max(56, min(1600, CGFloat(item.width) + liveRectDelta.width)) }
-    private var effectiveH: CGFloat { max(40, min(1400, CGFloat(item.height) + liveRectDelta.height)) }
+    private var effectiveW: CGFloat { max(56, min(1600, CGFloat(item.width) + liveRectDelta.widthDelta)) }
+    private var effectiveH: CGFloat { max(40, min(1400, CGFloat(item.height) + liveRectDelta.heightDelta)) }
     private var handleScale: CGFloat {
         max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale)))
     }
@@ -1348,8 +1348,8 @@ private struct CanvasShapeCard: View {
     }
 
     var body: some View {
-        let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + dragOffset.width + liveRectDelta.origin.x
-        let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + dragOffset.height + liveRectDelta.origin.y
+        let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + dragOffset.width + liveRectDelta.centerShiftX
+        let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + dragOffset.height + liveRectDelta.centerShiftY
 
         ZStack {
             shapeStage
@@ -1636,10 +1636,10 @@ private struct CanvasShapeCard: View {
                             aspectLocked: false
                         )
                         var copy = item
-                        let newW = max(48, min(1600, item.width + Double(delta.width)))
-                        let newH = max(36, min(1400, item.height + Double(delta.height)))
-                        let newCX = item.x + item.width * 0.5 + Double(delta.origin.x)
-                        let newCY = item.y + item.height * 0.5 + Double(delta.origin.y)
+                        let newW = max(48, min(1600, item.width + Double(delta.widthDelta)))
+                        let newH = max(36, min(1400, item.height + Double(delta.heightDelta)))
+                        let newCX = item.x + item.width * 0.5 + Double(delta.centerShiftX)
+                        let newCY = item.y + item.height * 0.5 + Double(delta.centerShiftY)
                         copy.width = newW
                         copy.height = newH
                         copy.x = newCX - newW * 0.5

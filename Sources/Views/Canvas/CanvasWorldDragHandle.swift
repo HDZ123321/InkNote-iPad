@@ -193,6 +193,20 @@ struct CanvasWorldDragOverlay: UIViewRepresentable {
     }
 }
 
+// MARK: - Signed Resize Delta (NEVER use CGRect — CoreGraphics CGRect.width/height returns abs()!)
+
+/// Signed resize delta `(centerShiftX, centerShiftY, widthDelta, heightDelta)`.
+/// Using a dedicated struct instead of `CGRect` avoids CoreGraphics's `CGRect.width`/`height`
+/// silently returning `abs(size.width)`/`abs(size.height)` (which turned shrinking into enlarging!).
+struct CanvasResizeDelta: Equatable {
+    var centerShiftX: CGFloat = 0
+    var centerShiftY: CGFloat = 0
+    var widthDelta: CGFloat = 0
+    var heightDelta: CGFloat = 0
+
+    static let zero = CanvasResizeDelta()
+}
+
 // MARK: - Monotonic Opposite-Corner Anchored Resize Math (Mathematically Impossible to Rebound)
 
 enum CanvasResizeMath {
@@ -220,7 +234,8 @@ enum CanvasResizeMath {
         )
     }
 
-    /// Computes a strictly monotonic, opposite-corner anchored resize delta `(origin: centerShift, size: sizeDelta)`.
+    /// Computes a strictly monotonic, opposite-corner anchored signed resize delta
+    /// `(centerShiftX, centerShiftY, widthDelta, heightDelta)`.
     ///
     /// For `aspectLocked == true`, uses the $C^0$-continuous geometric-mean scale
     /// `sqrt(max(0, desiredW / origW) * max(0, desiredH / origH))`, which:
@@ -242,7 +257,7 @@ enum CanvasResizeMath {
         minHeight: CGFloat,
         maxHeight: CGFloat,
         aspectLocked: Bool
-    ) -> CGRect {
+    ) -> CanvasResizeDelta {
         let safeW = max(1, origWidth)
         let safeH = max(1, origHeight)
         let initialCorner = worldCornerPoint(
@@ -324,7 +339,12 @@ enum CanvasResizeMath {
             worldShiftY = localShiftX * fSin + localShiftY * fCos
         }
 
-        return CGRect(x: worldShiftX, y: worldShiftY, width: actualDW, height: actualDH)
+        return CanvasResizeDelta(
+            centerShiftX: worldShiftX,
+            centerShiftY: worldShiftY,
+            widthDelta: actualDW,
+            heightDelta: actualDH
+        )
     }
 
     /// Monotonic uniform scale factor for centered objects (stickers, mind maps) based on

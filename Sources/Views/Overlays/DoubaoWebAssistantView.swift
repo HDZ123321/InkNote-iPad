@@ -254,6 +254,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     func injectPromptIntoInput(
         _ text: String,
         autoSend: Bool = false,
+        sendRetryAttempts: Int = 1,
         completion: @escaping (_ injected: Bool, _ sent: Bool) -> Void
     ) {
         guard webView.window != nil else {
@@ -416,44 +417,51 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                     completion(injected, false)
                     return
                 }
-                // Short 150ms settle so React/Vue composer state enables the send button cleanly
+                // Short 150ms settle so React/Vue composer state enables the send button cleanly;
+                // when an image was just attached, retry cleanly until upload finishes and send enables.
                 try? await Task.sleep(nanoseconds: 150_000_000)
-                self.clickDoubaoSendButton { firstAttempt in
-                    if firstAttempt.clicked {
-                        DiagnosticsService.log(
-                            .feature,
-                            level: .info,
-                            source: "DoubaoWeb",
-                            "injectPromptIntoInput 完成 | injected=true | sent=true | autoSend=true | 字符数 \(text.count) | selector=\(firstAttempt.selector ?? "unknown")"
-                        )
-                        completion(true, true)
-                        return
-                    }
-
-                    // If composer send button is momentarily still disabled after large paste, wait 180ms and re-check once
-                    if firstAttempt.reason == "send_button_disabled" {
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 180_000_000)
-                            self.clickDoubaoSendButton { secondAttempt in
-                                DiagnosticsService.log(
-                                    .feature,
-                                    level: secondAttempt.clicked ? .info : .warn,
-                                    source: "DoubaoWeb",
-                                    "injectPromptIntoInput 二次发送检查 | injected=true | sent=\(secondAttempt.clicked) | autoSend=true | reason=\(secondAttempt.reason) | selector=\(secondAttempt.selector ?? "none")"
-                                )
-                                completion(true, secondAttempt.clicked)
-                            }
-                        }
-                    } else {
-                        DiagnosticsService.log(
-                            .feature,
-                            level: .warn,
-                            source: "DoubaoWeb",
-                            "injectPromptIntoInput 完成（未触发发送）| injected=true | sent=false | autoSend=true | reason=\(firstAttempt.reason) | selector=\(firstAttempt.selector ?? "none")"
-                        )
-                        completion(true, false)
-                    }
+                let maxRetries = max(1, sendRetryAttempts)
+                self.attemptSendWithRetries(remaining: maxRetries, textLength: text.count) { sent in
+                    completion(true, sent)
                 }
+            }
+        }
+    }
+
+    private func attemptSendWithRetries(
+        remaining: Int,
+        textLength: Int,
+        completion: @escaping (_ sent: Bool) -> Void
+    ) {
+        guard isPanelActive, webView.window != nil else {
+            completion(false)
+            return
+        }
+        clickDoubaoSendButton { [weak self] attempt in
+            if attempt.clicked {
+                DiagnosticsService.log(
+                    .feature,
+                    level: .info,
+                    source: "DoubaoWeb",
+                    "injectPromptIntoInput 完成 | injected=true | sent=true | autoSend=true | 字符数 \(textLength) | selector=\(attempt.selector ?? "unknown")"
+                )
+                completion(true)
+                return
+            }
+            let shouldRetry = (attempt.reason == "send_button_disabled" || attempt.reason == "no_safe_send_button")
+            if shouldRetry, remaining > 1, let self {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 340_000_000)
+                    self.attemptSendWithRetries(remaining: remaining - 1, textLength: textLength, completion: completion)
+                }
+            } else {
+                DiagnosticsService.log(
+                    .feature,
+                    level: .warn,
+                    source: "DoubaoWeb",
+                    "injectPromptIntoInput 完成（未触发发送）| injected=true | sent=false | autoSend=true | reason=\(attempt.reason) | selector=\(attempt.selector ?? "none")"
+                )
+                completion(false)
             }
         }
     }
@@ -549,8 +557,12 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                 completion(attached, false, false)
                 return
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
-                self.injectPromptIntoInput(cleanPrompt, autoSend: autoSend) { injected, sent in
+            DispatchQueue.main.asyncAfter(deadline: .now() + (attached ? 0.36 : 0.20)) {
+                self.injectPromptIntoInput(
+                    cleanPrompt,
+                    autoSend: autoSend,
+                    sendRetryAttempts: (autoSend && attached) ? 9 : 1
+                ) { injected, sent in
                     completion(attached, injected, sent)
                 }
             }
@@ -2273,6 +2285,7 @@ struct DoubaoWebAssistantView: View {
     var canvasSnapshotProvider: (@MainActor () async -> UIImage?)? = nil
     var lassoSnapshotImage: UIImage? = nil
     var selectionBanner: String? = nil
+    var onClearLassoSelection: (() -> Void)? = nil
     let onInsertTextToCanvas: (String) -> Void
     var onInsertStickyToCanvas: ((String) -> Void)? = nil
     let onInsertMindMapToCanvas: (String) -> Void
@@ -2586,54 +2599,109 @@ struct DoubaoWebAssistantView: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
-            // Direct Lasso-Image Quick-Send Strip (one tap sends the crisp lasso screenshot directly to Doubao!)
+            // Unified Compact Lasso-Image Send Strip (single non-duplicated bar with thumbnail, immediate auto-send, paste-only & copy!)
             if let lassoImg = lassoSnapshotImage {
                 HStack(spacing: 6) {
-                    Button {
-                        sendCanvasSnapshotToDoubao(
-                            customPromptText: "请直接识别并详细讲解这张套索截图中的手写内容或题目，给出思路拆解、标准 LaTeX 公式推导和结论：",
-                            backfillTarget: .explain,
-                            autoSendOverride: autoSendEnabled
+                    Image(uiImage: lassoImg)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 36, height: 26)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Color.indigo.opacity(0.45), lineWidth: 0.9)
                         )
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: isReadingCanvas ? "hourglass" : "camera.viewfinder")
-                                .font(.system(size: 11, weight: .bold))
-                            Text("一键发套索图给豆包")
-                                .font(.caption.weight(.bold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
-                        .background(
-                            LinearGradient(colors: [.indigo, .blue], startPoint: .leading, endPoint: .trailing),
-                            in: Capsule()
-                        )
-                    }
-                    .buttonStyle(.liquidGlassPress(material: .tinted))
-                    .disabled(isReadingCanvas)
 
-                    Button {
-                        UIPasteboard.general.image = lassoImg
-                        showStatus("已复制套索高清原图，在豆包输入框点击「粘贴」即可发图")
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "doc.on.doc")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text("复制原图")
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(.indigo)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(Color.indigo.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(.liquidGlassPress)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            Button {
+                                sendCanvasSnapshotToDoubao(
+                                    customPromptText: "请直接识别并详细讲解这张套索截图中的手写内容或题目，给出思路拆解、标准 LaTeX 公式推导和结论：",
+                                    backfillTarget: .explain,
+                                    autoSendOverride: true
+                                )
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: isReadingCanvas ? "hourglass" : "paperplane.fill")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text("立即发图给豆包")
+                                        .font(.caption.weight(.bold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    LinearGradient(colors: [.indigo, .blue], startPoint: .leading, endPoint: .trailing),
+                                    in: Capsule()
+                                )
+                                .fixedSize()
+                            }
+                            .buttonStyle(.liquidGlassPress(material: .tinted))
+                            .disabled(isReadingCanvas)
 
-                    Spacer(minLength: 2)
+                            Button {
+                                sendCanvasSnapshotToDoubao(
+                                    customPromptText: "请识别并分析我上传的这张截图：",
+                                    backfillTarget: .explain,
+                                    autoSendOverride: false
+                                )
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "square.and.pencil")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text("贴入编辑")
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(.indigo)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color.indigo.opacity(0.12), in: Capsule())
+                                .fixedSize()
+                            }
+                            .buttonStyle(.liquidGlassPress)
+                            .disabled(isReadingCanvas)
+
+                            Button {
+                                UIPasteboard.general.image = lassoImg
+                                showStatus("已复制套索高清原图，在豆包输入框点击「粘贴」即可发图")
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "doc.on.doc")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text("复制原图")
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(.primary.opacity(0.82))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.075), in: Capsule())
+                                .fixedSize()
+                            }
+                            .buttonStyle(.liquidGlassPress)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if let onClearLassoSelection {
+                        Button(action: onClearLassoSelection) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                    }
                 }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.indigo.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.indigo.opacity(0.20), lineWidth: 0.75)
+                )
                 .padding(.horizontal, 10)
                 .padding(.bottom, 4)
             }

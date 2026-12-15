@@ -63,7 +63,7 @@ struct ProdraftsImageCard: View {
     @State private var asyncLoadedImage: UIImage? = nil
     @State private var moveOffset: CGSize = .zero
     @State private var isDraggingMove = false
-    @State private var liveRectDelta: CGRect = .zero
+    @State private var liveRectDelta: CanvasResizeDelta = .zero
     @State private var liveRotationDelta: Double = 0
     @State private var isRotating = false
     @State private var isResizing = false
@@ -80,8 +80,8 @@ struct ProdraftsImageCard: View {
         max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale)))
     }
 
-    private var effectiveW: CGFloat { max(48, min(2400, CGFloat(item.width) + liveRectDelta.width)) }
-    private var effectiveH: CGFloat { max(48, min(2400, CGFloat(item.height) + liveRectDelta.height)) }
+    private var effectiveW: CGFloat { max(48, min(2400, CGFloat(item.width) + liveRectDelta.widthDelta)) }
+    private var effectiveH: CGFloat { max(48, min(2400, CGFloat(item.height) + liveRectDelta.heightDelta)) }
     /// Hit side is computed strictly from static `item` dimensions so it stays 100% immutable mid-drag
     /// (preventing handle layout churn while shrinking) and shrinks only after commit so tiny cards never overlap corners.
     private var cornerHitSide: CGFloat {
@@ -99,8 +99,8 @@ struct ProdraftsImageCard: View {
     }
 
     var body: some View {
-        let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + moveOffset.width + liveRectDelta.origin.x
-        let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + moveOffset.height + liveRectDelta.origin.y
+        let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + moveOffset.width + liveRectDelta.centerShiftX
+        let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + moveOffset.height + liveRectDelta.centerShiftY
 
         ZStack {
             rotatableImageStage(centerX: centerX, centerY: centerY)
@@ -495,10 +495,10 @@ struct ProdraftsImageCard: View {
                             aspectLocked: locked
                         )
                         var copy = item
-                        let newW = max(48, min(2400, item.width + Double(delta.width)))
-                        let newH = max(48, min(2400, item.height + Double(delta.height)))
-                        let newCenterX = item.x + item.width * 0.5 + Double(delta.origin.x)
-                        let newCenterY = item.y + item.height * 0.5 + Double(delta.origin.y)
+                        let newW = max(48, min(2400, item.width + Double(delta.widthDelta)))
+                        let newH = max(48, min(2400, item.height + Double(delta.heightDelta)))
+                        let newCenterX = item.x + item.width * 0.5 + Double(delta.centerShiftX)
+                        let newCenterY = item.y + item.height * 0.5 + Double(delta.centerShiftY)
                         copy.width = newW
                         copy.height = newH
                         copy.x = newCenterX - newW * 0.5
@@ -1164,9 +1164,9 @@ struct ProdraftsTextStickyCard: View {
                             maxHeight: 1100,
                             aspectLocked: false
                         )
-                        liveWidthDelta = delta.width
-                        liveCenterShiftX = delta.origin.x
-                        liveCenterShiftY = delta.origin.y
+                        liveWidthDelta = delta.widthDelta
+                        liveCenterShiftX = delta.centerShiftX
+                        liveCenterShiftY = delta.centerShiftY
                     },
                     onEnded: { startWorld, finalWorld in
                         let delta = CanvasResizeMath.monotonicCornerDelta(
@@ -1186,9 +1186,9 @@ struct ProdraftsTextStickyCard: View {
                             aspectLocked: false
                         )
                         var copy = item
-                        let targetW = max(120, min(1100, origW + delta.width))
-                        let newCenterX = item.x + item.width * 0.5 + Double(delta.origin.x)
-                        let newCenterY = item.y + Double(origH) * 0.5 + Double(delta.origin.y)
+                        let targetW = max(120, min(1100, origW + delta.widthDelta))
+                        let newCenterX = item.x + item.width * 0.5 + Double(delta.centerShiftX)
+                        let newCenterY = item.y + Double(origH) * 0.5 + Double(delta.centerShiftY)
                         copy.width = Double(targetW)
                         copy.x = newCenterX - Double(targetW) * 0.5
                         copy.y = newCenterY - Double(origH) * 0.5
@@ -1247,10 +1247,10 @@ struct ProdraftsTextStickyCard: View {
                             maxHeight: 1100,
                             aspectLocked: false
                         )
-                        liveWidthDelta = delta.width
-                        liveHeightDelta = delta.height
-                        liveCenterShiftX = delta.origin.x
-                        liveCenterShiftY = delta.origin.y
+                        liveWidthDelta = delta.widthDelta
+                        liveHeightDelta = delta.heightDelta
+                        liveCenterShiftX = delta.centerShiftX
+                        liveCenterShiftY = delta.centerShiftY
                     },
                     onEnded: { startWorld, finalWorld in
                         let delta = CanvasResizeMath.monotonicCornerDelta(
@@ -1270,10 +1270,10 @@ struct ProdraftsTextStickyCard: View {
                             aspectLocked: false
                         )
                         var copy = item
-                        let newW = max(120, min(1100, item.width + Double(delta.width)))
-                        let newH = max(48, min(1100, Double(origH) + Double(delta.height)))
-                        let newCenterX = item.x + item.width * 0.5 + Double(delta.origin.x)
-                        let newCenterY = item.y + Double(origH) * 0.5 + Double(delta.origin.y)
+                        let newW = max(120, min(1100, item.width + Double(delta.widthDelta)))
+                        let newH = max(48, min(1100, Double(origH) + Double(delta.heightDelta)))
+                        let newCenterX = item.x + item.width * 0.5 + Double(delta.centerShiftX)
+                        let newCenterY = item.y + Double(origH) * 0.5 + Double(delta.centerShiftY)
                         copy.width = newW
                         copy.height = newH
                         copy.x = newCenterX - newW * 0.5

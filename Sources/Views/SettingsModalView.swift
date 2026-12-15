@@ -20,7 +20,7 @@ struct SettingsModalView: View {
     @State private var navigationPath: [SettingsDestination] = []
 
     private var appVersionDisplayString: String {
-        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.8.2"
+        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.8.3"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "33"
         return "\(marketing) (Build \(build))"
     }
@@ -1057,6 +1057,13 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.8.3 修复放大后无法缩小根因 · AI 套索对话框发送按钮重构") {
+                    Label("根除 CoreGraphics CGRect.width/height 隐式取绝对值导致的「只能放大不能缩小」致命缺陷：将全画布对象（图片、导入 PDF 页、文档卡片、文本框、便利贴、公式、形状、网页卡片、遮挡胶带）的缩放差值由 CGRect 改为有符号专用结构 CanvasResizeDelta，先放大后再任意缩小到最小 48pt 丝滑跟手、绝不锁死或反向变大", systemImage: "arrow.down.right.and.arrow.up.left")
+                    Label("重构 AI 套索选区对话框与发送按钮防溢出架构：API 助手左侧上下文胶囊纳入横向滚动区，右下角醒目蓝底「↑ 发送」与附件条「发图讲解」按钮独立锁定高优先级、窄屏/弹出键盘也永不裁切或消失；移除顶部与底部重复套索预览条，释放更多对话高度", systemImage: "paperplane.circle.fill")
+                    Label("网页豆包套索直发增强：合并重复提示栏为单行高清缩略图发送条，支持「立即发图给豆包」（自动等待图片上传完成后连续检测并点击发送）与「贴入编辑 / 复制原图」自由切换", systemImage: "camera.viewfinder")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.8.2 原生 UIKit 世界坐标拖拽缩放 · 彻底终结缩小反放大") {
                     Label("彻底绕过 SwiftUI CoordinateSpace 在缩放画布内的坐标漂移与反馈环：全部画布对象（图片、导入 PDF 页、文档卡片、文本框、便利贴、形状、公式、贴纸、思维导图、网页卡片、遮挡胶带）的四角缩放手柄重构为原生 UIKit 即时世界坐标手势（直接读取静止画布容器坐标）", systemImage: "arrow.down.right.and.arrow.up.left")
                     Label("几何级单调防反转算法：等比缩放升级为全域连续几何平均公式，任意角度往里缩小到或越过对边时平滑锁定在最小尺寸，手不松开也绝不会反向变大；同时锁定拖拽期间手柄热区与旋转手柄避让，杜绝手势跳变", systemImage: "lock.square.stack.fill")

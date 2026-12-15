@@ -19,15 +19,15 @@ struct CanvasFileCard: View {
 
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
-    @State private var liveRectDelta: CGRect = .zero
+    @State private var liveRectDelta: CanvasResizeDelta = .zero
     @State private var isResizing = false
     @State private var isRasterizing = false
     @State private var quickLookURL: URL? = nil
     @GestureState private var isDragGestureActive = false
 
     private let handlePad: CGFloat = 34
-    private var effectiveW: CGFloat { max(180, min(1600, CGFloat(item.width) + liveRectDelta.width)) }
-    private var effectiveH: CGFloat { max(220, min(2000, CGFloat(item.height) + liveRectDelta.height)) }
+    private var effectiveW: CGFloat { max(180, min(1600, CGFloat(item.width) + liveRectDelta.widthDelta)) }
+    private var effectiveH: CGFloat { max(220, min(2000, CGFloat(item.height) + liveRectDelta.heightDelta)) }
     private var handleScale: CGFloat { max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale))) }
     private var cornerHitSide: CGFloat { min(48 * handleScale, max(28, min(CGFloat(item.width), CGFloat(item.height)) * 0.42)) }
     private var isTransforming: Bool { isDragging || isResizing }
@@ -54,8 +54,8 @@ struct CanvasFileCard: View {
     }
 
     var body: some View {
-        let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + dragOffset.width + liveRectDelta.origin.x
-        let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + dragOffset.height + liveRectDelta.origin.y
+        let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + dragOffset.width + liveRectDelta.centerShiftX
+        let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + dragOffset.height + liveRectDelta.centerShiftY
 
         ZStack {
             fileCardStage
@@ -295,10 +295,10 @@ struct CanvasFileCard: View {
                             aspectLocked: false
                         )
                         var copy = item
-                        let newW = max(180, min(1600, item.width + Double(delta.width)))
-                        let newH = max(220, min(2000, item.height + Double(delta.height)))
-                        let newCX = item.x + item.width * 0.5 + Double(delta.origin.x)
-                        let newCY = item.y + item.height * 0.5 + Double(delta.origin.y)
+                        let newW = max(180, min(1600, item.width + Double(delta.widthDelta)))
+                        let newH = max(220, min(2000, item.height + Double(delta.heightDelta)))
+                        let newCX = item.x + item.width * 0.5 + Double(delta.centerShiftX)
+                        let newCY = item.y + item.height * 0.5 + Double(delta.centerShiftY)
                         copy.width = newW
                         copy.height = newH
                         copy.x = newCX - newW * 0.5

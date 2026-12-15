@@ -440,6 +440,8 @@ struct AIAssistantPopoverView: View {
             iconName = "graduationcap"
         } else if useFullCanvasContext {
             iconName = "doc.richtext"
+        } else if effectiveAttachedImage != nil {
+            iconName = "camera.viewfinder"
         } else if selectionBanner != nil {
             iconName = "lasso"
         } else {
@@ -515,55 +517,9 @@ struct AIAssistantPopoverView: View {
 
     @ViewBuilder
     private var selectionBannerView: some View {
-        if let img = lassoSnapshotImage, !dismissAutoLassoImage {
-            HStack(spacing: 10) {
-                Image(uiImage: img)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 48, height: 34)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.indigo.opacity(0.42), lineWidth: 1.0)
-                    )
-                    .shadow(color: Color.black.opacity(0.10), radius: 3, y: 1)
-
-                VStack(alignment: .leading, spacing: 1.5) {
-                    Text("已截取套索选区高清原图")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(isDoubaoMode ? "点击下方任意发图/讲解按钮将以原图直发豆包" : "发送或点快捷指令将直接以高清图片发给 AI")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 4)
-
-                Button {
-                    if let onClearSelection {
-                        onClearSelection()
-                    } else {
-                        withAnimation(.snappy) { dismissAutoLassoImage = true }
-                    }
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(Color.indigo.opacity(0.11), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .strokeBorder(Color.indigo.opacity(0.22), lineWidth: 0.75)
-            )
-            .padding(.horizontal, 14)
-            .padding(.bottom, 6)
-        } else if let selectionText = selectionBanner, !selectionText.isEmpty {
+        // Image lasso previews are rendered inside each mode's dedicated action bar (never duplicated twice!)
+        if lassoSnapshotImage == nil || dismissAutoLassoImage,
+           let selectionText = selectionBanner, !selectionText.isEmpty {
             HStack(spacing: 8) {
                 Image(systemName: "lasso")
                     .font(.caption.bold())
@@ -610,8 +566,15 @@ struct AIAssistantPopoverView: View {
                 canvasContextProvider: canvasContextProvider,
                 fullCanvasContextProvider: fullCanvasContextProvider,
                 canvasSnapshotProvider: canvasSnapshotProvider,
-                lassoSnapshotImage: lassoSnapshotImage,
+                lassoSnapshotImage: dismissAutoLassoImage ? nil : lassoSnapshotImage,
                 selectionBanner: selectionBanner,
+                onClearLassoSelection: {
+                    if let onClearSelection {
+                        onClearSelection()
+                    } else {
+                        withAnimation(.snappy) { dismissAutoLassoImage = true }
+                    }
+                },
                 onInsertTextToCanvas: onInsertTextToCanvas,
                 onInsertStickyToCanvas: onInsertStickyToCanvas,
                 onInsertMindMapToCanvas: onInsertMindMapToCanvas,
@@ -740,6 +703,7 @@ struct AIAssistantPopoverView: View {
         let borderStroke: Color = colorScheme == .dark
             ? Color.white.opacity(0.14)
             : Color.black.opacity(0.08)
+        let hasAttachment = effectiveAttachedImage != nil
 
         return VStack(spacing: 8) {
             if let attachment = effectiveAttachedImage {
@@ -747,30 +711,58 @@ struct AIAssistantPopoverView: View {
                     Image(uiImage: attachment.image)
                         .resizable()
                         .scaledToFill()
-                        .frame(width: 42, height: 32)
+                        .frame(width: 44, height: 32)
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 0.9)
+                                .strokeBorder(Color.indigo.opacity(0.40), lineWidth: 0.9)
                         )
 
                     VStack(alignment: .leading, spacing: 1) {
                         Text(attachment.hint)
-                            .font(.caption.weight(.semibold))
+                            .font(.caption.weight(.bold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        Text("发送时将以多模态识图传给 AI")
-                            .font(.system(size: 10))
+                        Text("点右下角「发送」或输入问题直接识图")
+                            .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 4)
+
+                    if !isLoading {
+                        Button {
+                            let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let resolvedPrompt = q.isEmpty
+                                ? "请识别并详细讲解这张画布截图中的核心内容或题目，给出清晰步骤与公式推导。"
+                                : q
+                            inputText = ""
+                            sendPrompt(resolvedPrompt, isMindMap: false)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "paperplane.fill")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                Text("发图讲解")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color.indigo.gradient, in: Capsule())
+                        }
+                        .buttonStyle(.liquidGlassPress(material: .tinted))
+                        .fixedSize()
+                    }
 
                     Button {
                         withAnimation(.snappy) {
                             if attachment.isManual {
                                 manualAttachedImage = nil
                                 manualAttachedImageHint = nil
+                            } else if let onClearSelection {
+                                onClearSelection()
                             } else {
                                 dismissAutoLassoImage = true
                             }
@@ -783,18 +775,26 @@ struct AIAssistantPopoverView: View {
                     .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.vertical, 6)
+                .background(Color.indigo.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.indigo.opacity(0.20), lineWidth: 0.75)
+                )
             }
 
-            TextField("想知道什么，尽管问（⌘↵ 发送）", text: $inputText, axis: .vertical)
-                .font(.subheadline)
-                .lineLimit(1...4)
-                .padding(.horizontal, 4)
+            TextField(
+                hasAttachment ? "输入想问的问题，或直接点「发送」识图（⌘↵）" : "想知道什么，尽管问（⌘↵ 发送）",
+                text: $inputText,
+                axis: .vertical
+            )
+            .font(.subheadline)
+            .lineLimit(1...4)
+            .padding(.horizontal, 4)
 
             apiInputControlsRow
         }
-        .padding(12)
+        .padding(11)
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(containerFill)
@@ -805,24 +805,35 @@ struct AIAssistantPopoverView: View {
         )
         .padding(.horizontal, 14)
         .padding(.bottom, 12)
+        .fixedSize(horizontal: false, vertical: true)
+        .layoutPriority(2)
     }
 
     private var apiInputControlsRow: some View {
-        HStack(spacing: 6) {
-            apiIncludeContextButton
+        HStack(spacing: 8) {
+            // Left context/snapshot chips sit inside a horizontal ScrollView so they can NEVER
+            // push or clip the trailing Send button off-screen on narrow iPad widths!
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    apiIncludeContextButton
 
-            if includeCanvasContext && fullCanvasContextProvider != nil {
-                apiContextScopeToggleButton
+                    if includeCanvasContext && fullCanvasContextProvider != nil {
+                        apiContextScopeToggleButton
+                    }
+
+                    if canvasSnapshotProvider != nil {
+                        apiAttachSnapshotButton
+                    }
+                }
+                .padding(.vertical, 1)
             }
-
-            if canvasSnapshotProvider != nil {
-                apiAttachSnapshotButton
-            }
-
-            Spacer(minLength: 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             apiSendOrStopButton
+                .fixedSize(horizontal: true, vertical: true)
+                .layoutPriority(10)
         }
+        .frame(minHeight: 34)
     }
 
     private var apiAttachSnapshotButton: some View {
@@ -838,17 +849,18 @@ struct AIAssistantPopoverView: View {
                     Image(systemName: "camera.viewfinder")
                         .font(.system(size: 10.5, weight: .bold))
                 }
-                Text(hasAttachment ? "重拍视野" : "拍视野")
+                Text(hasAttachment ? "重拍" : "拍视野")
                     .font(.caption2.weight(.semibold))
                     .lineLimit(1)
             }
             .foregroundStyle(hasAttachment ? Color.pink : Color.primary.opacity(0.8))
             .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.vertical, 5)
             .background(
                 hasAttachment ? Color.pink.opacity(0.13) : Color.primary.opacity(0.06),
                 in: Capsule()
             )
+            .fixedSize()
         }
         .buttonStyle(.liquidGlassPress(material: hasAttachment ? .tinted : .clear))
         .disabled(isCapturingSnapshot || isLoading)
@@ -870,24 +882,28 @@ struct AIAssistantPopoverView: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: iconName)
+                    .font(.system(size: 10.5, weight: .bold))
                 Text(labelText)
                     .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
             }
             .foregroundStyle(tintColor)
             .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.vertical, 5)
             .background(bgColor, in: Capsule())
+            .fixedSize()
         }
         .buttonStyle(.liquidGlassPress(material: material))
     }
 
     private var apiContextScopeToggleButton: some View {
+        let hasImg = effectiveAttachedImage != nil
         let iconName: String = useFullCanvasContext
             ? "doc.richtext"
-            : (selectionBanner != nil ? "lasso" : "scope")
+            : (hasImg ? "camera.viewfinder" : (selectionBanner != nil ? "lasso" : "scope"))
         let labelText: String = useFullCanvasContext
             ? "全文"
-            : (selectionBanner != nil ? "套索" : "焦点")
+            : (hasImg ? "选区图" : (selectionBanner != nil ? "套索" : "焦点"))
         let tintColor: Color = useFullCanvasContext ? Color.accentColor : Color.indigo
         let bgColor: Color = tintColor.opacity(0.12)
         let borderColor: Color = tintColor.opacity(0.24)
@@ -905,15 +921,16 @@ struct AIAssistantPopoverView: View {
             }
             .foregroundStyle(tintColor)
             .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.vertical, 5)
             .background(bgColor, in: Capsule())
             .overlay(
                 Capsule()
                     .strokeBorder(borderColor, lineWidth: 0.7)
             )
+            .fixedSize()
         }
         .buttonStyle(.liquidGlassPress(material: .tinted))
-        .help("点击切换「画布全文上下文」与「当前焦点/套索上下文」")
+        .help("点击切换「画布全文上下文」与「当前焦点/选区图上下文」")
     }
 
     private var apiSendOrStopButton: some View {
@@ -922,11 +939,17 @@ struct AIAssistantPopoverView: View {
                 Button {
                     stopActiveGenerationKeepingPartial()
                 } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.caption.bold())
-                        .foregroundStyle(.white)
-                        .frame(width: 30, height: 30)
-                        .background(Circle().fill(Color.red.gradient))
+                    HStack(spacing: 4) {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("停止")
+                            .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .frame(height: 32)
+                    .background(Capsule().fill(Color.red.gradient))
                 }
                 .buttonStyle(.liquidGlassPress(material: .tinted))
                 .help("停止生成")
@@ -934,7 +957,6 @@ struct AIAssistantPopoverView: View {
                 let trimmed: String = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let canSendWithImageOnly = effectiveAttachedImage != nil
                 let isDisabled: Bool = trimmed.isEmpty && !canSendWithImageOnly
-                let fillColor: Color = isDisabled ? Color.gray.opacity(0.35) : Color.accentColor
 
                 Button {
                     let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -942,15 +964,28 @@ struct AIAssistantPopoverView: View {
                     inputText = ""
                     sendPrompt(resolvedPrompt, isMindMap: false)
                 } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.subheadline.bold())
-                        .foregroundStyle(.white)
-                        .frame(width: 30, height: 30)
-                        .background(Circle().fill(fillColor))
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 11.5, weight: .bold))
+                        Text("发送")
+                            .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 32)
+                    .background(
+                        Capsule().fill(
+                            isDisabled
+                            ? AnyShapeStyle(Color.gray.opacity(0.36))
+                            : AnyShapeStyle(Color.accentColor.gradient)
+                        )
+                    )
                 }
                 .buttonStyle(.liquidGlassPress(material: .tinted))
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(isDisabled)
+                .help(canSendWithImageOnly && trimmed.isEmpty ? "直接发送套索原图给 AI 识图讲解" : "发送提问（⌘↵）")
             }
         }
     }
@@ -1328,6 +1363,9 @@ struct AIAssistantPopoverView: View {
     private var activeContextModeLabel: String {
         if useFullCanvasContext && fullCanvasContextProvider != nil {
             return "画布全文上下文"
+        }
+        if effectiveAttachedImage != nil {
+            return "套索选区高清原图"
         }
         return selectionBanner != nil ? "当前套索上下文" : "当前焦点/套索上下文"
     }

@@ -129,15 +129,15 @@ private struct OpaqueReviewTapeCard: View {
 
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
-    @State private var liveRectDelta: CGRect = .zero
+    @State private var liveRectDelta: CanvasResizeDelta = .zero
     @State private var isResizing = false
     @GestureState private var isDragGestureActive = false
 
     private let handlePad: CGFloat = 34
     private let tapePalette = ["#FFCC00", "#34C759", "#5AC8FA", "#FF9500", "#AF52DE", "#FF6B81"]
 
-    private var effectiveW: CGFloat { max(64, min(1600, CGFloat(item.width) + liveRectDelta.width)) }
-    private var effectiveH: CGFloat { max(28, min(600, CGFloat(item.height) + liveRectDelta.height)) }
+    private var effectiveW: CGFloat { max(64, min(1600, CGFloat(item.width) + liveRectDelta.widthDelta)) }
+    private var effectiveH: CGFloat { max(28, min(600, CGFloat(item.height) + liveRectDelta.heightDelta)) }
     private var isTransforming: Bool { isDragging || isResizing }
 
     private var handleScale: CGFloat {
@@ -145,8 +145,8 @@ private struct OpaqueReviewTapeCard: View {
     }
 
     var body: some View {
-        let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + dragOffset.width + liveRectDelta.origin.x
-        let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + dragOffset.height + liveRectDelta.origin.y
+        let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + dragOffset.width + liveRectDelta.centerShiftX
+        let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + dragOffset.height + liveRectDelta.centerShiftY
 
         ZStack {
             tapeBodyStage
@@ -420,10 +420,10 @@ private struct OpaqueReviewTapeCard: View {
                             aspectLocked: false
                         )
                         var copy = item
-                        let newW = max(64, min(1600, item.width + Double(delta.width)))
-                        let newH = max(28, min(600, item.height + Double(delta.height)))
-                        let newCX = item.x + item.width * 0.5 + Double(delta.origin.x)
-                        let newCY = item.y + item.height * 0.5 + Double(delta.origin.y)
+                        let newW = max(64, min(1600, item.width + Double(delta.widthDelta)))
+                        let newH = max(28, min(600, item.height + Double(delta.heightDelta)))
+                        let newCX = item.x + item.width * 0.5 + Double(delta.centerShiftX)
+                        let newCY = item.y + item.height * 0.5 + Double(delta.centerShiftY)
                         copy.width = newW
                         copy.height = newH
                         copy.x = newCX - newW * 0.5
