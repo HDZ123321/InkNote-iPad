@@ -285,6 +285,10 @@ struct CanvasTextItem: Identifiable, Codable, Hashable {
     var isSticky: Bool = false
     var stickyColorHex: String = "#FFF3B0"
     var rotationDegrees: Double = 0
+    /// Optional structured AI study-card metadata (backward-compatible decodeIfPresent)
+    var cardTitle: String? = nil
+    var cardAccentHex: String? = nil
+    var cardIconName: String? = nil
 
     init(
         id: UUID = UUID(),
@@ -299,7 +303,10 @@ struct CanvasTextItem: Identifiable, Codable, Hashable {
         isUnderlined: Bool = false,
         isSticky: Bool = false,
         stickyColorHex: String = "#FFF3B0",
-        rotationDegrees: Double = 0
+        rotationDegrees: Double = 0,
+        cardTitle: String? = nil,
+        cardAccentHex: String? = nil,
+        cardIconName: String? = nil
     ) {
         self.id = id
         self.text = text
@@ -314,6 +321,9 @@ struct CanvasTextItem: Identifiable, Codable, Hashable {
         self.isSticky = isSticky
         self.stickyColorHex = stickyColorHex
         self.rotationDegrees = rotationDegrees
+        self.cardTitle = cardTitle
+        self.cardAccentHex = cardAccentHex
+        self.cardIconName = cardIconName
     }
 
     init(from decoder: Decoder) throws {
@@ -331,6 +341,9 @@ struct CanvasTextItem: Identifiable, Codable, Hashable {
         isSticky = try c.decodeIfPresent(Bool.self, forKey: .isSticky) ?? false
         stickyColorHex = try c.decodeIfPresent(String.self, forKey: .stickyColorHex) ?? "#FFF3B0"
         rotationDegrees = try c.decodeIfPresent(Double.self, forKey: .rotationDegrees) ?? 0
+        cardTitle = try c.decodeIfPresent(String.self, forKey: .cardTitle)
+        cardAccentHex = try c.decodeIfPresent(String.self, forKey: .cardAccentHex)
+        cardIconName = try c.decodeIfPresent(String.self, forKey: .cardIconName)
     }
 }
 
@@ -1390,6 +1403,7 @@ struct Draft: Identifiable, Codable, Hashable {
 
     var recognizedText: String = ""
     var aiChatHistory: [AIMessage] = []
+    var doubaoChatHistory: [AIMessage] = []
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
 
@@ -1460,6 +1474,7 @@ struct Draft: Identifiable, Codable, Hashable {
         lastZoomScale: Double? = nil,
         recognizedText: String = "",
         aiChatHistory: [AIMessage] = [],
+        doubaoChatHistory: [AIMessage] = [],
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -1494,6 +1509,7 @@ struct Draft: Identifiable, Codable, Hashable {
         self.lastZoomScale = lastZoomScale
         self.recognizedText = recognizedText
         self.aiChatHistory = aiChatHistory
+        self.doubaoChatHistory = doubaoChatHistory
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -1531,6 +1547,7 @@ struct Draft: Identifiable, Codable, Hashable {
         lastZoomScale = try c.decodeIfPresent(Double.self, forKey: .lastZoomScale)
         recognizedText = try c.decodeIfPresent(String.self, forKey: .recognizedText) ?? ""
         aiChatHistory = try c.decodeIfPresent([AIMessage].self, forKey: .aiChatHistory) ?? []
+        doubaoChatHistory = try c.decodeIfPresent([AIMessage].self, forKey: .doubaoChatHistory) ?? []
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }

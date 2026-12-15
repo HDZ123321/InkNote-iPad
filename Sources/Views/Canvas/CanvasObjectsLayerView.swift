@@ -987,23 +987,24 @@ private struct CanvasFormulaCard: View {
                     .padding(.vertical, 6)
                     .background(Color.primary.opacity(isDarkCanvas ? 0.10 : 0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                // Automatic live prettified preview whenever LaTeX differs from raw input
-                let preview = prettifiedPreview
-                if !preview.isEmpty && preview != formulaText.trimmingCharacters(in: .whitespacesAndNewlines) {
-                    HStack(spacing: 6) {
-                        Text("预览")
+                // Live vector mathematical typesetting preview while editing
+                let trimmedEdit = formulaText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedEdit.isEmpty {
+                    HStack(spacing: 8) {
+                        Text("矢量预览")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        Text(preview)
-                            .font(.system(size: 16, weight: .medium, design: .serif))
-                            .italic()
-                            .foregroundStyle(isDarkCanvas ? .white.opacity(0.92) : Color(hex: item.accentHex))
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.75)
-                        Spacer(minLength: 0)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            NativeMathFormulaView(
+                                formula: trimmedEdit,
+                                fontSize: min(20, max(14, effectiveFontSize * 0.72)),
+                                textColor: isDarkCanvas ? .white.opacity(0.94) : Color(hex: item.accentHex)
+                            )
+                            .padding(.vertical, 2)
+                        }
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
                     .background(Color(hex: item.accentHex).opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
 
@@ -1045,12 +1046,24 @@ private struct CanvasFormulaCard: View {
                     }
                 }
             } else {
-                Text(item.formula.isEmpty ? "双击编辑公式..." : item.formula)
-                    .font(.system(size: effectiveFontSize, weight: .medium, design: .serif))
-                    .italic()
-                    .foregroundStyle(isDarkCanvas ? .white : Color(hex: item.accentHex))
+                if item.formula.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text("双击编辑公式...")
+                        .font(.system(size: effectiveFontSize, weight: .medium, design: .serif))
+                        .italic()
+                        .foregroundStyle((isDarkCanvas ? Color.white : Color(hex: item.accentHex)).opacity(0.55))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        NativeMathFormulaView(
+                            formula: item.formula,
+                            fontSize: effectiveFontSize,
+                            textColor: isDarkCanvas ? .white : Color(hex: item.accentHex),
+                            alignment: .leading
+                        )
+                        .padding(.vertical, 4)
+                    }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .minimumScaleFactor(0.55)
+                }
             }
         }
         .padding(.horizontal, 18)

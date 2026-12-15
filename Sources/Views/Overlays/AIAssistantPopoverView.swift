@@ -13,6 +13,8 @@ struct AIAssistantPopoverView: View {
     var draftSyncId: UUID? = nil
     var persistedMessages: [AIMessage] = []
     var onMessagesChanged: (([AIMessage]) -> Void)? = nil
+    var persistedDoubaoMessages: [AIMessage] = []
+    var onDoubaoMessagesChanged: (([AIMessage]) -> Void)? = nil
     @ObservedObject var doubaoController: DoubaoWebController
     let canvasContextProvider: @MainActor () async -> String
     var fullCanvasContextProvider: (@MainActor () async -> String)? = nil
@@ -25,6 +27,8 @@ struct AIAssistantPopoverView: View {
     let onInsertMindMapToCanvas: (String) -> Void
     var onInsertFormulaToCanvas: ((String) -> Void)? = nil
     var onInsertTableToCanvas: ((String, [[String]]) -> Void)? = nil
+    var onInsertStudyCardToCanvas: ((AIStudyCardPayload) -> Void)? = nil
+    var onInsertStudyCardsDeckToCanvas: (([AIStudyCardPayload]) -> Void)? = nil
     let onOpenAISettings: () -> Void
     let onSettingsChanged: () -> Void
     let onClose: () -> Void
@@ -40,8 +44,10 @@ struct AIAssistantPopoverView: View {
     @State private var extractedFormulaCache: [UUID: String] = [:]
     @State private var extractedFormulaCountCache: [UUID: Int] = [:]
     @State private var extractedTableCache: [UUID: AIMarkdownTableExtractor.ParsedTable] = [:]
+    @State private var studyCardsCache: [UUID: [AIStudyCardPayload]] = [:]
     @State private var expandedReasoningIds: Set<UUID> = []
     @State private var inputText: String = ""
+    @FocusState private var isInputFocused: Bool
     @State private var isLoading: Bool = false
     @State private var streamingMessageId: UUID? = nil
     @State private var activeRequestTask: Task<Void, Never>? = nil
@@ -50,6 +56,7 @@ struct AIAssistantPopoverView: View {
     @State private var doubaoLiveStatusHint: String? = nil
     @State private var errorNeedsDoubaoWeb: Bool = false
     @State private var isSyncingDoubaoWeb: Bool = false
+    @State private var isTogglingDoubaoFeature: Bool = false
     @State private var includeCanvasContext: Bool = true
     @State private var useFullCanvasContext: Bool = false
     @State private var manualAttachedImage: UIImage? = nil
@@ -255,19 +262,18 @@ struct AIAssistantPopoverView: View {
             }
             if !hasHydratedHistory {
                 hydrateHistory(from: persistedMessages)
-                for msg in doubaoController.bridgeMessages where !msg.isUser && !msg.content.isEmpty {
-                    indexAssistantArtifacts(for: msg)
-                }
+                hydrateDoubaoHistory(from: persistedDoubaoMessages, draftId: draftSyncId)
                 hasHydratedHistory = true
             }
             panelOffset = defaultOffsetForCurrentMode
         }
-        .onChange(of: draftSyncId) { _, _ in
+        .onChange(of: draftSyncId) { _, newDraftId in
             cancelActiveRequest()
             manualAttachedImage = nil
             manualAttachedImageHint = nil
             dismissAutoLassoImage = false
             hydrateHistory(from: persistedMessages)
+            hydrateDoubaoHistory(from: persistedDoubaoMessages, draftId: newDraftId)
         }
         .onChange(of: lassoSnapshotImage != nil) { _, hasLassoImg in
             if hasLassoImg {
@@ -415,6 +421,7 @@ struct AIAssistantPopoverView: View {
             errorNeedsDoubaoWeb = false
             if isDoubaoMode {
                 doubaoController.startFreshWebSession()
+                onDoubaoMessagesChanged?([])
                 showStatusToast("已开启新的豆包对话")
             } else {
                 messages.removeAll()
@@ -422,6 +429,7 @@ struct AIAssistantPopoverView: View {
                 extractedFormulaCache.removeAll()
                 extractedFormulaCountCache.removeAll()
                 extractedTableCache.removeAll()
+                studyCardsCache.removeAll()
                 expandedReasoningIds.removeAll()
                 onMessagesChanged?([])
                 showStatusToast("已清空当前草稿对话")
@@ -663,86 +671,150 @@ struct AIAssistantPopoverView: View {
             }
         }()
 
-        return HStack(spacing: 6) {
-            HStack(spacing: 5) {
-                switch status {
-                case .loading, .sending, .generating:
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(dotColor)
-                default:
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 7, height: 7)
-                }
-
-                Text(status.badgeText)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(needsIntervention ? dotColor : .secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 4)
-
-            Button {
-                syncFromDoubaoWebIntoNative(showEmptyToast: true)
-            } label: {
-                HStack(spacing: 3) {
-                    if isSyncingDoubaoWeb {
+        return VStack(spacing: 5) {
+            HStack(spacing: 6) {
+                HStack(spacing: 5) {
+                    switch status {
+                    case .loading, .sending, .generating:
                         ProgressView()
                             .controlSize(.mini)
-                    } else {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 9.5, weight: .bold))
+                            .tint(dotColor)
+                    default:
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 7, height: 7)
                     }
-                    Text("同步")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-                .frame(height: 24)
-                .background(Color.primary.opacity(0.06), in: Capsule())
-            }
-            .buttonStyle(.liquidGlassPress)
-            .disabled(isSyncingDoubaoWeb || isLoading)
-            .help("从豆包网页同步当前会话记录到原生界面")
 
-            Button {
-                openDoubaoRawWebView()
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: needsIntervention ? "qrcode.viewfinder" : "safari")
-                        .font(.system(size: 10, weight: .bold))
-                    Text(status == .loginRequired ? "去扫码登录" : (status == .captchaRequired ? "去验证" : "网页"))
-                        .font(.system(size: 10.5, weight: .bold))
+                    Text(status.badgeText)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(needsIntervention ? dotColor : .secondary)
                         .lineLimit(1)
                 }
-                .foregroundStyle(needsIntervention ? Color.white : Color.indigo)
-                .padding(.horizontal, 9)
-                .frame(height: 24)
-                .background(
-                    needsIntervention
-                    ? AnyShapeStyle(Color.orange.gradient)
-                    : AnyShapeStyle(Color.indigo.opacity(0.12)),
-                    in: Capsule()
-                )
+
+                Spacer(minLength: 4)
+
+                Button {
+                    syncFromDoubaoWebIntoNative(showEmptyToast: true)
+                } label: {
+                    HStack(spacing: 3) {
+                        if isSyncingDoubaoWeb {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 9.5, weight: .bold))
+                        }
+                        Text("同步")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+                }
+                .buttonStyle(.liquidGlassPress)
+                .disabled(isSyncingDoubaoWeb || isLoading)
+                .help("从豆包网页同步当前会话记录到原生界面")
+
+                Button {
+                    openDoubaoRawWebView()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: needsIntervention ? "qrcode.viewfinder" : "safari")
+                            .font(.system(size: 10, weight: .bold))
+                        Text(status == .loginRequired ? "去扫码登录" : (status == .captchaRequired ? "去验证" : "网页"))
+                            .font(.system(size: 10.5, weight: .bold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(needsIntervention ? Color.white : Color.indigo)
+                    .padding(.horizontal, 9)
+                    .frame(height: 24)
+                    .background(
+                        needsIntervention
+                        ? AnyShapeStyle(Color.orange.gradient)
+                        : AnyShapeStyle(Color.indigo.opacity(0.12)),
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.liquidGlassPress(material: .tinted))
+                .help("展开底层豆包网页（可用于扫码登录、切换模型或核对原文）")
             }
-            .buttonStyle(.liquidGlassPress(material: .tinted))
-            .help("展开底层豆包网页（可用于扫码登录、切换深度思考/联网或核对原文）")
+
+            // Native passthrough feature toggles for Doubao Deep Think & Web Search
+            HStack(spacing: 6) {
+                doubaoFeatureToggleChip(
+                    feature: .deepThink,
+                    icon: "brain.head.profile",
+                    isOn: doubaoController.isDeepThinkEnabled,
+                    tint: .indigo
+                )
+                doubaoFeatureToggleChip(
+                    feature: .webSearch,
+                    icon: "globe",
+                    isOn: doubaoController.isWebSearchEnabled,
+                    tint: .teal
+                )
+                Spacer(minLength: 4)
+                if !doubaoController.bridgeMessages.isEmpty {
+                    Text("已自动保存")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                }
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 5)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .fill(needsIntervention ? Color.orange.opacity(0.09) : Color.primary.opacity(0.04))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .strokeBorder(needsIntervention ? Color.orange.opacity(0.24) : Color.primary.opacity(0.06), lineWidth: 0.7)
         )
         .padding(.horizontal, 14)
         .padding(.bottom, 6)
+    }
+
+    private func doubaoFeatureToggleChip(
+        feature: DoubaoWebFeature,
+        icon: String,
+        isOn: Bool,
+        tint: Color
+    ) -> some View {
+        Button {
+            guard !isTogglingDoubaoFeature && !isLoading else { return }
+            isTogglingDoubaoFeature = true
+            Task { @MainActor in
+                defer { isTogglingDoubaoFeature = false }
+                let res = await doubaoController.toggleDoubaoFeature(feature)
+                if res.found {
+                    showStatusToast("豆包「\(feature.displayName)」已\(res.active ? "开启" : "关闭")")
+                } else {
+                    showStatusToast("当前豆包页面未检测到「\(feature.displayName)」按钮，可点右侧「网页」确认")
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 9.5, weight: .bold))
+                Text(feature.displayName)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isOn ? Color.white : Color.primary.opacity(0.75))
+            .padding(.horizontal, 8)
+            .frame(height: 22)
+            .background(
+                isOn
+                ? AnyShapeStyle(tint.gradient)
+                : AnyShapeStyle(Color.primary.opacity(0.06)),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.liquidGlassPress(material: isOn ? .tinted : .clear))
+        .disabled(isTogglingDoubaoFeature || isLoading)
     }
 
     private var apiMessagesStageView: some View {
@@ -938,6 +1010,7 @@ struct AIAssistantPopoverView: View {
             )
             .font(.subheadline)
             .lineLimit(1...4)
+            .focused($isInputFocused)
             .padding(.horizontal, 4)
 
             apiInputControlsRow
@@ -1360,6 +1433,40 @@ struct AIAssistantPopoverView: View {
                     RoundedRectangle(cornerRadius: 15, style: .continuous)
                         .fill(bubbleFill)
                 )
+
+                if !isLoading {
+                    HStack(spacing: 8) {
+                        Button {
+                            inputText = msg.content
+                            isInputFocused = true
+                            showStatusToast("已填入输入框，修改后可直接重发")
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "pencil")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text("编辑重发")
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                            .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            UIPasteboard.general.string = msg.content
+                            showStatusToast("已复制提问")
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text("复制")
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                            .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.trailing, 4)
+                }
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     // Collapsible Reasoning Process Pill (for DeepSeek-R1 / QwQ / Doubao Deep Think)
@@ -1425,13 +1532,19 @@ struct AIAssistantPopoverView: View {
                             onInsertFormula: onInsertFormulaToCanvas.map { insertFormula in
                                 { formula in
                                     insertFormula(formula)
-                                    showStatusToast("已将公式插入为画布公式卡片")
+                                    showStatusToast("已将矢量公式插入为画布公式卡片")
                                 }
                             },
                             onInsertTable: onInsertTableToCanvas.map { insertTable in
                                 { title, rows in
                                     insertTable(title, rows)
                                     showStatusToast("已将对比表格插入画布")
+                                }
+                            },
+                            onInsertStudyCard: onInsertStudyCardToCanvas.map { insertCard in
+                                { card in
+                                    insertCard(card)
+                                    showStatusToast("已将「\(card.title)」卡片贴入画布")
                                 }
                             }
                         )
@@ -1462,10 +1575,33 @@ struct AIAssistantPopoverView: View {
         let extractedFormula: String? = extractedFormulaCache[msg.id]
         let formulaCount: Int = extractedFormulaCountCache[msg.id] ?? 1
         let extractedTable: AIMarkdownTableExtractor.ParsedTable? = extractedTableCache[msg.id]
+        let studyCards: [AIStudyCardPayload] = studyCardsCache[msg.id] ?? []
         let isCopied: Bool = copiedMessageId == msg.id
 
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                if let onInsertStudyCardsDeckToCanvas, studyCards.count >= 2 {
+                    messageActionPill(
+                        title: "整套卡片贴画布(\(studyCards.count))",
+                        icon: "rectangle.3.group.fill",
+                        tint: .accentColor,
+                        prominent: true
+                    ) {
+                        onInsertStudyCardsDeckToCanvas(studyCards)
+                        showStatusToast("已将整套 \(studyCards.count) 张彩色学习卡片排布贴入画布")
+                    }
+                } else if let onInsertStudyCardToCanvas, let singleCard = studyCards.first {
+                    messageActionPill(
+                        title: "彩色卡片贴画布",
+                        icon: "rectangle.stack.badge.plus",
+                        tint: .accentColor,
+                        prominent: true
+                    ) {
+                        onInsertStudyCardToCanvas(singleCard)
+                        showStatusToast("已将「\(singleCard.title)」卡片贴入画布")
+                    }
+                }
+
                 if let onInsertTableToCanvas, let table = extractedTable {
                     messageActionPill(
                         title: "转对比表格(\(table.rows.count)行)",
@@ -1551,9 +1687,32 @@ struct AIAssistantPopoverView: View {
                         if copiedMessageId == msg.id { copiedMessageId = nil }
                     }
                 }
+
+                if !isLoading, let retryPrompt = promptPrecedingAssistantMessage(msg.id) {
+                    messageActionPill(
+                        title: "重试",
+                        icon: "arrow.clockwise",
+                        tint: .secondary,
+                        prominent: false
+                    ) {
+                        sendPrompt(retryPrompt, isMindMap: msg.canImportAsMindMap, appendUserBubble: false)
+                    }
+                }
             }
             .padding(.vertical, 2)
         }
+    }
+
+    private func promptPrecedingAssistantMessage(_ assistantId: UUID) -> String? {
+        let list = activeMessages
+        guard let idx = list.firstIndex(where: { $0.id == assistantId }), idx > 0 else { return nil }
+        for j in stride(from: idx - 1, through: 0, by: -1) {
+            if list[j].isUser {
+                let txt = list[j].content.trimmingCharacters(in: .whitespacesAndNewlines)
+                return txt.isEmpty ? nil : txt
+            }
+        }
+        return nil
     }
 
     private func messageActionPill(
@@ -1603,11 +1762,20 @@ struct AIAssistantPopoverView: View {
 
     private func hydrateHistory(from saved: [AIMessage]) {
         messages = saved
-        parsedFlashcardsCache.removeAll()
-        extractedFormulaCache.removeAll()
-        extractedFormulaCountCache.removeAll()
-        extractedTableCache.removeAll()
         for msg in saved where !msg.isUser && !msg.content.isEmpty {
+            indexAssistantArtifacts(for: msg)
+        }
+    }
+
+    private func hydrateDoubaoHistory(from saved: [AIMessage], draftId: UUID?) {
+        let isSwitchingDraft = (draftId != nil && doubaoController.activeBridgeDraftId != draftId)
+        if isSwitchingDraft || (doubaoController.bridgeMessages.isEmpty && !saved.isEmpty) {
+            doubaoController.bridgeMessages = saved
+            doubaoController.activeBridgeDraftId = draftId
+        } else if doubaoController.activeBridgeDraftId == nil {
+            doubaoController.activeBridgeDraftId = draftId
+        }
+        for msg in doubaoController.bridgeMessages where !msg.isUser && !msg.content.isEmpty {
             indexAssistantArtifacts(for: msg)
         }
     }
@@ -1621,6 +1789,10 @@ struct AIAssistantPopoverView: View {
         }
         if let table = AIMarkdownTableExtractor.extract(from: msg.content) {
             extractedTableCache[msg.id] = table
+        }
+        let cards = AIVisualResponseView.extractStudyCards(from: msg.content)
+        if !cards.isEmpty {
+            studyCardsCache[msg.id] = cards
         }
     }
 
@@ -1710,6 +1882,7 @@ struct AIAssistantPopoverView: View {
             let synced = await doubaoController.syncMessagesFromWebPage()
             if !synced.isEmpty {
                 doubaoController.bridgeMessages = synced
+                onDoubaoMessagesChanged?(synced)
                 for msg in synced where !msg.isUser && !msg.content.isEmpty {
                     indexAssistantArtifacts(for: msg)
                 }
@@ -1724,6 +1897,7 @@ struct AIAssistantPopoverView: View {
     private func appendActiveMessage(_ msg: AIMessage, for mode: AIAssistantMode) {
         if mode == .doubaoWeb {
             doubaoController.bridgeMessages.append(msg)
+            onDoubaoMessagesChanged?(doubaoController.bridgeMessages)
         } else {
             messages.append(msg)
             onMessagesChanged?(messages)
@@ -1795,6 +1969,8 @@ struct AIAssistantPopoverView: View {
                     indexAssistantArtifacts(for: list[idx])
                     if currentMode == .api {
                         onMessagesChanged?(messages)
+                    } else {
+                        onDoubaoMessagesChanged?(doubaoController.bridgeMessages)
                     }
                 }
             }
@@ -1921,6 +2097,8 @@ struct AIAssistantPopoverView: View {
                     indexAssistantArtifacts(for: updated)
                     if targetMode == .api {
                         onMessagesChanged?(messages)
+                    } else {
+                        onDoubaoMessagesChanged?(doubaoController.bridgeMessages)
                     }
                 }
                 if result.didFallbackFromVision {

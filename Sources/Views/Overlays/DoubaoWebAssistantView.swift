@@ -26,6 +26,9 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     @Published var backendStatus: DoubaoBackendStatus = .idle
     @Published var bridgeMessages: [AIMessage] = []
     @Published var hasSentSessionAdaptation: Bool = false
+    @Published var isDeepThinkEnabled: Bool = false
+    @Published var isWebSearchEnabled: Bool = false
+    var activeBridgeDraftId: UUID? = nil
     var isStreamingBridgeTurn: Bool = false
     var isPanelActive: Bool = true
 

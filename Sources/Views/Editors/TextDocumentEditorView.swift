@@ -153,6 +153,10 @@ struct TextDocumentEditorView: View {
                                     onMessagesChanged: { updated in
                                         store.updateAIChatHistory(updated, for: draftId)
                                     },
+                                    persistedDoubaoMessages: draft.doubaoChatHistory,
+                                    onDoubaoMessagesChanged: { updated in
+                                        store.updateDoubaoChatHistory(updated, for: draftId)
+                                    },
                                     doubaoController: .shared,
                                     canvasContextProvider: {
                                         let bodyPreview = markdown.count > 16_000
@@ -170,6 +174,15 @@ struct TextDocumentEditorView: View {
                                             .map { "> \($0)" }
                                             .joined(separator: "\n")
                                         markdown += "\n\n" + quoted
+                                        persistChangesNow()
+                                    },
+                                    onInsertStudyCardToCanvas: { card in
+                                        markdown += "\n\n## \(card.title)\n\n\(card.body)"
+                                        persistChangesNow()
+                                    },
+                                    onInsertStudyCardsDeckToCanvas: { cards in
+                                        let merged = cards.map { "## \($0.title)\n\n\($0.body)" }.joined(separator: "\n\n")
+                                        markdown += "\n\n" + merged
                                         persistChangesNow()
                                     },
                                     onInsertMindMapToCanvas: { md in

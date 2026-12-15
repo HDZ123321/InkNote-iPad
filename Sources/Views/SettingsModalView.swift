@@ -20,7 +20,7 @@ struct SettingsModalView: View {
     @State private var navigationPath: [SettingsDestination] = []
 
     private var appVersionDisplayString: String {
-        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.10.0"
+        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "33"
         return "\(marketing) (Build \(build))"
     }
@@ -1059,6 +1059,13 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 5.0.0 原生矢量数学排版 · AI 彩色学习卡片贴画布 · 豆包深度闭环") {
+                    Label("出版级原生矢量数学排版引擎（NativeMathFormulaView）：纯 SwiftUI 递归 LaTeX 引擎，零 WebView 内存负担、放大 500% 全矢量无锯齿；支持真水平分数线（\\frac）、矢量根号盖帽（\\sqrt[n]）、大积分/求和/极限上下限堆栈、任意字母上下标、矩阵与分段函数括号，全面覆盖画布公式卡片、公式录入实时预览与 AI 气泡公式", systemImage: "function")
+                    Label("AI 视觉学习卡片单卡 / 整套彩色直贴画布：每张视觉卡片右上角新增一键「贴画布」，多卡回复底部提供「整套卡片贴画布(N)」，按语义配色（蓝/靛/紫/绿/橙/青）自动双列排布在套索题目正下方或视口中央，卡片内同步原生矢量公式排版与编号步骤", systemImage: "rectangle.3.group.fill")
+                    Label("豆包原生控制与交互闭环：顶栏新增「深度思考」「联网搜索」一键透传开关（免切网页）；按草稿本地开机自启动保存豆包原生对话记录（重进 App 零丢失）；全气泡支持「编辑重发」与单条回复「重试」", systemImage: "brain.head.profile")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.10.0 豆包流式秒结防卡死 · 公式防碎行 · 结构化可视化学习卡片") {
                     Label("彻底修复豆包网页跑完但界面仍显示「回复中」：移除常驻 streaming 类名与空闲语音按钮 SVG 矩形误报，新增回复底部操作栏 0.65 秒秒结与 4 秒绝对静止保底，回复完毕立刻解锁底部画布操作栏", systemImage: "bolt.badge.checkmark.fill")
                     Label("根治公式竖排碎裂（如 x / 2 / =i / 2）：新增 MathML 递归转标准 LaTeX 还原器、HTML 上下标内联保护与 Swift 端断行公式自动缝合，独立公式优雅居中排版并自带一键「贴公式」按钮", systemImage: "function")

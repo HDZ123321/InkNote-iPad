@@ -741,6 +741,10 @@ struct PagedPDFEditorView: View {
                                     onMessagesChanged: { updated in
                                         store.updateAIChatHistory(updated, for: draftId)
                                     },
+                                    persistedDoubaoMessages: draft.doubaoChatHistory,
+                                    onDoubaoMessagesChanged: { updated in
+                                        store.updateDoubaoChatHistory(updated, for: draftId)
+                                    },
                                     doubaoController: .shared,
                                     canvasContextProvider: {
                                         await buildCurrentPageAIContext()
@@ -762,6 +766,13 @@ struct PagedPDFEditorView: View {
                                     },
                                     onInsertFormulaToCanvas: { formula in
                                         saveAIExcerptForPDF(formula, label: "AI 数学公式")
+                                    },
+                                    onInsertStudyCardToCanvas: { card in
+                                        saveAIExcerptForPDF("## \(card.title)\n\(card.body)", label: "AI 卡片：\(card.title)")
+                                    },
+                                    onInsertStudyCardsDeckToCanvas: { cards in
+                                        let merged = cards.map { "## \($0.title)\n\($0.body)" }.joined(separator: "\n\n")
+                                        saveAIExcerptForPDF(merged, label: "AI 学习卡片集（\(cards.count)张）")
                                     },
                                     onOpenAISettings: {
                                         showAISettings = true

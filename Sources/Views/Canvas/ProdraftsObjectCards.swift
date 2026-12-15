@@ -759,25 +759,38 @@ struct ProdraftsTextStickyCard: View {
     }
 
     private var textContentBox: some View {
-        let cornerRadius: CGFloat = item.isSticky ? 16 : 10
+        let cornerRadius: CGFloat = (item.isSticky || item.cardTitle != nil) ? 16 : 10
         let showBlueBorder = isCanvasSelectMode && isSelected
-        let fillColor: Color = item.isSticky ? Color(hex: item.stickyColorHex).opacity(0.96) : (showBlueBorder ? Color.white.opacity(0.06) : .clear)
-        let shadowColor: Color = item.isSticky ? Color.black.opacity(0.09) : .clear
+        let isStudyCard = (item.cardTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        let accentColor = Color(hex: item.cardAccentHex ?? "#007AFF")
+        let fillColor: Color = (item.isSticky || isStudyCard) ? Color(hex: item.stickyColorHex).opacity(0.97) : (showBlueBorder ? Color.white.opacity(0.06) : .clear)
+        let shadowColor: Color = (item.isSticky || isStudyCard) ? Color.black.opacity(0.10) : .clear
         let borderColor: Color = showBlueBorder
             ? (isEditingText ? Color(hex: "#34C759") : Color(hex: "#007AFF"))
-            : (item.isSticky ? Color.black.opacity(0.06) : .clear)
-        let borderWidth: CGFloat = showBlueBorder ? 1.6 : 1.0
+            : (isStudyCard ? accentColor.opacity(0.28) : (item.isSticky ? Color.black.opacity(0.06) : .clear))
+        let borderWidth: CGFloat = showBlueBorder ? 1.8 : (isStudyCard ? 1.2 : 1.0)
         let textFont = Font.system(size: CGFloat(item.fontSize), weight: item.isBold ? .bold : .regular, design: fontDesign)
         let placeholder = item.isSticky ? "输入便签内容..." : "输入文字..."
 
         return Group {
             if showBlueBorder && isEditingText {
-                TextField(placeholder, text: $localText, axis: .vertical)
-                    .font(textFont)
-                    .underline(item.isUnderlined)
-                    .foregroundStyle(Color(hex: item.colorHex))
-                    .textFieldStyle(.plain)
-                    .focused($isTextFieldFocused)
+                VStack(alignment: .leading, spacing: 8) {
+                    if let title = item.cardTitle, !title.isEmpty {
+                        studyCardHeaderStrip(title: title, accent: accentColor, iconName: item.cardIconName ?? "bookmark.fill")
+                    }
+                    TextField(placeholder, text: $localText, axis: .vertical)
+                        .font(textFont)
+                        .underline(item.isUnderlined)
+                        .foregroundStyle(Color(hex: item.colorHex))
+                        .textFieldStyle(.plain)
+                        .focused($isTextFieldFocused)
+                }
+            } else if let title = item.cardTitle, !title.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    studyCardHeaderStrip(title: title, accent: accentColor, iconName: item.cardIconName ?? "bookmark.fill")
+                    studyCardFormattedBody(bodyText: item.text, fontSize: CGFloat(item.fontSize), inkColor: Color(hex: item.colorHex), accent: accentColor)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 let displayStr = item.text.isEmpty ? (item.isSticky ? "双击编辑便签..." : "双击输入文字...") : item.text
                 let displayColor: Color = item.text.isEmpty ? Color.secondary.opacity(0.6) : Color(hex: item.colorHex)
@@ -788,7 +801,8 @@ struct ProdraftsTextStickyCard: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.leading, isStudyCard ? 18 : 14)
+        .padding(.trailing, 14)
         .padding(.vertical, 12)
         .frame(minWidth: effectiveWidth, maxWidth: effectiveWidth, minHeight: effectiveMinHeight, alignment: .topLeading)
         .background(
@@ -796,6 +810,15 @@ struct ProdraftsTextStickyCard: View {
                 .fill(fillColor)
                 .shadow(color: shadowColor, radius: 10, y: 4)
         )
+        .overlay(alignment: .leading) {
+            if isStudyCard {
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(accentColor.opacity(0.86))
+                    .frame(width: 4.5)
+                    .padding(.vertical, 10)
+                    .padding(.leading, 6)
+            }
+        }
         .background(
             GeometryReader { geo in
                 Color.clear
@@ -1294,5 +1317,168 @@ struct ProdraftsTextStickyCard: View {
                     }
                 )
             )
+    }
+
+    // MARK: - Structured AI Study Card Canvas Presentation
+
+    private func studyCardHeaderStrip(title: String, accent: Color, iconName: String) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: iconName)
+                .font(.system(size: max(12, CGFloat(item.fontSize) * 0.68), weight: .bold))
+                .foregroundStyle(accent)
+                .frame(width: max(24, CGFloat(item.fontSize) * 1.25), height: max(24, CGFloat(item.fontSize) * 1.25))
+                .background(accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            Text(title)
+                .font(.system(size: max(15, CGFloat(item.fontSize) * 0.96), weight: .bold, design: fontDesign))
+                .foregroundStyle(accent)
+                .lineLimit(2)
+
+            Spacer(minLength: 4)
+
+            Text("AI 卡片")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(accent.opacity(0.85))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(accent.opacity(0.12), in: Capsule())
+        }
+        .padding(.bottom, 2)
+    }
+
+    private enum CanvasStudyLine {
+        case formula(String)
+        case step(Int, String)
+        case bullet(String)
+        case text(String)
+    }
+
+    private func parseStudyCardLines(_ raw: String) -> [CanvasStudyLine] {
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var result: [CanvasStudyLine] = []
+        var inMath = false
+        var mathBuf: [String] = []
+        let stepRegex = try? NSRegularExpression(pattern: #"^(\d{1,2})[\.、\)]\s+(.+)$"#)
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if inMath {
+                if trimmed == "$$" || trimmed == "\\]" {
+                    let body = mathBuf.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !body.isEmpty { result.append(.formula(body)) }
+                    mathBuf.removeAll()
+                    inMath = false
+                } else {
+                    mathBuf.append(line)
+                }
+                continue
+            }
+            if trimmed == "$$" || trimmed == "\\[" {
+                inMath = true
+                continue
+            }
+            if trimmed.hasPrefix("$$") && trimmed.hasSuffix("$$") && trimmed.count > 4 {
+                let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
+                if !inner.isEmpty { result.append(.formula(inner)) }
+                continue
+            }
+            if trimmed.isEmpty { continue }
+            if let rx = stepRegex {
+                let ns = trimmed as NSString
+                if let m = rx.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
+                   m.numberOfRanges >= 3,
+                   let num = Int(ns.substring(with: m.range(at: 1))) {
+                    result.append(.step(num, ns.substring(with: m.range(at: 2))))
+                    continue
+                }
+            }
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                result.append(.bullet(String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)))
+                continue
+            }
+            result.append(.text(trimmed))
+        }
+        if inMath && !mathBuf.isEmpty {
+            result.append(.formula(mathBuf.joined(separator: "\n")))
+        }
+        return result
+    }
+
+    private func studyCardInlineText(_ raw: String, fontSize: CGFloat, inkColor: Color) -> Text {
+        var normalized = raw
+        if normalized.contains("$"),
+           let rx = try? NSRegularExpression(pattern: #"(?<!\$)\$([^$\n]{1,120})\$(?!\$)"#) {
+            let ns = normalized as NSString
+            let matches = rx.matches(in: normalized, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() where m.numberOfRanges >= 2 {
+                let inner = ns.substring(with: m.range(at: 1))
+                let pretty = AIFormulaExtractor.prettifyLaTeX(inner)
+                if let r = Range(m.range, in: normalized) {
+                    normalized.replaceSubrange(r, with: "**\(pretty)**")
+                }
+            }
+        }
+        let baseFont = Font.system(size: fontSize, weight: item.isBold ? .bold : .regular, design: fontDesign)
+        if let attr = try? AttributedString(
+            markdown: normalized,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attr).font(baseFont).foregroundStyle(inkColor)
+        }
+        return Text(normalized).font(baseFont).foregroundStyle(inkColor)
+    }
+
+    private func studyCardFormattedBody(bodyText: String, fontSize: CGFloat, inkColor: Color, accent: Color) -> some View {
+        let parsed = parseStudyCardLines(bodyText)
+        let bodyFontSize = max(13, fontSize * 0.86)
+        return VStack(alignment: .leading, spacing: 7) {
+            ForEach(Array(parsed.enumerated()), id: \.offset) { _, entry in
+                switch entry {
+                case .formula(let latex):
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        NativeMathFormulaView(
+                            formula: latex,
+                            fontSize: max(15, bodyFontSize * 1.12),
+                            textColor: accent
+                        )
+                        .padding(.vertical, 3)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.white.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(accent.opacity(0.22), lineWidth: 0.8)
+                    )
+
+                case .step(let num, let content):
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("\(num)")
+                            .font(.system(size: max(10, bodyFontSize * 0.68), weight: .bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .frame(width: max(18, bodyFontSize * 1.15), height: max(18, bodyFontSize * 1.15))
+                            .background(accent.gradient, in: Circle())
+                            .padding(.top, 2)
+                        studyCardInlineText(content, fontSize: bodyFontSize, inkColor: inkColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                case .bullet(let content):
+                    HStack(alignment: .top, spacing: 7) {
+                        Circle()
+                            .fill(accent)
+                            .frame(width: 5.5, height: 5.5)
+                            .padding(.top, bodyFontSize * 0.45)
+                        studyCardInlineText(content, fontSize: bodyFontSize, inkColor: inkColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                case .text(let content):
+                    studyCardInlineText(content, fontSize: bodyFontSize, inkColor: inkColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
     }
 }

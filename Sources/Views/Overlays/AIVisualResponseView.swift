@@ -1,6 +1,17 @@
 import SwiftUI
 import UIKit
 
+// MARK: - Structured AI Study Card Export Payload (1-Tap Single or Full Deck to Canvas)
+
+struct AIStudyCardPayload: Identifiable, Hashable {
+    let id = UUID()
+    let title: String
+    let body: String
+    let accentHex: String
+    let iconName: String
+    let stickyTintHex: String
+}
+
 // MARK: - InkNote Structured Visual Learning Card Renderer (Shared by Doubao Web Backend & API Assistant)
 
 struct AIVisualResponseView: View {
@@ -8,6 +19,7 @@ struct AIVisualResponseView: View {
     let isStreaming: Bool
     var onInsertFormula: ((String) -> Void)? = nil
     var onInsertTable: ((String, [[String]]) -> Void)? = nil
+    var onInsertStudyCard: ((AIStudyCardPayload) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var showPlainMarkdown: Bool = false
@@ -81,6 +93,34 @@ struct AIVisualResponseView: View {
             case .general: return .accentColor
             }
         }
+
+        var accentHex: String {
+            switch self {
+            case .problem: return "#007AFF"
+            case .idea: return "#5856D6"
+            case .steps: return "#AF52DE"
+            case .formula: return "#4F46E5"
+            case .conclusion: return "#22A06B"
+            case .pitfall: return "#EA7C00"
+            case .comparison: return "#0D9488"
+            case .flashcards: return "#9333EA"
+            case .general: return "#007AFF"
+            }
+        }
+
+        var stickyTintHex: String {
+            switch self {
+            case .problem: return "#EFF6FF"
+            case .idea: return "#F3F2FF"
+            case .steps: return "#FAF2FF"
+            case .formula: return "#EEF2FF"
+            case .conclusion: return "#ECFDF5"
+            case .pitfall: return "#FFF7ED"
+            case .comparison: return "#F0FDFA"
+            case .flashcards: return "#FAF5FF"
+            case .general: return "#F8FAFC"
+            }
+        }
     }
 
     private enum RichBlock {
@@ -99,6 +139,24 @@ struct AIVisualResponseView: View {
         let title: String?
         let theme: SectionTheme
         let blocks: [RichBlock]
+        let rawBody: String
+    }
+
+    /// Extracts all titled structured sections from an AI reply as ready-to-insert color-coded study cards.
+    static func extractStudyCards(from markdown: String) -> [AIStudyCardPayload] {
+        let sections = parseStructuredSectionsStatic(markdown)
+        return sections.compactMap { sec in
+            guard let title = sec.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
+            let cleanBody = sec.rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanBody.isEmpty else { return nil }
+            return AIStudyCardPayload(
+                title: title,
+                body: cleanBody,
+                accentHex: sec.theme.accentHex,
+                iconName: sec.theme.icon,
+                stickyTintHex: sec.theme.stickyTintHex
+            )
+        }
     }
 
     var body: some View {
@@ -151,7 +209,7 @@ struct AIVisualResponseView: View {
             } else {
                 ForEach(Array(sections.enumerated()), id: \.offset) { _, section in
                     if let title = section.title {
-                        sectionCardView(title: title, theme: section.theme, blocks: section.blocks)
+                        sectionCardView(section: section, title: title)
                     } else {
                         VStack(alignment: .leading, spacing: 6) {
                             ForEach(Array(section.blocks.enumerated()), id: \.offset) { idx, block in
@@ -179,7 +237,9 @@ struct AIVisualResponseView: View {
 
     // MARK: - Section Card Container
 
-    private func sectionCardView(title: String, theme: SectionTheme, blocks: [RichBlock]) -> some View {
+    private func sectionCardView(section: VisualSection, title: String) -> some View {
+        let theme = section.theme
+        let blocks = section.blocks
         let cardFill = colorScheme == .dark
             ? theme.accent.opacity(0.11)
             : theme.accent.opacity(0.065)
@@ -197,7 +257,35 @@ struct AIVisualResponseView: View {
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(.primary)
 
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
+
+                if let onInsertStudyCard, !isStreaming, !section.rawBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button {
+                        onInsertStudyCard(
+                            AIStudyCardPayload(
+                                title: title,
+                                body: section.rawBody.trimmingCharacters(in: .whitespacesAndNewlines),
+                                accentHex: theme.accentHex,
+                                iconName: theme.icon,
+                                stickyTintHex: theme.stickyTintHex
+                            )
+                        )
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "plus.rectangle.on.rectangle")
+                                .font(.system(size: 9, weight: .bold))
+                            Text("贴画布")
+                                .font(.system(size: 10, weight: .bold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(theme.accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(theme.accent.opacity(0.13), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("将此学习卡片以对应配色直接贴入画布")
+                }
             }
 
             if !blocks.isEmpty {
@@ -243,18 +331,19 @@ struct AIVisualResponseView: View {
                 .padding(.top, 2)
 
         case .formula(let latex):
-            let pretty = AIFormulaExtractor.prettifyLaTeX(latex)
+            let mathInk = colorScheme == .dark ? Color.indigo.opacity(0.95) : Color(red: 0.16, green: 0.18, blue: 0.56)
             HStack(alignment: .center, spacing: 8) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    Text(pretty)
-                        .font(.system(size: 15.5, weight: .medium, design: .serif))
-                        .foregroundStyle(colorScheme == .dark ? Color.indigo.opacity(0.95) : Color(red: 0.16, green: 0.18, blue: 0.56))
-                        .textSelection(.enabled)
-                        .padding(.vertical, 2)
+                    NativeMathFormulaView(
+                        formula: latex,
+                        fontSize: 16.5,
+                        textColor: mathInk
+                    )
+                    .padding(.vertical, 3)
                 }
                 if let onInsertFormula, !isStreaming {
                     Button {
-                        onInsertFormula(pretty)
+                        onInsertFormula(latex)
                     } label: {
                         Image(systemName: "plus.rectangle.on.rectangle")
                             .font(.system(size: 10.5, weight: .bold))
@@ -263,7 +352,7 @@ struct AIVisualResponseView: View {
                             .background(Color.indigo.opacity(0.14), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("将此公式插入为画布公式卡片")
+                    .help("将此矢量公式插入为画布公式卡片")
                 }
             }
             .padding(.horizontal, 11)
@@ -271,7 +360,7 @@ struct AIVisualResponseView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(colorScheme == .dark ? Color.indigo.opacity(0.16) : Color.white.opacity(0.78))
+                    .fill(colorScheme == .dark ? Color.indigo.opacity(0.16) : Color.white.opacity(0.84))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -557,10 +646,15 @@ struct AIVisualResponseView: View {
     private static let numberedStepRegex = try? NSRegularExpression(pattern: #"^(\d{1,2})[\.、\)]\s+(.+)$"#)
 
     private func parseStructuredSections(_ input: String) -> [VisualSection] {
+        Self.parseStructuredSectionsStatic(input)
+    }
+
+    private static func parseStructuredSectionsStatic(_ input: String) -> [VisualSection] {
         let lines = input.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var sections: [VisualSection] = []
         var currentTitle: String? = nil
         var currentBlocks: [RichBlock] = []
+        var sectionBodyStart = 0
         var paraBuffer: [String] = []
         var inCode = false
         var codeLang = ""
@@ -575,11 +669,14 @@ struct AIVisualResponseView: View {
             paraBuffer.removeAll()
         }
 
-        func flushSection() {
+        func flushSection(upTo endLine: Int) {
             flushPara()
             if currentTitle != nil || !currentBlocks.isEmpty {
                 let theme = currentTitle.map(SectionTheme.detect(from:)) ?? .general
-                sections.append(VisualSection(title: currentTitle, theme: theme, blocks: currentBlocks))
+                let rawBody = (sectionBodyStart < endLine && endLine <= lines.count)
+                    ? lines[sectionBodyStart..<endLine].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    : ""
+                sections.append(VisualSection(title: currentTitle, theme: theme, blocks: currentBlocks, rawBody: rawBody))
             }
             currentTitle = nil
             currentBlocks.removeAll()
@@ -669,14 +766,16 @@ struct AIVisualResponseView: View {
 
             // Markdown Section Heading (# or ## starts a visual card!)
             if trimmed.hasPrefix("## ") {
-                flushSection()
+                flushSection(upTo: i)
                 currentTitle = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                sectionBodyStart = i + 1
                 i += 1
                 continue
             }
             if trimmed.hasPrefix("# ") {
-                flushSection()
+                flushSection(upTo: i)
                 currentTitle = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                sectionBodyStart = i + 1
                 i += 1
                 continue
             }
@@ -685,8 +784,9 @@ struct AIVisualResponseView: View {
                 let sub = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces)
                 // If no section card yet and subheading matches a known semantic card, promote it to a card!
                 if currentTitle == nil && SectionTheme.detect(from: sub) != .general {
-                    flushSection()
+                    flushSection(upTo: i)
                     currentTitle = sub
+                    sectionBodyStart = i + 1
                 } else {
                     currentBlocks.append(.subHeading(sub))
                 }
@@ -794,8 +894,9 @@ struct AIVisualResponseView: View {
             if trimmed.hasPrefix("**") && trimmed.hasSuffix("**") && trimmed.count > 4 && trimmed.count <= 26 {
                 let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
                 if !inner.contains("**") && SectionTheme.detect(from: inner) != .general {
-                    flushSection()
+                    flushSection(upTo: i)
                     currentTitle = inner
+                    sectionBodyStart = i + 1
                     i += 1
                     continue
                 }
@@ -803,8 +904,9 @@ struct AIVisualResponseView: View {
             if trimmed.count >= 3 && trimmed.count <= 14
                 && !trimmed.contains("。") && !trimmed.contains("，") && !trimmed.contains("：") && !trimmed.contains(":")
                 && SectionTheme.detect(from: trimmed) != .general {
-                flushSection()
+                flushSection(upTo: i)
                 currentTitle = trimmed
+                sectionBodyStart = i + 1
                 i += 1
                 continue
             }
@@ -819,7 +921,7 @@ struct AIVisualResponseView: View {
         if inMathBlock && !mathLines.isEmpty {
             currentBlocks.append(.formula(mathLines.joined(separator: "\n")))
         }
-        flushSection()
+        flushSection(upTo: lines.count)
         return sections
     }
 }

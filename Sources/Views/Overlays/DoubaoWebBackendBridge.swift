@@ -48,6 +48,18 @@ enum DoubaoBackendStatus: Equatable {
     }
 }
 
+enum DoubaoWebFeature {
+    case deepThink
+    case webSearch
+
+    var displayName: String {
+        switch self {
+        case .deepThink: return "深度思考"
+        case .webSearch: return "联网搜索"
+        }
+    }
+}
+
 struct DoubaoBackendSnapshot {
     let readyState: String
     let url: String
@@ -57,6 +69,8 @@ struct DoubaoBackendSnapshot {
     let isGenerating: Bool
     let isThinkingOnly: Bool
     let hasActionBar: Bool
+    let deepThinkEnabled: Bool
+    let webSearchEnabled: Bool
     let assistantCount: Int
     let userCount: Int
     let latestReplyText: String
@@ -864,6 +878,43 @@ extension DoubaoWebController {
                     }
                 }
 
+                // 4b. Probe Doubao composer Deep-Think & Web-Search toggle states
+                function probeComposerToggleState(keywords) {
+                    const controls = Array.from(document.querySelectorAll('button, [role="button"], [role="switch"]'));
+                    for (const el of controls) {
+                        if (el.closest('nav, header, aside')) continue;
+                        if (!isVisibleBox(el, 24, 16)) continue;
+                        const label = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).trim();
+                        if (!label || label.length > 26) continue;
+                        if (!keywords.some(k => label.includes(k))) continue;
+                        if ((el.getAttribute('aria-pressed') || '').toLowerCase() === 'true') return true;
+                        if ((el.getAttribute('aria-checked') || '').toLowerCase() === 'true') return true;
+                        if ((el.getAttribute('data-active') || '').toLowerCase() === 'true') return true;
+                        if ((el.getAttribute('data-selected') || '').toLowerCase() === 'true') return true;
+                        if ((el.getAttribute('data-state') || '').toLowerCase() === 'on' || (el.getAttribute('data-state') || '').toLowerCase() === 'checked') return true;
+                        const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                        if (cls.includes('active') || cls.includes('selected') || cls.includes('checked') || cls.includes('highlight')) return true;
+                        const style = window.getComputedStyle(el);
+                        const col = (style.color || '').replace(/\\s+/g, '');
+                        const bg = (style.backgroundColor || '').replace(/\\s+/g, '');
+                        // Doubao highlights active DeepThink / Search chips with vivid blue/indigo ink or tinted background
+                        const m = col.match(/rgb\\((\\d+),(\\d+),(\\d+)\\)/);
+                        if (m) {
+                            const r = parseInt(m[1], 10), g = parseInt(m[2], 10), b = parseInt(m[3], 10);
+                            if (b > r + 40 && b > 140) return true;
+                        }
+                        const bm = bg.match(/rgba?\\((\\d+),(\\d+),(\\d+)/);
+                        if (bm) {
+                            const br = parseInt(bm[1], 10), bgc = parseInt(bm[2], 10), bb = parseInt(bm[3], 10);
+                            if (bb > br + 25 && bb > 180) return true;
+                        }
+                        return false;
+                    }
+                    return false;
+                }
+                const deepThinkEnabled = probeComposerToggleState(['深度思考', '深度推理']);
+                const webSearchEnabled = probeComposerToggleState(['联网搜索', '联网', '搜索网页']);
+
                 return {
                     readyState: readyState,
                     url: href,
@@ -873,6 +924,8 @@ extension DoubaoWebController {
                     isGenerating: !!isGenerating,
                     isThinkingOnly: !!isThinkingOnly,
                     hasActionBar: !!hasActionBar,
+                    deepThinkEnabled: !!deepThinkEnabled,
+                    webSearchEnabled: !!webSearchEnabled,
                     assistantCount: assistantCount,
                     userCount: userCount,
                     latestReplyText: latestReplyText,
@@ -902,6 +955,8 @@ extension DoubaoWebController {
                     isGenerating: (dict["isGenerating"] as? Bool) ?? ((dict["isGenerating"] as? NSNumber)?.boolValue ?? false),
                     isThinkingOnly: (dict["isThinkingOnly"] as? Bool) ?? ((dict["isThinkingOnly"] as? NSNumber)?.boolValue ?? false),
                     hasActionBar: (dict["hasActionBar"] as? Bool) ?? ((dict["hasActionBar"] as? NSNumber)?.boolValue ?? false),
+                    deepThinkEnabled: (dict["deepThinkEnabled"] as? Bool) ?? ((dict["deepThinkEnabled"] as? NSNumber)?.boolValue ?? false),
+                    webSearchEnabled: (dict["webSearchEnabled"] as? Bool) ?? ((dict["webSearchEnabled"] as? NSNumber)?.boolValue ?? false),
                     assistantCount: (dict["assistantCount"] as? NSNumber)?.intValue ?? (dict["assistantCount"] as? Int) ?? 0,
                     userCount: (dict["userCount"] as? NSNumber)?.intValue ?? (dict["userCount"] as? Int) ?? 0,
                     latestReplyText: ((dict["latestReplyText"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
@@ -934,6 +989,8 @@ extension DoubaoWebController {
                 return
             }
             guard !self.isStreamingBridgeTurn else { return }
+            self.isDeepThinkEnabled = snap.deepThinkEnabled
+            self.isWebSearchEnabled = snap.webSearchEnabled
             if snap.captchaRequired {
                 self.backendStatus = .captchaRequired
             } else if snap.loginRequired {
@@ -1043,6 +1100,68 @@ extension DoubaoWebController {
                 let ok = (res as? Bool) ?? ((res as? NSNumber)?.boolValue ?? false)
                 Task { @MainActor in cont.resume(returning: ok) }
             }
+        }
+    }
+
+    /// Toggles Doubao's native "深度思考" or "联网搜索" pill inside the hidden/live WebView without leaving InkNote's native UI.
+    func toggleDoubaoFeature(_ feature: DoubaoWebFeature) async -> (found: Bool, active: Bool) {
+        guard webView.window != nil else { return (false, false) }
+        let keywordsJS: String
+        switch feature {
+        case .deepThink:
+            keywordsJS = "['深度思考', '深度推理']"
+        case .webSearch:
+            keywordsJS = "['联网搜索', '联网', '搜索网页']"
+        }
+        let js = """
+        (function() {
+            try {
+                function isVisible(el) {
+                    if (!el) return false;
+                    const s = window.getComputedStyle(el);
+                    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.08) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width >= 20 && r.height >= 16;
+                }
+                const keywords = \(keywordsJS);
+                const controls = Array.from(document.querySelectorAll('button, [role="button"], [role="switch"]'));
+                for (const el of controls) {
+                    if (el.closest('nav, header, aside')) continue;
+                    if (!isVisible(el)) continue;
+                    const label = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).trim();
+                    if (!label || label.length > 26) continue;
+                    if (keywords.some(k => label.includes(k))) {
+                        el.click();
+                        return true;
+                    }
+                }
+                return false;
+            } catch (e) {
+                return false;
+            }
+        })();
+        """
+        let clicked: Bool = await withCheckedContinuation { cont in
+            webView.evaluateJavaScript(js) { res, _ in
+                let ok = (res as? Bool) ?? ((res as? NSNumber)?.boolValue ?? false)
+                Task { @MainActor in cont.resume(returning: ok) }
+            }
+        }
+        guard clicked else { return (false, false) }
+        try? await Task.sleep(nanoseconds: 220_000_000)
+        if let snap = await probeBackendSnapshot(includeFullText: false) {
+            isDeepThinkEnabled = snap.deepThinkEnabled
+            isWebSearchEnabled = snap.webSearchEnabled
+            let active = (feature == .deepThink) ? snap.deepThinkEnabled : snap.webSearchEnabled
+            DiagnosticsService.log(.feature, level: .info, source: "DoubaoBridge", "已透传切换豆包「\(feature.displayName)」-> \(active ? "开启" : "关闭")")
+            return (true, active)
+        }
+        if feature == .deepThink {
+            isDeepThinkEnabled.toggle()
+            return (true, isDeepThinkEnabled)
+        } else {
+            isWebSearchEnabled.toggle()
+            return (true, isWebSearchEnabled)
         }
     }
 

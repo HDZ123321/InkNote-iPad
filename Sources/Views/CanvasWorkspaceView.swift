@@ -93,6 +93,7 @@ struct CanvasWorkspaceView: View {
     @State private var toastDismissTask: Task<Void, Never>? = nil
     @State private var lassoAIContextText: String? = nil
     @State private var lassoAISnapshotImage: UIImage? = nil
+    @State private var lastLassoWorldRect: CGRect? = nil
     @State private var isZenMode: Bool = false
     @State private var showZoomPopover: Bool = false
 
@@ -1202,6 +1203,10 @@ struct CanvasWorkspaceView: View {
                             onMessagesChanged: { updated in
                                 store.updateAIChatHistory(updated, for: draftId)
                             },
+                            persistedDoubaoMessages: currentDraft.doubaoChatHistory,
+                            onDoubaoMessagesChanged: { updated in
+                                store.updateDoubaoChatHistory(updated, for: draftId)
+                            },
                             doubaoController: .shared,
                             canvasContextProvider: {
                                 await buildCanvasContextForAI()
@@ -1217,6 +1222,7 @@ struct CanvasWorkspaceView: View {
                             onClearSelection: {
                                 lassoAIContextText = nil
                                 lassoAISnapshotImage = nil
+                                lastLassoWorldRect = nil
                             },
                             onInsertTextToCanvas: { text in
                                 insertTextItem(text: text, isSticky: true, stickyColorHex: "#FFFFFF")
@@ -1232,6 +1238,12 @@ struct CanvasWorkspaceView: View {
                             },
                             onInsertTableToCanvas: { title, rows in
                                 insertTableItem(title: title, rows: rows)
+                            },
+                            onInsertStudyCardToCanvas: { card in
+                                insertStudyCards([card])
+                            },
+                            onInsertStudyCardsDeckToCanvas: { cards in
+                                insertStudyCards(cards)
                             },
                             onOpenAISettings: {
                                 settingsInitialSection = .ai
@@ -2925,6 +2937,7 @@ struct CanvasWorkspaceView: View {
             return
         }
         lassoAISnapshotImage = img
+        lastLassoWorldRect = CGRect(x: imageItem.x, y: imageItem.y, width: imageItem.width, height: imageItem.height)
         // Never pollute AI requests with inaccurate local OCR text — send the crisp image directly!
         lassoAIContextText = nil
         showHandwritingToast("已附带图片原图，可直接以图片发给 AI")
@@ -2967,6 +2980,7 @@ struct CanvasWorkspaceView: View {
         }
         // Pure image-first AI workflow: send the crisp lasso region screenshot directly without error-prone OCR text!
         lassoAISnapshotImage = compositeImg
+        lastLassoWorldRect = bounds
         lassoAIContextText = nil
         showHandwritingToast("已截取套索区域高清原图，直接以图片发给 AI")
         withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
@@ -4002,6 +4016,99 @@ struct CanvasWorkspaceView: View {
         }
     }
 
+    /// Inserts one or a structured deck of color-coded AI visual learning cards onto the canvas,
+    /// anchored smartly right beneath/beside the lassoed problem (if nearby in viewport) or centered cleanly.
+    private func insertStudyCards(_ cards: [AIStudyCardPayload]) {
+        guard !cards.isEmpty else { return }
+        let viewCenter = canvasController.currentViewportCenter()
+        let baseFontSize = max(16.0, min(22.0, store.settings.defaultFontSize))
+        let colGap: Double = 22.0
+        let rowGap: Double = 18.0
+        let cardWidth: Double = cards.count == 1 ? 420.0 : 356.0
+        let useTwoCols = cards.count >= 3
+
+        func estimateCardHeight(_ card: AIStudyCardPayload, width: Double) -> Double {
+            let lines = card.body.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            let charsPerLine = max(14.0, (width - 52.0) / max(11.0, baseFontSize * 0.70))
+            var visualLines = 0
+            var mathBoost = 0.0
+            for line in lines {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("$$") {
+                    mathBoost += 48.0
+                } else {
+                    visualLines += max(1, Int(ceil(Double(max(1, t.count)) / charsPerLine)))
+                }
+            }
+            let bodyH = Double(max(1, visualLines)) * (baseFontSize * 1.46) + mathBoost
+            return max(124.0, min(520.0, 56.0 + bodyH + 26.0))
+        }
+
+        // Prefer placing right below the lassoed question if it is still near the active viewport
+        let totalDeckWidth = useTwoCols ? (cardWidth * 2.0 + colGap) : cardWidth
+        let originX: Double
+        let originY: Double
+        if let anchor = lastLassoWorldRect,
+           hypot(Double(anchor.midX - viewCenter.x), Double(anchor.midY - viewCenter.y)) < 900.0 {
+            originX = max(40.0, Double(anchor.minX))
+            originY = Double(anchor.maxY) + 32.0
+        } else {
+            originX = max(40.0, Double(viewCenter.x) - totalDeckWidth * 0.5)
+            originY = max(40.0, Double(viewCenter.y) - 180.0)
+        }
+
+        var colBottomY: [Double] = useTwoCols ? [originY, originY] : [originY]
+        var newItems: [CanvasTextItem] = []
+
+        for card in cards {
+            let h = estimateCardHeight(card, width: cardWidth)
+            let targetCol: Int
+            if useTwoCols {
+                targetCol = (colBottomY[0] <= colBottomY[1]) ? 0 : 1
+            } else {
+                targetCol = 0
+            }
+            let itemX = originX + Double(targetCol) * (cardWidth + colGap)
+            let itemY = colBottomY[targetCol]
+            colBottomY[targetCol] = itemY + h + rowGap
+
+            newItems.append(
+                CanvasTextItem(
+                    text: card.body,
+                    x: itemX,
+                    y: itemY,
+                    width: cardWidth,
+                    height: h,
+                    fontSize: baseFontSize,
+                    colorHex: "#1C1C1E",
+                    isBold: false,
+                    isUnderlined: false,
+                    isSticky: true,
+                    stickyColorHex: card.stickyTintHex,
+                    rotationDegrees: 0,
+                    cardTitle: card.title,
+                    cardAccentHex: card.accentHex,
+                    cardIconName: card.iconName
+                )
+            )
+        }
+
+        var txn = Transaction()
+        txn.disablesAnimations = true
+        withTransaction(txn) {
+            activeTool = .select
+            store.mutateDraft(id: draftId) { copy in
+                copy.textItems.append(contentsOf: newItems)
+            }
+        }
+        DiagnosticsService.log(
+            .feature,
+            level: .info,
+            source: "AIStudyCards",
+            "已将 \(newItems.count) 张 AI 结构化学习卡片排布贴入画布"
+        )
+    }
+
     private func insertDefaultMindMap(at point: CGPoint? = nil) {
         let center = point ?? canvasController.currentViewportCenter()
         var txn = Transaction()
@@ -4164,9 +4271,15 @@ struct CanvasWorkspaceView: View {
         let cleaned = formula.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolved: String
         if cleaned.isEmpty {
-            resolved = "∫₀^∞ e^(-x²) dx = √π / 2"
+            resolved = "\\int_{0}^{\\infty} e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}"
         } else {
-            resolved = autoPrettify ? AIFormulaExtractor.prettifyLaTeX(cleaned) : cleaned
+            // Preserve genuine LaTeX constructs for our native vector math engine instead of flattening \frac into (a)/(b)!
+            let hasNativeLaTeX = cleaned.contains("\\frac") || cleaned.contains("\\dfrac")
+                || cleaned.contains("\\sqrt") || cleaned.contains("\\sum")
+                || cleaned.contains("\\int") || cleaned.contains("\\begin{")
+                || cleaned.contains("^{") || cleaned.contains("_{")
+                || cleaned.contains("\\lim") || cleaned.contains("\\vec")
+            resolved = (autoPrettify && !hasNativeLaTeX) ? AIFormulaExtractor.prettifyLaTeX(cleaned) : cleaned
         }
         let lines = resolved.components(separatedBy: .newlines)
         let maxChars = lines.map(\.count).max() ?? resolved.count

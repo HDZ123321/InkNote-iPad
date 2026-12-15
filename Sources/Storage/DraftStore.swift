@@ -336,6 +336,15 @@ final class DraftStore: ObservableObject {
         persistMetadata()
     }
 
+    /// Partial update for per-draft persisted Doubao native bridge conversation history (capped to latest 30 turns).
+    func updateDoubaoChatHistory(_ messages: [AIMessage], for draftId: UUID) {
+        guard let idx = drafts.firstIndex(where: { $0.id == draftId }) else { return }
+        let trimmed = Array(messages.suffix(30))
+        guard drafts[idx].doubaoChatHistory != trimmed else { return }
+        drafts[idx].doubaoChatHistory = trimmed
+        persistMetadata()
+    }
+
     func toggleFavorite(draftId: UUID) {
         guard let idx = drafts.firstIndex(where: { $0.id == draftId }) else { return }
         drafts[idx].isFavorite.toggle()

@@ -244,14 +244,18 @@ struct FormulaInputSheetView: View {
                             }
                         }
 
-                        Text(previewText)
-                            .font(.system(size: CGFloat(selectedFontSize), weight: .medium, design: .serif))
-                            .italic()
-                            .foregroundStyle(isDarkCanvas ? .white : Color(hex: selectedAccentHex))
-                            .opacity(canInsert ? 1.0 : 0.42)
-                            .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            NativeMathFormulaView(
+                                formula: canInsert ? balanceUnmatchedParentheses(formulaInput.trimmingCharacters(in: .whitespacesAndNewlines)) : "\\int_{0}^{\\infty} e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}",
+                                fontSize: CGFloat(selectedFontSize),
+                                textColor: isDarkCanvas ? .white : Color(hex: selectedAccentHex)
+                            )
+                            .opacity(canInsert ? 1.0 : 0.48)
+                            .padding(.vertical, 4)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
                             .background(
                                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                                     .fill(isDarkCanvas ? Color(white: 0.14) : Color(uiColor: .secondarySystemBackground))
