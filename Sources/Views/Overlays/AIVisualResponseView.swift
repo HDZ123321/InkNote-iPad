@@ -456,7 +456,7 @@ struct AIVisualResponseView: View {
                     if connectStepTimeline {
                         RoundedRectangle(cornerRadius: 1)
                             .fill(accent.opacity(0.24))
-                            .frame(width: 1.5, minHeight: 8)
+                            .frame(minWidth: 1.5, maxWidth: 1.5, minHeight: 8)
                     }
                 }
                 .padding(.top, 1)
