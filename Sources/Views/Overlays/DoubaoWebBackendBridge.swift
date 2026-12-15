@@ -55,7 +55,10 @@ struct DoubaoBackendSnapshot {
     let loginRequired: Bool
     let captchaRequired: Bool
     let isGenerating: Bool
+    let isThinkingOnly: Bool
+    let hasActionBar: Bool
     let assistantCount: Int
+    let userCount: Int
     let latestReplyText: String
     let latestReasoningText: String
     let latestStatusHint: String
@@ -77,21 +80,21 @@ enum DoubaoBackendError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .webViewDetached:
-            return "豆包后台网页引擎尚未就绪，请稍候重试或点击「查看网页」激活。"
+            return "豆包后台网页引擎尚未就绪，请稍候重试或点击「网页」激活。"
         case .pageNotReady:
-            return "豆包网页仍在加载中，请稍候片刻重试，或点「查看网页」检查网络。"
+            return "豆包网页仍在加载中，请稍候片刻重试，或点「网页」检查网络。"
         case .loginRequired:
             return "豆包网页版需要登录账号才能继续回复，请点击右侧「去扫码登录」完成后返回。"
         case .captchaRequired:
             return "豆包触发了人机安全验证，请点击右侧「查看网页」完成滑块或验证后返回。"
         case .inputNotFound:
-            return "未在豆包网页中定位到输入框（可能停留在登录页或活动页），请点「查看网页」确认。"
+            return "未在豆包网页中定位到输入框（可能停留在登录页或活动页），请点「网页」确认。"
         case .imageAttachFailed:
-            return "图片未能自动挂入豆包网页输入框（原图已复制到剪贴板），可点「查看网页」直接粘贴发送。"
+            return "图片未能自动挂入豆包网页输入框（原图已复制到剪贴板），可点「网页」直接粘贴发送。"
         case .sendNotTriggered:
-            return "内容已填入豆包输入框但未能自动触发发送，请点「查看网页」手动轻点发送键。"
+            return "内容已填入豆包输入框但未能自动触发发送，请点「网页」手动轻点发送键。"
         case .timeoutNoReply:
-            return "等待豆包网页回复超时，请点「查看网页」确认是否弹出登录框或网络波动。"
+            return "等待豆包正式回复超时，请点「网页」确认是否仍在深度思考、弹出登录框或网络波动。"
         case .cancelled:
             return "已停止本次生成。"
         }
@@ -111,18 +114,9 @@ enum DoubaoBackendError: LocalizedError {
 
 extension DoubaoWebController {
 
-    /// Lightweight + full-fidelity DOM snapshot probing login/captcha walls, composer readiness,
-    /// streaming status, reasoning blocks, and clean Markdown/LaTeX text of the latest assistant reply.
-    func probeBackendSnapshot(includeFullText: Bool = true) async -> DoubaoBackendSnapshot? {
-        guard webView.window != nil else { return nil }
-        let wantFullFlag = includeFullText ? "true" : "false"
-        let js = """
-        (function() {
-            try {
-                const wantFull = \(wantFullFlag);
-                const href = String(window.location && window.location.href ? window.location.href : '');
-                const readyState = String(document.readyState || '');
-
+    /// Shared JS helper snippets embedded into both live probe & history sync scripts so
+    /// reasoning-chain stripping, KaTeX/MathJax LaTeX recovery, and Markdown formatting stay 100% consistent.
+    private static let sharedDomExtractionHelpersJS = """
                 function isVisibleBox(el, minW, minH) {
                     if (!el) return false;
                     const style = window.getComputedStyle(el);
@@ -158,144 +152,88 @@ extension DoubaoWebController {
                     return false;
                 }
 
-                function isAssistantMessageNode(el) {
-                    if (!el) return false;
-                    let cur = el;
-                    for (let i = 0; i < 4 && cur; i++) {
-                        const tid = (cur.getAttribute && (cur.getAttribute('data-testid') || '') || '').toLowerCase();
-                        const role = (cur.getAttribute && (cur.getAttribute('data-role') || '') || '').toLowerCase();
-                        const cls = (typeof cur.className === 'string' ? cur.className : '').toLowerCase();
-                        if (role === 'assistant' || tid.includes('receive_message') || cls.includes('bot-message') || cls.includes('ai-message')) {
-                            return true;
-                        }
-                        if (role === 'user' || tid.includes('send_message') || tid.includes('user_message') || cls.includes('user-message')) {
-                            return false;
-                        }
-                        cur = cur.parentElement;
+                const thinkPhraseRegex = /^(已深度思考|深度思考|正在深度思考|正在思考|思考中|思考过程|已完成思考|已思考|思考完成|分析用户输入意图|分析用户意图|理解用户意图|理解用户需求|分析用户需求|分析问题|拆解问题|构思回复|规划回答|检索相关信息|正在联网搜索|联网搜索中|正在搜索|搜索中|已搜索|参考了\\s*\\d+\\s*篇|已阅读\\s*\\d+\\s*篇|搜索到\\s*\\d+\\s*条|找到\\s*\\d+\\s*篇)/;
+
+                function isThinkPhaseTitleText(str) {
+                    const t = (str || '').replace(/\\s+/g, ' ').trim();
+                    if (!t || t.length > 56) return false;
+                    if (thinkPhraseRegex.test(t)) return true;
+                    if (/^(分析|理解|梳理|拆解|判断|识别|思考|检索|查找|搜索).{1,18}(意图|需求|问题|题意|信息|资料|回复|答案)[\\.。…]*$/.test(t)) {
+                        return true;
+                    }
+                    if (/^(已)?深度思考\\s*[\\(（]?\\s*用时\\s*\\d+/.test(t)) {
+                        return true;
                     }
                     return false;
                 }
 
-                // 1. Composer detection
-                const composerSelectors = [
-                    'textarea[data-testid*="chat_input"]',
-                    'textarea[data-testid*="input"]',
-                    'textarea[placeholder*="发消息"]',
-                    'textarea[placeholder*="问"]',
-                    'textarea[placeholder*="输入"]',
-                    '[data-testid*="chat_input"] [contenteditable="true"]',
-                    '[class*="input-box"] [contenteditable="true"]',
-                    '[class*="composer"] [contenteditable="true"]',
-                    '[contenteditable="true"][role="textbox"]',
-                    '.ProseMirror[contenteditable="true"]',
-                    'textarea',
-                    '[contenteditable="true"]'
-                ];
-                let composer = null;
-                for (const sel of composerSelectors) {
-                    const list = Array.from(document.querySelectorAll(sel)).filter(el => isVisibleBox(el, 30, 16));
-                    if (list.length > 0) {
-                        composer = list[list.length - 1];
-                        break;
-                    }
-                }
-                const composerLength = composer
-                    ? ((composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') ? (composer.value || '') : (composer.innerText || composer.textContent || '')).trim().length
-                    : 0;
-
-                // 2. Login modal / QR wall & Captcha detection (strictly modal/page level to avoid false positives from header login links)
-                let loginRequired = /\\/(login|passport|signin|oauth|sso)\\b/i.test(href);
-                let captchaRequired = false;
-
-                const modalCandidates = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], [class*="modal"], [class*="dialog"], [class*="login"], [class*="passport"], [class*="captcha"], [class*="verify"]'));
-                for (const el of modalCandidates) {
-                    if (!isVisibleBox(el, 160, 120)) continue;
-                    const style = window.getComputedStyle(el);
-                    const pos = style.position;
-                    const zIdx = parseInt(style.zIndex || '0', 10) || 0;
-                    const isOverlayLike = (pos === 'fixed' || pos === 'absolute' || el.getAttribute('role') === 'dialog' || el.getAttribute('aria-modal') === 'true' || zIdx >= 50);
-                    if (!isOverlayLike) continue;
+                function hasReasoningMarker(el) {
+                    if (!el || el.nodeType !== 1) return false;
+                    const tid = ((el.getAttribute && el.getAttribute('data-testid')) || '').toLowerCase();
                     const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
-                    const txt = (el.innerText || el.textContent || '').trim();
-                    if (cls.includes('captcha') || cls.includes('secsdk') || txt.includes('安全验证') || txt.includes('拖动滑块') || txt.includes('完成拼图') || txt.includes('图形验证')) {
-                        captchaRequired = true;
-                        break;
+                    const role = ((el.getAttribute && el.getAttribute('data-role')) || '').toLowerCase();
+                    const aria = ((el.getAttribute && el.getAttribute('aria-label')) || '').toLowerCase();
+                    if (
+                        tid.includes('think') || tid.includes('reason') || tid.includes('thought') ||
+                        tid.includes('cot') || tid.includes('chain_of_thought') || tid.includes('search_process') ||
+                        tid.includes('search-process') || tid.includes('deep_think') || tid.includes('process_card') ||
+                        role === 'reasoning' || role === 'thought' ||
+                        aria.includes('思考过程') || aria.includes('深度思考') ||
+                        cls.includes('think') || cls.includes('reason') || cls.includes('thought') ||
+                        cls.includes('cot-') || cls.includes('cot_') || cls.includes('deep-think') ||
+                        cls.includes('search-step') || cls.includes('search-process') || cls.includes('process-card') ||
+                        cls.includes('intent')
+                    ) {
+                        return true;
                     }
-                    const hasLoginWords = (
-                        txt.includes('扫码登录') ||
-                        txt.includes('手机号登录') ||
-                        txt.includes('验证码登录') ||
-                        txt.includes('抖音扫码') ||
-                        txt.includes('登录后继续') ||
-                        txt.includes('请先登录') ||
-                        (txt.includes('登录') && (txt.includes('验证码') || txt.includes('扫码') || txt.includes('手机号')))
-                    );
-                    if (hasLoginWords && txt.length < 900) {
-                        loginRequired = true;
-                    }
-                }
-                if (!captchaRequired) {
-                    const capIframes = Array.from(document.querySelectorAll('iframe[src*="captcha"], iframe[src*="verify"], iframe[src*="secsdk"]'));
-                    if (capIframes.some(f => isVisibleBox(f, 120, 80))) {
-                        captchaRequired = true;
-                    }
-                }
-
-                // 3. Streaming / Generating detection
-                let isGenerating = false;
-                const stopSelectors = [
-                    '[data-testid*="stop"]',
-                    '[data-testid*="abort"]',
-                    '[aria-label*="停止"]',
-                    '[title*="停止"]',
-                    '[aria-label*="终止"]',
-                    '[class*="stop-generating"]',
-                    '[class*="stop_generating"]',
-                    '[class*="stop-btn"]',
-                    'button[class*="stop"]'
-                ];
-                for (const sel of stopSelectors) {
-                    const list = Array.from(document.querySelectorAll(sel));
-                    if (list.some(el => {
-                        if (el.closest('nav, header, aside')) return false;
-                        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
-                        return isVisibleBox(el, 10, 10);
-                    })) {
-                        isGenerating = true;
-                        break;
-                    }
-                }
-                if (!isGenerating) {
-                    const streamingSelectors = [
-                        '[class*="streaming"]',
-                        '[class*="typing"]',
-                        '[class*="loading-dots"]',
-                        '[class*="loading-dot"]',
-                        '[class*="generating"]',
-                        '[class*="cursor-blink"]',
-                        '[aria-busy="true"]'
-                    ];
-                    for (const sel of streamingSelectors) {
-                        const list = Array.from(document.querySelectorAll(sel));
-                        if (list.some(el => !el.closest('nav, header, aside') && isVisibleBox(el, 2, 2))) {
-                            isGenerating = true;
-                            break;
+                    if ((el.tagName || '').toUpperCase() === 'DETAILS') {
+                        const summary = el.querySelector('summary');
+                        const st = (summary ? (summary.innerText || summary.textContent || '') : '').trim();
+                        if (!st || isThinkPhaseTitleText(st) || st.includes('思考') || st.includes('搜索')) {
+                            return true;
                         }
                     }
-                }
-                if (!isGenerating) {
-                    const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
-                    if (buttons.some(el => {
-                        if (el.closest('nav, header, aside')) return false;
-                        if (!isVisibleBox(el, 14, 14)) return false;
-                        const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).toLowerCase();
-                        return label.includes('停止生成') || label.includes('停止回答') || label.includes('stop generating');
-                    })) {
-                        isGenerating = true;
-                    }
+                    return false;
                 }
 
-                // 4. Clean Markdown + LaTeX extractor (with separated reasoning/deep-think block extraction)
+                function hasCompletedActionBar(node) {
+                    if (!node) return false;
+                    const actionSelectors = [
+                        '[data-testid*="message_action"]',
+                        '[data-testid*="action_bar"]',
+                        '[data-testid*="copy"]',
+                        '[data-testid*="like"]',
+                        '[data-testid*="regenerate"]',
+                        '[class*="action-bar"]',
+                        '[class*="message-action"]',
+                        '[class*="footer-action"]',
+                        '[aria-label*="复制"]',
+                        '[aria-label*="重新生成"]',
+                        '[aria-label*="点赞"]',
+                        '[aria-label*="赞同"]',
+                        '[aria-label*="朗读"]',
+                        '[title*="复制"]',
+                        '[title*="重新生成"]'
+                    ];
+                    for (const sel of actionSelectors) {
+                        const found = Array.from(node.querySelectorAll(sel));
+                        if (found.some(el => isVisibleBox(el, 10, 10))) {
+                            return true;
+                        }
+                    }
+                    // Also check immediate sibling footer right after node if Doubao places action bar outside message_text_content
+                    const parent = node.parentElement;
+                    if (parent && parent !== document.body && parent.tagName !== 'MAIN') {
+                        const btns = Array.from(parent.querySelectorAll('button, [role="button"]')).filter(el => {
+                            if (!isVisibleBox(el, 12, 12)) return false;
+                            const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || '')).toLowerCase();
+                            return label.includes('复制') || label.includes('重新生成') || label.includes('点赞') || label.includes('朗读') || label.includes('copy') || label.includes('regenerate');
+                        });
+                        if (btns.length > 0) return true;
+                    }
+                    return false;
+                }
+
                 function convertDomToCleanMarkdown(rootNode) {
                     const tmp = document.createElement('div');
                     tmp.style.cssText = 'position:fixed; left:-99999px; top:0; white-space:pre-wrap;';
@@ -441,40 +379,301 @@ extension DoubaoWebController {
                         .trim();
                 }
 
-                function splitReasoningAndAnswer(node) {
-                    const cloned = node.cloneNode(true);
-                    const thinkSelectors = [
-                        '[data-testid*="think"]',
-                        '[data-testid*="reason"]',
-                        '[class*="think-content"]',
-                        '[class*="think_content"]',
-                        '[class*="think-block"]',
-                        '[class*="thought-chain"]',
-                        '[class*="reasoning-content"]',
-                        '[class*="deep-think"]'
-                    ];
-                    const reasoningParts = [];
-                    const seenTexts = new Set();
-                    for (const sel of thinkSelectors) {
-                        const nodes = Array.from(cloned.querySelectorAll(sel));
-                        for (const tn of nodes) {
-                            if (!cloned.contains(tn)) continue;
-                            const rawThink = convertDomToCleanMarkdown(tn.cloneNode(true));
-                            if (rawThink && !seenTexts.has(rawThink)) {
-                                seenTexts.add(rawThink);
-                                reasoningParts.push(rawThink);
-                            }
-                            tn.remove();
+                function stripLeadingThinkMetaLines(text) {
+                    if (!text) return '';
+                    const lines = text.split('\\n');
+                    while (lines.length > 0) {
+                        const first = lines[0].trim();
+                        if (!first) {
+                            lines.shift();
+                            continue;
                         }
+                        if (isThinkPhaseTitleText(first)) {
+                            lines.shift();
+                            continue;
+                        }
+                        break;
                     }
-                    cloned.querySelectorAll('[class*="think-header"], [class*="thinking-header"], [class*="think-title"], [class*="search-status"], [class*="search-result-bar"], [class*="reference-card"]').forEach(el => el.remove());
-                    const answerBody = cloned.querySelector('[data-testid="message_text_content"], .flow-markdown-body') || cloned;
-                    const answer = convertDomToCleanMarkdown(answerBody);
-                    const reasoning = reasoningParts.join('\\n\\n').trim();
-                    return { answer, reasoning };
+                    return lines.join('\\n').trim();
                 }
 
-                // 5. Find assistant messages in strict DOM order (prefer container-level count first)
+                // Robustly separates Doubao's reasoning/thinking card (even under hashed/obfuscated CSS class names)
+                // from the actual assistant answer across single or multiple content blocks.
+                function splitReasoningAndAnswer(liveNode) {
+                    const cloned = liveNode.cloneNode(true);
+                    const reasoningParts = [];
+                    const seenReasoning = new Set();
+                    let statusHint = '';
+
+                    function pushReasoning(rawStr) {
+                        const cleaned = (rawStr || '').trim();
+                        if (!cleaned) return;
+                        if (isThinkPhaseTitleText(cleaned) && !statusHint) {
+                            statusHint = cleaned;
+                        }
+                        if (!seenReasoning.has(cleaned)) {
+                            seenReasoning.add(cleaned);
+                            reasoningParts.push(cleaned);
+                        }
+                    }
+
+                    // Pass 1: Remove explicit reasoning / think / cot / search-process containers
+                    const allDescendants = Array.from(cloned.querySelectorAll('*'));
+                    const markedThinkNodes = allDescendants.filter(el => hasReasoningMarker(el));
+                    const topMarkedThink = markedThinkNodes.filter((el, idx, arr) => !arr.some((o, j) => j !== idx && o.contains(el)));
+                    for (const tn of topMarkedThink) {
+                        if (!cloned.contains(tn)) continue;
+                        // Safety: never consume a wrapper that contains >=2 independent markdown answer blocks unless it is explicitly think-tagged
+                        const innerContentBlocks = tn.querySelectorAll('[data-testid="message_text_content"], .flow-markdown-body');
+                        if (innerContentBlocks.length >= 2) {
+                            const tid = ((tn.getAttribute && tn.getAttribute('data-testid')) || '').toLowerCase();
+                            if (!tid.includes('think') && !tid.includes('reason')) continue;
+                        }
+                        pushReasoning(convertDomToCleanMarkdown(tn.cloneNode(true)));
+                        tn.remove();
+                    }
+
+                    // Pass 2: CSS-obfuscation-proof semantic detection of Doubao's collapsible thinking card
+                    // (e.g. a sibling card whose first line is "分析用户输入意图" / "已深度思考(用时3秒)" / "思考中..." followed by answer siblings)
+                    const candidateCards = Array.from(cloned.querySelectorAll('div, section, details, aside'));
+                    for (const el of candidateCards) {
+                        if (!cloned.contains(el) || el === cloned) continue;
+                        // Never eat a container that holds multiple separate content blocks
+                        const mdCount = el.querySelectorAll('[data-testid="message_text_content"], .flow-markdown-body').length;
+                        if (mdCount >= 2) continue;
+                        const raw = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                        if (!raw) continue;
+                        if (isThinkPhaseTitleText(raw)) {
+                            pushReasoning(raw);
+                            el.remove();
+                            continue;
+                        }
+                        const firstLine = (el.innerText || el.textContent || '').split(/\\r?\\n/).map(s => s.trim()).find(Boolean) || '';
+                        if (firstLine && isThinkPhaseTitleText(firstLine)) {
+                            const hasSiblingAfter = !!(el.nextElementSibling && (el.nextElementSibling.innerText || el.nextElementSibling.textContent || '').trim().length > 0);
+                            const hasHeaderChrome = !!(el.querySelector('svg, button, [role="button"]'));
+                            const isDirectThinkWrapper = (mdCount <= 1);
+                            if (hasSiblingAfter || hasHeaderChrome || isDirectThinkWrapper) {
+                                if (!statusHint) statusHint = firstLine;
+                                pushReasoning(convertDomToCleanMarkdown(el.cloneNode(true)));
+                                el.remove();
+                            }
+                        }
+                    }
+
+                    // Pass 3: Strip residual UI metadata headers (search reference cards, feedback bars)
+                    cloned.querySelectorAll('[class*="think-header"], [class*="thinking-header"], [class*="think-title"], [class*="search-status"], [class*="search-result-bar"], [class*="reference-card"], [class*="suggest"], [class*="follow-up"], [class*="recommend"]').forEach(el => {
+                        const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                        if (isThinkPhaseTitleText(t) && !statusHint) statusHint = t;
+                        el.remove();
+                    });
+
+                    // Pass 4: Gather ALL remaining non-thinking answer blocks (NEVER rely only on querySelector's first match!)
+                    let contentNodes = Array.from(cloned.querySelectorAll('[data-testid="message_text_content"], .flow-markdown-body'))
+                        .filter((el, idx, arr) => !arr.some((o, j) => j !== idx && o.contains(el)));
+
+                    let answer = '';
+                    if (contentNodes.length > 0) {
+                        const parts = [];
+                        for (const cn of contentNodes) {
+                            const txt = convertDomToCleanMarkdown(cn.cloneNode(true));
+                            if (!txt) continue;
+                            if (isThinkPhaseTitleText(txt)) {
+                                pushReasoning(txt);
+                                continue;
+                            }
+                            parts.push(txt);
+                        }
+                        answer = parts.join('\\n\\n').trim();
+                    } else {
+                        const fallbackTxt = convertDomToCleanMarkdown(cloned);
+                        if (isThinkPhaseTitleText(fallbackTxt)) {
+                            pushReasoning(fallbackTxt);
+                            answer = '';
+                        } else {
+                            answer = stripLeadingThinkMetaLines(fallbackTxt);
+                        }
+                    }
+
+                    const reasoning = reasoningParts.join('\\n\\n').trim();
+                    return { answer, reasoning, statusHint };
+                }
+    """
+
+    /// Lightweight + full-fidelity DOM snapshot probing login/captcha walls, composer readiness,
+    /// streaming status, action-bar completion, reasoning blocks, and clean Markdown/LaTeX answer text.
+    func probeBackendSnapshot(includeFullText: Bool = true) async -> DoubaoBackendSnapshot? {
+        guard webView.window != nil else { return nil }
+        let wantFullFlag = includeFullText ? "true" : "false"
+        let js = """
+        (function() {
+            try {
+                const wantFull = \(wantFullFlag);
+                const href = String(window.location && window.location.href ? window.location.href : '');
+                const readyState = String(document.readyState || '');
+
+                \(Self.sharedDomExtractionHelpersJS)
+
+                // 1. Composer detection
+                const composerSelectors = [
+                    'textarea[data-testid*="chat_input"]',
+                    'textarea[data-testid*="input"]',
+                    'textarea[placeholder*="发消息"]',
+                    'textarea[placeholder*="问"]',
+                    'textarea[placeholder*="输入"]',
+                    '[data-testid*="chat_input"] [contenteditable="true"]',
+                    '[class*="input-box"] [contenteditable="true"]',
+                    '[class*="composer"] [contenteditable="true"]',
+                    '[contenteditable="true"][role="textbox"]',
+                    '.ProseMirror[contenteditable="true"]',
+                    'textarea',
+                    '[contenteditable="true"]'
+                ];
+                let composer = null;
+                for (const sel of composerSelectors) {
+                    const list = Array.from(document.querySelectorAll(sel)).filter(el => isVisibleBox(el, 30, 16));
+                    if (list.length > 0) {
+                        composer = list[list.length - 1];
+                        break;
+                    }
+                }
+                const composerLength = composer
+                    ? ((composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') ? (composer.value || '') : (composer.innerText || composer.textContent || '')).trim().length
+                    : 0;
+
+                // 2. Login modal / QR wall & Captcha detection
+                let loginRequired = /\\/(login|passport|signin|oauth|sso)\\b/i.test(href);
+                let captchaRequired = false;
+
+                const modalCandidates = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], [class*="modal"], [class*="dialog"], [class*="login"], [class*="passport"], [class*="captcha"], [class*="verify"]'));
+                for (const el of modalCandidates) {
+                    if (!isVisibleBox(el, 160, 120)) continue;
+                    const style = window.getComputedStyle(el);
+                    const pos = style.position;
+                    const zIdx = parseInt(style.zIndex || '0', 10) || 0;
+                    const isOverlayLike = (pos === 'fixed' || pos === 'absolute' || el.getAttribute('role') === 'dialog' || el.getAttribute('aria-modal') === 'true' || zIdx >= 50);
+                    if (!isOverlayLike) continue;
+                    const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                    const txt = (el.innerText || el.textContent || '').trim();
+                    if (cls.includes('captcha') || cls.includes('secsdk') || txt.includes('安全验证') || txt.includes('拖动滑块') || txt.includes('完成拼图') || txt.includes('图形验证')) {
+                        captchaRequired = true;
+                        break;
+                    }
+                    const hasLoginWords = (
+                        txt.includes('扫码登录') ||
+                        txt.includes('手机号登录') ||
+                        txt.includes('验证码登录') ||
+                        txt.includes('抖音扫码') ||
+                        txt.includes('登录后继续') ||
+                        txt.includes('请先登录') ||
+                        (txt.includes('登录') && (txt.includes('验证码') || txt.includes('扫码') || txt.includes('手机号')))
+                    );
+                    if (hasLoginWords && txt.length < 900) {
+                        loginRequired = true;
+                    }
+                }
+                if (!captchaRequired) {
+                    const capIframes = Array.from(document.querySelectorAll('iframe[src*="captcha"], iframe[src*="verify"], iframe[src*="secsdk"]'));
+                    if (capIframes.some(f => isVisibleBox(f, 120, 80))) {
+                        captchaRequired = true;
+                    }
+                }
+
+                // 3. Streaming / Generating detection (explicit stop buttons + streaming animations + SVG square stop icon near composer)
+                let isGenerating = false;
+                const stopSelectors = [
+                    '[data-testid*="stop"]',
+                    '[data-testid*="abort"]',
+                    '[aria-label*="停止"]',
+                    '[title*="停止"]',
+                    '[aria-label*="终止"]',
+                    '[class*="stop-generating"]',
+                    '[class*="stop_generating"]',
+                    '[class*="stop-btn"]',
+                    'button[class*="stop"]'
+                ];
+                for (const sel of stopSelectors) {
+                    const list = Array.from(document.querySelectorAll(sel));
+                    if (list.some(el => {
+                        if (el.closest('nav, header, aside')) return false;
+                        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                        return isVisibleBox(el, 10, 10);
+                    })) {
+                        isGenerating = true;
+                        break;
+                    }
+                }
+                if (!isGenerating) {
+                    const streamingSelectors = [
+                        '[class*="streaming"]',
+                        '[class*="typing"]',
+                        '[class*="loading-dots"]',
+                        '[class*="loading-dot"]',
+                        '[class*="generating"]',
+                        '[class*="cursor-blink"]',
+                        '[class*="thinking-icon"]',
+                        '[class*="think-loading"]',
+                        '[aria-busy="true"]'
+                    ];
+                    for (const sel of streamingSelectors) {
+                        const list = Array.from(document.querySelectorAll(sel));
+                        if (list.some(el => !el.closest('nav, header, aside') && isVisibleBox(el, 2, 2))) {
+                            isGenerating = true;
+                            break;
+                        }
+                    }
+                }
+                if (!isGenerating) {
+                    const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
+                    if (buttons.some(el => {
+                        if (el.closest('nav, header, aside')) return false;
+                        if (!isVisibleBox(el, 14, 14)) return false;
+                        const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).toLowerCase();
+                        return label.includes('停止生成') || label.includes('停止回答') || label.includes('stop generating');
+                    })) {
+                        isGenerating = true;
+                    }
+                }
+                // Check composer trailing square-rect SVG icon (Doubao replaces Send arrow with a square Stop icon while generating)
+                if (!isGenerating && composer) {
+                    const cRect = composer.getBoundingClientRect();
+                    let box = composer.parentElement;
+                    for (let d = 0; d < 4 && box && box !== document.body; d++) {
+                        if (box.getBoundingClientRect().height > 260) break;
+                        const trailingBtns = Array.from(box.querySelectorAll('button, [role="button"]')).filter(el => {
+                            if (el === composer || composer.contains(el)) return false;
+                            if (!isVisibleBox(el, 20, 20)) return false;
+                            const r = el.getBoundingClientRect();
+                            return r.right >= cRect.left + cRect.width * 0.55 && Math.abs(r.bottom - cRect.bottom) <= 95;
+                        });
+                        if (trailingBtns.length > 0) {
+                            const rightmost = trailingBtns.sort((a, b) => a.getBoundingClientRect().right - b.getBoundingClientRect().right)[trailingBtns.length - 1];
+                            const svg = rightmost.querySelector('svg');
+                            if (svg) {
+                                const rects = Array.from(svg.querySelectorAll('rect')).filter(rc => {
+                                    const rw = parseFloat(rc.getAttribute('width') || '0');
+                                    const rh = parseFloat(rc.getAttribute('height') || '0');
+                                    return rw >= 4 && rh >= 4 && Math.abs(rw - rh) <= 3;
+                                });
+                                const paths = svg.querySelectorAll('path');
+                                if (rects.length > 0 && paths.length <= 1) {
+                                    isGenerating = true;
+                                    break;
+                                }
+                            }
+                        }
+                        box = box.parentElement;
+                    }
+                }
+
+                // 4. Locate user messages & assistant messages in strict DOM order
+                const userNodes = Array.from(document.querySelectorAll('[data-testid="send_message"], [data-testid*="send_message"], [data-testid*="user_message"], [data-role="user"], [class*="user-message"]'))
+                    .filter(el => isVisibleBox(el, 16, 8) && !isComposerOrChrome(el))
+                    .filter((el, i, a) => !a.some((o, j) => j !== i && o.contains(el)));
+                userNodes.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+                const userCount = userNodes.length;
+                const lastUserNode = userCount > 0 ? userNodes[userCount - 1] : null;
+
                 const containerSelectors = [
                     '[data-testid="receive_message"]',
                     '[data-testid*="receive_message"]',
@@ -519,51 +718,84 @@ extension DoubaoWebController {
                     }
                 }
 
-                // Deduplicate nested nodes (keep outermost matched containers)
                 assistantNodes = assistantNodes.filter((el, idx, arr) => !arr.some((other, j) => j !== idx && other.contains(el)));
                 assistantNodes.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
 
                 const assistantCount = assistantNodes.length;
-                const latestNode = assistantCount > 0 ? assistantNodes[assistantCount - 1] : null;
+
+                // Group ALL assistant nodes after the last user message as the current turn
+                // (handles both unified receive_message AND split think-card + answer-card layouts!)
+                let currentTurnNodes = [];
+                if (lastUserNode && assistantCount > 0) {
+                    const afterUser = assistantNodes.filter(el => !!(lastUserNode.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
+                    if (afterUser.length > 0) {
+                        currentTurnNodes = afterUser;
+                    }
+                }
+                if (currentTurnNodes.length === 0 && assistantCount > 0) {
+                    currentTurnNodes = [assistantNodes[assistantCount - 1]];
+                }
+
                 let latestReplyText = '';
                 let latestReasoningText = '';
                 let latestStatusHint = '';
                 let latestFingerprint = '';
+                let hasActionBar = false;
+                let isThinkingOnly = false;
 
-                if (latestNode) {
-                    if (!isGenerating) {
-                        let cur = latestNode;
-                        for (let i = 0; i < 4 && cur; i++) {
-                            if (cur.getAttribute && cur.getAttribute('aria-busy') === 'true') {
-                                isGenerating = true;
-                                break;
+                if (currentTurnNodes.length > 0) {
+                    for (const node of currentTurnNodes) {
+                        if (!isGenerating) {
+                            let cur = node;
+                            for (let i = 0; i < 4 && cur; i++) {
+                                if (cur.getAttribute && cur.getAttribute('aria-busy') === 'true') {
+                                    isGenerating = true;
+                                    break;
+                                }
+                                cur = cur.parentElement;
                             }
-                            cur = cur.parentElement;
                         }
-                    }
-                    const compact = (latestNode.innerText || latestNode.textContent || '').replace(/\\s+/g, ' ').trim();
-                    if (compact.length > 0) {
-                        latestFingerprint = assistantCount + ':' + compact.length + ':' + compact.slice(0, 28) + '|' + compact.slice(-28);
+                        if (hasCompletedActionBar(node)) {
+                            hasActionBar = true;
+                        }
                     }
 
-                    // Extract status hint if Doubao shows transient search / deep-thinking indicator
-                    const statusEl = latestNode.querySelector('[class*="search-status"], [class*="think-header"], [class*="thinking-title"], [class*="status-text"]');
-                    if (statusEl) {
-                        const hintTxt = (statusEl.innerText || statusEl.textContent || '').replace(/\\s+/g, ' ').trim();
-                        if (hintTxt.length > 0 && hintTxt.length <= 42) {
-                            latestStatusHint = hintTxt;
-                        }
+                    const combinedCompact = currentTurnNodes
+                        .map(n => (n.innerText || n.textContent || '').replace(/\\s+/g, ' ').trim())
+                        .filter(Boolean)
+                        .join(' || ');
+                    if (combinedCompact.length > 0) {
+                        latestFingerprint = userCount + ':' + assistantCount + ':' + combinedCompact.length + ':' + combinedCompact.slice(0, 28) + '|' + combinedCompact.slice(-28) + (hasActionBar ? ':A1' : ':A0');
+                    }
+
+                    // Always check whether the current turn currently contains ONLY a think-phase title (even in light probe!)
+                    if (isThinkPhaseTitleText(combinedCompact)) {
+                        isThinkingOnly = true;
+                        latestStatusHint = combinedCompact;
                     }
 
                     if (wantFull) {
-                        // Prefer inner text content wrapper when available to avoid sibling chrome
-                        const contentTarget = latestNode.querySelector('[data-testid="message_text_content"], .flow-markdown-body') || latestNode;
-                        const split = splitReasoningAndAnswer(latestNode);
-                        if (split.reasoning.length > 0) {
-                            latestReasoningText = split.reasoning;
-                            latestReplyText = split.answer;
-                        } else {
-                            latestReplyText = convertDomToCleanMarkdown(contentTarget.cloneNode(true));
+                        const answerParts = [];
+                        const reasoningParts = [];
+                        for (const node of currentTurnNodes) {
+                            const split = splitReasoningAndAnswer(node);
+                            if (split.statusHint && !latestStatusHint) {
+                                latestStatusHint = split.statusHint;
+                            }
+                            if (split.reasoning) {
+                                reasoningParts.push(split.reasoning);
+                            }
+                            if (split.answer) {
+                                answerParts.push(split.answer);
+                            }
+                        }
+                        latestReplyText = answerParts.join('\\n\\n').trim();
+                        latestReasoningText = reasoningParts.join('\\n\\n').trim();
+                        if (!latestReplyText && !latestReasoningText && isThinkPhaseTitleText(combinedCompact)) {
+                            latestReasoningText = combinedCompact;
+                        }
+                        if (!latestReplyText && (latestReasoningText.length > 0 || isThinkPhaseTitleText(combinedCompact))) {
+                            isThinkingOnly = true;
                         }
                     }
                 }
@@ -575,7 +807,10 @@ extension DoubaoWebController {
                     loginRequired: !!loginRequired,
                     captchaRequired: !!captchaRequired,
                     isGenerating: !!isGenerating,
+                    isThinkingOnly: !!isThinkingOnly,
+                    hasActionBar: !!hasActionBar,
                     assistantCount: assistantCount,
+                    userCount: userCount,
                     latestReplyText: latestReplyText,
                     latestReasoningText: latestReasoningText,
                     latestStatusHint: latestStatusHint,
@@ -601,7 +836,10 @@ extension DoubaoWebController {
                     loginRequired: (dict["loginRequired"] as? Bool) ?? ((dict["loginRequired"] as? NSNumber)?.boolValue ?? false),
                     captchaRequired: (dict["captchaRequired"] as? Bool) ?? ((dict["captchaRequired"] as? NSNumber)?.boolValue ?? false),
                     isGenerating: (dict["isGenerating"] as? Bool) ?? ((dict["isGenerating"] as? NSNumber)?.boolValue ?? false),
+                    isThinkingOnly: (dict["isThinkingOnly"] as? Bool) ?? ((dict["isThinkingOnly"] as? NSNumber)?.boolValue ?? false),
+                    hasActionBar: (dict["hasActionBar"] as? Bool) ?? ((dict["hasActionBar"] as? NSNumber)?.boolValue ?? false),
                     assistantCount: (dict["assistantCount"] as? NSNumber)?.intValue ?? (dict["assistantCount"] as? Int) ?? 0,
+                    userCount: (dict["userCount"] as? NSNumber)?.intValue ?? (dict["userCount"] as? Int) ?? 0,
                     latestReplyText: ((dict["latestReplyText"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
                     latestReasoningText: ((dict["latestReasoningText"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
                     latestStatusHint: ((dict["latestStatusHint"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
@@ -637,7 +875,9 @@ extension DoubaoWebController {
             } else if snap.loginRequired {
                 self.backendStatus = .loginRequired
             } else if snap.hasComposer {
-                self.backendStatus = snap.isGenerating ? .generating(hint: snap.latestStatusHint.isEmpty ? nil : snap.latestStatusHint) : .ready
+                self.backendStatus = (snap.isGenerating || snap.isThinkingOnly)
+                    ? .generating(hint: snap.latestStatusHint.isEmpty ? nil : snap.latestStatusHint)
+                    : .ready
             } else if self.isLoading || snap.readyState != "complete" {
                 self.backendStatus = .loading
             } else {
@@ -754,84 +994,18 @@ extension DoubaoWebController {
     }
 
     /// Pulls the visible conversation turns from the live Doubao DOM into native `AIMessage` items
-    /// (useful after chatting directly in raw web mode or switching to an existing Doubao thread).
+    /// with the same reasoning-block separation and clean LaTeX/Markdown preservation.
     func syncMessagesFromWebPage() async -> [AIMessage] {
         guard webView.window != nil else { return [] }
         let js = """
         (function() {
             try {
-                function isVisible(el) {
-                    if (!el) return false;
-                    const s = window.getComputedStyle(el);
-                    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.08) return false;
-                    const r = el.getBoundingClientRect();
-                    return r.width >= 20 && r.height >= 8;
-                }
-                function isChrome(el) {
-                    if (!el) return true;
-                    if (el.closest('textarea, input, [contenteditable="true"], [class*="input-box"], [class*="composer"], nav, header, footer, aside')) return true;
-                    if (el.querySelector('textarea, [contenteditable="true"]')) return true;
-                    return false;
-                }
-                function cleanText(rootNode) {
-                    const tmp = document.createElement('div');
-                    tmp.style.cssText = 'position:fixed; left:-99999px; top:0; white-space:pre-wrap;';
-                    tmp.appendChild(rootNode);
-                    tmp.querySelectorAll('button, [role="button"], [class*="action-bar"], [class*="message-action"], [class*="toolbar"], [class*="footer-action"], [class*="feedback"], [class*="suggest"], svg, style, script:not([type*="math/tex"])').forEach(e => e.remove());
-                    tmp.querySelectorAll('.katex-display').forEach(el => {
-                        if (!tmp.contains(el)) return;
-                        const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
-                        const tex = ann && ann.textContent ? ann.textContent.trim() : '';
-                        if (tex) el.replaceWith(document.createTextNode('\\n\\n$$' + tex + '$$\\n\\n'));
-                        else el.querySelectorAll('.katex-mathml').forEach(m => m.remove());
-                    });
-                    tmp.querySelectorAll('.katex').forEach(el => {
-                        if (!tmp.contains(el)) return;
-                        const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
-                        const tex = ann && ann.textContent ? ann.textContent.trim() : '';
-                        if (tex) el.replaceWith(document.createTextNode('$' + tex + '$'));
-                        else el.querySelectorAll('.katex-mathml').forEach(m => m.remove());
-                    });
-                    tmp.querySelectorAll('br').forEach(br => br.replaceWith(document.createTextNode('\\n')));
-                    tmp.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach(h => {
-                        const lvl = parseInt(h.tagName.substring(1), 10) || 2;
-                        const c = (h.textContent || '').trim();
-                        if (c) h.replaceWith(document.createTextNode('\\n\\n' + '#'.repeat(lvl) + ' ' + c + '\\n\\n'));
-                    });
-                    tmp.querySelectorAll('pre').forEach(pre => {
-                        const codeEl = pre.querySelector('code');
-                        const code = (codeEl ? (codeEl.textContent || '') : (pre.textContent || '')).trim();
-                        if (code) pre.replaceWith(document.createTextNode('\\n\\n```\\n' + code + '\\n```\\n\\n'));
-                    });
-                    tmp.querySelectorAll('table').forEach(tbl => {
-                        const rows = Array.from(tbl.querySelectorAll('tr')).map(tr => {
-                            const cells = Array.from(tr.querySelectorAll('th, td')).map(c => (c.textContent || '').replace(/\\s+/g, ' ').trim());
-                            return cells.length ? ('| ' + cells.join(' | ') + ' |') : '';
-                        }).filter(Boolean);
-                        if (rows.length) tbl.replaceWith(document.createTextNode('\\n\\n' + rows.join('\\n') + '\\n\\n'));
-                    });
-                    Array.from(tmp.querySelectorAll('li')).reverse().forEach(li => {
-                        if (!tmp.contains(li)) return;
-                        const c = (li.textContent || '').trim();
-                        if (c) li.replaceWith(document.createTextNode('\\n- ' + c));
-                    });
-                    Array.from(tmp.querySelectorAll('p')).reverse().forEach(p => {
-                        if (!tmp.contains(p)) return;
-                        if (p.querySelector('p, ul, ol, pre, table, h1, h2, h3, h4, h5, h6')) return;
-                        const c = (p.textContent || '').trim();
-                        if (c) p.replaceWith(document.createTextNode('\\n\\n' + c + '\\n\\n'));
-                        else p.remove();
-                    });
-                    document.body.appendChild(tmp);
-                    let txt = '';
-                    try { txt = (tmp.innerText || tmp.textContent || '').trim(); } finally { tmp.remove(); }
-                    return txt.replace(/\\r\\n?/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
-                }
+                \(Self.sharedDomExtractionHelpersJS)
 
                 const userNodes = Array.from(document.querySelectorAll('[data-testid="send_message"], [data-testid*="send_message"], [data-testid*="user_message"], [data-role="user"], [class*="user-message"]'))
-                    .filter(el => isVisible(el) && !isChrome(el));
+                    .filter(el => isVisibleBox(el, 16, 8) && !isComposerOrChrome(el));
                 const botNodes = Array.from(document.querySelectorAll('[data-testid="receive_message"], [data-testid*="receive_message"], [data-role="assistant"], [class*="bot-message"], [class*="ai-message"]'))
-                    .filter(el => isVisible(el) && !isChrome(el));
+                    .filter(el => isVisibleBox(el, 20, 8) && !isComposerOrChrome(el) && !isUserMessageNode(el));
 
                 const dedup = arr => arr.filter((el, i, a) => !a.some((o, j) => j !== i && o.contains(el)));
                 const combined = [
@@ -843,15 +1017,38 @@ extension DoubaoWebController {
                 const items = [];
                 for (const entry of combined.slice(-30)) {
                     const hasImg = !!entry.el.querySelector('img[src^="http"], img[src^="blob:"], img[src^="data:"]');
-                    const txt = cleanText(entry.el.cloneNode(true));
-                    if (!txt && !hasImg) continue;
-                    items.push({
-                        isUser: entry.isUser,
-                        content: txt || (entry.isUser ? '（已发送图片）' : ''),
-                        hasImg: hasImg
-                    });
+                    if (entry.isUser) {
+                        const txt = convertDomToCleanMarkdown(entry.el.cloneNode(true));
+                        if (!txt && !hasImg) continue;
+                        items.push({
+                            isUser: true,
+                            content: txt || '（已发送图片）',
+                            reasoning: '',
+                            hasImg: hasImg
+                        });
+                    } else {
+                        const split = splitReasoningAndAnswer(entry.el);
+                        if (!split.answer && !split.reasoning) continue;
+                        // Merge consecutive assistant nodes (e.g. separate think node + answer node) into one turn
+                        if (items.length > 0 && !items[items.length - 1].isUser) {
+                            const prev = items[items.length - 1];
+                            if (split.reasoning) {
+                                prev.reasoning = prev.reasoning ? (prev.reasoning + '\\n\\n' + split.reasoning) : split.reasoning;
+                            }
+                            if (split.answer) {
+                                prev.content = prev.content ? (prev.content + '\\n\\n' + split.answer) : split.answer;
+                            }
+                        } else {
+                            items.push({
+                                isUser: false,
+                                content: split.answer,
+                                reasoning: split.reasoning,
+                                hasImg: false
+                            });
+                        }
+                    }
                 }
-                return items;
+                return items.filter(it => it.isUser || it.content.length > 0);
             } catch (e) {
                 return [];
             }
@@ -868,6 +1065,7 @@ extension DoubaoWebController {
         let parsed: [AIMessage] = rawItems.compactMap { dict in
             let isUser = (dict["isUser"] as? Bool) ?? ((dict["isUser"] as? NSNumber)?.boolValue ?? false)
             let rawContent = ((dict["content"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawReasoning = ((dict["reasoning"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rawContent.isEmpty else { return nil }
             let hasImg = (dict["hasImg"] as? Bool) ?? ((dict["hasImg"] as? NSNumber)?.boolValue ?? false)
             let formatted = isUser ? rawContent : AIFormulaExtractor.normalizeParagraphSpacing(rawContent)
@@ -875,21 +1073,48 @@ extension DoubaoWebController {
                 isUser: isUser,
                 content: formatted.isEmpty ? rawContent : formatted,
                 canImportAsMindMap: !isUser && rawContent.contains("#") && rawContent.contains("- "),
-                attachedImageHint: (isUser && hasImg) ? "图片附件" : nil
+                attachedImageHint: (isUser && hasImg) ? "图片附件" : nil,
+                reasoningSummary: (!isUser && !rawReasoning.isEmpty) ? rawReasoning : nil
             )
         }
         return parsed
     }
 
-    private static func isTransientPlaceholderReply(_ text: String) -> Bool {
+    private static func isTransientThinkingOrPlaceholderReply(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count <= 24 else { return false }
-        let placeholders = [
+        guard !trimmed.isEmpty, trimmed.count <= 56 else { return false }
+        let exactPlaceholders = [
             "思考中", "思考中...", "思考中…", "正在思考", "正在思考...", "正在思考…",
-            "深度思考中", "深度思考中...", "联网搜索中", "正在搜索", "正在联网搜索",
-            "分析中", "分析中...", "分析中…", "正在生成", "生成中..."
+            "深度思考中", "深度思考中...", "正在深度思考", "思考过程", "已深度思考", "已完成思考",
+            "联网搜索中", "正在搜索", "正在联网搜索", "搜索中", "分析中", "分析中...", "分析中…",
+            "正在生成", "生成中...", "分析用户输入意图", "分析用户意图", "理解用户意图", "理解用户需求",
+            "分析用户需求", "分析问题", "拆解问题", "构思回复"
         ]
-        return placeholders.contains(trimmed)
+        if exactPlaceholders.contains(trimmed) {
+            return true
+        }
+        let prefixes = [
+            "已深度思考", "深度思考", "正在思考", "思考中", "分析用户输入", "分析用户意图",
+            "理解用户意图", "理解用户需求", "正在联网搜索", "参考了", "已阅读"
+        ]
+        if trimmed.count <= 36 && prefixes.contains(where: { trimmed.hasPrefix($0) }) {
+            return true
+        }
+        return false
+    }
+
+    /// Detects casual short greetings ("你好", "在吗", "谢谢") so we don't prepend 300-char format instructions
+    /// that unnecessarily force Doubao into deep-thinking intent analysis.
+    private static func isCasualShortPrompt(_ text: String) -> Bool {
+        let clean = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "！!？?。.,，~～"))
+        guard clean.count <= 10 else { return false }
+        let casualSet: Set<String> = [
+            "你好", "您好", "嗨", "哈喽", "hello", "hi", "hey", "在吗", "在不在",
+            "早上好", "中午好", "下午好", "晚上好", "谢谢", "多谢", "感谢", "好的", "收到", "明白", "测试", "test"
+        ]
+        return casualSet.contains(clean.lowercased())
     }
 
     private func injectPromptAsync(
@@ -917,8 +1142,8 @@ extension DoubaoWebController {
     }
 
     /// Drives the hidden/live Doubao web page as a streaming AI backend:
-    /// sends prompt (and optional lasso/viewport image), waits for generation, streams partial
-    /// answer + deep-thinking reasoning back to the native UI, and returns the finalized result.
+    /// sends prompt (and optional lasso/viewport image), waits through deep-thinking phases until
+    /// actual answer text streams & completes, separating reasoning from final answer cleanly.
     func streamChatViaWebBackend(
         userPrompt: String,
         canvasContext: String,
@@ -968,17 +1193,19 @@ extension DoubaoWebController {
         // Capture full pre-send baseline so we never accidentally capture the previous turn's reply
         let baselineSnap = await probeBackendSnapshot(includeFullText: true) ?? readySnap
         let baselineCount = baselineSnap.assistantCount
+        let baselineUserCount = baselineSnap.userCount
         let baselineFingerprint = baselineSnap.latestFingerprint
         let baselineText = baselineSnap.latestReplyText
 
-        // Build clean outgoing payload sent to Doubao web (user's native bubble stays concise!)
+        // Build clean outgoing payload sent to Doubao web (keep casual greetings lightweight!)
+        let isCasual = (attachedImage == nil && !isMindMap && Self.isCasualShortPrompt(userPrompt))
         var payloadSections: [String] = []
         let cleanAdapt = adaptationPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !hasSentSessionAdaptation && !cleanAdapt.isEmpty {
+        if !isCasual && !hasSentSessionAdaptation && !cleanAdapt.isEmpty {
             payloadSections.append("【InkNote 输出格式规范】\n\(cleanAdapt)")
         }
         let cleanContext = canvasContext.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanContext.isEmpty && attachedImage == nil {
+        if !isCasual && !cleanContext.isEmpty && attachedImage == nil {
             let cappedContext = cleanContext.count > 6000
                 ? String(cleanContext.prefix(6000)) + "\n…（上下文过长已截断）"
                 : cleanContext
@@ -1008,12 +1235,14 @@ extension DoubaoWebController {
             if res.sent {
                 didSend = true
             } else {
-                // Fallback: wait briefly for upload completion then press Enter
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 _ = await pressEnterInComposer()
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 let postCheck = await probeBackendSnapshot(includeFullText: false)
-                didSend = (postCheck?.composerLength == 0) || (postCheck?.isGenerating == true) || ((postCheck?.assistantCount ?? 0) > baselineCount)
+                didSend = (postCheck?.composerLength == 0)
+                    || (postCheck?.isGenerating == true)
+                    || ((postCheck?.userCount ?? 0) > baselineUserCount)
+                    || ((postCheck?.assistantCount ?? 0) > baselineCount)
             }
         } else {
             onStatusHint("正在发送提问到豆包...")
@@ -1029,12 +1258,14 @@ extension DoubaoWebController {
                 _ = await pressEnterInComposer()
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 let postCheck = await probeBackendSnapshot(includeFullText: false)
-                didSend = (postCheck?.composerLength == 0) || (postCheck?.isGenerating == true) || ((postCheck?.assistantCount ?? 0) > baselineCount)
+                didSend = (postCheck?.composerLength == 0)
+                    || (postCheck?.isGenerating == true)
+                    || ((postCheck?.userCount ?? 0) > baselineUserCount)
+                    || ((postCheck?.assistantCount ?? 0) > baselineCount)
             }
         }
 
         if !didSend {
-            // Check if clicking Send immediately triggered a login/captcha wall
             if let wallCheck = await probeBackendSnapshot(includeFullText: false) {
                 if wallCheck.captchaRequired {
                     backendStatus = .captchaRequired
@@ -1049,19 +1280,21 @@ extension DoubaoWebController {
             throw DoubaoBackendError.sendNotTriggered
         }
 
-        hasSentSessionAdaptation = true
+        if !isCasual && !cleanAdapt.isEmpty {
+            hasSentSessionAdaptation = true
+        }
         backendStatus = .generating(hint: "豆包正在接收并思考...")
         onStatusHint("豆包已收到，正在思考...")
         DiagnosticsService.log(
             .feature,
             level: .info,
             source: "DoubaoBridge",
-            "原生界面已向豆包网页发送提问 | 图片=\(attachedImage != nil) | 字符数=\(outgoingPayload.count) | 基线消息数=\(baselineCount)"
+            "原生界面已向豆包网页发送提问 | 图片=\(attachedImage != nil) | 轻聊=\(isCasual) | 字符数=\(outgoingPayload.count) | 基线U=\(baselineUserCount)/A=\(baselineCount)"
         )
 
         // Streaming scrape loop (320ms cadence, auto-extends up to 180s for deep-thinking replies)
         let startTime = Date()
-        var idleDeadline = startTime.addingTimeInterval(32.0)
+        var idleDeadline = startTime.addingTimeInterval(36.0)
         let hardMaxDeadline = startTime.addingTimeInterval(180.0)
         var sawGenerating = false
         var sawNewReplyNode = false
@@ -1081,7 +1314,6 @@ extension DoubaoWebController {
                 throw DoubaoBackendError.webViewDetached
             }
 
-            // Fast lightweight probe first; only run heavy Markdown/KaTeX DOM transform when text changed!
             guard let lightSnap = await probeBackendSnapshot(includeFullText: false) else {
                 continue
             }
@@ -1095,84 +1327,111 @@ extension DoubaoWebController {
             }
 
             let isNewTurn = (lightSnap.assistantCount > baselineCount)
+                || (lightSnap.userCount > baselineUserCount && !lightSnap.latestFingerprint.isEmpty && lightSnap.latestFingerprint != baselineFingerprint)
                 || (!lightSnap.latestFingerprint.isEmpty && lightSnap.latestFingerprint != baselineFingerprint)
 
-            if lightSnap.isGenerating {
+            if lightSnap.isGenerating || lightSnap.isThinkingOnly {
                 sawGenerating = true
-                idleDeadline = min(hardMaxDeadline, max(idleDeadline, Date().addingTimeInterval(28.0)))
+                idleDeadline = min(hardMaxDeadline, max(idleDeadline, Date().addingTimeInterval(30.0)))
             }
 
-            // If after 7s nothing has started and text is still stuck in composer, try Enter once more
             if !sawGenerating && !isNewTurn && !didRetryEnter && Date().timeIntervalSince(startTime) > 7.0 && lightSnap.composerLength > 0 {
                 didRetryEnter = true
                 _ = await pressEnterInComposer()
             }
 
-            let fingerprintChanged = isNewTurn && (lightSnap.latestFingerprint != lastRawFingerprint || !sawNewReplyNode)
+            let shouldRunFullScrape = isNewTurn && (
+                lightSnap.latestFingerprint != lastRawFingerprint
+                || !sawNewReplyNode
+                || (lastEmittedAnswer.isEmpty && !lightSnap.isThinkingOnly)
+            )
             if isNewTurn {
                 sawNewReplyNode = true
             }
 
-            if fingerprintChanged {
+            if shouldRunFullScrape {
                 if let fullSnap = await probeBackendSnapshot(includeFullText: true) {
                     lastRawFingerprint = fullSnap.latestFingerprint
                     let rawAnswer = fullSnap.latestReplyText
                     let rawReasoning = fullSnap.latestReasoningText
                     let hint = fullSnap.latestStatusHint
 
-                    if !hint.isEmpty {
-                        backendStatus = .generating(hint: hint)
-                        onStatusHint(hint)
-                    } else if !rawReasoning.isEmpty && rawAnswer.isEmpty {
-                        backendStatus = .generating(hint: "豆包正在深度思考...")
-                        onStatusHint("豆包正在深度思考...")
+                    if !hint.isEmpty && rawAnswer.isEmpty {
+                        backendStatus = .generating(hint: "豆包深度思考：\(hint)")
+                        onStatusHint("豆包深度思考：\(hint)")
+                    } else if (fullSnap.isThinkingOnly || (!rawReasoning.isEmpty && rawAnswer.isEmpty)) {
+                        backendStatus = .generating(hint: "豆包正在深度思考，等待正式回复...")
+                        onStatusHint("豆包正在深度思考，等待正式回复...")
                     } else if fullSnap.isGenerating {
                         backendStatus = .generating(hint: "豆包正在回复...")
                     }
 
-                    let isPlaceholder = Self.isTransientPlaceholderReply(rawAnswer)
+                    let isPlaceholder = Self.isTransientThinkingOrPlaceholderReply(rawAnswer)
                     let effectiveAnswer: String
-                    if isPlaceholder && fullSnap.isGenerating {
+                    if isPlaceholder {
                         effectiveAnswer = ""
-                        onStatusHint(rawAnswer)
-                    } else if rawAnswer == baselineText && fullSnap.assistantCount <= baselineCount {
+                        onStatusHint("豆包深度思考：\(rawAnswer)")
+                    } else if rawAnswer == baselineText && fullSnap.assistantCount <= baselineCount && fullSnap.userCount <= baselineUserCount {
                         effectiveAnswer = ""
                     } else {
                         effectiveAnswer = rawAnswer
                     }
 
-                    if !effectiveAnswer.isEmpty || !rawReasoning.isEmpty {
-                        let formattedAnswer = effectiveAnswer.isEmpty ? "" : (AIFormulaExtractor.normalizeParagraphSpacing(effectiveAnswer).isEmpty ? effectiveAnswer : AIFormulaExtractor.normalizeParagraphSpacing(effectiveAnswer))
-                        if formattedAnswer != lastEmittedAnswer || rawReasoning != lastEmittedReasoning {
+                    let effectiveReasoning: String
+                    if !rawReasoning.isEmpty {
+                        effectiveReasoning = rawReasoning
+                    } else if isPlaceholder && !rawAnswer.isEmpty {
+                        effectiveReasoning = rawAnswer
+                    } else {
+                        effectiveReasoning = ""
+                    }
+
+                    if !effectiveAnswer.isEmpty || !effectiveReasoning.isEmpty {
+                        let formattedAnswer: String
+                        if effectiveAnswer.isEmpty {
+                            formattedAnswer = ""
+                        } else {
+                            let norm = AIFormulaExtractor.normalizeParagraphSpacing(effectiveAnswer)
+                            formattedAnswer = norm.isEmpty ? effectiveAnswer : norm
+                        }
+                        if formattedAnswer != lastEmittedAnswer || effectiveReasoning != lastEmittedReasoning {
                             lastEmittedAnswer = formattedAnswer
-                            lastEmittedReasoning = rawReasoning
+                            lastEmittedReasoning = effectiveReasoning
                             stablePolls = 0
-                            idleDeadline = min(hardMaxDeadline, max(idleDeadline, Date().addingTimeInterval(24.0)))
-                            onPartial(formattedAnswer, rawReasoning.isEmpty ? nil : rawReasoning)
+                            idleDeadline = min(hardMaxDeadline, max(idleDeadline, Date().addingTimeInterval(26.0)))
+                            onPartial(formattedAnswer, effectiveReasoning.isEmpty ? nil : effectiveReasoning)
                         }
                     }
                 }
                 continue
             }
 
-            // Convergence checks when fingerprint is unchanged on this poll
-            if lightSnap.isGenerating {
+            // While generating OR while still in thinking-only phase (actual answer hasn't started yet), NEVER prematurely finalize!
+            if lightSnap.isGenerating || lightSnap.isThinkingOnly || lastEmittedAnswer.isEmpty {
                 stablePolls = 0
-                if !lightSnap.latestStatusHint.isEmpty {
-                    backendStatus = .generating(hint: lightSnap.latestStatusHint)
-                    onStatusHint(lightSnap.latestStatusHint)
+                if !lightSnap.latestStatusHint.isEmpty && lastEmittedAnswer.isEmpty {
+                    let msg = "豆包深度思考：\(lightSnap.latestStatusHint)"
+                    backendStatus = .generating(hint: msg)
+                    onStatusHint(msg)
                 }
                 continue
             }
 
-            if sawNewReplyNode && (!lastEmittedAnswer.isEmpty || !lastEmittedReasoning.isEmpty) {
+            // Only finalize once REAL non-thinking answer text has arrived!
+            if sawNewReplyNode && !lastEmittedAnswer.isEmpty {
                 stablePolls += 1
-                let requiredStablePolls = sawGenerating ? 3 : 4
+                // If Doubao's bottom action bar (Copy/Like/Regenerate) is visible, 2 stable polls (~0.65s) is a rock-solid finish signal;
+                // otherwise require longer stability so mid-stream pauses never truncate replies!
+                let requiredStablePolls: Int
+                if lightSnap.hasActionBar {
+                    requiredStablePolls = 2
+                } else {
+                    requiredStablePolls = sawGenerating ? 5 : 7
+                }
                 if stablePolls >= requiredStablePolls {
-                    // Final clean scrape to capture any last-frame KaTeX / Markdown layout flush
                     if let finalSnap = await probeBackendSnapshot(includeFullText: true) {
                         let finalRaw = finalSnap.latestReplyText
-                        if !finalRaw.isEmpty && !Self.isTransientPlaceholderReply(finalRaw) {
+                        if !finalRaw.isEmpty && !Self.isTransientThinkingOrPlaceholderReply(finalRaw) {
                             let formatted = AIFormulaExtractor.normalizeParagraphSpacing(finalRaw)
                             lastEmittedAnswer = formatted.isEmpty ? finalRaw : formatted
                         }
@@ -1180,14 +1439,14 @@ extension DoubaoWebController {
                             lastEmittedReasoning = finalSnap.latestReasoningText
                         }
                     }
-                    let finalAnswer = lastEmittedAnswer.isEmpty ? lastEmittedReasoning : lastEmittedAnswer
-                    let finalReasoning: String? = (lastEmittedAnswer.isEmpty || lastEmittedReasoning.isEmpty) ? nil : lastEmittedReasoning
+                    let finalAnswer = lastEmittedAnswer
+                    let finalReasoning: String? = lastEmittedReasoning.isEmpty ? nil : lastEmittedReasoning
                     backendStatus = .ready
                     DiagnosticsService.log(
                         .feature,
                         level: .info,
                         source: "DoubaoBridge",
-                        "豆包网页流式返回完成 | 正文 \(finalAnswer.count) 字 | 思考 \(finalReasoning?.count ?? 0) 字"
+                        "豆包网页流式返回完成 | 正文 \(finalAnswer.count) 字 | 思考 \(finalReasoning?.count ?? 0) 字 | actionBar=\(lightSnap.hasActionBar)"
                     )
                     return AIStreamResult(
                         answer: finalAnswer,
@@ -1198,8 +1457,8 @@ extension DoubaoWebController {
             }
         }
 
-        // Timeout fallback: if partial content was already captured, preserve it cleanly rather than discarding!
-        if !lastEmittedAnswer.isEmpty {
+        // Timeout fallback: preserve real answer if partially captured, NEVER pass a raw thinking-phase title off as the final answer!
+        if !lastEmittedAnswer.isEmpty && !Self.isTransientThinkingOrPlaceholderReply(lastEmittedAnswer) {
             backendStatus = .ready
             return AIStreamResult(
                 answer: lastEmittedAnswer,
@@ -1207,7 +1466,7 @@ extension DoubaoWebController {
                 didFallbackFromVision: false
             )
         }
-        backendStatus = .error("等待回复超时")
+        backendStatus = .error("等待正式回复超时")
         throw DoubaoBackendError.timeoutNoReply
     }
 }

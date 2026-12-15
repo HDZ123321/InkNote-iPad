@@ -20,7 +20,7 @@ struct SettingsModalView: View {
     @State private var navigationPath: [SettingsDestination] = []
 
     private var appVersionDisplayString: String {
-        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.9.0"
+        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.9.1"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "33"
         return "\(marketing) (Build \(build))"
     }
@@ -1059,6 +1059,13 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.9.1 修复豆包将思考过程误抓为正文的问题") {
+                    Label("深度思考与正式正文精准分离：全面识别豆包混淆类名下的折叠思考卡片与阶段标题（如「分析用户输入意图」「已深度思考」「联网搜索」），拆离至上方可折叠「思考过程」栏，正式正文仅提取非思考回答块（修复原先 querySelector 仅取首个思考块的问题）", systemImage: "brain.head.profile")
+                    Label("杜绝思考阶段提前结束：新增回复底部操作栏（复制/点赞/重新生成）与输入框方形停止图标检测，在正式回答尚未输出前绝不提前结束；支持把最后一条用户消息后的多段节点（独立思考卡 + 回答卡）合并解析", systemImage: "checkmark.circle.fill")
+                    Label("轻量日常对话免冗长前置：对「你好」等日常短问候不再硬塞整段格式规范与残留上下文，降低豆包无谓进入意图分析的耗时", systemImage: "bolt.fill")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.9.0 原生 AI 界面驱动豆包网页后端 · 双引擎无缝统一") {
                     Label("网页豆包升级为「InkNote 原生液态玻璃前端 + 后台网页引擎」架构：在原生界面直接提问、发送套索高清截图或点击快捷学习指令，底层自动透传至保活的豆包网页端并实时流式回传回复", systemImage: "sparkles.tv.fill")
                     Label("深度思考过程自动拆离折叠与富文本原生排版：自动提取 KaTeX/MathJax LaTeX 公式、Markdown 表格、代码块与思考过程；每条豆包回复下方直接解锁「插入画布 / 便利贴 / 转思维导图 / 转对比表格 / 转公式卡片 / 闪卡练习」一键操作", systemImage: "brain.head.profile")

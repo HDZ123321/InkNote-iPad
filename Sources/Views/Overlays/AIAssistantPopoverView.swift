@@ -1360,7 +1360,7 @@ struct AIAssistantPopoverView: View {
                 )
             } else {
                 VStack(alignment: .leading, spacing: 8) {
-                    // Collapsible Reasoning Process Pill (for DeepSeek-R1 / QwQ / reasoning models)
+                    // Collapsible Reasoning Process Pill (for DeepSeek-R1 / QwQ / Doubao Deep Think)
                     if let reasoning = msg.reasoningSummary, !reasoning.isEmpty {
                         let expanded = expandedReasoningIds.contains(msg.id)
                         VStack(alignment: .leading, spacing: 4) {
@@ -1376,8 +1376,13 @@ struct AIAssistantPopoverView: View {
                                 HStack(spacing: 5) {
                                     Image(systemName: "brain.head.profile")
                                         .font(.system(size: 10.5, weight: .semibold))
-                                    Text(isCurrentlyStreaming && msg.content.isEmpty ? "深度思考中..." : "思考过程（\(reasoning.count)字）")
+                                    Text(
+                                        isCurrentlyStreaming && msg.content.isEmpty
+                                            ? (isDoubaoMode ? (doubaoLiveStatusHint ?? "豆包正在深度思考...") : "深度思考中...")
+                                            : "思考过程（\(reasoning.count)字）"
+                                    )
                                         .font(.caption2.weight(.semibold))
+                                        .lineLimit(1)
                                     Spacer(minLength: 4)
                                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
                                         .font(.system(size: 9.5, weight: .bold))
@@ -1403,7 +1408,11 @@ struct AIAssistantPopoverView: View {
                         HStack(spacing: 6) {
                             ProgressView()
                                 .controlSize(.mini)
-                            Text(isDoubaoMode ? (doubaoLiveStatusHint ?? "豆包网页引擎正在思考...") : "正在生成回复...")
+                            Text(
+                                isDoubaoMode
+                                    ? (msg.reasoningSummary?.isEmpty == false ? "等待豆包输出正式回答..." : (doubaoLiveStatusHint ?? "豆包网页引擎正在思考..."))
+                                    : "正在生成回复..."
+                            )
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
