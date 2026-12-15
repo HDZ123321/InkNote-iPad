@@ -23,6 +23,10 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     @Published var pageZoom: Double = 1.0
     @Published var isGeneratingReply: Bool = false
     @Published var replyReadyCount: Int = 0
+    @Published var backendStatus: DoubaoBackendStatus = .idle
+    @Published var bridgeMessages: [AIMessage] = []
+    @Published var hasSentSessionAdaptation: Bool = false
+    var isStreamingBridgeTurn: Bool = false
     var isPanelActive: Bool = true
 
     private var hasLoadedInitialPage = false
@@ -74,7 +78,15 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         }
         loadingObserver = wv.observe(\.isLoading, options: [.new]) { [weak self] _, change in
             let newVal = change.newValue ?? false
-            Task { @MainActor in self?.isLoading = newVal }
+            Task { @MainActor in
+                guard let self else { return }
+                self.isLoading = newVal
+                if newVal && !self.isStreamingBridgeTurn {
+                    self.backendStatus = .loading
+                } else if !newVal && !self.isStreamingBridgeTurn {
+                    self.refreshBackendStatus()
+                }
+            }
         }
     }
 
@@ -217,6 +229,9 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                     Task { @MainActor in
                         self?.needsReloadOnAppear = false
                         self?.hasLoadedInitialPage = true
+                        self?.hasSentSessionAdaptation = false
+                        self?.bridgeMessages.removeAll()
+                        self?.backendStatus = .loading
                         self?.webView.load(URLRequest(url: Self.chatURL))
                         completion()
                     }
@@ -561,7 +576,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                 self.injectPromptIntoInput(
                     cleanPrompt,
                     autoSend: autoSend,
-                    sendRetryAttempts: (autoSend && attached) ? 9 : 1
+                    sendRetryAttempts: (autoSend && attached) ? 14 : 1
                 ) { injected, sent in
                     completion(attached, injected, sent)
                 }
@@ -1476,6 +1491,15 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         presenter.present(alert, animated: true)
     }
 
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.refreshBackendStatus()
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            self.refreshBackendStatus()
+        }
+    }
+
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         let nsError = error as NSError
         if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
@@ -2286,6 +2310,7 @@ struct DoubaoWebAssistantView: View {
     var lassoSnapshotImage: UIImage? = nil
     var selectionBanner: String? = nil
     var onClearLassoSelection: (() -> Void)? = nil
+    var onSwitchToNativeUI: (() -> Void)? = nil
     let onInsertTextToCanvas: (String) -> Void
     var onInsertStickyToCanvas: ((String) -> Void)? = nil
     let onInsertMindMapToCanvas: (String) -> Void
@@ -2374,6 +2399,28 @@ struct DoubaoWebAssistantView: View {
             // Compact Single-Row Browser & Control Bar (<= 34pt height, horizontally scrollable on narrow Split View)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
+                    if let onSwitchToNativeUI {
+                        Button(action: onSwitchToNativeUI) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text("返回原生对话")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .frame(height: 26)
+                            .background(
+                                LinearGradient(colors: [.accentColor, .indigo], startPoint: .leading, endPoint: .trailing),
+                                in: Capsule()
+                            )
+                            .fixedSize()
+                        }
+                        .buttonStyle(.liquidGlassPress(material: .tinted))
+                        .help("切回 InkNote 原生液态玻璃对话界面（保持当前网页会话不重载）")
+                    }
+
                     browserIconButton("chevron.left", enabled: controller.canGoBack, help: "后退") {
                         controller.goBack()
                     }
@@ -3155,9 +3202,20 @@ struct DoubaoWebAssistantView: View {
         .onAppear {
             controller.claimPanelActivity(ownerID: ownerID, active: isActive)
             controller.ensureLoaded(useDesktopUA: useDesktopUA, isExpanded: isExpanded)
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                controller.refreshBackendStatus()
+            }
         }
         .onChange(of: isActive) { _, active in
             controller.claimPanelActivity(ownerID: ownerID, active: active)
+            if active {
+                controller.ensureLoaded(useDesktopUA: useDesktopUA, isExpanded: isExpanded)
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    controller.refreshBackendStatus()
+                }
+            }
             if !active {
                 activeActionTask?.cancel()
                 activeActionTask = nil

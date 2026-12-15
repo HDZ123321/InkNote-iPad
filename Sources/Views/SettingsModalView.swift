@@ -20,7 +20,7 @@ struct SettingsModalView: View {
     @State private var navigationPath: [SettingsDestination] = []
 
     private var appVersionDisplayString: String {
-        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.8.3"
+        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.9.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "33"
         return "\(marketing) (Build \(build))"
     }
@@ -803,6 +803,8 @@ struct SettingsModalView: View {
                         }
                     }
 
+                    glassToggleRow("豆包使用原生液态玻璃界面（网页作为后端引擎）", isOn: settingBinding(\.doubaoNativeUIMode), tint: .accentColor)
+
                     glassToggleRow("豆包默认使用桌面端排版（完整扫码视图）", isOn: settingBinding(\.doubaoUseDesktopUA), tint: .indigo)
 
                     VStack(alignment: .leading, spacing: 8) {
@@ -1057,6 +1059,13 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 4.9.0 原生 AI 界面驱动豆包网页后端 · 双引擎无缝统一") {
+                    Label("网页豆包升级为「InkNote 原生液态玻璃前端 + 后台网页引擎」架构：在原生界面直接提问、发送套索高清截图或点击快捷学习指令，底层自动透传至保活的豆包网页端并实时流式回传回复", systemImage: "sparkles.tv.fill")
+                    Label("深度思考过程自动拆离折叠与富文本原生排版：自动提取 KaTeX/MathJax LaTeX 公式、Markdown 表格、代码块与思考过程；每条豆包回复下方直接解锁「插入画布 / 便利贴 / 转思维导图 / 转对比表格 / 转公式卡片 / 闪卡练习」一键操作", systemImage: "brain.head.profile")
+                    Label("智能登录/验证态探针与零重载网页切换：实时监测豆包引擎就绪、需扫码登录或人机验证状态；点击顶部「网页 / 去扫码登录」瞬间展开底层实景网页，扫码或切换深度思考后点「返回原生对话」无缝衔接并支持一键同步会话", systemImage: "qrcode.viewfinder")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 4.8.3 修复放大后无法缩小根因 · AI 套索对话框发送按钮重构") {
                     Label("根除 CoreGraphics CGRect.width/height 隐式取绝对值导致的「只能放大不能缩小」致命缺陷：将全画布对象（图片、导入 PDF 页、文档卡片、文本框、便利贴、公式、形状、网页卡片、遮挡胶带）的缩放差值由 CGRect 改为有符号专用结构 CanvasResizeDelta，先放大后再任意缩小到最小 48pt 丝滑跟手、绝不锁死或反向变大", systemImage: "arrow.down.right.and.arrow.up.left")
                     Label("重构 AI 套索选区对话框与发送按钮防溢出架构：API 助手左侧上下文胶囊纳入横向滚动区，右下角醒目蓝底「↑ 发送」与附件条「发图讲解」按钮独立锁定高优先级、窄屏/弹出键盘也永不裁切或消失；移除顶部与底部重复套索预览条，释放更多对话高度", systemImage: "paperplane.circle.fill")

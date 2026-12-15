@@ -1858,6 +1858,7 @@ struct AppSettings: Codable, Equatable {
     var favoriteInkColors: [String] = ["#1C1C1E", "#007AFF", "#FF3B30", "#34C759"]
     var doubaoCustomPrompt: String = AppSettings.defaultDoubaoAdaptationPrompt
     var doubaoUseDesktopUA: Bool = false
+    var doubaoNativeUIMode: Bool = true
 
     static let defaultDoubaoAdaptationPrompt: String = """
 你现在运行在 iPad 笔记软件 InkNote 的悬浮助手中，请严格遵守以下输出规范，方便我一键导入画布、导图、表格和闪卡：
@@ -1970,6 +1971,7 @@ struct AppSettings: Codable, Equatable {
         favoriteInkColors = try c.decodeIfPresent([String].self, forKey: .favoriteInkColors) ?? d.favoriteInkColors
         doubaoCustomPrompt = try c.decodeIfPresent(String.self, forKey: .doubaoCustomPrompt) ?? d.doubaoCustomPrompt
         doubaoUseDesktopUA = try c.decodeIfPresent(Bool.self, forKey: .doubaoUseDesktopUA) ?? d.doubaoUseDesktopUA
+        doubaoNativeUIMode = try c.decodeIfPresent(Bool.self, forKey: .doubaoNativeUIMode) ?? d.doubaoNativeUIMode
         mindMapConnectorStyle = try c.decodeIfPresent(MindMapConnectorStyle.self, forKey: .mindMapConnectorStyle) ?? d.mindMapConnectorStyle
         mindMapNewNodeStyle = try c.decodeIfPresent(MindMapNewNodeStyle.self, forKey: .mindMapNewNodeStyle) ?? d.mindMapNewNodeStyle
         mindMapDensity = try c.decodeIfPresent(MindMapDensity.self, forKey: .mindMapDensity) ?? d.mindMapDensity
