@@ -176,15 +176,6 @@ struct TextDocumentEditorView: View {
                                         markdown += "\n\n" + quoted
                                         persistChangesNow()
                                     },
-                                    onInsertStudyCardToCanvas: { card in
-                                        markdown += "\n\n## \(card.title)\n\n\(card.body)"
-                                        persistChangesNow()
-                                    },
-                                    onInsertStudyCardsDeckToCanvas: { cards in
-                                        let merged = cards.map { "## \($0.title)\n\n\($0.body)" }.joined(separator: "\n\n")
-                                        markdown += "\n\n" + merged
-                                        persistChangesNow()
-                                    },
                                     onInsertMindMapToCanvas: { md in
                                         markdown += "\n\n## AI 思维导图大纲\n" + md
                                         persistChangesNow()
@@ -205,6 +196,15 @@ struct TextDocumentEditorView: View {
                                             }
                                         }
                                         markdown += "\n\n" + lines.joined(separator: "\n")
+                                        persistChangesNow()
+                                    },
+                                    onInsertStudyCardToCanvas: { card in
+                                        markdown += "\n\n## \(card.title)\n\n\(card.body)"
+                                        persistChangesNow()
+                                    },
+                                    onInsertStudyCardsDeckToCanvas: { cards in
+                                        let merged = cards.map { "## \($0.title)\n\n\($0.body)" }.joined(separator: "\n\n")
+                                        markdown += "\n\n" + merged
                                         persistChangesNow()
                                     },
                                     onOpenAISettings: {
