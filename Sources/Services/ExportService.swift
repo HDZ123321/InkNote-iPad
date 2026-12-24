@@ -794,7 +794,10 @@ enum ExportService {
                     x: CGFloat(map.x) + originOffset.x,
                     startY: CGFloat(map.y) + originOffset.y
                 )
-                let accent = UIColor(hex: map.themeColorHex)
+                let rootHex = map.root.colorHex.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                let accent = (rootHex.isEmpty || rootHex == "#1C1C1E" || rootHex == "#000000")
+                    ? UIColor.systemBlue
+                    : UIColor(hex: map.root.colorHex)
                 drawMindMapTree(box: laidOut.box, accent: accent, isDark: draft.canvasTheme.isDark, in: cg)
             }
 

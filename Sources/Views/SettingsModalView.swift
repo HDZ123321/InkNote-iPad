@@ -1451,9 +1451,9 @@ private struct LiquidGlassLivePreviewStage: View {
                 items: PreviewTab.allCases,
                 selection: $tab,
                 title: \.rawValue,
+                darkSurface: true,
                 compact: true,
-                embeddedInGlass: false,
-                darkSurface: true
+                embeddedInGlass: false
             )
 
             LiquidGlassSlider(value: $sliderVal, in: 0...1, tint: .white, trackHeight: 11)

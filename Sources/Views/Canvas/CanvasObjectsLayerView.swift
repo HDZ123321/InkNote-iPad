@@ -1120,7 +1120,6 @@ private struct CanvasFormulaCard: View {
             }
         }
         .frame(width: stageW, height: stageH)
-        .rotationEffect(.degrees(item.rotationDegrees))
     }
 
     private func formulaCornerHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
@@ -2021,7 +2020,6 @@ private struct CanvasTableCard: View {
             }
         }
         .frame(width: stageW, height: stageH)
-        .rotationEffect(.degrees(item.rotationDegrees))
     }
 
     @ViewBuilder

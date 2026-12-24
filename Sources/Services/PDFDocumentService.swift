@@ -204,7 +204,7 @@ enum PDFDocumentService {
         displayTitle: String,
         sourcePDFURL: URL?,
         pages: [ExportPageSpec],
-        canvasTheme: CanvasTheme = .white
+        canvasTheme: CanvasTheme = .pureWhite
     ) async throws -> URL {
         let outURL = try ExportService.makeUniqueExportURL(title: displayTitle, ext: "pdf")
         let defaultPageSize = editorCanvasSize(for: nil)

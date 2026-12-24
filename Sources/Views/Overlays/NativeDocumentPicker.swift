@@ -61,7 +61,7 @@ struct NativeDocumentPickerSheet: UIViewControllerRepresentable {
             self.onCancelled = onCancelled
         }
 
-        private static func cleanupStalePickedFiles() {
+        nonisolated private static func cleanupStalePickedFiles() {
             let fm = FileManager.default
             let root = fm.temporaryDirectory.appendingPathComponent("InkNotePicked", isDirectory: true)
             guard let dirs = try? fm.contentsOfDirectory(
@@ -78,7 +78,7 @@ struct NativeDocumentPickerSheet: UIViewControllerRepresentable {
             }
         }
 
-        private static func copyIntoSandboxOffMain(from sourceURL: URL) -> URL {
+        nonisolated private static func copyIntoSandboxOffMain(from sourceURL: URL) -> URL {
             cleanupStalePickedFiles()
             let fm = FileManager.default
             let stagingDir = fm.temporaryDirectory
@@ -118,16 +118,16 @@ struct NativeDocumentPickerSheet: UIViewControllerRepresentable {
             }
             // Start security-scoped access synchronously before picker tears down, then copy off-main to avoid blocking UI on iCloud downloads
             let accessing = first.startAccessingSecurityScopedResource()
-            Task.detached(priority: .userInitiated) { [weak self] in
-                defer {
-                    if accessing {
-                        first.stopAccessingSecurityScopedResource()
+            Task { @MainActor [weak self] in
+                let stableURL = await Task.detached(priority: .userInitiated) {
+                    defer {
+                        if accessing {
+                            first.stopAccessingSecurityScopedResource()
+                        }
                     }
-                }
-                let stableURL = Self.copyIntoSandboxOffMain(from: first)
-                await MainActor.run {
-                    self?.onPicked(stableURL)
-                }
+                    return Coordinator.copyIntoSandboxOffMain(from: first)
+                }.value
+                self?.onPicked(stableURL)
             }
         }
 

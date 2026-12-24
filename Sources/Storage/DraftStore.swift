@@ -890,17 +890,16 @@ final class DraftStore: ObservableObject {
                 let url = drawingURL(for: id)
                 let rawData = drawing.dataRepresentation()
                 if synchronous {
-                    var wroteOK = false
-                    let writeBlock: @Sendable () -> Void = {
+                    let wroteOK: Bool = ioQueue.sync {
                         do {
                             try rawData.write(to: url, options: .atomic)
-                            wroteOK = true
+                            return true
                         } catch {
                             log.error("Failed to flush drawing: \(error.localizedDescription, privacy: .public)")
                             DiagnosticsService.log(.error, level: .error, source: "DraftStore", "刷新保存笔迹失败: \(error.localizedDescription)")
+                            return false
                         }
                     }
-                    ioQueue.sync(execute: writeBlock)
                     if wroteOK && drawingSaveGenerations[id] == generation {
                         pendingDrawingsToFlush.removeValue(forKey: id)
                     }
@@ -1677,21 +1676,25 @@ final class DraftStore: ObservableObject {
 
     // MARK: - Cache Management
 
-    func cacheSizeDescriptionAsync() async -> String {
-        let dirs = [thumbnailsDir, fm.temporaryDirectory]
-        let bytes: Int64 = await Task.detached(priority: .utility) {
-            let localFM = FileManager.default
-            var totalBytes: Int64 = 0
-            for dir in dirs {
-                if let enumerator = localFM.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey]) {
-                    for case let fileURL as URL in enumerator {
-                        if let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                            totalBytes += Int64(size)
-                        }
+    nonisolated private static func computeDirectoryBytes(in dirs: [URL]) -> Int64 {
+        let localFM = FileManager.default
+        var totalBytes: Int64 = 0
+        for dir in dirs {
+            if let enumerator = localFM.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey]) {
+                for case let fileURL as URL in enumerator {
+                    if let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                        totalBytes += Int64(size)
                     }
                 }
             }
-            return totalBytes
+        }
+        return totalBytes
+    }
+
+    func cacheSizeDescriptionAsync() async -> String {
+        let dirs = [thumbnailsDir, fm.temporaryDirectory]
+        let bytes: Int64 = await Task.detached(priority: .utility) {
+            Self.computeDirectoryBytes(in: dirs)
         }.value
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }

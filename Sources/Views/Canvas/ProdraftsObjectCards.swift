@@ -1237,7 +1237,6 @@ struct ProdraftsTextStickyCard: View {
         let origW = CGFloat(item.width)
         let origH = frozenResizeOrigH ?? renderedBoxHeight
         let origCX = CGFloat(item.x) + origW * 0.5
-        let origCY = CGFloat(item.y) + origH * 0.5
         let rot = item.rotationDegrees
         let hitSide = min(48 * handleScale, max(24, min(origW, max(origH, measuredBoxHeight)) * 0.40))
         let registry = hitTestRegistry

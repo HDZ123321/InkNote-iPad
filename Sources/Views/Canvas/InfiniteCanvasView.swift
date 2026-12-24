@@ -1232,7 +1232,7 @@ final class InfiniteCanvasController: ObservableObject {
 // MARK: - Zoomable Infinite Canvas UIViewRepresentable (Crisp Native-Zoom Dual Engine)
 
 struct InfiniteCanvasView: UIViewRepresentable {
-    let draft: Draft
+    var draft: Draft
     let settings: AppSettings
     @Binding var drawing: PKDrawing
     let drawingRevision: Int

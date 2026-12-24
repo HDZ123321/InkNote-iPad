@@ -4,16 +4,20 @@ import Security
 /// Lightweight Keychain wrapper for persisting sensitive credentials (e.g., AI API Key)
 /// outside plaintext JSON files in Documents/.
 enum KeychainHelper {
+    struct StatusError: Error, Equatable {
+        let status: OSStatus
+    }
+
     private static let service = "com.inknote.ipad.credentials"
 
     @discardableResult
-    static func saveString(_ value: String, account: String) -> Result<Void, OSStatus> {
+    static func saveString(_ value: String, account: String) -> Result<Void, StatusError> {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             return delete(account: account)
         }
         guard let data = trimmed.data(using: .utf8) else {
-            return .failure(errSecParam)
+            return .failure(StatusError(status: errSecParam))
         }
 
         let baseQuery: [String: Any] = [
@@ -44,12 +48,12 @@ enum KeychainHelper {
 
         if status != errSecSuccess {
             DiagnosticsService.log(.error, level: .error, source: "Keychain", "写入 Keychain(\(account)) 失败 OSStatus=\(status)")
-            return .failure(status)
+            return .failure(StatusError(status: status))
         }
         return .success(())
     }
 
-    static func loadStringResult(account: String) -> Result<String?, OSStatus> {
+    static func loadStringResult(account: String) -> Result<String?, StatusError> {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -64,7 +68,7 @@ enum KeychainHelper {
         }
         guard status == errSecSuccess else {
             DiagnosticsService.log(.error, level: .warn, source: "Keychain", "读取 Keychain(\(account)) 异常 OSStatus=\(status)")
-            return .failure(status)
+            return .failure(StatusError(status: status))
         }
         guard let data = result as? Data, let decoded = String(data: data, encoding: .utf8) else {
             return .success(nil)
@@ -80,7 +84,7 @@ enum KeychainHelper {
     }
 
     @discardableResult
-    static func delete(account: String) -> Result<Void, OSStatus> {
+    static func delete(account: String) -> Result<Void, StatusError> {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -91,6 +95,6 @@ enum KeychainHelper {
             return .success(())
         }
         DiagnosticsService.log(.error, level: .warn, source: "Keychain", "删除 Keychain(\(account)) 失败 OSStatus=\(status)")
-        return .failure(status)
+        return .failure(StatusError(status: status))
     }
 }
