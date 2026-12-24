@@ -541,91 +541,108 @@ struct HomeGalleryView: View {
     }
 
     private func attachTrashDialogs<Content: View>(_ content: Content) -> some View {
-        content
-            .confirmationDialog(
-                "废纸篓中的草稿「\(trashActionDraft?.displayTitle ?? "")」",
-                isPresented: Binding(
-                    get: { trashActionDraft != nil },
-                    set: { if !$0 { trashActionDraft = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let target = trashActionDraft {
-                    Button("还原草稿") {
-                        store.restoreFromTrash(draftId: target.id)
-                        toastMessage = "已还原「\(target.displayTitle)」"
-                    }
-                    Button("永久删除", role: .destructive) {
-                        store.permanentlyDeleteDraft(draftId: target.id)
-                    }
+        let s1 = attachSingleTrashDialog(content)
+        let s2 = attachEmptyTrashDialog(s1)
+        let s3 = attachBatchDeleteDialog(s2)
+        let s4 = attachPermanentDeleteDialog(s3)
+        return attachDeleteFolderDialog(s4)
+    }
+
+    private func attachSingleTrashDialog<Content: View>(_ content: Content) -> some View {
+        let dialogTitle: String = "废纸篓中的草稿「\(trashActionDraft?.displayTitle ?? "")」"
+        let presented = Binding<Bool>(
+            get: { trashActionDraft != nil },
+            set: { if !$0 { trashActionDraft = nil } }
+        )
+        return content.confirmationDialog(dialogTitle, isPresented: presented, titleVisibility: .visible) {
+            if let target = trashActionDraft {
+                Button("还原草稿") {
+                    store.restoreFromTrash(draftId: target.id)
+                    toastMessage = "已还原「\(target.displayTitle)」"
                 }
-                Button("取消", role: .cancel) {}
-            }
-            .confirmationDialog(
-                "确定清空废纸篓中的所有 \(store.trashCount) 份草稿吗？",
-                isPresented: $isConfirmingEmptyTrash,
-                titleVisibility: .visible
-            ) {
-                Button("永久清空废纸篓", role: .destructive) {
-                    store.emptyTrash()
+                Button("永久删除", role: .destructive) {
+                    store.permanentlyDeleteDraft(draftId: target.id)
                 }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("此操作不可撤销，所有已删除草稿的笔迹与附件将被永久清除。")
             }
-            .confirmationDialog(
-                "确定永久删除选中的 \(selectedIds.count) 份草稿吗？",
-                isPresented: $isConfirmingBatchPermanentDelete,
-                titleVisibility: .visible
-            ) {
-                Button("永久删除 \(selectedIds.count) 项", role: .destructive) {
-                    for id in selectedIds {
-                        store.permanentlyDeleteDraft(draftId: id)
-                    }
-                    selectedIds.removeAll()
-                    isSelectMode = false
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private func attachEmptyTrashDialog<Content: View>(_ content: Content) -> some View {
+        let dialogTitle: String = "确定清空废纸篓中的所有 \(store.trashCount) 份草稿吗？"
+        return content.confirmationDialog(dialogTitle, isPresented: $isConfirmingEmptyTrash, titleVisibility: .visible) {
+            Button("永久清空废纸篓", role: .destructive) {
+                store.emptyTrash()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("此操作不可撤销，所有已删除草稿的笔迹与附件将被永久清除。")
+        }
+    }
+
+    private func attachBatchDeleteDialog<Content: View>(_ content: Content) -> some View {
+        let count = selectedIds.count
+        let dialogTitle: String = "确定永久删除选中的 \(count) 份草稿吗？"
+        let actionLabel: String = "永久删除 \(count) 项"
+        return content.confirmationDialog(dialogTitle, isPresented: $isConfirmingBatchPermanentDelete, titleVisibility: .visible) {
+            Button(actionLabel, role: .destructive) {
+                for id in selectedIds {
+                    store.permanentlyDeleteDraft(draftId: id)
                 }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("永久删除后无法恢复。")
+                selectedIds.removeAll()
+                isSelectMode = false
             }
-            .confirmationDialog(
-                "确定永久删除「\(permanentDeleteDraft?.displayTitle ?? "")」吗？",
-                isPresented: Binding(
-                    get: { permanentDeleteDraft != nil },
-                    set: { if !$0 { permanentDeleteDraft = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let target = permanentDeleteDraft {
-                    Button("永久删除", role: .destructive) {
-                        store.permanentlyDeleteDraft(draftId: target.id)
-                    }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("永久删除后无法恢复。")
+        }
+    }
+
+    private func attachPermanentDeleteDialog<Content: View>(_ content: Content) -> some View {
+        let dialogTitle: String = "确定永久删除「\(permanentDeleteDraft?.displayTitle ?? "")」吗？"
+        let presented = Binding<Bool>(
+            get: { permanentDeleteDraft != nil },
+            set: { if !$0 { permanentDeleteDraft = nil } }
+        )
+        return content.confirmationDialog(dialogTitle, isPresented: presented, titleVisibility: .visible) {
+            if let target = permanentDeleteDraft {
+                Button("永久删除", role: .destructive) {
+                    store.permanentlyDeleteDraft(draftId: target.id)
                 }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("永久删除后无法恢复。")
             }
-            .confirmationDialog(
-                "确定删除分类「\(deletingFolder?.name ?? "")」吗？",
-                isPresented: Binding(
-                    get: { deletingFolder != nil },
-                    set: { if !$0 { deletingFolder = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let folder = deletingFolder {
-                    Button("删除分类", role: .destructive) {
-                        store.deleteFolder(folder.id)
-                    }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("永久删除后无法恢复。")
+        }
+    }
+
+    private func attachDeleteFolderDialog<Content: View>(_ content: Content) -> some View {
+        let dialogTitle: String = "确定删除分类「\(deletingFolder?.name ?? "")」吗？"
+        let presented = Binding<Bool>(
+            get: { deletingFolder != nil },
+            set: { if !$0 { deletingFolder = nil } }
+        )
+        return content.confirmationDialog(dialogTitle, isPresented: presented, titleVisibility: .visible) {
+            if let folder = deletingFolder {
+                Button("删除分类", role: .destructive) {
+                    store.deleteFolder(folder.id)
                 }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("分类下的草稿不会被删除，将自动归入「全部」。")
             }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("分类下的草稿不会被删除，将自动归入「全部」。")
+        }
     }
 
     private func attachSheetsAndAlerts<Content: View>(_ content: Content) -> some View {
+        let s1 = attachGallerySheets(content)
+        let s2 = attachNewFolderAlert(s1)
+        let s3 = attachRenameFolderAlert(s2)
+        let s4 = attachRenameDraftAlert(s3)
+        return attachToastAlert(s4)
+    }
+
+    private func attachGallerySheets<Content: View>(_ content: Content) -> some View {
         content
             .background {
                 Color.clear
@@ -658,46 +675,62 @@ struct HomeGalleryView: View {
             .sheet(item: $backupShareFile) { file in
                 ActivityShareSheet(url: file.url)
             }
-            .alert("新建分类", isPresented: $isShowingFolderSheet) {
-                TextField("分类名称", text: $newFolderName)
-                Button("取消", role: .cancel) {}
-                Button("创建") {
-                    let f = store.createFolder(name: newFolderName)
-                    store.selectedFolderId = f.id
+    }
+
+    private func attachNewFolderAlert<Content: View>(_ content: Content) -> some View {
+        content.alert("新建分类", isPresented: $isShowingFolderSheet) {
+            TextField("分类名称", text: $newFolderName)
+            Button("取消", role: .cancel) {}
+            Button("创建") {
+                let f = store.createFolder(name: newFolderName)
+                store.selectedFolderId = f.id
+            }
+        }
+    }
+
+    private func attachRenameFolderAlert<Content: View>(_ content: Content) -> some View {
+        let presented = Binding<Bool>(
+            get: { renamingFolder != nil },
+            set: { if !$0 { renamingFolder = nil } }
+        )
+        return content.alert("重命名分类", isPresented: presented) {
+            TextField("分类名称", text: $renameFolderText)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                if let folder = renamingFolder {
+                    store.renameFolder(folder.id, newName: renameFolderText)
                 }
             }
-            .alert("重命名分类", isPresented: Binding(
-                get: { renamingFolder != nil },
-                set: { if !$0 { renamingFolder = nil } }
-            )) {
-                TextField("分类名称", text: $renameFolderText)
-                Button("取消", role: .cancel) {}
-                Button("保存") {
-                    if let folder = renamingFolder {
-                        store.renameFolder(folder.id, newName: renameFolderText)
-                    }
+        }
+    }
+
+    private func attachRenameDraftAlert<Content: View>(_ content: Content) -> some View {
+        let presented = Binding<Bool>(
+            get: { renamingDraft != nil },
+            set: { if !$0 { renamingDraft = nil } }
+        )
+        return content.alert("重命名草稿", isPresented: presented) {
+            TextField("输入新名称", text: $renameText)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                if let target = renamingDraft {
+                    store.renameDraft(draftId: target.id, newTitle: renameText)
                 }
             }
-            .alert("重命名草稿", isPresented: Binding(
-                get: { renamingDraft != nil },
-                set: { if !$0 { renamingDraft = nil } }
-            )) {
-                TextField("输入新名称", text: $renameText)
-                Button("取消", role: .cancel) {}
-                Button("保存") {
-                    if let target = renamingDraft {
-                        store.renameDraft(draftId: target.id, newTitle: renameText)
-                    }
-                }
-            }
-            .alert("提示", isPresented: Binding(
-                get: { toastMessage != nil },
-                set: { if !$0 { toastMessage = nil } }
-            )) {
-                Button("确定", role: .cancel) {}
-            } message: {
-                Text(toastMessage ?? "")
-            }
+        }
+    }
+
+    private func attachToastAlert<Content: View>(_ content: Content) -> some View {
+        let presented = Binding<Bool>(
+            get: { toastMessage != nil },
+            set: { if !$0 { toastMessage = nil } }
+        )
+        let msg: String = toastMessage ?? ""
+        return content.alert("提示", isPresented: presented) {
+            Button("确定", role: .cancel) {}
+        } message: {
+            Text(msg)
+        }
     }
 
     // MARK: - Ambient Backdrop
