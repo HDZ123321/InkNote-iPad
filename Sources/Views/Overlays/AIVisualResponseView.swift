@@ -322,6 +322,7 @@ struct AIVisualResponseView: View {
                         .padding(.horizontal, 7.5)
                         .padding(.vertical, 3.5)
                         .background(theme.accent.opacity(0.13), in: Capsule())
+                        .fixedSize()
                     }
                     .buttonStyle(.plain)
                     .help("将此学习卡片以对应配色直接贴入画布")
@@ -447,19 +448,12 @@ struct AIVisualResponseView: View {
 
         case .numberedStep(let number, let text):
             HStack(alignment: .top, spacing: 8) {
-                VStack(spacing: 2) {
-                    Text("\(number)")
-                        .font(.system(size: 10.5, weight: .bold).monospacedDigit())
-                        .foregroundStyle(.white)
-                        .frame(width: 20, height: 20)
-                        .background(accent.gradient, in: Circle())
-                    if connectStepTimeline {
-                        RoundedRectangle(cornerRadius: 1)
-                            .fill(accent.opacity(0.24))
-                            .frame(minWidth: 1.5, maxWidth: 1.5, minHeight: 8)
-                    }
-                }
-                .padding(.top, 1)
+                Text("\(number)")
+                    .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .frame(width: 20, height: 20)
+                    .background(accent.gradient, in: Circle())
+                    .padding(.top, 1)
 
                 InlineMathRichTextView(
                     text: text,
@@ -467,6 +461,17 @@ struct AIVisualResponseView: View {
                     textColor: .primary,
                     mathColor: inlineMathInk
                 )
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(alignment: .topLeading) {
+                if connectStepTimeline {
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(accent.opacity(0.24))
+                        .frame(width: 1.5)
+                        .padding(.leading, 9.25)
+                        .padding(.top, 23)
+                        .padding(.bottom, -5)
+                }
             }
             .padding(.vertical, 1)
 
@@ -649,9 +654,9 @@ struct AIVisualResponseView: View {
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
+                Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
                     // Header row
-                    HStack(spacing: 0) {
+                    GridRow {
                         ForEach(0..<colCount, id: \.self) { c in
                             let cellText = c < headers.count ? headers[c] : ""
                             InlineMathRichTextView(
@@ -661,16 +666,16 @@ struct AIVisualResponseView: View {
                                 textColor: .primary,
                                 mathColor: inlineMathInk
                             )
-                            .frame(minWidth: 78, maxWidth: 160, alignment: .leading)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
+                            .frame(minWidth: 78, maxWidth: 180, alignment: .leading)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 7)
                         }
                     }
                     .background(Color.teal.opacity(colorScheme == .dark ? 0.22 : 0.14))
 
                     ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
-                        Divider().opacity(0.35)
-                        HStack(alignment: .top, spacing: 0) {
+                        Divider().opacity(0.35).gridCellUnsizedAxes(.horizontal)
+                        GridRow {
                             ForEach(0..<colCount, id: \.self) { c in
                                 let cellText = c < row.count ? row[c] : ""
                                 InlineMathRichTextView(
@@ -679,9 +684,9 @@ struct AIVisualResponseView: View {
                                     textColor: .primary,
                                     mathColor: inlineMathInk
                                 )
-                                .frame(minWidth: 78, maxWidth: 160, alignment: .leading)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
+                                .frame(minWidth: 78, maxWidth: 180, alignment: .leading)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 7)
                             }
                         }
                         .background(rIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.03))
@@ -702,6 +707,13 @@ struct AIVisualResponseView: View {
     /// directly into a dedicated vector `.formula` block instead of degrading it into plain prose.
     private static func extractStandaloneSingleLineFormula(_ rawTrimmed: String) -> String? {
         var t = rawTrimmed.trimmingCharacters(in: .whitespaces)
+        // Strip a single trailing sentence punctuation (e.g. `$$x = 2$$。` or `$y=1$，`)
+        if let last = t.last, ["。", "，", "；", ".", ",", ";"].contains(last), t.count > 4 {
+            let withoutPunct = String(t.dropLast()).trimmingCharacters(in: .whitespaces)
+            if withoutPunct.hasSuffix("$$") || withoutPunct.hasSuffix("\\]") || withoutPunct.hasSuffix("\\)") || withoutPunct.hasSuffix("$") {
+                t = withoutPunct
+            }
+        }
         if t.hasPrefix("**") && t.hasSuffix("**") && t.count > 4 {
             t = String(t.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
         }
@@ -732,10 +744,10 @@ struct AIVisualResponseView: View {
     private static let numberedStepRegex = try? NSRegularExpression(pattern: #"^(\d{1,2})[\.、\)]\s+(.+)$"#)
 
     private func parseStructuredSections(_ input: String) -> [VisualSection] {
-        Self.parseStructuredSectionsStatic(input)
+        Self.parseStructuredSectionsStatic(input, isStreaming: isStreaming)
     }
 
-    private static func parseStructuredSectionsStatic(_ input: String) -> [VisualSection] {
+    private static func parseStructuredSectionsStatic(_ input: String, isStreaming: Bool = false) -> [VisualSection] {
         let lines = input.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var sections: [VisualSection] = []
         var currentTitle: String? = nil
@@ -771,12 +783,38 @@ struct AIVisualResponseView: View {
         func parsePipeRow(_ line: String) -> [String]? {
             let t = line.trimmingCharacters(in: .whitespaces)
             guard t.contains("|") else { return nil }
-            let pipeCount = t.filter { $0 == "|" }.count
-            guard pipeCount >= 2 else { return nil }
             var body = t
             if body.hasPrefix("|") { body.removeFirst() }
-            if body.hasSuffix("|") { body.removeLast() }
-            let cells = body.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+            if body.hasSuffix("|") && !body.hasSuffix("\\|") { body.removeLast() }
+            // Split on unescaped pipes OUTSIDE `$...$` math spans so $|x|$ and \| stay intact
+            var cells: [String] = []
+            var cur = ""
+            var inMath = false
+            let chars = Array(body)
+            var idx = 0
+            while idx < chars.count {
+                let c = chars[idx]
+                if c == "\\" && idx + 1 < chars.count && chars[idx + 1] == "|" {
+                    cur.append("|")
+                    idx += 2
+                    continue
+                }
+                if c == "$" {
+                    inMath.toggle()
+                    cur.append(c)
+                    idx += 1
+                    continue
+                }
+                if c == "|" && !inMath {
+                    cells.append(cur.trimmingCharacters(in: .whitespaces))
+                    cur = ""
+                    idx += 1
+                    continue
+                }
+                cur.append(c)
+                idx += 1
+            }
+            cells.append(cur.trimmingCharacters(in: .whitespaces))
             return cells.count >= 2 ? cells : nil
         }
 
@@ -814,6 +852,20 @@ struct AIVisualResponseView: View {
                     if !body.isEmpty { currentBlocks.append(.formula(body)) }
                     mathLines.removeAll()
                     inMathBlock = false
+                } else if trimmed.hasSuffix("$$") && trimmed.count > 2 {
+                    let beforeClose = String(trimmed.dropLast(2)).trimmingCharacters(in: .whitespaces)
+                    if !beforeClose.isEmpty { mathLines.append(beforeClose) }
+                    let body = mathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !body.isEmpty { currentBlocks.append(.formula(body)) }
+                    mathLines.removeAll()
+                    inMathBlock = false
+                } else if trimmed.hasSuffix("\\]") && trimmed.count > 2 {
+                    let beforeClose = String(trimmed.dropLast(2)).trimmingCharacters(in: .whitespaces)
+                    if !beforeClose.isEmpty { mathLines.append(beforeClose) }
+                    let body = mathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !body.isEmpty { currentBlocks.append(.formula(body)) }
+                    mathLines.removeAll()
+                    inMathBlock = false
                 } else {
                     mathLines.append(rawLine)
                 }
@@ -829,6 +881,13 @@ struct AIVisualResponseView: View {
                 continue
             }
 
+            if let standaloneFormula = extractStandaloneSingleLineFormula(trimmed) {
+                flushPara()
+                currentBlocks.append(.formula(standaloneFormula))
+                i += 1
+                continue
+            }
+
             if trimmed == "$$" || trimmed == "\\[" {
                 flushPara()
                 inMathBlock = true
@@ -836,9 +895,15 @@ struct AIVisualResponseView: View {
                 continue
             }
 
-            if let standaloneFormula = extractStandaloneSingleLineFormula(trimmed) {
+            // Support opening `$$\begin{aligned}...` or `\[\begin{cases}...` with inline content on the opening line
+            if (trimmed.hasPrefix("$$") && !trimmed.dropFirst(2).contains("$$"))
+                || (trimmed.hasPrefix("\\[") && !trimmed.contains("\\]")) {
                 flushPara()
-                currentBlocks.append(.formula(standaloneFormula))
+                inMathBlock = true
+                let firstContent = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                if !firstContent.isEmpty {
+                    mathLines.append(firstContent)
+                }
                 i += 1
                 continue
             }
@@ -907,21 +972,41 @@ struct AIVisualResponseView: View {
                 }
             }
 
-            // Inline Q:/A: Flashcard pair
+            // Inline Q:/A: Flashcard pair (supports multi-line questions and multi-line answers)
             if (trimmed.hasPrefix("Q:") || trimmed.hasPrefix("Q：")) && i + 1 < lines.count {
-                let qText = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                var qLines = [String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)]
                 var nextIdx = i + 1
-                while nextIdx < lines.count && lines[nextIdx].trimmingCharacters(in: .whitespaces).isEmpty {
+                while nextIdx < lines.count {
+                    let probe = lines[nextIdx].trimmingCharacters(in: .whitespaces)
+                    if probe.hasPrefix("A:") || probe.hasPrefix("A：") || probe.hasPrefix("#") || probe.hasPrefix("Q:") || probe.hasPrefix("Q：") {
+                        break
+                    }
+                    if !probe.isEmpty {
+                        qLines.append(probe)
+                    }
                     nextIdx += 1
                 }
                 if nextIdx < lines.count {
                     let aTrim = lines[nextIdx].trimmingCharacters(in: .whitespaces)
                     if aTrim.hasPrefix("A:") || aTrim.hasPrefix("A：") {
                         flushPara()
-                        let aText = String(aTrim.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-                        currentBlocks.append(.flashcard(index: flashcardCounter, question: qText, answer: aText))
+                        var aLines = [String(aTrim.dropFirst(2)).trimmingCharacters(in: .whitespaces)]
+                        var endIdx = nextIdx + 1
+                        while endIdx < lines.count {
+                            let cont = lines[endIdx].trimmingCharacters(in: .whitespaces)
+                            if cont.isEmpty || cont.hasPrefix("Q:") || cont.hasPrefix("Q：") || cont.hasPrefix("#") || cont.hasPrefix("```") {
+                                break
+                            }
+                            aLines.append(cont)
+                            endIdx += 1
+                        }
+                        currentBlocks.append(.flashcard(
+                            index: flashcardCounter,
+                            question: qLines.joined(separator: "\n"),
+                            answer: aLines.joined(separator: "\n")
+                        ))
                         flashcardCounter += 1
-                        i = nextIdx + 1
+                        i = endIdx
                         continue
                     }
                 }
@@ -975,7 +1060,7 @@ struct AIVisualResponseView: View {
                 continue
             }
 
-            // Recognize bold standalone section headers OR bare exact semantic headers (e.g. "最终结论与易错点") as visual cards!
+            // Recognize bold standalone section headers OR bare exact semantic headers (only after streaming finishes to avoid mid-line card flicker!)
             if trimmed.hasPrefix("**") && trimmed.hasSuffix("**") && trimmed.count > 4 && trimmed.count <= 26 {
                 let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
                 if !inner.contains("**") && SectionTheme.detect(from: inner) != .general {
@@ -986,7 +1071,8 @@ struct AIVisualResponseView: View {
                     continue
                 }
             }
-            if trimmed.count >= 3 && trimmed.count <= 14
+            if !isStreaming
+                && trimmed.count >= 3 && trimmed.count <= 14
                 && !trimmed.contains("。") && !trimmed.contains("，") && !trimmed.contains("：") && !trimmed.contains(":")
                 && SectionTheme.detect(from: trimmed) != .general {
                 flushSection(upTo: i)

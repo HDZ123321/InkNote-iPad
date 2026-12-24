@@ -36,7 +36,8 @@ enum PDFDocumentService {
         let display = displaySize(for: page)
         let w: CGFloat = 920
         let rawH = (w * display.height / max(display.width, 1)).rounded()
-        let h = max(600, min(4800, rawH))
+        // Allow true 16:9 widescreen slides (920x518) without distorting annotation aspect ratio
+        let h = max(240, min(4800, rawH))
         return CGSize(width: w, height: h)
     }
 
@@ -109,13 +110,18 @@ enum PDFDocumentService {
     }
 
     @MainActor
-    private static func renderDrawingCGImageOnMain(data: Data, editorRect: CGRect, scale: CGFloat) -> CGImage? {
+    private static func renderDrawingCGImageOnMain(
+        data: Data,
+        editorRect: CGRect,
+        scale: CGFloat,
+        userInterfaceStyle: UIUserInterfaceStyle = .light
+    ) -> CGImage? {
         autoreleasepool {
             guard let drawing = try? PKDrawing(data: data), !drawing.strokes.isEmpty else {
                 return nil
             }
             var inkImage: UIImage?
-            UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+            UITraitCollection(userInterfaceStyle: userInterfaceStyle).performAsCurrent {
                 inkImage = drawing.image(from: editorRect, scale: scale)
             }
             return inkImage?.cgImage
@@ -197,7 +203,8 @@ enum PDFDocumentService {
     static func exportAnnotatedPDFAsync(
         displayTitle: String,
         sourcePDFURL: URL?,
-        pages: [ExportPageSpec]
+        pages: [ExportPageSpec],
+        canvasTheme: CanvasTheme = .white
     ) async throws -> URL {
         let outURL = try ExportService.makeUniqueExportURL(title: displayTitle, ext: "pdf")
         let defaultPageSize = editorCanvasSize(for: nil)
@@ -248,10 +255,12 @@ enum PDFDocumentService {
                        editorRect.width > 0, editorRect.height > 0 {
                         let maxExportDim: CGFloat = 4096
                         let safeInkScale = max(0.1, min(2.0, maxExportDim / max(editorRect.width, editorRect.height, 1.0)))
+                        let inkStyle: UIUserInterfaceStyle = (pdfPage == nil && canvasTheme.isDark) ? .dark : .light
                         inkCGImage = await renderDrawingCGImageOnMain(
                             data: rawData,
                             editorRect: editorRect,
-                            scale: safeInkScale
+                            scale: safeInkScale,
+                            userInterfaceStyle: inkStyle
                         )
                     }
 
@@ -262,7 +271,8 @@ enum PDFDocumentService {
                         ]
                         pdfContext.beginPDFPage(pageInfo as CFDictionary)
 
-                        pdfContext.setFillColor(UIColor.white.cgColor)
+                        let bgColor = (pdfPage == nil) ? canvasTheme.uiColor.cgColor : UIColor.white.cgColor
+                        pdfContext.setFillColor(bgColor)
                         pdfContext.fill(pageRect)
 
                         if let pdfPage {
@@ -279,7 +289,7 @@ enum PDFDocumentService {
                                 in: pdfContext,
                                 rect: pageRect,
                                 style: pageSpec.paperStyle,
-                                color: UIColor.black.withAlphaComponent(0.10)
+                                color: canvasTheme.patternStrokeColor
                             )
                             pdfContext.restoreGState()
                         }

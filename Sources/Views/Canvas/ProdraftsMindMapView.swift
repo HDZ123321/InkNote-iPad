@@ -37,6 +37,9 @@ struct ProdraftsMindMapCard: View {
     @State private var isDraggingMap = false
     @State private var liveScaleDelta: CGFloat = 0
     @State private var isScalingMap = false
+    @State private var frozenResizeHalfSize: CGSize? = nil
+    @State private var treeMeasuredSize: CGSize = CGSize(width: 360, height: 220)
+    @State private var deletingNodeIds: Set<UUID> = []
     @State private var liveNodeFontDelta: CGFloat = 0
     @State private var isScalingNodeFont = false
     @State private var activeNodePanel: NodeSubPanel? = nil
@@ -132,6 +135,21 @@ struct ProdraftsMindMapCard: View {
 
     private var mindMapInteractiveStage: some View {
         mindMapTreeCanvas
+            .background(
+                GeometryReader { treeGeo in
+                    Color.clear
+                        .onAppear {
+                            if treeGeo.size.width > 20 && treeGeo.size.height > 20 {
+                                treeMeasuredSize = treeGeo.size
+                            }
+                        }
+                        .onChange(of: treeGeo.size) { _, newSize in
+                            if !isScalingMap && newSize.width > 20 && newSize.height > 20 {
+                                treeMeasuredSize = newSize
+                            }
+                        }
+                }
+            )
             .background {
                 Color.clear
                     .contentShape(Rectangle())
@@ -324,28 +342,39 @@ struct ProdraftsMindMapCard: View {
                 .position(x: rect.maxX, y: rect.midY)
                 .allowsHitTesting(false)
 
-            // Bottom-Right Green Dot: drag diagonally in CanvasObjectsSpace to scale this node's font size!
+            // Bottom-Right Green Dot: drag diagonally in unzoomed Canvas World coordinates to scale this node's font size!
+            let registry = hitTestRegistry
             ProdraftsSelectionDot(color: Color(hex: "#34C759"), size: 11 * min(1.3, handleScale))
                 .frame(width: 44 * handleScale, height: 44 * handleScale)
                 .contentShape(Circle())
-                .position(x: rect.maxX, y: rect.maxY)
-                .highPriorityGesture(
-                    DragGesture(minimumDistance: 0, coordinateSpace: .named("CanvasObjectsSpace"))
-                        .updating($isScaleNodeFontGestureActive) { _, state, _ in
-                            state = true
-                        }
-                        .onChanged { val in
+                .overlay(
+                    CanvasWorldDragOverlay(
+                        worldViewProvider: { registry?.canvasWorldView },
+                        onBegan: { _ in
                             editingNodeId = nil
                             isScalingNodeFont = true
-                            liveNodeFontDelta = (val.translation.width + val.translation.height) * 0.14 / max(0.55, effectiveScale)
-                        }
-                        .onEnded { _ in
+                            liveNodeFontDelta = 0
+                        },
+                        onChanged: { startWorld, currentWorld in
+                            editingNodeId = nil
+                            isScalingNodeFont = true
+                            let dx = currentWorld.x - startWorld.x
+                            let dy = currentWorld.y - startWorld.y
+                            liveNodeFontDelta = (dx + dy) * 0.14 / max(0.55, effectiveScale)
+                        },
+                        onEnded: { _, _ in
                             let committed = max(12, min(52, (baseFontSize + liveNodeFontDelta).rounded()))
                             updateNode(id: node.id) { $0.fontSize = Double(committed) }
                             liveNodeFontDelta = 0
                             isScalingNodeFont = false
+                        },
+                        onCancelled: {
+                            liveNodeFontDelta = 0
+                            isScalingNodeFont = false
                         }
+                    )
                 )
+                .position(x: rect.maxX, y: rect.maxY)
 
             // 1. Outward Child Quick-Add Arrow (Right on root & right-branch; Left on left-branch)
             quickAddNodeCircle(icon: isLeft ? "arrow.left" : "arrow.right") {
@@ -364,12 +393,12 @@ struct ProdraftsMindMapCard: View {
                 .position(x: rect.minX - arrowOffset, y: rect.midY)
             }
 
-            // 3. Child nodes get Bottom Sibling Quick-Add Arrow!
+            // 3. Child nodes get Bottom Sibling Quick-Add Arrow (offset below green font dot to avoid overlap!)
             if !isRoot {
                 quickAddNodeCircle(icon: "arrow.turn.down.right") {
                     addSibling(after: node.id)
                 }
-                .position(x: rect.midX, y: rect.maxY + 24)
+                .position(x: rect.midX, y: rect.maxY + max(28, 22 * handleScale))
             }
         }
     }
@@ -506,43 +535,67 @@ struct ProdraftsMindMapCard: View {
             return Color(hex: node.colorHex)
         }()
 
-        let effectiveFill = (map.themeStyle == "cards" && node.fillStyle == "plain") ? "card" : node.fillStyle
+        let effectiveFill = node.fillStyle
 
-        return ProdraftsMindMapNodeCell(
-            node: node,
-            isNodeSelected: isNodeSelected,
-            isEditingTitle: isNodeSelected && editingNodeId == node.id,
-            focusRestoreToken: focusRestoreToken,
-            scaledFontSize: scaledFontSize,
-            mapScale: effectiveScale,
-            isBold: isBold,
-            textColor: resolvedTextColor,
-            fillStyle: effectiveFill,
-            isDarkCanvas: isDarkCanvas,
-            onTapSelect: {
-                guard isCanvasSelectMode else { return }
-                withAnimation(InkMotion.popover) {
-                    onSelectMap()
-                    if selectedNodeId != node.id { editingNodeId = nil }
-                    selectedNodeId = node.id
-                }
-            },
-            onDoubleTapEdit: {
-                guard isCanvasSelectMode else { return }
-                onSelectMap()
-                selectedNodeId = node.id
-                editingNodeId = node.id
-            },
-            onCommitTitle: { newTitle in
-                updateNode(id: node.id) { $0.title = newTitle }
-            },
-            onFinishEditing: {
-                if editingNodeId == node.id {
-                    editingNodeId = nil
-                }
+        return HStack(spacing: 4 * effectiveScale) {
+            if isLeftSide && node.isCollapsed && !node.children.isEmpty {
+                collapsedCountBadge(for: node)
             }
-        )
-        .anchorPreference(key: MindMapNodeBoundsKey.self, value: .bounds) { [node.id: $0] }
+            ProdraftsMindMapNodeCell(
+                node: node,
+                isNodeSelected: isNodeSelected,
+                isEditingTitle: isNodeSelected && editingNodeId == node.id,
+                focusRestoreToken: focusRestoreToken,
+                scaledFontSize: scaledFontSize,
+                mapScale: effectiveScale,
+                isBold: isBold,
+                textColor: resolvedTextColor,
+                fillStyle: effectiveFill,
+                isDarkCanvas: isDarkCanvas,
+                onTapSelect: {
+                    guard isCanvasSelectMode else { return }
+                    withAnimation(InkMotion.popover) {
+                        onSelectMap()
+                        if selectedNodeId != node.id { editingNodeId = nil }
+                        selectedNodeId = node.id
+                    }
+                },
+                onDoubleTapEdit: {
+                    guard isCanvasSelectMode else { return }
+                    onSelectMap()
+                    selectedNodeId = node.id
+                    editingNodeId = node.id
+                },
+                onCommitTitle: { newTitle in
+                    updateNode(id: node.id) { $0.title = newTitle }
+                },
+                onFinishEditing: {
+                    if editingNodeId == node.id {
+                        editingNodeId = nil
+                    }
+                }
+            )
+            .anchorPreference(key: MindMapNodeBoundsKey.self, value: .bounds) { [node.id: $0] }
+
+            if !isLeftSide && node.isCollapsed && !node.children.isEmpty {
+                collapsedCountBadge(for: node)
+            }
+        }
+    }
+
+    private func collapsedCountBadge(for node: MindMapNode) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            updateNode(id: node.id) { $0.isCollapsed = false }
+        } label: {
+            Text("+\(node.children.count)")
+                .font(.system(size: max(10, 11 * effectiveScale), weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 6 * effectiveScale)
+                .padding(.vertical, 2.5 * effectiveScale)
+                .background(Color.accentColor, in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Whole-Map Floating Liquid Glass Capsule
@@ -913,14 +966,15 @@ struct ProdraftsMindMapCard: View {
         }
     }
 
-    // MARK: - Whole-Map Corner Scale Handle (Native UIKit Canvas-World Drag!)
+    // MARK: - Whole-Map Corner Scale Handle (Native UIKit Canvas-World Drag with Frozen Snapshot!)
 
     private func wholeMapCornerHandle(signX: CGFloat, signY: CGFloat) -> some View {
         let baseScale = CGFloat(map.scale)
-        let measured = hitTestRegistry?.measuredRects[map.id]
-        let baseHalfW = max(90, (measured?.width ?? (360 * baseScale)) * 0.5)
-        let baseHalfH = max(70, (measured?.height ?? (220 * baseScale)) * 0.5)
-        let hitSide = min(48 * handleScale, max(26, min(baseHalfW, baseHalfH) * 0.72))
+        let snapSize = frozenResizeHalfSize ?? CGSize(
+            width: max(90, treeMeasuredSize.width * 0.5),
+            height: max(70, treeMeasuredSize.height * 0.5)
+        )
+        let hitSide = min(48 * handleScale, max(26, min(snapSize.width, snapSize.height) * 0.72))
         let registry = hitTestRegistry
 
         return ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11 * min(1.3, handleScale))
@@ -929,15 +983,21 @@ struct ProdraftsMindMapCard: View {
                 CanvasWorldDragOverlay(
                     worldViewProvider: { registry?.canvasWorldView },
                     onBegan: { _ in
+                        // Freeze tree size at drag start so live layout growth never creates a scale feedback oscillation!
+                        frozenResizeHalfSize = CGSize(
+                            width: max(90, treeMeasuredSize.width * 0.5),
+                            height: max(70, treeMeasuredSize.height * 0.5)
+                        )
                         isScalingMap = true
                         liveScaleDelta = 0
                     },
                     onChanged: { startWorld, currentWorld in
+                        let half = frozenResizeHalfSize ?? CGSize(width: max(90, treeMeasuredSize.width * 0.5), height: max(70, treeMeasuredSize.height * 0.5))
                         isScalingMap = true
                         let nextScale = CanvasResizeMath.monotonicUniformScale(
                             baseScale: baseScale,
-                            baseHalfWidth: baseHalfW,
-                            baseHalfHeight: baseHalfH,
+                            baseHalfWidth: half.width,
+                            baseHalfHeight: half.height,
                             signX: signX,
                             signY: signY,
                             startWorld: startWorld,
@@ -948,10 +1008,11 @@ struct ProdraftsMindMapCard: View {
                         liveScaleDelta = nextScale - baseScale
                     },
                     onEnded: { startWorld, finalWorld in
+                        let half = frozenResizeHalfSize ?? CGSize(width: max(90, treeMeasuredSize.width * 0.5), height: max(70, treeMeasuredSize.height * 0.5))
                         let finalScale = CanvasResizeMath.monotonicUniformScale(
                             baseScale: baseScale,
-                            baseHalfWidth: baseHalfW,
-                            baseHalfHeight: baseHalfH,
+                            baseHalfWidth: half.width,
+                            baseHalfHeight: half.height,
                             signX: signX,
                             signY: signY,
                             startWorld: startWorld,
@@ -960,13 +1021,23 @@ struct ProdraftsMindMapCard: View {
                             maxScale: 2.6
                         )
                         var copy = map
+                        let scaleRatio = finalScale / max(0.1, baseScale)
+                        // Compensate origin when dragging left or top corner so opposite corner stays anchored!
+                        if signX < 0 {
+                            copy.x -= Double((scaleRatio - 1.0) * half.width * 2.0)
+                        }
+                        if signY < 0 {
+                            copy.y -= Double((scaleRatio - 1.0) * half.height * 2.0)
+                        }
                         copy.scale = Double(finalScale)
                         onUpdateMap(copy)
                         liveScaleDelta = 0
+                        frozenResizeHalfSize = nil
                         isScalingMap = false
                     },
                     onCancelled: {
                         liveScaleDelta = 0
+                        frozenResizeHalfSize = nil
                         isScalingMap = false
                     }
                 )
@@ -994,8 +1065,9 @@ struct ProdraftsMindMapCard: View {
     }
 
     private func updateNode(id: UUID, mutate: (inout MindMapNode) -> Void) {
+        guard !deletingNodeIds.contains(id) else { return }
         var copy = map
-        mutateRecursive(id: id, in: &copy.root, mutate: mutate)
+        guard mutateRecursive(id: id, in: &copy.root, mutate: mutate) else { return }
         onUpdateMap(copy)
     }
 
@@ -1113,14 +1185,19 @@ struct ProdraftsMindMapCard: View {
     }
 
     private func deleteNode(id: UUID) {
-        var copy = map
-        removeNodeRecursive(id: id, in: &copy.root)
-        onUpdateMap(copy)
-        selectedNodeId = nil
+        deletingNodeIds.insert(id)
         if editingNodeId == id {
             editingNodeId = nil
         }
+        selectedNodeId = nil
         activeNodePanel = nil
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        var copy = map
+        removeNodeRecursive(id: id, in: &copy.root)
+        onUpdateMap(copy)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            deletingNodeIds.remove(id)
+        }
     }
 
     @discardableResult
@@ -1242,7 +1319,10 @@ private struct ProdraftsMindMapNodeCell: View {
                     .font(.system(size: scaledFontSize, weight: isBold ? .bold : .regular))
                     .underline(node.isUnderlined)
                     .foregroundStyle(textColor)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .lineLimit(4)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: max(220, 360 * mapScale), alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.horizontal, (fillStyle == "plain" ? 8 : 14) * mapScale)

@@ -29,6 +29,7 @@ struct InkNoteApp: App {
                 .onOpenURL { url in
                     if url.scheme?.lowercased() == "inknote" {
                         DiagnosticsService.log(.feature, level: .info, source: "AppURL", "收到应用深度链接: \(url.absoluteString)")
+                        store.handleDeepLink(url)
                         return
                     }
                     DiagnosticsService.log(.feature, level: .info, source: "AppURL", "收到外部文件分享: \(url.lastPathComponent)")
@@ -46,25 +47,29 @@ struct InkNoteApp: App {
                 .onChange(of: powerSaving.isActive) { _, _ in
                     syncMotionLight(phase: scenePhase)
                 }
+                .onChange(of: reduceMotion) { _, _ in
+                    syncMotionLight(phase: scenePhase)
+                }
                 .onChange(of: scenePhase) { _, newPhase in
                     DiagnosticsService.shared.markScenePhase(newPhase)
                     syncMotionLight(phase: newPhase)
                     if newPhase == .active {
                         store.consumeDocumentsInboxIfNeeded()
                     } else if newPhase == .inactive {
-                        store.flushPendingSaves(synchronous: false)
+                        store.flushPendingSaves(synchronous: false, skipThumbnails: true)
                     } else if newPhase == .background {
                         var bgTaskID: UIBackgroundTaskIdentifier = .invalid
-                        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "InkNoteBackgroundFlush") {
+                        let endTask: () -> Void = {
                             if bgTaskID != .invalid {
                                 UIApplication.shared.endBackgroundTask(bgTaskID)
                                 bgTaskID = .invalid
                             }
                         }
-                        store.flushPendingSaves(synchronous: true)
-                        if bgTaskID != .invalid {
-                            UIApplication.shared.endBackgroundTask(bgTaskID)
-                            bgTaskID = .invalid
+                        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "InkNoteBackgroundFlush") {
+                            endTask()
+                        }
+                        store.flushPendingSaves(synchronous: false, skipThumbnails: true) {
+                            endTask()
                         }
                     }
                 }

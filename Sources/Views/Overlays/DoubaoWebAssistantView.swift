@@ -43,6 +43,8 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     private var loadingObserver: NSKeyValueObservation?
     private var replyWatchTask: Task<Void, Never>?
     private var replyWatchGenerationID: UInt64 = 0
+    private var imageInjectTask: Task<Void, Never>?
+    private var imageInjectGenerationID: UInt64 = 0
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -93,18 +95,28 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         }
     }
 
+    private var validReloadURL: URL {
+        if let current = webView.url,
+           let scheme = current.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           current.absoluteString.lowercased() != "about:blank" {
+            return current
+        }
+        return Self.chatURL
+    }
+
     func claimPanelActivity(ownerID: UUID, active: Bool) {
         if active {
             activeOwnerID = ownerID
             isPanelActive = true
             if needsReloadOnAppear {
                 needsReloadOnAppear = false
-                let target = webView.url ?? Self.chatURL
-                webView.load(URLRequest(url: target))
+                webView.load(URLRequest(url: validReloadURL))
             }
         } else if activeOwnerID == ownerID {
             isPanelActive = false
             stopWatchingReplyCompletion()
+            webView.pauseAllMediaPlayback(completionHandler: nil)
         }
     }
 
@@ -113,6 +125,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         activeOwnerID = nil
         isPanelActive = false
         stopWatchingReplyCompletion()
+        webView.pauseAllMediaPlayback(completionHandler: nil)
     }
 
     /// Loads Doubao chat lazily on first open; subsequent panel re-opens or API/Doubao switches keep exact live DOM with ZERO reload!
@@ -172,7 +185,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
 
     func reload() {
         stopWatchingReplyCompletion()
-        if webView.url == nil {
+        if webView.url == nil || webView.url?.absoluteString.lowercased() == "about:blank" {
             hasLoadedInitialPage = true
             webView.load(URLRequest(url: Self.chatURL))
         } else {
@@ -217,26 +230,32 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         ]
         URLCache.shared.removeAllCachedResponses()
         store.httpCookieStore.getAllCookies { cookies in
+            let group = DispatchGroup()
             for cookie in cookies {
                 let domain = cookie.domain.lowercased()
                 if domainKeywords.contains(where: { domain.contains($0) }) {
-                    store.httpCookieStore.delete(cookie)
+                    group.enter()
+                    store.httpCookieStore.delete(cookie) {
+                        group.leave()
+                    }
                 }
             }
-            store.fetchDataRecords(ofTypes: allTypes) { [weak self] records in
-                let doubaoRecords = records.filter { rec in
-                    let name = rec.displayName.lowercased()
-                    return domainKeywords.contains(where: { name.contains($0) })
-                }
-                store.removeData(ofTypes: allTypes, for: doubaoRecords) {
-                    Task { @MainActor in
-                        self?.needsReloadOnAppear = false
-                        self?.hasLoadedInitialPage = true
-                        self?.hasSentSessionAdaptation = false
-                        self?.bridgeMessages.removeAll()
-                        self?.backendStatus = .loading
-                        self?.webView.load(URLRequest(url: Self.chatURL))
-                        completion()
+            group.notify(queue: .main) { [weak self] in
+                store.fetchDataRecords(ofTypes: allTypes) { [weak self] records in
+                    let doubaoRecords = records.filter { rec in
+                        let name = rec.displayName.lowercased()
+                        return domainKeywords.contains(where: { name.contains($0) })
+                    }
+                    store.removeData(ofTypes: allTypes, for: doubaoRecords) {
+                        Task { @MainActor in
+                            self?.needsReloadOnAppear = false
+                            self?.hasLoadedInitialPage = true
+                            self?.hasSentSessionAdaptation = false
+                            self?.bridgeMessages.removeAll()
+                            self?.backendStatus = .loading
+                            self?.webView.load(URLRequest(url: Self.chatURL))
+                            completion()
+                        }
                     }
                 }
             }
@@ -485,26 +504,31 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     }
 
     /// Encodes a canvas/lasso snapshot as a JPEG `File` and attempts to attach it directly into Doubao's
-    /// web composer via `<input type="file">` / synthetic `paste` event, while ALWAYS copying to `UIPasteboard` as a 100% fallback.
+    /// web composer via composer-scoped `<input type="file">` / synthetic `paste` event; falls back to `UIPasteboard` ONLY if direct injection fails.
     func injectImageIntoInput(
         _ image: UIImage,
         promptText: String?,
         autoSend: Bool = false,
         completion: @escaping (_ imageAttached: Bool, _ promptInjected: Bool, _ sent: Bool) -> Void
     ) {
-        UIPasteboard.general.image = image
         guard webView.window != nil,
               let dataURL = AIService.encodeImageAsJPEGDataURL(image, maxDimension: 1400, quality: 0.82),
               let commaIdx = dataURL.firstIndex(of: ",") else {
+            UIPasteboard.general.image = image
             completion(false, false, false)
             return
         }
         let base64Body = String(dataURL[dataURL.index(after: commaIdx)...])
         guard let b64Data = try? JSONSerialization.data(withJSONObject: [base64Body]),
               let b64Array = String(data: b64Data, encoding: .utf8) else {
+            UIPasteboard.general.image = image
             completion(false, false, false)
             return
         }
+
+        imageInjectTask?.cancel()
+        imageInjectGenerationID &+= 1
+        let injectGen = imageInjectGenerationID
 
         let js = """
         (function() {
@@ -523,27 +547,50 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                     return dt;
                 }
 
-                // Strategy 1: direct <input type="file"> accepting images
-                var fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
-                for (var k = 0; k < fileInputs.length; k++) {
-                    var inp = fileInputs[k];
-                    if (inp.disabled) continue;
+                function isVis(el) {
+                    if (!el) return false;
+                    var s = window.getComputedStyle(el);
+                    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.05) return false;
+                    var r = el.getBoundingClientRect();
+                    return r.width > 30 && r.height > 16;
+                }
+                var composers = Array.from(document.querySelectorAll('textarea:not([disabled]), [contenteditable="true"][role="textbox"], div[contenteditable="true"]')).filter(isVis);
+                var composer = composers.length > 0 ? composers[composers.length - 1] : null;
+                var composerRect = composer ? composer.getBoundingClientRect() : null;
+
+                // Strategy 1: direct <input type="file"> preferring inputs closest to composer (avoids header/avatar uploaders)
+                var fileInputs = Array.from(document.querySelectorAll('input[type="file"]')).filter(function(inp) {
+                    if (inp.disabled) return false;
+                    if (inp.closest('nav, header, aside')) return false;
                     var acc = (inp.getAttribute('accept') || '').toLowerCase();
-                    if (!acc || acc.indexOf('image') !== -1 || acc.indexOf('*') !== -1 || acc.indexOf('.jpg') !== -1 || acc.indexOf('.png') !== -1) {
-                        var dt1 = makeDT();
-                        if (dt1) {
-                            try {
-                                inp.files = dt1.files;
-                                inp.dispatchEvent(new Event('input', { bubbles: true }));
-                                inp.dispatchEvent(new Event('change', { bubbles: true }));
-                                return 'file_input';
-                            } catch (e1) {}
-                        }
+                    return !acc || acc.indexOf('image') !== -1 || acc.indexOf('*') !== -1 || acc.indexOf('.jpg') !== -1 || acc.indexOf('.png') !== -1;
+                });
+                if (composer && fileInputs.length > 1) {
+                    var composerBox = composer.closest('[class*="input"], [class*="composer"], form') || composer.parentElement;
+                    fileInputs.sort(function(a, b) {
+                        var aIn = (composerBox && composerBox.contains(a)) ? 0 : 1;
+                        var bIn = (composerBox && composerBox.contains(b)) ? 0 : 1;
+                        if (aIn !== bIn) return aIn - bIn;
+                        var ra = a.getBoundingClientRect();
+                        var rb = b.getBoundingClientRect();
+                        var da = composerRect ? Math.abs(ra.top - composerRect.top) : 0;
+                        var db = composerRect ? Math.abs(rb.top - composerRect.top) : 0;
+                        return da - db;
+                    });
+                }
+                for (var k = 0; k < fileInputs.length; k++) {
+                    var dt1 = makeDT();
+                    if (dt1) {
+                        try {
+                            fileInputs[k].files = dt1.files;
+                            fileInputs[k].dispatchEvent(new Event('input', { bubbles: true }));
+                            fileInputs[k].dispatchEvent(new Event('change', { bubbles: true }));
+                            return 'file_input';
+                        } catch (e1) {}
                     }
                 }
 
                 // Strategy 2: synthetic ClipboardEvent('paste') on active composer
-                var composer = document.querySelector('textarea:not([disabled]), [contenteditable="true"][role="textbox"], div[contenteditable="true"]');
                 if (composer) {
                     composer.focus();
                     var dt2 = makeDT();
@@ -566,24 +613,76 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         webView.evaluateJavaScript(js) { [weak self] result, _ in
             let mode = (result as? String) ?? "clipboard_only"
             let attached = (mode == "file_input" || mode == "paste_event")
-            guard let self else {
-                completion(attached, false, false)
-                return
-            }
-            let cleanPrompt = promptText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !cleanPrompt.isEmpty else {
-                completion(attached, false, false)
-                return
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + (attached ? 0.36 : 0.20)) {
-                self.injectPromptIntoInput(
-                    cleanPrompt,
-                    autoSend: autoSend,
-                    sendRetryAttempts: (autoSend && attached) ? 14 : 1
-                ) { injected, sent in
-                    completion(attached, injected, sent)
+            Task { @MainActor [weak self] in
+                if !attached {
+                    // Only touch user's clipboard as a fallback when direct web injection failed
+                    UIPasteboard.general.image = image
+                }
+                guard let self, self.imageInjectGenerationID == injectGen else {
+                    completion(attached, false, false)
+                    return
+                }
+                let cleanPrompt = promptText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !cleanPrompt.isEmpty else {
+                    completion(attached, false, false)
+                    return
+                }
+                self.imageInjectTask = Task { @MainActor [weak self] in
+                    guard let self else {
+                        completion(attached, false, false)
+                        return
+                    }
+                    if attached {
+                        // Poll briefly until Doubao's composer mounts the uploaded thumbnail preview (up to ~1.6s)
+                        await self.waitForComposerImagePreview(maxAttempts: 8)
+                    } else {
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                    }
+                    guard !Task.isCancelled, self.imageInjectGenerationID == injectGen, self.webView.window != nil else {
+                        completion(attached, false, false)
+                        return
+                    }
+                    self.injectPromptIntoInput(
+                        cleanPrompt,
+                        autoSend: autoSend,
+                        sendRetryAttempts: (autoSend && attached) ? 14 : 1
+                    ) { injected, sent in
+                        completion(attached, injected, sent)
+                    }
                 }
             }
+        }
+    }
+
+    private func waitForComposerImagePreview(maxAttempts: Int) async {
+        let probeJS = """
+        (function() {
+            try {
+                const comps = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]'));
+                const comp = comps.length > 0 ? comps[comps.length - 1] : null;
+                if (!comp) return false;
+                let box = comp.parentElement;
+                for (let d = 0; d < 5 && box && box !== document.body && box.tagName !== 'MAIN'; d++) {
+                    if (box.getBoundingClientRect().height > 320) break;
+                    if (box.querySelector('img[src^="blob:"], img[src^="data:"], img[src^="http"], [class*="image-preview"], [class*="upload-preview"], [class*="attachment"]')) {
+                        return true;
+                    }
+                    box = box.parentElement;
+                }
+                return false;
+            } catch (e) { return false; }
+        })();
+        """
+        for _ in 0..<maxAttempts {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled, webView.window != nil else { return }
+            let ready: Bool = await withCheckedContinuation { cont in
+                webView.evaluateJavaScript(probeJS) { res, _ in
+                    let ok = Self.parseJSBool(res)
+                    Task { @MainActor in cont.resume(returning: ok) }
+                }
+            }
+            if ready { return }
         }
     }
 
@@ -801,38 +900,39 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
 
                 let isGenerating = false;
 
-                // 1. Visible stop / abort generating button
+                // 1. Visible stop / abort generating button (excluding voice/mic/read-aloud buttons)
                 const stopSelectors = [
-                    '[data-testid*="stop"]',
+                    '[data-testid*="stop_btn"]',
+                    '[data-testid*="stop-btn"]',
+                    '[data-testid*="stop_generating"]',
+                    '[data-testid*="stop-generating"]',
                     '[data-testid*="abort"]',
-                    '[aria-label*="停止"]',
-                    '[title*="停止"]',
-                    '[aria-label*="终止"]',
+                    'button[aria-label*="停止"]',
+                    '[role="button"][aria-label*="停止"]',
+                    'button[title*="停止"]',
+                    'button[aria-label*="终止"]',
                     '[class*="stop-generating"]',
-                    '[class*="stop_generating"]',
-                    '[class*="stop-btn"]',
-                    'button[class*="stop"]'
+                    '[class*="stop_generating"]'
                 ];
                 for (const sel of stopSelectors) {
                     const list = Array.from(document.querySelectorAll(sel));
                     if (list.some(el => {
                         if (el.closest('nav, header, aside')) return false;
                         if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
-                        return isVisible(el, 10, 10);
+                        const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || '')).toLowerCase();
+                        if (lbl.includes('语音') || lbl.includes('voice') || lbl.includes('mic') || lbl.includes('朗读') || lbl.includes('播报')) return false;
+                        return isVisible(el, 12, 12);
                     })) {
                         isGenerating = true;
                         break;
                     }
                 }
 
-                // 2. Streaming cursor / typing / loading dots / aria-busy
+                // 2. Explicit aria-busy / loading dots (avoid permanent static container class names like "streaming")
                 if (!isGenerating) {
                     const streamingSelectors = [
-                        '[class*="streaming"]',
-                        '[class*="typing"]',
                         '[class*="loading-dots"]',
                         '[class*="loading-dot"]',
-                        '[class*="generating"]',
                         '[class*="cursor-blink"]',
                         '[aria-busy="true"]'
                     ];
@@ -1259,6 +1359,9 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         while let presented = top.presentedViewController {
             top = presented
         }
+        guard !top.isBeingDismissed, !top.isBeingPresented, top.view.window != nil else {
+            return nil
+        }
         return top
     }
 
@@ -1342,21 +1445,27 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         stopWatchingReplyCompletion()
+        imageInjectTask?.cancel()
+        imageInjectTask = nil
+        let wasStreaming = isStreamingBridgeTurn
+        isStreamingBridgeTurn = false
         let now = Date()
         terminationTimestamps = terminationTimestamps.filter { now.timeIntervalSince($0) < 30.0 }
         terminationTimestamps.append(now)
         if !isPanelActive {
             needsReloadOnAppear = true
+            backendStatus = .idle
             DiagnosticsService.log(.crash, level: .warn, source: "DoubaoWeb", "WKWebView 进程在面板隐藏时被回收，将在下次展开时按需恢复")
             return
         }
         if terminationTimestamps.count > 2 {
+            backendStatus = .error("豆包网页进程频繁重启，请点「网页」手动刷新")
             DiagnosticsService.log(.crash, level: .error, source: "DoubaoWeb", "WKWebView 30 秒内多次终止，暂停自动重载以防内存雪崩，请手动点刷新")
             return
         }
+        backendStatus = wasStreaming ? .error("豆包网页进程已重启，请重新发送") : .loading
         DiagnosticsService.log(.crash, level: .error, source: "DoubaoWeb", "WKWebView WebContent 进程被系统终止（疑似内存回收），正在自动恢复豆包页面")
-        let target = webView.url ?? Self.chatURL
-        webView.load(URLRequest(url: target))
+        webView.load(URLRequest(url: validReloadURL))
     }
 }
 

@@ -99,27 +99,28 @@ struct AudioRecorderPopoverView: View {
                 ScrollView {
                     VStack(spacing: 8) {
                         ForEach(recordings) { item in
-                            let isPlaying = (audioService.playingRecordingId == item.id)
+                            let isCurrentTrack = (audioService.playingRecordingId == item.id)
+                            let isActivelyPlaying = isCurrentTrack && !audioService.isPlaybackPaused
                             HStack(spacing: 10) {
                                 Button {
                                     onTogglePlay(item)
                                 } label: {
-                                    Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                    Image(systemName: isActivelyPlaying ? "pause.circle.fill" : "play.circle.fill")
                                         .font(.title2)
                                         .foregroundStyle(Color.accentColor)
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(audioService.isRecording)
                                 .opacity(audioService.isRecording ? 0.35 : 1.0)
-                                .help(audioService.isRecording ? "请先停止当前录音后再回放" : (isPlaying ? "暂停播放" : "播放录音"))
+                                .help(audioService.isRecording ? "请先停止当前录音后再回放" : (isActivelyPlaying ? "暂停播放" : (isCurrentTrack ? "继续播放" : "播放录音")))
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.title)
                                         .font(.subheadline.weight(.medium))
                                         .lineLimit(1)
                                     Text(
-                                        isPlaying
-                                        ? "\(AudioRecorderService.formatDuration(audioService.playbackProgress)) / \(AudioRecorderService.formatDuration(item.duration))"
+                                        isCurrentTrack
+                                        ? "\(AudioRecorderService.formatDuration(audioService.playbackProgress)) / \(AudioRecorderService.formatDuration(item.duration))\(audioService.isPlaybackPaused ? " · 已暂停" : "")"
                                         : AudioRecorderService.formatDuration(item.duration)
                                     )
                                     .font(.caption2.monospacedDigit())
@@ -127,6 +128,20 @@ struct AudioRecorderPopoverView: View {
                                 }
 
                                 Spacer()
+
+                                if isCurrentTrack {
+                                    Button {
+                                        audioService.stopPlayback()
+                                    } label: {
+                                        Image(systemName: "stop.circle")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 28, height: 28)
+                                            .contentShape(Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("停止并回到开头")
+                                }
 
                                 Button(role: .destructive) {
                                     onDelete(item)

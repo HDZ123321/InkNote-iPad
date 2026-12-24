@@ -15,6 +15,12 @@ final class ImmediateWorldDragGestureRecognizer: UIGestureRecognizer {
 
     private weak var activeTouch: UITouch?
     private weak var lockedReferenceView: UIView?
+    private var startWindowPoint: CGPoint = .zero
+    private var hasExceededSlop: Bool = false
+
+    private static func isPalmContact(_ touch: UITouch) -> Bool {
+        touch.type == .direct && touch.majorRadius >= 28.0
+    }
 
     override init(target: Any?, action: Selector?) {
         super.init(target: target, action: action)
@@ -53,16 +59,16 @@ final class ImmediateWorldDragGestureRecognizer: UIGestureRecognizer {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         if activeTouchCount(in: event, fallback: touches) >= 2 {
-            // Yield cleanly to 2-finger pinch / pan gestures
+            // Yield cleanly to 2-finger pinch / pan gestures without committing dirty sizes
             if state == .began || state == .changed {
-                state = .ended
+                state = .cancelled
             } else {
                 state = .failed
             }
             return
         }
         if activeTouch != nil { return }
-        guard let touch = touches.first, let ref = resolveReferenceView() else {
+        guard let touch = touches.first, !Self.isPalmContact(touch), let ref = resolveReferenceView() else {
             state = .failed
             return
         }
@@ -75,16 +81,28 @@ final class ImmediateWorldDragGestureRecognizer: UIGestureRecognizer {
         activeTouch = touch
         startWorldPoint = pt
         currentWorldPoint = pt
-        state = .began
+        startWindowPoint = touch.location(in: nil)
+        hasExceededSlop = false
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         if activeTouchCount(in: event, fallback: touches) >= 2 {
-            state = (state == .began || state == .changed) ? .ended : .cancelled
+            state = (state == .began || state == .changed) ? .cancelled : .failed
             return
         }
         guard let activeTouch, touches.contains(activeTouch),
               let ref = lockedReferenceView ?? resolveReferenceView() else { return }
+        if Self.isPalmContact(activeTouch) {
+            state = (state == .began || state == .changed) ? .cancelled : .failed
+            return
+        }
+        if !hasExceededSlop {
+            let winPt = activeTouch.location(in: nil)
+            let dist = hypot(winPt.x - startWindowPoint.x, winPt.y - startWindowPoint.y)
+            guard dist >= 2.5 else { return }
+            hasExceededSlop = true
+            state = .began
+        }
         let pt = activeTouch.location(in: ref)
         guard pt.x.isFinite, pt.y.isFinite else { return }
         currentWorldPoint = pt
@@ -93,6 +111,10 @@ final class ImmediateWorldDragGestureRecognizer: UIGestureRecognizer {
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let activeTouch, touches.contains(activeTouch) else { return }
+        if !hasExceededSlop {
+            state = .failed
+            return
+        }
         if let ref = lockedReferenceView ?? resolveReferenceView() {
             let pt = activeTouch.location(in: ref)
             if pt.x.isFinite, pt.y.isFinite {
@@ -104,12 +126,13 @@ final class ImmediateWorldDragGestureRecognizer: UIGestureRecognizer {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let activeTouch, touches.contains(activeTouch) else { return }
-        state = .cancelled
+        state = (state == .began || state == .changed) ? .cancelled : .failed
     }
 
     override func reset() {
         activeTouch = nil
         lockedReferenceView = nil
+        hasExceededSlop = false
         super.reset()
     }
 
@@ -117,11 +140,20 @@ final class ImmediateWorldDragGestureRecognizer: UIGestureRecognizer {
         if preventedGestureRecognizer is UIPinchGestureRecognizer {
             return false
         }
+        if let pan = preventedGestureRecognizer as? UIPanGestureRecognizer, pan.minimumNumberOfTouches >= 2 {
+            return false
+        }
         return true
     }
 
     override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
-        preventingGestureRecognizer is UIPinchGestureRecognizer
+        if preventingGestureRecognizer is UIPinchGestureRecognizer {
+            return true
+        }
+        if let pan = preventingGestureRecognizer as? UIPanGestureRecognizer, pan.minimumNumberOfTouches >= 2 {
+            return true
+        }
+        return false
     }
 }
 
@@ -306,13 +338,13 @@ enum CanvasResizeMath {
         let clampedW: CGFloat
         let clampedH: CGFloat
         if aspectLocked && signX != 0 && signY != 0 {
-            let scaleX = desiredW / safeW
-            let scaleY = desiredH / safeH
-            let rawScale: CGFloat = (scaleX <= 0 || scaleY <= 0) ? 0 : sqrt(scaleX * scaleY)
+            // Signed diagonal projection: strictly monotonic inward/outward with zero collapse when one axis crosses on wide/tall cards
+            let diagSq = max(1, safeW * safeW + safeH * safeH)
+            let rawScale = max(0, (desiredW * safeW + desiredH * safeH) / diagSq)
             let rawMinScale = max(minWidth / safeW, minHeight / safeH)
             let rawMaxScale = min(maxWidth / safeW, maxHeight / safeH)
-            let minScale = min(rawMinScale, rawMaxScale)
-            let maxScale = max(rawMinScale, rawMaxScale)
+            let maxScale = max(0.05, rawMaxScale)
+            let minScale = min(rawMinScale, maxScale)
             let safeScale = min(maxScale, max(minScale, rawScale))
             clampedW = safeW * safeScale
             clampedH = safeH * safeScale
@@ -353,6 +385,7 @@ enum CanvasResizeMath {
         baseScale: CGFloat,
         baseHalfWidth: CGFloat,
         baseHalfHeight: CGFloat,
+        rotationDegrees: Double = 0,
         signX: CGFloat,
         signY: CGFloat,
         startWorld: CGPoint,
@@ -360,13 +393,26 @@ enum CanvasResizeMath {
         minScale: CGFloat,
         maxScale: CGFloat
     ) -> CGFloat {
-        let halfW = max(24, baseHalfWidth)
-        let halfH = max(24, baseHalfHeight)
-        let desiredHalfW = halfW + (currentWorld.x - startWorld.x) * signX
-        let desiredHalfH = halfH + (currentWorld.y - startWorld.y) * signY
-        let ratioX = desiredHalfW / halfW
-        let ratioY = desiredHalfH / halfH
-        let multiplier: CGFloat = (ratioX <= 0 || ratioY <= 0) ? 0 : sqrt(ratioX * ratioY)
+        let halfW = max(20, baseHalfWidth)
+        let halfH = max(20, baseHalfHeight)
+        let worldDX = currentWorld.x - startWorld.x
+        let worldDY = currentWorld.y - startWorld.y
+        let localDX: CGFloat
+        let localDY: CGFloat
+        if rotationDegrees == 0 {
+            localDX = worldDX
+            localDY = worldDY
+        } else {
+            let invRad = -rotationDegrees * .pi / 180.0
+            let cosR = CGFloat(cos(invRad))
+            let sinR = CGFloat(sin(invRad))
+            localDX = worldDX * cosR - worldDY * sinR
+            localDY = worldDX * sinR + worldDY * cosR
+        }
+        let desiredHalfW = halfW + localDX * signX
+        let desiredHalfH = halfH + localDY * signY
+        let diagSq = max(1, halfW * halfW + halfH * halfH)
+        let multiplier = max(0, (desiredHalfW * halfW + desiredHalfH * halfH) / diagSq)
         return min(maxScale, max(minScale, baseScale * multiplier))
     }
 }

@@ -98,6 +98,7 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
                 .background(
                     GeometryReader { proxy in
                         Color.clear.preference(
@@ -556,7 +557,7 @@ struct LiquidGlassSlider: View {
             }
             .frame(height: geo.size.height)
             .contentShape(Rectangle())
-            .gesture(
+            .simultaneousGesture(
                 DragGesture(minimumDistance: 0)
                     .updating($isGestureActive) { _, state, _ in
                         state = true
@@ -564,6 +565,12 @@ struct LiquidGlassSlider: View {
                     .onChanged { drag in
                         let now = CACurrentMediaTime()
                         if !isDragging {
+                            // Yield vertical drags to enclosing ScrollView / Form
+                            let dx = abs(drag.translation.width)
+                            let dy = abs(drag.translation.height)
+                            if dy > 8 && dy > dx * 1.35 {
+                                return
+                            }
                             withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
                                 isDragging = true
                             }
@@ -582,6 +589,7 @@ struct LiquidGlassSlider: View {
                         updateValue(forFraction: frac)
                     }
                     .onEnded { _ in
+                        guard isDragging else { return }
                         resetSliderGesture()
                     }
             )
@@ -1106,7 +1114,7 @@ struct LiquidGlassSlideToConfirm: View {
             }
             .frame(height: trackHeight)
             .contentShape(Capsule())
-            .gesture(
+            .simultaneousGesture(
                 DragGesture(minimumDistance: 6)
                     .updating($isGestureActive) { _, state, _ in
                         state = true
@@ -1130,27 +1138,7 @@ struct LiquidGlassSlideToConfirm: View {
                     .onEnded { _ in
                         guard !isCompleted, isDragging else { return }
                         if progress >= 0.82 {
-                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                            withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
-                                progress = 1.0
-                                isDragging = false
-                                isCompleted = true
-                                completionGlow = 0.55
-                            }
-                            onConfirm()
-                            resetTask?.cancel()
-                            resetTask = Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 140_000_000)
-                                withAnimation(InkMotion.glassLightFade) {
-                                    completionGlow = 0.0
-                                }
-                                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                                guard !Task.isCancelled else { return }
-                                withAnimation(InkMotion.adaptive(InkMotion.glassGelRelease, reduceMotion: reduceMotion)) {
-                                    isCompleted = false
-                                    progress = 0.0
-                                }
-                            }
+                            triggerConfirmAction()
                         } else {
                             withAnimation(InkMotion.adaptive(InkMotion.glassGelRelease, reduceMotion: reduceMotion)) {
                                 isDragging = false
@@ -1169,10 +1157,45 @@ struct LiquidGlassSlideToConfirm: View {
             }
         }
         .frame(height: trackHeight)
+        .accessibilityElement()
+        .accessibilityLabel(title)
+        .accessibilityValue(isCompleted ? successTitle : "滑动确认")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            guard !isCompleted else { return }
+            triggerConfirmAction()
+        }
         .onDisappear {
             resetTask?.cancel()
+            resetTask = nil
             isDragging = false
-            if !isCompleted { progress = 0 }
+            isCompleted = false
+            progress = 0
+            completionGlow = 0
+        }
+    }
+
+    private func triggerConfirmAction() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
+            progress = 1.0
+            isDragging = false
+            isCompleted = true
+            completionGlow = 0.55
+        }
+        onConfirm()
+        resetTask?.cancel()
+        resetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            withAnimation(InkMotion.glassLightFade) {
+                completionGlow = 0.0
+            }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(InkMotion.adaptive(InkMotion.glassGelRelease, reduceMotion: reduceMotion)) {
+                isCompleted = false
+                progress = 0.0
+            }
         }
     }
 }

@@ -21,8 +21,10 @@ struct TextDocumentEditorView: View {
     @State private var hasActivatedAI = false
     @State private var showAISettings = false
     @State private var isLoadingDocument = false
+    @State private var isExportingFile = false
     @State private var shareFile: ShareableFile?
     @State private var alertMessage: String?
+    @FocusState private var isEditorFocused: Bool
 
     private var draft: Draft {
         store.draft(for: draftId) ?? Draft(id: draftId, kind: .document)
@@ -90,7 +92,8 @@ struct TextDocumentEditorView: View {
                                         .tracking(-0.6)
                                         .padding(.bottom, 6)
 
-                                    ForEach(Array(markdown.components(separatedBy: "\n\n").enumerated()), id: \.offset) { _, block in
+                                    let blocks = Self.splitMarkdownPreviewBlocks(markdown)
+                                    ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                                         renderMarkdownBlock(block)
                                     }
                                 }
@@ -103,6 +106,7 @@ struct TextDocumentEditorView: View {
                                 TextField("输入文稿标题...", text: $title)
                                     .font(.system(size: 30, weight: .bold))
                                     .textFieldStyle(.plain)
+                                    .focused($isEditorFocused)
                                     .padding(.horizontal, 40)
                                     .padding(.top, 26)
                                     .padding(.bottom, 10)
@@ -111,6 +115,7 @@ struct TextDocumentEditorView: View {
                                 TextEditor(text: $markdown)
                                     .font(.system(size: 17))
                                     .lineSpacing(7)
+                                    .focused($isEditorFocused)
                                     .padding(.horizontal, 36)
                                     .onChange(of: markdown) { _, _ in schedulePersistChanges() }
                             }
@@ -228,8 +233,11 @@ struct TextDocumentEditorView: View {
                 }
             }
             .onChange(of: showAI) { _, visible in
-                if visible && !hasActivatedAI {
-                    hasActivatedAI = true
+                if visible {
+                    isEditorFocused = false
+                    if !hasActivatedAI {
+                        hasActivatedAI = true
+                    }
                 }
             }
         }
@@ -413,7 +421,11 @@ struct TextDocumentEditorView: View {
                 formatButton("引用块") { appendSnippet("\n> ") }
                 formatButton("代码块") { appendSnippet("\n```\n\n```\n") }
                 formatButton("表格") { appendSnippet("\n| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |\n") }
+                formatButton("公式块") { appendSnippet("\n$$\n\\frac{a}{b}\n$$\n") }
                 formatButton("分割线") { appendSnippet("\n---\n") }
+                if isEditorFocused {
+                    formatButton("收起键盘") { isEditorFocused = false }
+                }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 8)
@@ -465,34 +477,159 @@ struct TextDocumentEditorView: View {
         .background(Color(uiColor: .secondarySystemBackground))
     }
 
+    private static func splitMarkdownPreviewBlocks(_ source: String) -> [String] {
+        let lines = source.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var blocks: [String] = []
+        var buf: [String] = []
+        var inFence = false
+        var inMath = false
+
+        func flush() {
+            let joined = buf.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty { blocks.append(joined) }
+            buf.removeAll()
+        }
+
+        for line in lines {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if inFence {
+                buf.append(line)
+                if t.hasPrefix("```") {
+                    inFence = false
+                    flush()
+                }
+                continue
+            }
+            if inMath {
+                buf.append(line)
+                if t == "$$" || t.hasSuffix("$$") {
+                    inMath = false
+                    flush()
+                }
+                continue
+            }
+            if t.hasPrefix("```") {
+                flush()
+                inFence = true
+                buf.append(line)
+                continue
+            }
+            if t == "$$" || (t.hasPrefix("$$") && !t.dropFirst(2).contains("$$")) {
+                flush()
+                inMath = true
+                buf.append(line)
+                continue
+            }
+            if t.isEmpty {
+                flush()
+                continue
+            }
+            buf.append(line)
+        }
+        flush()
+        return blocks
+    }
+
     @ViewBuilder
     private func renderMarkdownBlock(_ block: String) -> some View {
         let trimmed = block.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("# ") {
-            Text(trimmed.dropFirst(2))
-                .font(.title.bold())
-        } else if trimmed.hasPrefix("## ") {
-            Text(trimmed.dropFirst(3))
-                .font(.title2.bold())
-        } else if trimmed.hasPrefix("### ") {
-            Text(trimmed.dropFirst(4))
-                .font(.title3.bold())
-        } else if trimmed.hasPrefix("> ") {
-            Text(trimmed.dropFirst(2))
-                .font(.body)
-                .italic()
-                .padding(.leading, 12)
-                .overlay(alignment: .leading) {
-                    Rectangle().fill(Color.accentColor).frame(width: 3)
+        if trimmed.hasPrefix("```") {
+            let lines = trimmed.components(separatedBy: "\n")
+            let lang = String(lines.first?.dropFirst(3) ?? "").trimmingCharacters(in: .whitespaces)
+            let innerLines = lines.dropFirst().dropLast(lines.last?.trimmingCharacters(in: .whitespaces).hasPrefix("```") == true ? 1 : 0)
+            let codeBody = innerLines.joined(separator: "\n")
+            VStack(alignment: .leading, spacing: 6) {
+                if !lang.isEmpty {
+                    Text(lang.uppercased())
+                        .font(.caption2.bold().monospaced())
+                        .foregroundStyle(.secondary)
                 }
-        } else if let attributed = try? AttributedString(markdown: trimmed) {
-            Text(attributed)
-                .font(.body)
-                .lineSpacing(6)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(codeBody)
+                        .font(.system(size: 14, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        } else if trimmed.hasPrefix("$$") && trimmed.hasSuffix("$$") && trimmed.count > 4 {
+            let latex = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            ScrollView(.horizontal, showsIndicators: false) {
+                NativeMathFormulaView(formula: latex, fontSize: 20, textColor: .primary)
+                    .padding(.vertical, 6)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        } else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            Divider().padding(.vertical, 4)
+        } else if let table = AIMarkdownTableExtractor.extract(from: trimmed), table.rows.count >= 2 {
+            let headers = table.rows[0]
+            let bodyRows = Array(table.rows.dropFirst())
+            let colCount = max(headers.count, bodyRows.map(\.count).max() ?? 0)
+            ScrollView(.horizontal, showsIndicators: false) {
+                Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+                    GridRow {
+                        ForEach(0..<colCount, id: \.self) { c in
+                            InlineMathRichTextView(text: c < headers.count ? headers[c] : "", fontSize: 14, baseWeight: .bold)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                        }
+                    }
+                    .background(Color.accentColor.opacity(0.12))
+                    ForEach(Array(bodyRows.enumerated()), id: \.offset) { rIdx, row in
+                        Divider().gridCellUnsizedAxes(.horizontal)
+                        GridRow {
+                            ForEach(0..<colCount, id: \.self) { c in
+                                InlineMathRichTextView(text: c < row.count ? row[c] : "", fontSize: 14)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                            }
+                        }
+                        .background(rIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.03))
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.8))
+        } else if trimmed.hasPrefix("# ") {
+            InlineMathRichTextView(text: String(trimmed.dropFirst(2)), fontSize: 28, baseWeight: .bold)
+        } else if trimmed.hasPrefix("## ") {
+            InlineMathRichTextView(text: String(trimmed.dropFirst(3)), fontSize: 22, baseWeight: .bold)
+        } else if trimmed.hasPrefix("### ") {
+            InlineMathRichTextView(text: String(trimmed.dropFirst(4)), fontSize: 18, baseWeight: .bold)
+        } else if trimmed.hasPrefix("> ") {
+            let quoteBody = trimmed
+                .components(separatedBy: "\n")
+                .map { l -> String in
+                    let t = l.trimmingCharacters(in: .whitespaces)
+                    return t.hasPrefix("> ") ? String(t.dropFirst(2)) : (t == ">" ? "" : t)
+                }
+                .joined(separator: "\n")
+            InlineMathRichTextView(text: quoteBody, fontSize: 16, textColor: .secondary)
+                .padding(.leading, 14)
+                .padding(.vertical, 4)
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 1.5).fill(Color.accentColor).frame(width: 3)
+                }
+        } else if trimmed.hasPrefix("- [ ] ") || trimmed.hasPrefix("- [x] ") || trimmed.hasPrefix("- [X] ") {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(trimmed.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                    let t = line.trimmingCharacters(in: .whitespaces)
+                    let checked = t.hasPrefix("- [x] ") || t.hasPrefix("- [X] ")
+                    let text = (checked || t.hasPrefix("- [ ] ")) ? String(t.dropFirst(6)) : t
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: checked ? "checkmark.square.fill" : "square")
+                            .foregroundStyle(checked ? Color.accentColor : .secondary)
+                            .padding(.top, 2)
+                        InlineMathRichTextView(text: text, fontSize: 16, textColor: checked ? .secondary : .primary)
+                    }
+                }
+            }
         } else {
-            Text(trimmed)
-                .font(.body)
-                .lineSpacing(6)
+            InlineMathRichTextView(text: trimmed, fontSize: 16.5)
         }
     }
 
@@ -533,20 +670,38 @@ struct TextDocumentEditorView: View {
     }
 
     private func exportPDF() {
+        guard !isExportingFile else { return }
         persistChangesNow()
-        do {
-            shareFile = ShareableFile(url: try ExportService.exportDocumentPDF(draft: draft))
-        } catch {
-            alertMessage = "导出 PDF 失败：\(error.localizedDescription)"
+        let snapshot = draft
+        isExportingFile = true
+        Task { @MainActor in
+            defer { isExportingFile = false }
+            do {
+                let url = try await Task.detached(priority: .userInitiated) {
+                    try ExportService.exportDocumentPDF(draft: snapshot)
+                }.value
+                shareFile = ShareableFile(url: url)
+            } catch {
+                alertMessage = "导出 PDF 失败：\(error.localizedDescription)"
+            }
         }
     }
 
     private func exportMD() {
+        guard !isExportingFile else { return }
         persistChangesNow()
-        do {
-            shareFile = ShareableFile(url: try ExportService.exportMarkdown(draft: draft))
-        } catch {
-            alertMessage = "导出 Markdown 失败：\(error.localizedDescription)"
+        let snapshot = draft
+        isExportingFile = true
+        Task { @MainActor in
+            defer { isExportingFile = false }
+            do {
+                let url = try await Task.detached(priority: .userInitiated) {
+                    try ExportService.exportMarkdown(draft: snapshot)
+                }.value
+                shareFile = ShareableFile(url: url)
+            } catch {
+                alertMessage = "导出 Markdown 失败：\(error.localizedDescription)"
+            }
         }
     }
 }

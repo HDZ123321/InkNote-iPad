@@ -11,10 +11,16 @@ struct ActivityShareSheet: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> UIActivityViewController {
         let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
         if let popover = controller.popoverPresentationController {
-            popover.sourceView = controller.view
+            let anchorView = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap(\.windows)
+                .first(where: \.isKeyWindow)?
+                .rootViewController?.view ?? controller.view
+            popover.sourceView = anchorView
+            let bounds = anchorView?.bounds ?? CGRect(x: 0, y: 0, width: 320, height: 320)
             popover.sourceRect = CGRect(
-                x: controller.view.bounds.midX,
-                y: controller.view.bounds.midY,
+                x: bounds.midX,
+                y: bounds.midY,
                 width: 1,
                 height: 1
             )
@@ -48,6 +54,7 @@ struct ContentView: View {
     @State private var activeDraftId: UUID? = nil
     @State private var isProcessingIncoming = false
     @State private var incomingStatusToast: String? = nil
+    @State private var incomingToastIsError: Bool = false
     @State private var toastDismissTask: Task<Void, Never>? = nil
     @State private var toastSwipeOffsetY: CGFloat = 0
     @GestureState private var isToastDragging = false
@@ -65,7 +72,7 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            if let draftId = activeDraftId, let activeDraft = store.draft(for: draftId) {
+            if let draftId = activeDraftId, let activeDraft = store.draft(for: draftId), !activeDraft.isTrashed {
                 switch activeDraft.kind {
                 case .infinite, .vertical:
                     CanvasWorkspaceView(draftId: draftId) {
@@ -123,8 +130,8 @@ struct ContentView: View {
                 VStack {
                     Spacer()
                     HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
+                        Image(systemName: incomingToastIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(incomingToastIsError ? Color.orange : Color.green)
                         Text(toast)
                             .font(.subheadline.weight(.medium))
                     }
@@ -168,9 +175,10 @@ struct ContentView: View {
                 .zIndex(100)
             }
         }
+        .statusBarHidden(!store.settings.showStatusBar)
         .animation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion), value: store.pendingIncomingFile?.id)
         .animation(InkMotion.adaptive(InkMotion.toast, reduceMotion: reduceMotion), value: incomingStatusToast)
-        .onChange(of: store.pendingIncomingFile?.id) { _, newId in
+        .onChange(of: store.pendingIncomingFile?.id, initial: true) { _, newId in
             if newId != nil {
                 let targetCanvas = activeCanvasDraft ?? latestCanvasDraft
                 let targetIsVertical = (targetCanvas?.sizePreset == .verticalInfinite || targetCanvas?.kind == .vertical)
@@ -178,10 +186,18 @@ struct ContentView: View {
                 incomingRememberLayoutDefault = false
             }
         }
-        .onChange(of: store.incomingErrorMessage) { _, err in
+        .onChange(of: store.incomingErrorMessage, initial: true) { _, err in
             if let err {
-                showToast(err)
+                showToast(err, isError: true)
                 store.incomingErrorMessage = nil
+            }
+        }
+        .onChange(of: store.pendingDeepLinkDraftId, initial: true) { _, targetId in
+            if let targetId, let d = store.draft(for: targetId), !d.isTrashed {
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    activeDraftId = targetId
+                }
+                store.pendingDeepLinkDraftId = nil
             }
         }
     }
@@ -200,7 +216,7 @@ struct ContentView: View {
                     Text("收到分享文件")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    Text("\(file.displayName).\(file.fileExtension)")
+                    Text(file.fileExtension == "dat" ? file.displayName : "\(file.displayName).\(file.fileExtension)")
                         .font(.headline)
                         .lineLimit(2)
                 }
@@ -331,16 +347,22 @@ struct ContentView: View {
                             tint: .orange,
                             primary: false
                         ) {
-                            do {
-                                let res = try store.importFile(from: file.stagedURL)
-                                store.dismissPendingIncomingFile(deleteStagedFile: true)
-                                if let newId = res.createdDraftId {
-                                    activeDraftId = newId
+                            guard !isProcessingIncoming else { return }
+                            isProcessingIncoming = true
+                            let stagedURL = file.stagedURL
+                            Task { @MainActor in
+                                defer { isProcessingIncoming = false }
+                                do {
+                                    let res = try store.importFile(from: stagedURL)
+                                    store.dismissPendingIncomingFile(deleteStagedFile: true)
+                                    if let newId = res.createdDraftId {
+                                        activeDraftId = newId
+                                    }
+                                    showToast(res.message)
+                                } catch {
+                                    store.dismissPendingIncomingFile(deleteStagedFile: true)
+                                    showToast("导入失败：\(error.localizedDescription)", isError: true)
                                 }
-                                showToast(res.message)
-                            } catch {
-                                store.dismissPendingIncomingFile(deleteStagedFile: true)
-                                showToast("导入失败：\(error.localizedDescription)")
                             }
                         }
                     }
@@ -417,12 +439,13 @@ struct ContentView: View {
         }
     }
 
-    private func showToast(_ text: String) {
+    private func showToast(_ text: String, isError: Bool = false) {
         toastDismissTask?.cancel()
         toastSwipeOffsetY = 0
+        incomingToastIsError = isError
         incomingStatusToast = text
         toastDismissTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 3_200_000_000)
+            try? await Task.sleep(nanoseconds: isError ? 4_500_000_000 : 3_200_000_000)
             guard !Task.isCancelled else { return }
             if incomingStatusToast == text {
                 incomingStatusToast = nil

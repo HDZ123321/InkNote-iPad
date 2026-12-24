@@ -173,11 +173,16 @@ enum HandwritingOCRService {
     }
 
     /// Re-colors light/white ink strokes to high-contrast charcoal black so white-on-dark handwriting
-    /// remains 100% legible when rasterized on white for Apple Vision OCR.
+    /// remains 100% legible when rasterized on white for Apple Vision OCR, while keeping translucent highlighters from obscuring text.
     private static func highContrastDrawingForOCR(_ drawing: PKDrawing, darkCanvas: Bool) -> PKDrawing {
         let darkInk = UIColor(white: 0.08, alpha: 1.0)
         var changed = false
-        let mapped: [PKStroke] = drawing.strokes.map { stroke in
+        let mapped: [PKStroke] = drawing.strokes.compactMap { stroke in
+            if stroke.ink.inkType == .marker {
+                // Keep soft translucent marker highlights out of high-contrast black ink so underlying handwriting remains readable
+                changed = true
+                return nil
+            }
             let lum = colorLuminance(stroke.ink.color)
             if darkCanvas || lum > 0.72 {
                 changed = true
@@ -186,6 +191,9 @@ enum HandwritingOCRService {
                 return copy
             }
             return stroke
+        }
+        if mapped.isEmpty && !drawing.strokes.isEmpty {
+            return drawing
         }
         return changed ? PKDrawing(strokes: mapped) : drawing
     }
@@ -339,7 +347,8 @@ enum MathEvaluator {
     static func evaluateDetailed(_ raw: String) -> EvalResult {
         let normalized = normalizeExpression(raw)
         guard !normalized.isEmpty else { return .syntaxError }
-        var parser = Parser(input: normalized)
+        let useRadians = normalized.lowercased().contains("pi")
+        var parser = Parser(input: normalized, useRadians: useRadians)
         let res = parser.parseExpression()
         switch res {
         case .value(let val):
@@ -375,12 +384,14 @@ enum MathEvaluator {
 
     private struct Parser {
         let chars: [Character]
+        let useRadians: Bool
         var index: Int = 0
         var depth: Int = 0
         private let maxDepth = 64
 
-        init(input: String) {
+        init(input: String, useRadians: Bool = false) {
             self.chars = Array(input)
+            self.useRadians = useRadians
         }
 
         var isAtEnd: Bool { index >= chars.count }
@@ -547,18 +558,21 @@ enum MathEvaluator {
                     guard arg >= 0 else { return .domainError }
                     return .value(sqrt(arg))
                 case "sin":
-                    let norm = ((arg.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
-                    if abs(norm) < 1e-9 || abs(norm - 180.0) < 1e-9 || abs(norm - 360.0) < 1e-9 { return .value(0) }
-                    return .value(sin(arg * Double.pi / 180.0))
+                    let deg = useRadians ? (arg * 180.0 / Double.pi) : arg
+                    let norm = ((deg.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
+                    if abs(norm) < 1e-7 || abs(norm - 180.0) < 1e-7 || abs(norm - 360.0) < 1e-7 { return .value(0) }
+                    return .value(sin(useRadians ? arg : (arg * Double.pi / 180.0)))
                 case "cos":
-                    let norm = ((arg.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
-                    if abs(norm - 90.0) < 1e-9 || abs(norm - 270.0) < 1e-9 { return .value(0) }
-                    return .value(cos(arg * Double.pi / 180.0))
+                    let deg = useRadians ? (arg * 180.0 / Double.pi) : arg
+                    let norm = ((deg.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
+                    if abs(norm - 90.0) < 1e-7 || abs(norm - 270.0) < 1e-7 { return .value(0) }
+                    return .value(cos(useRadians ? arg : (arg * Double.pi / 180.0)))
                 case "tan":
-                    let norm = ((arg.truncatingRemainder(dividingBy: 180.0)) + 180.0).truncatingRemainder(dividingBy: 180.0)
-                    if abs(norm - 90.0) < 1e-9 { return .domainError }
-                    if abs(norm) < 1e-9 || abs(norm - 180.0) < 1e-9 { return .value(0) }
-                    let val = tan(arg * Double.pi / 180.0)
+                    let deg = useRadians ? (arg * 180.0 / Double.pi) : arg
+                    let norm = ((deg.truncatingRemainder(dividingBy: 180.0)) + 180.0).truncatingRemainder(dividingBy: 180.0)
+                    if abs(norm - 90.0) < 1e-7 { return .domainError }
+                    if abs(norm) < 1e-7 || abs(norm - 180.0) < 1e-7 { return .value(0) }
+                    let val = tan(useRadians ? arg : (arg * Double.pi / 180.0))
                     return val.isFinite ? .value(val) : .domainError
                 case "ln":
                     guard arg > 0 else { return .domainError }

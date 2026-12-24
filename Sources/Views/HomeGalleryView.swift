@@ -15,6 +15,10 @@ struct HomeGalleryView: View {
     @State private var isShowingNewDraftSheet = false
     @State private var isShowingFolderSheet = false
     @State private var newFolderName = ""
+    @State private var renamingFolder: DraftFolder? = nil
+    @State private var renameFolderText = ""
+    @State private var deletingFolder: DraftFolder? = nil
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var renamingDraft: Draft?
     @State private var renameText = ""
@@ -109,10 +113,27 @@ struct HomeGalleryView: View {
                                         if !store.folders.isEmpty {
                                             Divider()
                                             ForEach(store.folders) { folder in
-                                                Button {
-                                                    store.selectedFolderId = folder.id
+                                                Menu {
+                                                    Button {
+                                                        store.selectedFolderId = folder.id
+                                                    } label: {
+                                                        Label("筛选此分类", systemImage: store.selectedFolderId == folder.id ? "checkmark" : folder.icon)
+                                                    }
+                                                    Button {
+                                                        renamingFolder = folder
+                                                        renameFolderText = folder.name
+                                                    } label: {
+                                                        Label("重命名分类", systemImage: "pencil")
+                                                    }
+                                                    Button(role: .destructive) {
+                                                        deletingFolder = folder
+                                                    } label: {
+                                                        Label("删除分类", systemImage: "trash")
+                                                    }
                                                 } label: {
                                                     Label(folder.name, systemImage: store.selectedFolderId == folder.id ? "checkmark" : folder.icon)
+                                                } primaryAction: {
+                                                    store.selectedFolderId = folder.id
                                                 }
                                             }
                                         }
@@ -166,18 +187,53 @@ struct HomeGalleryView: View {
 
                     // Batch selection glass bar
                     if isSelectMode {
+                        let allDisplayedIds = Set(displayedDrafts.map(\.id))
+                        let allSelected = !allDisplayedIds.isEmpty && allDisplayedIds.isSubset(of: selectedIds)
+                        let selectedDraftsList = displayedDrafts.filter { selectedIds.contains($0.id) }
+                        let allSelectedFavorited = !selectedDraftsList.isEmpty && selectedDraftsList.allSatisfy(\.isFavorite)
+
                         HStack(spacing: 14) {
                             Text("已选择 \(selectedIds.count) 项")
                                 .font(.subheadline.weight(.semibold))
+                                .monospacedDigit()
+
+                            Button(allSelected ? "取消全选" : "全选") {
+                                if allSelected {
+                                    selectedIds.removeAll()
+                                } else {
+                                    selectedIds = allDisplayedIds
+                                }
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .disabled(allDisplayedIds.isEmpty)
+
                             Spacer()
-                            if store.homeTab != .trash {
-                                Button("收藏") {
-                                    for id in selectedIds { store.toggleFavorite(draftId: id) }
+
+                            if store.homeTab == .trash {
+                                Button("还原") {
+                                    let count = selectedIds.count
+                                    for id in selectedIds {
+                                        store.restoreFromTrash(draftId: id)
+                                    }
+                                    selectedIds.removeAll()
+                                    isSelectMode = false
+                                    if count > 0 {
+                                        toastMessage = "已还原 \(count) 份草稿"
+                                    }
+                                }
+                                .disabled(selectedIds.isEmpty)
+                            } else {
+                                Button(allSelectedFavorited ? "取消收藏" : "收藏") {
+                                    let targetFav = !allSelectedFavorited
+                                    for d in selectedDraftsList where d.isFavorite != targetFav {
+                                        store.toggleFavorite(draftId: d.id)
+                                    }
                                     selectedIds.removeAll()
                                     isSelectMode = false
                                 }
-                                .disabled(selectedIds.isEmpty)
+                                .disabled(selectedDraftsList.isEmpty)
                             }
+
                             Button(store.homeTab == .trash ? "永久删除" : "移到废纸篓", role: .destructive) {
                                 if store.homeTab == .trash {
                                     isConfirmingBatchPermanentDelete = true
@@ -329,13 +385,12 @@ struct HomeGalleryView: View {
                                                     .foregroundStyle(isRowSelected ? Color.accentColor : .secondary)
                                             }
 
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .fill(draft.canvasTheme.color)
-                                                .frame(width: 50, height: 50)
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: 12)
-                                                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                                                )
+                                            DraftListThumbnailView(
+                                                draft: draft,
+                                                cachedThumbnail: store.cachedThumbnailImage(for: draft.id),
+                                                loadThumbnailAsync: { await store.loadThumbnailImageAsync(for: draft.id) },
+                                                thumbVersion: store.thumbnailVersion[draft.id] ?? 0
+                                            )
 
                                             VStack(alignment: .leading, spacing: 4) {
                                                 HStack(spacing: 6) {
@@ -470,6 +525,15 @@ struct HomeGalleryView: View {
             isSelectMode = false
             selectedIds.removeAll()
         }
+        .onChange(of: store.searchText) { _, _ in
+            pruneHiddenSelections()
+        }
+        .onChange(of: store.selectedKindFilter) { _, _ in
+            pruneHiddenSelections()
+        }
+        .onChange(of: store.selectedFolderId) { _, _ in
+            pruneHiddenSelections()
+        }
         .confirmationDialog(
             "废纸篓中的草稿「\(trashActionDraft?.displayTitle ?? "")」",
             isPresented: Binding(
@@ -573,6 +637,35 @@ struct HomeGalleryView: View {
                 store.selectedFolderId = f.id
             }
         }
+        .alert("重命名分类", isPresented: Binding(
+            get: { renamingFolder != nil },
+            set: { if !$0 { renamingFolder = nil } }
+        )) {
+            TextField("分类名称", text: $renameFolderText)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                if let folder = renamingFolder {
+                    store.renameFolder(folder.id, newName: renameFolderText)
+                }
+            }
+        }
+        .confirmationDialog(
+            "确定删除分类「\(deletingFolder?.name ?? "")」吗？",
+            isPresented: Binding(
+                get: { deletingFolder != nil },
+                set: { if !$0 { deletingFolder = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let folder = deletingFolder {
+                Button("删除分类", role: .destructive) {
+                    store.deleteFolder(folder.id)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("分类下的草稿不会被删除，将自动归入「全部」。")
+        }
         .alert("重命名草稿", isPresented: Binding(
             get: { renamingDraft != nil },
             set: { if !$0 { renamingDraft = nil } }
@@ -655,7 +748,8 @@ struct HomeGalleryView: View {
                 Spacer(minLength: 8)
 
                 // Right Liquid Glass Controls: Select, 导入, +, 搜索
-                HStack(spacing: 10) {
+                let isCompactWidth = (horizontalSizeClass == .compact)
+                HStack(spacing: isCompactWidth ? 6 : 10) {
                     Button {
                         withAnimation(InkMotion.popover) {
                             isSelectMode.toggle()
@@ -663,10 +757,10 @@ struct HomeGalleryView: View {
                         }
                     } label: {
                         Image(systemName: isSelectMode ? "checkmark.circle.fill" : "checkmark.circle")
-                            .font(.system(size: 18, weight: .semibold))
+                            .font(.system(size: isCompactWidth ? 16 : 18, weight: .semibold))
                             .symbolRenderingMode(.hierarchical)
                             .foregroundStyle(isSelectMode ? Color.accentColor : .primary)
-                            .frame(width: 48, height: 48)
+                            .frame(width: isCompactWidth ? 40 : 48, height: isCompactWidth ? 40 : 48)
                             .contentShape(Circle())
                             .liquidGlassCircle(interactive: false, tint: isSelectMode ? .accentColor : nil)
                     }
@@ -675,13 +769,23 @@ struct HomeGalleryView: View {
                     Button {
                         isShowingImporter = true
                     } label: {
-                        Text("导入")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 20)
-                            .frame(height: 48)
-                            .contentShape(Capsule())
-                            .liquidGlassPill(interactive: false)
+                        if isCompactWidth {
+                            Image(systemName: "square.and.arrow.down")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 40, height: 40)
+                                .contentShape(Circle())
+                                .liquidGlassCircle(interactive: false)
+                        } else {
+                            Text("导入")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 18)
+                                .frame(height: 48)
+                                .contentShape(Capsule())
+                                .liquidGlassPill(interactive: false)
+                        }
                     }
                     .buttonStyle(.liquidGlassPress)
                     .disabled(isImportingDocument)
@@ -772,9 +876,9 @@ struct HomeGalleryView: View {
                         }
                     }
                     .animation(InkMotion.glassPress, value: store.searchText.isEmpty)
-                    .padding(.horizontal, 16)
-                    .frame(minWidth: 130, idealWidth: 210, maxWidth: 220)
-                    .frame(height: 48)
+                    .padding(.horizontal, isCompactWidth ? 11 : 16)
+                    .frame(minWidth: isCompactWidth ? 96 : 130, idealWidth: isCompactWidth ? 132 : 210, maxWidth: isCompactWidth ? 160 : 220)
+                    .frame(height: isCompactWidth ? 40 : 48)
                     .liquidGlassPill(interactive: false)
                 }
             }
@@ -826,15 +930,23 @@ struct HomeGalleryView: View {
     private func glassFilterLabel(_ text: String) -> some View {
         HStack(spacing: 5) {
             Text(text)
+                .lineLimit(1)
             Image(systemName: "chevron.up.chevron.down")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
         .font(.subheadline.weight(.medium))
         .foregroundStyle(.primary)
-        .padding(.horizontal, 15)
+        .padding(.horizontal, 14)
         .frame(height: 40)
+        .fixedSize(horizontal: true, vertical: false)
         .liquidGlassPill(interactive: false)
+    }
+
+    private func pruneHiddenSelections() {
+        guard isSelectMode, !selectedIds.isEmpty else { return }
+        let visibleIds = Set(store.filteredDrafts.map(\.id))
+        selectedIds.formIntersection(visibleIds)
     }
 
     private var activeFolderName: String {
@@ -1080,7 +1192,42 @@ private struct DraftGridCard: View {
             .buttonStyle(.plain)
         }
         .task(id: "\(draft.id.uuidString)-\(thumbVersion)") {
-            if let img = await loadThumbnailAsync(), !Task.isCancelled {
+            let img = await loadThumbnailAsync()
+            if !Task.isCancelled {
+                loadedThumbnail = img
+            }
+        }
+    }
+}
+
+private struct DraftListThumbnailView: View {
+    let draft: Draft
+    let cachedThumbnail: UIImage?
+    let loadThumbnailAsync: () async -> UIImage?
+    let thumbVersion: Int
+
+    @State private var loadedThumbnail: UIImage? = nil
+
+    var body: some View {
+        let activeThumbnail = loadedThumbnail ?? cachedThumbnail
+        Group {
+            if let activeThumbnail {
+                Image(uiImage: activeThumbnail)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                draft.canvasTheme.color
+            }
+        }
+        .frame(width: 50, height: 50)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+        .task(id: "\(draft.id.uuidString)-\(thumbVersion)") {
+            let img = await loadThumbnailAsync()
+            if !Task.isCancelled {
                 loadedThumbnail = img
             }
         }

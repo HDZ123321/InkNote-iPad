@@ -389,7 +389,7 @@ struct CanvasImageItem: Identifiable, Codable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        fileName = try c.decode(String.self, forKey: .fileName)
+        fileName = (try? c.decodeIfPresent(String.self, forKey: .fileName)) ?? ""
         x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 1200
         y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 1200
         width = try c.decodeIfPresent(Double.self, forKey: .width) ?? 320
@@ -554,6 +554,7 @@ struct CanvasShapeItem: Identifiable, Codable, Hashable {
     var strokeColorHex: String = "#007AFF"
     var fillOpacity: Double = 0.14
     var label: String = ""
+    var rotationDegrees: Double = 0
 
     init(
         id: UUID = UUID(),
@@ -564,7 +565,8 @@ struct CanvasShapeItem: Identifiable, Codable, Hashable {
         height: Double = 110,
         strokeColorHex: String = "#007AFF",
         fillOpacity: Double = 0.14,
-        label: String = ""
+        label: String = "",
+        rotationDegrees: Double = 0
     ) {
         self.id = id
         self.kind = kind
@@ -575,19 +577,21 @@ struct CanvasShapeItem: Identifiable, Codable, Hashable {
         self.strokeColorHex = strokeColorHex
         self.fillOpacity = fillOpacity
         self.label = label
+        self.rotationDegrees = rotationDegrees
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
         kind = (try? c.decodeIfPresent(CanvasShapeKind.self, forKey: .kind)) ?? .roundedRect
-        x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 1200
-        y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 1200
-        width = try c.decodeIfPresent(Double.self, forKey: .width) ?? 180
-        height = try c.decodeIfPresent(Double.self, forKey: .height) ?? 110
-        strokeColorHex = try c.decodeIfPresent(String.self, forKey: .strokeColorHex) ?? "#007AFF"
-        fillOpacity = try c.decodeIfPresent(Double.self, forKey: .fillOpacity) ?? 0.14
-        label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
+        x = (try? c.decodeIfPresent(Double.self, forKey: .x)) ?? 1200
+        y = (try? c.decodeIfPresent(Double.self, forKey: .y)) ?? 1200
+        width = (try? c.decodeIfPresent(Double.self, forKey: .width)) ?? 180
+        height = (try? c.decodeIfPresent(Double.self, forKey: .height)) ?? 110
+        strokeColorHex = (try? c.decodeIfPresent(String.self, forKey: .strokeColorHex)) ?? "#007AFF"
+        fillOpacity = (try? c.decodeIfPresent(Double.self, forKey: .fillOpacity)) ?? 0.14
+        label = (try? c.decodeIfPresent(String.self, forKey: .label)) ?? ""
+        rotationDegrees = (try? c.decodeIfPresent(Double.self, forKey: .rotationDegrees)) ?? 0
     }
 }
 
@@ -888,7 +892,7 @@ struct MindMapCanvasItem: Identifiable, Codable, Hashable {
         y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 1200
         scale = try c.decodeIfPresent(Double.self, forKey: .scale) ?? 1.0
         themeStyle = try c.decodeIfPresent(String.self, forKey: .themeStyle) ?? "minimal"
-        root = try c.decode(MindMapNode.self, forKey: .root)
+        root = (try? c.decodeIfPresent(MindMapNode.self, forKey: .root)) ?? MindMapNode(title: "未命名导图", colorHex: "#1C1C1E", fontSize: 24, isBold: true)
     }
 
     static func defaultMap(at x: Double, y: Double) -> MindMapCanvasItem {
@@ -1516,40 +1520,40 @@ struct Draft: Identifiable, Codable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        folderId = try c.decodeIfPresent(UUID.self, forKey: .folderId)
-        kind = try c.decodeIfPresent(DraftKind.self, forKey: .kind) ?? .infinite
-        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "未命名"
-        isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
-        deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
-        canvasTheme = try c.decodeIfPresent(CanvasTheme.self, forKey: .canvasTheme) ?? .eyeCareGreen
-        paperStyle = try c.decodeIfPresent(PaperStyle.self, forKey: .paperStyle) ?? .blank
-        sizePreset = try c.decodeIfPresent(CanvasSizePreset.self, forKey: .sizePreset) ?? (kind == .vertical ? .verticalInfinite : .infinite)
-        canvasWidth = try c.decodeIfPresent(Double.self, forKey: .canvasWidth) ?? 3200
-        canvasHeight = try c.decodeIfPresent(Double.self, forKey: .canvasHeight) ?? 3200
-        textItems = try c.decodeIfPresent([CanvasTextItem].self, forKey: .textItems) ?? []
-        imageItems = try c.decodeIfPresent([CanvasImageItem].self, forKey: .imageItems) ?? []
-        fileCardItems = try c.decodeIfPresent([CanvasFileCardItem].self, forKey: .fileCardItems) ?? []
-        tapeItems = try c.decodeIfPresent([CanvasTapeItem].self, forKey: .tapeItems) ?? []
-        shapeItems = try c.decodeIfPresent([CanvasShapeItem].self, forKey: .shapeItems) ?? []
-        tableItems = try c.decodeIfPresent([CanvasTableItem].self, forKey: .tableItems) ?? []
-        stickerItems = try c.decodeIfPresent([CanvasStickerItem].self, forKey: .stickerItems) ?? []
-        webCardItems = try c.decodeIfPresent([CanvasWebCardItem].self, forKey: .webCardItems) ?? []
-        formulaItems = try c.decodeIfPresent([CanvasFormulaItem].self, forKey: .formulaItems) ?? []
-        mindMaps = try c.decodeIfPresent([MindMapCanvasItem].self, forKey: .mindMaps) ?? []
-        bookmarks = try c.decodeIfPresent([DraftBookmark].self, forKey: .bookmarks) ?? []
-        recordings = try c.decodeIfPresent([AudioRecordingItem].self, forKey: .recordings) ?? []
-        pdfFileName = try c.decodeIfPresent(String.self, forKey: .pdfFileName)
-        pages = try c.decodeIfPresent([DraftPage].self, forKey: .pages) ?? []
-        documentMarkdown = try c.decodeIfPresent(String.self, forKey: .documentMarkdown) ?? ""
-        lastViewportCenterX = try c.decodeIfPresent(Double.self, forKey: .lastViewportCenterX)
-        lastViewportCenterY = try c.decodeIfPresent(Double.self, forKey: .lastViewportCenterY)
-        lastZoomScale = try c.decodeIfPresent(Double.self, forKey: .lastZoomScale)
-        recognizedText = try c.decodeIfPresent(String.self, forKey: .recognizedText) ?? ""
-        aiChatHistory = try c.decodeIfPresent([AIMessage].self, forKey: .aiChatHistory) ?? []
-        doubaoChatHistory = try c.decodeIfPresent([AIMessage].self, forKey: .doubaoChatHistory) ?? []
-        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
-        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
+        folderId = try? c.decodeIfPresent(UUID.self, forKey: .folderId)
+        kind = (try? c.decodeIfPresent(DraftKind.self, forKey: .kind)) ?? .infinite
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? "未命名"
+        isFavorite = (try? c.decodeIfPresent(Bool.self, forKey: .isFavorite)) ?? false
+        deletedAt = try? c.decodeIfPresent(Date.self, forKey: .deletedAt)
+        canvasTheme = (try? c.decodeIfPresent(CanvasTheme.self, forKey: .canvasTheme)) ?? .eyeCareGreen
+        paperStyle = (try? c.decodeIfPresent(PaperStyle.self, forKey: .paperStyle)) ?? .blank
+        sizePreset = (try? c.decodeIfPresent(CanvasSizePreset.self, forKey: .sizePreset)) ?? (kind == .vertical ? .verticalInfinite : .infinite)
+        canvasWidth = (try? c.decodeIfPresent(Double.self, forKey: .canvasWidth)) ?? 3200
+        canvasHeight = (try? c.decodeIfPresent(Double.self, forKey: .canvasHeight)) ?? 3200
+        textItems = c.decodeLossyArray(forKey: .textItems)
+        imageItems = c.decodeLossyArray(forKey: .imageItems)
+        fileCardItems = c.decodeLossyArray(forKey: .fileCardItems)
+        tapeItems = c.decodeLossyArray(forKey: .tapeItems)
+        shapeItems = c.decodeLossyArray(forKey: .shapeItems)
+        tableItems = c.decodeLossyArray(forKey: .tableItems)
+        stickerItems = c.decodeLossyArray(forKey: .stickerItems)
+        webCardItems = c.decodeLossyArray(forKey: .webCardItems)
+        formulaItems = c.decodeLossyArray(forKey: .formulaItems)
+        mindMaps = c.decodeLossyArray(forKey: .mindMaps)
+        bookmarks = c.decodeLossyArray(forKey: .bookmarks)
+        recordings = c.decodeLossyArray(forKey: .recordings)
+        pdfFileName = try? c.decodeIfPresent(String.self, forKey: .pdfFileName)
+        pages = c.decodeLossyArray(forKey: .pages)
+        documentMarkdown = (try? c.decodeIfPresent(String.self, forKey: .documentMarkdown)) ?? ""
+        lastViewportCenterX = try? c.decodeIfPresent(Double.self, forKey: .lastViewportCenterX)
+        lastViewportCenterY = try? c.decodeIfPresent(Double.self, forKey: .lastViewportCenterY)
+        lastZoomScale = try? c.decodeIfPresent(Double.self, forKey: .lastZoomScale)
+        recognizedText = (try? c.decodeIfPresent(String.self, forKey: .recognizedText)) ?? ""
+        aiChatHistory = c.decodeLossyArray(forKey: .aiChatHistory)
+        doubaoChatHistory = c.decodeLossyArray(forKey: .doubaoChatHistory)
+        createdAt = (try? c.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date()
+        updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? Date()
     }
 }
 
@@ -1932,8 +1936,8 @@ struct AppSettings: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppSettings()
-        let decodedPencilOnly = try c.decodeIfPresent(Bool.self, forKey: .pencilOnly) ?? d.pencilOnly
-        let decodedStylusMode = try c.decodeIfPresent(StylusInputMode.self, forKey: .stylusInputMode)
+        let decodedPencilOnly = (try? c.decodeIfPresent(Bool.self, forKey: .pencilOnly)) ?? d.pencilOnly
+        let decodedStylusMode = try? c.decodeIfPresent(StylusInputMode.self, forKey: .stylusInputMode)
         if let mode = decodedStylusMode {
             stylusInputMode = mode
             pencilOnly = (mode == .applePencilOnly)
@@ -1941,82 +1945,87 @@ struct AppSettings: Codable, Equatable {
             pencilOnly = decodedPencilOnly
             stylusInputMode = decodedPencilOnly ? .applePencilOnly : .fingerAndStylus
         }
-        defaultCanvasTheme = try c.decodeIfPresent(CanvasTheme.self, forKey: .defaultCanvasTheme) ?? d.defaultCanvasTheme
-        defaultPaperStyle = try c.decodeIfPresent(PaperStyle.self, forKey: .defaultPaperStyle) ?? d.defaultPaperStyle
-        appearanceMode = try c.decodeIfPresent(AppAppearanceMode.self, forKey: .appearanceMode) ?? d.appearanceMode
-        showStatusBar = try c.decodeIfPresent(Bool.self, forKey: .showStatusBar) ?? d.showStatusBar
-        showPenBox = try c.decodeIfPresent(Bool.self, forKey: .showPenBox) ?? d.showPenBox
-        penBoxStyle = try c.decodeIfPresent(PenBoxVisualStyle.self, forKey: .penBoxStyle) ?? d.penBoxStyle
-        toolbarCornerStyle = try c.decodeIfPresent(ToolbarCornerStyle.self, forKey: .toolbarCornerStyle) ?? d.toolbarCornerStyle
-        liquidGlassStyle = try c.decodeIfPresent(LiquidGlassQualityMode.self, forKey: .liquidGlassStyle) ?? d.liquidGlassStyle
-        glassChromaticRim = try c.decodeIfPresent(Bool.self, forKey: .glassChromaticRim) ?? d.glassChromaticRim
-        glassInteractivePhysics = try c.decodeIfPresent(Bool.self, forKey: .glassInteractivePhysics) ?? d.glassInteractivePhysics
-        glassMotionTiltHighlight = try c.decodeIfPresent(Bool.self, forKey: .glassMotionTiltHighlight) ?? d.glassMotionTiltHighlight
-        showNativePencilBar = try c.decodeIfPresent(Bool.self, forKey: .showNativePencilBar) ?? d.showNativePencilBar
-        perfectShapeEnabled = try c.decodeIfPresent(Bool.self, forKey: .perfectShapeEnabled) ?? d.perfectShapeEnabled
-        handwritingBeautify = try c.decodeIfPresent(Bool.self, forKey: .handwritingBeautify) ?? d.handwritingBeautify
-        markerBlendMode = try c.decodeIfPresent(Bool.self, forKey: .markerBlendMode) ?? d.markerBlendMode
-        scribbleEraseMode = try c.decodeIfPresent(ScribbleEraseMode.self, forKey: .scribbleEraseMode) ?? d.scribbleEraseMode
-        eraserAutoDeselect = try c.decodeIfPresent(Bool.self, forKey: .eraserAutoDeselect) ?? d.eraserAutoDeselect
-        eraserMode = try c.decodeIfPresent(EraserBehaviorMode.self, forKey: .eraserMode) ?? d.eraserMode
-        eraserWidth = try c.decodeIfPresent(Double.self, forKey: .eraserWidth) ?? d.eraserWidth
-        eraserAnimationEnabled = try c.decodeIfPresent(Bool.self, forKey: .eraserAnimationEnabled) ?? d.eraserAnimationEnabled
-        toolConfigs = try c.decodeIfPresent([String: ToolBrushConfig].self, forKey: .toolConfigs) ?? d.toolConfigs
-        squeezeTempErase = try c.decodeIfPresent(Bool.self, forKey: .squeezeTempErase) ?? d.squeezeTempErase
-        handwritingFont = try c.decodeIfPresent(HandwritingFontChoice.self, forKey: .handwritingFont) ?? d.handwritingFont
-        smartFontSizeAlign = try c.decodeIfPresent(Bool.self, forKey: .smartFontSizeAlign) ?? d.smartFontSizeAlign
-        defaultFontSize = try c.decodeIfPresent(Double.self, forKey: .defaultFontSize) ?? d.defaultFontSize
-        undoGesture = try c.decodeIfPresent(UndoGestureMode.self, forKey: .undoGesture) ?? d.undoGesture
-        presentationTouchDots = try c.decodeIfPresent(Bool.self, forKey: .presentationTouchDots) ?? d.presentationTouchDots
-        lockScaleRatio = try c.decodeIfPresent(Bool.self, forKey: .lockScaleRatio) ?? d.lockScaleRatio
-        scrollSensitivity = try c.decodeIfPresent(CanvasScrollSensitivity.self, forKey: .scrollSensitivity) ?? d.scrollSensitivity
-        keepScreenAwake = try c.decodeIfPresent(Bool.self, forKey: .keepScreenAwake) ?? d.keepScreenAwake
-        showZoomBadge = try c.decodeIfPresent(Bool.self, forKey: .showZoomBadge) ?? d.showZoomBadge
-        autoAlignSnap = try c.decodeIfPresent(Bool.self, forKey: .autoAlignSnap) ?? d.autoAlignSnap
-        showAlignmentGuides = try c.decodeIfPresent(Bool.self, forKey: .showAlignmentGuides) ?? d.showAlignmentGuides
-        mediaRoundedCorners = try c.decodeIfPresent(Bool.self, forKey: .mediaRoundedCorners) ?? d.mediaRoundedCorners
-        compressImagesInfinite = try c.decodeIfPresent(Bool.self, forKey: .compressImagesInfinite) ?? d.compressImagesInfinite
-        compressImagesNotes = try c.decodeIfPresent(Bool.self, forKey: .compressImagesNotes) ?? d.compressImagesNotes
-        gifPauseByDefault = try c.decodeIfPresent(Bool.self, forKey: .gifPauseByDefault) ?? d.gifPauseByDefault
+        defaultCanvasTheme = (try? c.decodeIfPresent(CanvasTheme.self, forKey: .defaultCanvasTheme)) ?? d.defaultCanvasTheme
+        defaultPaperStyle = (try? c.decodeIfPresent(PaperStyle.self, forKey: .defaultPaperStyle)) ?? d.defaultPaperStyle
+        appearanceMode = (try? c.decodeIfPresent(AppAppearanceMode.self, forKey: .appearanceMode)) ?? d.appearanceMode
+        showStatusBar = (try? c.decodeIfPresent(Bool.self, forKey: .showStatusBar)) ?? d.showStatusBar
+        showPenBox = (try? c.decodeIfPresent(Bool.self, forKey: .showPenBox)) ?? d.showPenBox
+        penBoxStyle = (try? c.decodeIfPresent(PenBoxVisualStyle.self, forKey: .penBoxStyle)) ?? d.penBoxStyle
+        toolbarCornerStyle = (try? c.decodeIfPresent(ToolbarCornerStyle.self, forKey: .toolbarCornerStyle)) ?? d.toolbarCornerStyle
+        liquidGlassStyle = (try? c.decodeIfPresent(LiquidGlassQualityMode.self, forKey: .liquidGlassStyle)) ?? d.liquidGlassStyle
+        glassChromaticRim = (try? c.decodeIfPresent(Bool.self, forKey: .glassChromaticRim)) ?? d.glassChromaticRim
+        glassInteractivePhysics = (try? c.decodeIfPresent(Bool.self, forKey: .glassInteractivePhysics)) ?? d.glassInteractivePhysics
+        glassMotionTiltHighlight = (try? c.decodeIfPresent(Bool.self, forKey: .glassMotionTiltHighlight)) ?? d.glassMotionTiltHighlight
+        showNativePencilBar = (try? c.decodeIfPresent(Bool.self, forKey: .showNativePencilBar)) ?? d.showNativePencilBar
+        perfectShapeEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .perfectShapeEnabled)) ?? d.perfectShapeEnabled
+        handwritingBeautify = (try? c.decodeIfPresent(Bool.self, forKey: .handwritingBeautify)) ?? d.handwritingBeautify
+        markerBlendMode = (try? c.decodeIfPresent(Bool.self, forKey: .markerBlendMode)) ?? d.markerBlendMode
+        scribbleEraseMode = (try? c.decodeIfPresent(ScribbleEraseMode.self, forKey: .scribbleEraseMode)) ?? d.scribbleEraseMode
+        eraserAutoDeselect = (try? c.decodeIfPresent(Bool.self, forKey: .eraserAutoDeselect)) ?? d.eraserAutoDeselect
+        eraserMode = (try? c.decodeIfPresent(EraserBehaviorMode.self, forKey: .eraserMode)) ?? d.eraserMode
+        eraserWidth = (try? c.decodeIfPresent(Double.self, forKey: .eraserWidth)) ?? d.eraserWidth
+        eraserAnimationEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .eraserAnimationEnabled)) ?? d.eraserAnimationEnabled
+        if let decodedTools = try? c.decodeIfPresent([String: ToolBrushConfig].self, forKey: .toolConfigs) {
+            toolConfigs = d.toolConfigs.merging(decodedTools) { _, new in new }
+        } else {
+            toolConfigs = d.toolConfigs
+        }
+        squeezeTempErase = (try? c.decodeIfPresent(Bool.self, forKey: .squeezeTempErase)) ?? d.squeezeTempErase
+        handwritingFont = (try? c.decodeIfPresent(HandwritingFontChoice.self, forKey: .handwritingFont)) ?? d.handwritingFont
+        smartFontSizeAlign = (try? c.decodeIfPresent(Bool.self, forKey: .smartFontSizeAlign)) ?? d.smartFontSizeAlign
+        defaultFontSize = (try? c.decodeIfPresent(Double.self, forKey: .defaultFontSize)) ?? d.defaultFontSize
+        undoGesture = (try? c.decodeIfPresent(UndoGestureMode.self, forKey: .undoGesture)) ?? d.undoGesture
+        presentationTouchDots = (try? c.decodeIfPresent(Bool.self, forKey: .presentationTouchDots)) ?? d.presentationTouchDots
+        lockScaleRatio = (try? c.decodeIfPresent(Bool.self, forKey: .lockScaleRatio)) ?? d.lockScaleRatio
+        scrollSensitivity = (try? c.decodeIfPresent(CanvasScrollSensitivity.self, forKey: .scrollSensitivity)) ?? d.scrollSensitivity
+        keepScreenAwake = (try? c.decodeIfPresent(Bool.self, forKey: .keepScreenAwake)) ?? d.keepScreenAwake
+        showZoomBadge = (try? c.decodeIfPresent(Bool.self, forKey: .showZoomBadge)) ?? d.showZoomBadge
+        autoAlignSnap = (try? c.decodeIfPresent(Bool.self, forKey: .autoAlignSnap)) ?? d.autoAlignSnap
+        showAlignmentGuides = (try? c.decodeIfPresent(Bool.self, forKey: .showAlignmentGuides)) ?? d.showAlignmentGuides
+        mediaRoundedCorners = (try? c.decodeIfPresent(Bool.self, forKey: .mediaRoundedCorners)) ?? d.mediaRoundedCorners
+        compressImagesInfinite = (try? c.decodeIfPresent(Bool.self, forKey: .compressImagesInfinite)) ?? d.compressImagesInfinite
+        compressImagesNotes = (try? c.decodeIfPresent(Bool.self, forKey: .compressImagesNotes)) ?? d.compressImagesNotes
+        gifPauseByDefault = (try? c.decodeIfPresent(Bool.self, forKey: .gifPauseByDefault)) ?? d.gifPauseByDefault
         scanLayoutDirection = (try? c.decodeIfPresent(ScanLayoutDirection.self, forKey: .scanLayoutDirection)) ?? d.scanLayoutDirection
-        askImportLayoutDirection = try c.decodeIfPresent(Bool.self, forKey: .askImportLayoutDirection) ?? d.askImportLayoutDirection
-        defaultPDFImportAsCanvas = try c.decodeIfPresent(Bool.self, forKey: .defaultPDFImportAsCanvas) ?? d.defaultPDFImportAsCanvas
-        aiBaseURL = try c.decodeIfPresent(String.self, forKey: .aiBaseURL) ?? d.aiBaseURL
-        aiAPIKey = try c.decodeIfPresent(String.self, forKey: .aiAPIKey) ?? d.aiAPIKey
-        aiModel = try c.decodeIfPresent(String.self, forKey: .aiModel) ?? d.aiModel
-        aiReplyStyle = try c.decodeIfPresent(AIReplyStyle.self, forKey: .aiReplyStyle) ?? d.aiReplyStyle
-        aiLassoReferenceMode = try c.decodeIfPresent(LassoReferenceMode.self, forKey: .aiLassoReferenceMode) ?? d.aiLassoReferenceMode
-        aiOutlineMaxDepth = try c.decodeIfPresent(Int.self, forKey: .aiOutlineMaxDepth) ?? d.aiOutlineMaxDepth
-        aiDisabledActions = try c.decodeIfPresent([String].self, forKey: .aiDisabledActions) ?? d.aiDisabledActions
-        preferredAIMode = try c.decodeIfPresent(AIAssistantMode.self, forKey: .preferredAIMode) ?? d.preferredAIMode
-        aiStreamingEnabled = try c.decodeIfPresent(Bool.self, forKey: .aiStreamingEnabled) ?? d.aiStreamingEnabled
-        aiVisionEnabled = try c.decodeIfPresent(Bool.self, forKey: .aiVisionEnabled) ?? d.aiVisionEnabled
-        aiDefaultLayoutMode = try c.decodeIfPresent(AIPanelLayoutMode.self, forKey: .aiDefaultLayoutMode) ?? d.aiDefaultLayoutMode
-        aiSideDockWidth = try c.decodeIfPresent(Double.self, forKey: .aiSideDockWidth) ?? d.aiSideDockWidth
-        favoriteInkColors = try c.decodeIfPresent([String].self, forKey: .favoriteInkColors) ?? d.favoriteInkColors
-        let decodedDoubaoPrompt = try c.decodeIfPresent(String.self, forKey: .doubaoCustomPrompt) ?? d.doubaoCustomPrompt
+        askImportLayoutDirection = (try? c.decodeIfPresent(Bool.self, forKey: .askImportLayoutDirection)) ?? d.askImportLayoutDirection
+        defaultPDFImportAsCanvas = (try? c.decodeIfPresent(Bool.self, forKey: .defaultPDFImportAsCanvas)) ?? d.defaultPDFImportAsCanvas
+        aiBaseURL = (try? c.decodeIfPresent(String.self, forKey: .aiBaseURL)) ?? d.aiBaseURL
+        aiAPIKey = (try? c.decodeIfPresent(String.self, forKey: .aiAPIKey)) ?? d.aiAPIKey
+        aiModel = (try? c.decodeIfPresent(String.self, forKey: .aiModel)) ?? d.aiModel
+        aiReplyStyle = (try? c.decodeIfPresent(AIReplyStyle.self, forKey: .aiReplyStyle)) ?? d.aiReplyStyle
+        aiLassoReferenceMode = (try? c.decodeIfPresent(LassoReferenceMode.self, forKey: .aiLassoReferenceMode)) ?? d.aiLassoReferenceMode
+        aiOutlineMaxDepth = (try? c.decodeIfPresent(Int.self, forKey: .aiOutlineMaxDepth)) ?? d.aiOutlineMaxDepth
+        aiDisabledActions = (try? c.decodeIfPresent([String].self, forKey: .aiDisabledActions)) ?? d.aiDisabledActions
+        preferredAIMode = (try? c.decodeIfPresent(AIAssistantMode.self, forKey: .preferredAIMode)) ?? d.preferredAIMode
+        aiStreamingEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .aiStreamingEnabled)) ?? d.aiStreamingEnabled
+        aiVisionEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .aiVisionEnabled)) ?? d.aiVisionEnabled
+        aiDefaultLayoutMode = (try? c.decodeIfPresent(AIPanelLayoutMode.self, forKey: .aiDefaultLayoutMode)) ?? d.aiDefaultLayoutMode
+        aiSideDockWidth = (try? c.decodeIfPresent(Double.self, forKey: .aiSideDockWidth)) ?? d.aiSideDockWidth
+        favoriteInkColors = (try? c.decodeIfPresent([String].self, forKey: .favoriteInkColors)) ?? d.favoriteInkColors
+        let decodedDoubaoPrompt = (try? c.decodeIfPresent(String.self, forKey: .doubaoCustomPrompt)) ?? d.doubaoCustomPrompt
         if decodedDoubaoPrompt.hasPrefix("你现在作为 iPad 笔记软件 InkNote 的结构化学习引擎")
             && !decodedDoubaoPrompt.contains("\\frac{分子}{分母}") {
             doubaoCustomPrompt = AppSettings.defaultDoubaoAdaptationPrompt
         } else {
             doubaoCustomPrompt = decodedDoubaoPrompt
         }
-        doubaoUseDesktopUA = try c.decodeIfPresent(Bool.self, forKey: .doubaoUseDesktopUA) ?? d.doubaoUseDesktopUA
-        doubaoNativeUIMode = try c.decodeIfPresent(Bool.self, forKey: .doubaoNativeUIMode) ?? d.doubaoNativeUIMode
-        mindMapConnectorStyle = try c.decodeIfPresent(MindMapConnectorStyle.self, forKey: .mindMapConnectorStyle) ?? d.mindMapConnectorStyle
-        mindMapNewNodeStyle = try c.decodeIfPresent(MindMapNewNodeStyle.self, forKey: .mindMapNewNodeStyle) ?? d.mindMapNewNodeStyle
-        mindMapDensity = try c.decodeIfPresent(MindMapDensity.self, forKey: .mindMapDensity) ?? d.mindMapDensity
-        mindMapShowConnectors = try c.decodeIfPresent(Bool.self, forKey: .mindMapShowConnectors) ?? d.mindMapShowConnectors
-        ocrInfiniteEnabled = try c.decodeIfPresent(Bool.self, forKey: .ocrInfiniteEnabled) ?? d.ocrInfiniteEnabled
-        ocrNotesEnabled = try c.decodeIfPresent(Bool.self, forKey: .ocrNotesEnabled) ?? d.ocrNotesEnabled
-        showRulerTool = try c.decodeIfPresent(Bool.self, forKey: .showRulerTool) ?? d.showRulerTool
-        enablePPTView = try c.decodeIfPresent(Bool.self, forKey: .enablePPTView) ?? d.enablePPTView
-        customStickers = try c.decodeIfPresent([CustomStickerPreset].self, forKey: .customStickers) ?? d.customStickers
-        favoritePaperStyles = try c.decodeIfPresent([PaperStyle].self, forKey: .favoritePaperStyles) ?? d.favoritePaperStyles
-        performanceProfile = try c.decodeIfPresent(PerformanceProfileMode.self, forKey: .performanceProfile) ?? d.performanceProfile
-        autoThermalThrottle = try c.decodeIfPresent(Bool.self, forKey: .autoThermalThrottle) ?? d.autoThermalThrottle
-        diagnosticsHitchMonitor = try c.decodeIfPresent(Bool.self, forKey: .diagnosticsHitchMonitor) ?? d.diagnosticsHitchMonitor
-        diagnosticsVerboseLogging = try c.decodeIfPresent(Bool.self, forKey: .diagnosticsVerboseLogging) ?? d.diagnosticsVerboseLogging
+        doubaoUseDesktopUA = (try? c.decodeIfPresent(Bool.self, forKey: .doubaoUseDesktopUA)) ?? d.doubaoUseDesktopUA
+        doubaoNativeUIMode = (try? c.decodeIfPresent(Bool.self, forKey: .doubaoNativeUIMode)) ?? d.doubaoNativeUIMode
+        mindMapConnectorStyle = (try? c.decodeIfPresent(MindMapConnectorStyle.self, forKey: .mindMapConnectorStyle)) ?? d.mindMapConnectorStyle
+        mindMapNewNodeStyle = (try? c.decodeIfPresent(MindMapNewNodeStyle.self, forKey: .mindMapNewNodeStyle)) ?? d.mindMapNewNodeStyle
+        mindMapDensity = (try? c.decodeIfPresent(MindMapDensity.self, forKey: .mindMapDensity)) ?? d.mindMapDensity
+        mindMapShowConnectors = (try? c.decodeIfPresent(Bool.self, forKey: .mindMapShowConnectors)) ?? d.mindMapShowConnectors
+        ocrInfiniteEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .ocrInfiniteEnabled)) ?? d.ocrInfiniteEnabled
+        ocrNotesEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .ocrNotesEnabled)) ?? d.ocrNotesEnabled
+        showRulerTool = (try? c.decodeIfPresent(Bool.self, forKey: .showRulerTool)) ?? d.showRulerTool
+        enablePPTView = (try? c.decodeIfPresent(Bool.self, forKey: .enablePPTView)) ?? d.enablePPTView
+        customStickers = c.decodeLossyArray(forKey: .customStickers)
+        let decodedFavPapers: [PaperStyle] = c.decodeLossyArray(forKey: .favoritePaperStyles)
+        favoritePaperStyles = decodedFavPapers.isEmpty ? d.favoritePaperStyles : decodedFavPapers
+        performanceProfile = (try? c.decodeIfPresent(PerformanceProfileMode.self, forKey: .performanceProfile)) ?? d.performanceProfile
+        autoThermalThrottle = (try? c.decodeIfPresent(Bool.self, forKey: .autoThermalThrottle)) ?? d.autoThermalThrottle
+        diagnosticsHitchMonitor = (try? c.decodeIfPresent(Bool.self, forKey: .diagnosticsHitchMonitor)) ?? d.diagnosticsHitchMonitor
+        diagnosticsVerboseLogging = (try? c.decodeIfPresent(Bool.self, forKey: .diagnosticsVerboseLogging)) ?? d.diagnosticsVerboseLogging
     }
 }
 
@@ -2053,31 +2062,50 @@ enum DraftSortOption: String, CaseIterable, Identifiable {
 /// Lossy array decoder that skips individual corrupted items instead of failing the entire snapshot.
 private struct AnyDecodableDrop: Decodable {}
 
+extension KeyedDecodingContainer {
+    func decodeLossyArrayWithDroppedCount<T: Decodable>(forKey key: K) -> (items: [T], dropped: Int) {
+        guard var unkeyed = try? nestedUnkeyedContainer(forKey: key) else {
+            return (((try? decodeIfPresent([T].self, forKey: key)) ?? []), 0)
+        }
+        var decoded: [T] = []
+        var dropped = 0
+        while !unkeyed.isAtEnd {
+            if let item = try? unkeyed.decode(T.self) {
+                decoded.append(item)
+            } else {
+                dropped += 1
+                _ = try? unkeyed.decode(AnyDecodableDrop.self)
+            }
+        }
+        return (decoded, dropped)
+    }
+
+    func decodeLossyArray<T: Decodable>(forKey key: K) -> [T] {
+        decodeLossyArrayWithDroppedCount(forKey: key).items
+    }
+}
+
 struct StoreSnapshot: Codable {
     var folders: [Folder]
     var drafts: [Draft]
+    var droppedDraftCount: Int = 0
+
+    enum CodingKeys: String, CodingKey {
+        case folders, drafts
+    }
 
     init(folders: [Folder], drafts: [Draft]) {
         self.folders = folders
         self.drafts = drafts
+        self.droppedDraftCount = 0
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        folders = (try? c.decodeIfPresent([Folder].self, forKey: .folders)) ?? []
-        if var unkeyed = try? c.nestedUnkeyedContainer(forKey: .drafts) {
-            var decoded: [Draft] = []
-            while !unkeyed.isAtEnd {
-                if let item = try? unkeyed.decode(Draft.self) {
-                    decoded.append(item)
-                } else {
-                    _ = try? unkeyed.decode(AnyDecodableDrop.self)
-                }
-            }
-            drafts = decoded
-        } else {
-            drafts = (try? c.decodeIfPresent([Draft].self, forKey: .drafts)) ?? []
-        }
+        folders = c.decodeLossyArray(forKey: .folders)
+        let res: (items: [Draft], dropped: Int) = c.decodeLossyArrayWithDroppedCount(forKey: .drafts)
+        drafts = res.items
+        droppedDraftCount = res.dropped
     }
 }
 
@@ -2088,6 +2116,11 @@ struct BackupPayload: Codable {
     var drafts: [Draft]
     var drawings: [String: String]
     var pageDrawings: [String: String] = [:]
+    var droppedDraftCount: Int = 0
+
+    enum CodingKeys: String, CodingKey {
+        case version, exportedAt, folders, drafts, drawings, pageDrawings
+    }
 
     init(
         version: Int = 4,
@@ -2103,14 +2136,17 @@ struct BackupPayload: Codable {
         self.drafts = drafts
         self.drawings = drawings
         self.pageDrawings = pageDrawings
+        self.droppedDraftCount = 0
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 3
-        exportedAt = try c.decodeIfPresent(Date.self, forKey: .exportedAt) ?? Date()
-        folders = (try? c.decodeIfPresent([Folder].self, forKey: .folders)) ?? []
-        drafts = (try? c.decodeIfPresent([Draft].self, forKey: .drafts)) ?? []
+        version = (try? c.decodeIfPresent(Int.self, forKey: .version)) ?? 3
+        exportedAt = (try? c.decodeIfPresent(Date.self, forKey: .exportedAt)) ?? Date()
+        folders = c.decodeLossyArray(forKey: .folders)
+        let res: (items: [Draft], dropped: Int) = c.decodeLossyArrayWithDroppedCount(forKey: .drafts)
+        drafts = res.items
+        droppedDraftCount = res.dropped
         drawings = (try? c.decodeIfPresent([String: String].self, forKey: .drawings)) ?? [:]
         pageDrawings = (try? c.decodeIfPresent([String: String].self, forKey: .pageDrawings)) ?? [:]
     }

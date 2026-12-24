@@ -6,13 +6,15 @@ import Security
 enum KeychainHelper {
     private static let service = "com.inknote.ipad.credentials"
 
-    static func saveString(_ value: String, account: String) {
+    @discardableResult
+    static func saveString(_ value: String, account: String) -> Result<Void, OSStatus> {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            delete(account: account)
-            return
+            return delete(account: account)
         }
-        guard let data = value.data(using: .utf8) else { return }
+        guard let data = trimmed.data(using: .utf8) else {
+            return .failure(errSecParam)
+        }
 
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -25,16 +27,29 @@ enum KeychainHelper {
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
 
-        let status = SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary)
+        var status = SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary)
         if status == errSecItemNotFound {
             var addQuery = baseQuery
             addQuery[kSecValueData as String] = data
             addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            SecItemAdd(addQuery as CFDictionary, nil)
+            status = SecItemAdd(addQuery as CFDictionary, nil)
+        } else if status != errSecSuccess {
+            // Recreate item if update failed due to attribute/ACL mismatch
+            SecItemDelete(baseQuery as CFDictionary)
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            status = SecItemAdd(addQuery as CFDictionary, nil)
         }
+
+        if status != errSecSuccess {
+            DiagnosticsService.log(.error, level: .error, source: "Keychain", "写入 Keychain(\(account)) 失败 OSStatus=\(status)")
+            return .failure(status)
+        }
+        return .success(())
     }
 
-    static func loadString(account: String) -> String? {
+    static func loadStringResult(account: String) -> Result<String?, OSStatus> {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -44,16 +59,38 @@ enum KeychainHelper {
         ]
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        if status == errSecItemNotFound {
+            return .success(nil)
+        }
+        guard status == errSecSuccess else {
+            DiagnosticsService.log(.error, level: .warn, source: "Keychain", "读取 Keychain(\(account)) 异常 OSStatus=\(status)")
+            return .failure(status)
+        }
+        guard let data = result as? Data, let decoded = String(data: data, encoding: .utf8) else {
+            return .success(nil)
+        }
+        return .success(decoded.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    static func delete(account: String) {
+    static func loadString(account: String) -> String? {
+        switch loadStringResult(account: account) {
+        case .success(let value): return value
+        case .failure: return nil
+        }
+    }
+
+    @discardableResult
+    static func delete(account: String) -> Result<Void, OSStatus> {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        if status == errSecSuccess || status == errSecItemNotFound {
+            return .success(())
+        }
+        DiagnosticsService.log(.error, level: .warn, source: "Keychain", "删除 Keychain(\(account)) 失败 OSStatus=\(status)")
+        return .failure(status)
     }
 }

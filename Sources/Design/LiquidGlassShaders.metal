@@ -10,6 +10,24 @@ static inline float inkHash12(float2 p) {
     return fract((p3.x + p3.y) * p3.z);
 }
 
+static inline float inkSdRoundedBox(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + float2(r);
+    return min(max(q.x, q.y), 0.0f) + length(max(q, float2(0.0f))) - r;
+}
+
+static inline float2 inkSdRoundedBoxNormal(float2 p, float2 b, float r) {
+    float eps = 0.75f;
+    float dx = inkSdRoundedBox(p + float2(eps, 0.0f), b, r) - inkSdRoundedBox(p - float2(eps, 0.0f), b, r);
+    float dy = inkSdRoundedBox(p + float2(0.0f, eps), b, r) - inkSdRoundedBox(p - float2(0.0f, eps), b, r);
+    float2 g = float2(dx, dy);
+    float len = length(g);
+    if (len < 0.0001f) {
+        float plen = max(length(p), 0.001f);
+        return p / plen;
+    }
+    return g / len;
+}
+
 /// Physical Fresnel bevel specular, directional meniscus sheen, opposing caustic bounce,
 /// chromatic prism rim dispersion, and micro-crystal glass grain.
 [[ stitchable ]] half4 inkLiquidGlassOptics(
@@ -30,47 +48,48 @@ static inline float inkHash12(float2 p) {
     float2 uv = clamp(position / safeSize, float2(0.0f), float2(1.0f));
     float2 centered = (uv - 0.5f) * 2.0f;
 
-    // Approximate smooth inner edge distance in points so bevel thickness stays physically consistent
-    // across small pills (32pt) and large sheets (420pt).
-    float edgeLeft = position.x;
-    float edgeRight = safeSize.x - position.x;
-    float edgeTop = position.y;
-    float edgeBottom = safeSize.y - position.y;
-    float minEdgePt = min(min(edgeLeft, edgeRight), min(edgeTop, edgeBottom));
+    // True rounded-box SDF distance & analytical perimeter normal so Circles, Capsules,
+    // and rounded cards get continuous Fresnel bevel highlights even across 45-degree arcs.
+    float2 halfExt = safeSize * 0.5f;
+    float2 localP = position - halfExt;
+    float minHalf = min(halfExt.x, halfExt.y);
+    // Pill / Circle shapes have radius == minHalf; larger cards clamp smoothly around 24pt.
+    float approxRadius = (minHalf <= 34.0f) ? minHalf : min(minHalf, 24.0f);
+    float sd = inkSdRoundedBox(localP, halfExt, approxRadius);
+    float minEdgePt = max(-sd, 0.0f);
 
-    // Normalized directional light vector controlled by iPad tilt (or default studio key angle).
-    float2 lightDir = float2(cos(lightAngle), sin(lightAngle));
+    // Match SwiftUI `specularStartPoint = (0.5 - cos(a)*0.48, 0.5 + sin(a)*0.48)`:
+    // defaultAngleRadians = -0.663 -> key light comes from top-leading (-0.79, -0.62).
+    float2 lightDir = float2(-cos(lightAngle), sin(lightAngle));
 
-    // Smooth outward pseudo-normal around the perimeter.
-    float2 aspectCentered = centered * float2(safeSize.x / max(safeSize.y, 1.0f), 1.0f);
-    float normLen = max(length(aspectCentered), 0.001f);
-    float2 radialDir = aspectCentered / normLen;
+    // Smooth outward perimeter normal from SDF gradient.
+    float2 radialDir = inkSdRoundedBoxNormal(localP, halfExt, approxRadius);
 
     // 1. Directional Fresnel rim weight (concentrated within 1.5pt..9pt optical bevel).
-    float rimMask = 1.0f - smoothstep(0.0f, 7.5f, minEdgePt);
-    float fineRim = 1.0f - smoothstep(0.0f, 2.2f, minEdgePt);
+    float rimMask = 1.0f - smoothstep(0.0f, 8.0f, minEdgePt);
+    float fineRim = 1.0f - smoothstep(0.0f, 2.4f, minEdgePt);
 
     float lightAlign = dot(radialDir, lightDir);
-    float keyCatchlight = pow(clamp(lightAlign * 0.5f + 0.5f, 0.0f, 1.0f), 2.4f);
-    float causticAlign = pow(clamp((-lightAlign) * 0.5f + 0.5f, 0.0f, 1.0f), 2.8f);
+    float keyCatchlight = pow(clamp(lightAlign * 0.5f + 0.5f, 0.0f, 1.0f), 2.3f);
+    float causticAlign = pow(clamp((-lightAlign) * 0.5f + 0.5f, 0.0f, 1.0f), 2.6f);
 
     // 2. Curved glass meniscus sheen across the upper-leading dome.
     float domeProj = dot(centered, lightDir);
-    float meniscus = smoothstep(-0.15f, 0.92f, domeProj);
-    meniscus = pow(meniscus, 1.85f) * (1.0f - smoothstep(0.0f, 0.85f, length(centered - lightDir * 0.42f)) * 0.35f);
+    float meniscus = smoothstep(-0.12f, 0.92f, domeProj);
+    meniscus = pow(meniscus, 1.85f) * (1.0f - smoothstep(0.0f, 0.88f, length(centered - lightDir * 0.42f)) * 0.35f);
 
     // 3. Opposing internal caustic bounce near the far bevel.
-    float causticBand = rimMask * causticAlign * 0.55f;
+    float causticBand = rimMask * causticAlign * 0.62f;
 
     // 4. Prismatic RGB dispersion shifted by perimeter angle around the bevel.
     float prismPhase = atan2(radialDir.y, radialDir.x) - lightAngle;
     float3 prismRGB = float3(
-        0.5f + 0.5f * cos(prismPhase + 0.35f),
-        0.5f + 0.5f * cos(prismPhase + 2.15f),
-        0.5f + 0.5f * cos(prismPhase + 4.10f)
+        0.52f + 0.48f * cos(prismPhase + 0.35f),
+        0.52f + 0.48f * cos(prismPhase + 2.15f),
+        0.54f + 0.46f * cos(prismPhase + 4.10f)
     );
-    // Keep dispersion tasteful: crystalline cyan-violet-warm-gold tint only on beveled edges.
-    float3 prismTint = mix(float3(0.55f, 0.86f, 1.0f), prismRGB, 0.68f);
+    // Keep dispersion tasteful: crystalline cyan-violet-warm-gold tint on beveled edges.
+    float3 prismTint = mix(float3(0.45f, 0.84f, 1.0f), prismRGB, 0.76f);
 
     float darkFactor = clamp(isDark, 0.0f, 1.0f);
     float k = clamp(intensity, 0.0f, 2.0f);
@@ -79,22 +98,24 @@ static inline float inkHash12(float2 p) {
     float alpha = float(color.a);
     float3 baseRGB = float3(color.rgb) / max(alpha, 0.001f);
 
-    // Subtle studio top meniscus glaze + crisp bevel specular.
-    float meniscusStrength = mix(0.15f, 0.09f, darkFactor) * k;
-    float rimSpecStrength = mix(0.32f, 0.24f, darkFactor) * k;
-    float causticStrength = mix(0.14f, 0.11f, darkFactor) * k;
-    float dispStrength = clamp(chromaticStrength, 0.0f, 1.5f) * mix(0.24f, 0.20f, darkFactor) * k;
+    // Optical energies (drive BOTH chromatic mix & dynamic alpha so untinted white glass never clips flat!)
+    float meniscusEnergy = meniscus * mix(0.16f, 0.11f, darkFactor) * k;
+    float rimSpecEnergy = fineRim * keyCatchlight * mix(0.38f, 0.28f, darkFactor) * k;
+    float causticEnergy = causticBand * mix(0.18f, 0.14f, darkFactor) * k;
+    float dispEnergy = rimMask * (0.42f + 0.58f * keyCatchlight) * clamp(chromaticStrength, 0.0f, 1.5f) * mix(0.28f, 0.24f, darkFactor) * k;
 
-    float3 opticalAdd = float3(1.0f) * (meniscus * meniscusStrength + fineRim * keyCatchlight * rimSpecStrength);
-    opticalAdd += float3(0.86f, 0.95f, 1.0f) * (causticBand * causticStrength);
-    opticalAdd += prismTint * (rimMask * (0.45f + 0.55f * keyCatchlight) * dispStrength);
+    // Blend prismatic & caustic hues into base RGB (prevents saturation clamp on pure-white inputs)
+    float3 tintedRGB = mix(baseRGB, prismTint, clamp(dispEnergy * 2.1f, 0.0f, 0.72f));
+    tintedRGB = mix(tintedRGB, float3(0.76f, 0.93f, 1.0f), clamp(causticEnergy * 1.4f, 0.0f, 0.48f));
+    tintedRGB = mix(tintedRGB, float3(1.0f), clamp(rimSpecEnergy * 1.35f + meniscusEnergy * 0.8f, 0.0f, 0.85f));
 
     // 5. Subtle micro-crystal dither to eliminate gradient banding & add refined quartz texture.
-    float grain = (inkHash12(floor(position)) - 0.5f) * mix(0.008f, 0.011f, darkFactor) * min(k, 1.0f);
+    float grain = (inkHash12(floor(position)) - 0.5f) * mix(0.010f, 0.013f, darkFactor) * min(k, 1.0f);
 
-    float3 outRGB = clamp(baseRGB + opticalAdd + grain, 0.0f, 1.0f);
-    // Slightly boost edge opacity for crystalline thickness feel while preserving interior translucency.
-    float outAlpha = clamp(alpha + fineRim * keyCatchlight * 0.08f * k, 0.0f, 1.0f);
+    float3 outRGB = clamp(tintedRGB + grain, 0.0f, 1.0f);
+    // Modulate alpha physically by Fresnel rim, meniscus glaze, caustic bounce, and prism dispersion.
+    float opticalAlphaBoost = meniscusEnergy * 0.48f + rimSpecEnergy * 0.78f + causticEnergy * 0.52f + dispEnergy * 0.58f;
+    float outAlpha = clamp(alpha + opticalAlphaBoost, 0.0f, 1.0f);
 
     return half4(half3(outRGB * outAlpha), half(outAlpha));
 }
@@ -117,21 +138,20 @@ static inline float inkHash12(float2 p) {
     // Diagonal sweep coordinate (-0.4 .. 1.4)
     float diag = uv.x * 0.82f + uv.y * 0.34f;
     float center = mix(-0.35f, 1.45f, fract(phase));
-    float dist = abs(diag - center);
+    float signedDist = diag - center;
+    float dist = abs(signedDist);
 
-    float coreBand = exp(-pow(dist / 0.095f, 2.0f));
-    float haloBand = exp(-pow(dist / 0.22f, 2.0f));
+    float coreBand = exp(-pow(dist / 0.085f, 2.0f));
+    float haloBand = exp(-pow(dist / 0.21f, 2.0f));
 
-    // Whisper-subtle cyan/warm prismatic split on the shimmer shoulders.
-    float3 shimmerColor = float3(
-        coreBand * 0.98f + haloBand * 0.14f,
-        coreBand * 1.00f + haloBand * 0.18f,
-        coreBand * 1.04f + haloBand * 0.24f
-    );
+    // Prismatic shoulder shift: subtle cool cyan leading edge, warm champagne trailing edge, crisp white core.
+    float shoulder = clamp(signedDist * 5.5f, -1.0f, 1.0f);
+    float3 shoulderTint = mix(float3(0.68f, 0.92f, 1.0f), float3(1.0f, 0.92f, 0.78f), shoulder * 0.5f + 0.5f);
+    float3 shimmerRGB = mix(shoulderTint, float3(1.0f), clamp(coreBand * 1.15f, 0.0f, 1.0f));
 
-    float alpha = float(color.a);
-    float3 baseRGB = float3(color.rgb) / max(alpha, 0.001f);
-    float3 outRGB = clamp(baseRGB + shimmerColor * clamp(strength, 0.0f, 1.0f), 0.0f, 1.0f);
+    float s = clamp(strength, 0.0f, 1.0f);
+    float bandAlpha = (coreBand * 0.62f + haloBand * 0.20f) * s;
+    float outAlpha = clamp(bandAlpha, 0.0f, 1.0f);
 
-    return half4(half3(outRGB * alpha), half(alpha));
+    return half4(half3(shimmerRGB * outAlpha), half(outAlpha));
 }

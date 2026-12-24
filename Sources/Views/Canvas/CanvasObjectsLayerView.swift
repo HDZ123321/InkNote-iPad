@@ -809,7 +809,7 @@ private struct CanvasFormulaCard: View {
     @State private var showColorRow = false
     @GestureState private var isDragGestureActive = false
 
-    private let handlePad: CGFloat = 34
+    private let handlePad: CGFloat = 42
     private let accentPalette = ["#5856D6", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#1C1C1E"]
     private let quickMathSymbols = ["∑", "∫", "√", "π", "α", "β", "θ", "Δ", "∞", "±", "×", "÷", "≤", "≥", "≠", "≈", "²", "³", "→", "^", "_", "(", ")", "/", "="]
     private let quickFormulaTemplates: [(label: String, formula: String)] = [
@@ -1062,6 +1062,7 @@ private struct CanvasFormulaCard: View {
                         )
                         .padding(.vertical, 4)
                     }
+                    .allowsHitTesting(isSelected)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 }
             }
@@ -1119,6 +1120,7 @@ private struct CanvasFormulaCard: View {
             }
         }
         .frame(width: stageW, height: stageH)
+        .rotationEffect(.degrees(item.rotationDegrees))
     }
 
     private func formulaCornerHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {
@@ -1165,7 +1167,8 @@ private struct CanvasFormulaCard: View {
                         let newH = max(74, min(720, origH + delta.heightDelta))
                         let widthRatio = newW / max(120, origW)
                         let heightRatio = newH / max(60, origH)
-                        liveFontRatio = max(0.55, min(2.6, (widthRatio + heightRatio) * 0.5))
+                        // Geometric mean is invertible (expanding width then shrinking restores exact original font size!)
+                        liveFontRatio = max(0.40, min(2.6, sqrt(max(0.05, widthRatio * heightRatio))))
                     },
                     onEnded: { startWorld, finalWorld in
                         let delta = CanvasResizeMath.monotonicCornerDelta(
@@ -1188,7 +1191,7 @@ private struct CanvasFormulaCard: View {
                         let newH = max(74, min(720, Double(origH + delta.heightDelta)))
                         let widthRatio = CGFloat(newW) / max(120, origW)
                         let heightRatio = CGFloat(newH) / max(60, origH)
-                        let finalRatio = max(0.55, min(2.6, (widthRatio + heightRatio) * 0.5))
+                        let finalRatio = max(0.40, min(2.6, sqrt(max(0.05, widthRatio * heightRatio))))
                         copy.width = newW
                         copy.height = newH
                         copy.x += Double(delta.centerShiftX)
@@ -1221,6 +1224,7 @@ private struct CanvasFormulaCard: View {
                         ForEach(accentPalette, id: \.self) { hex in
                             Button {
                                 var copy = item
+                                if isEditingFormula && formulaText != item.formula { copy.formula = formulaText }
                                 copy.accentHex = hex
                                 onUpdate(copy)
                             } label: {
@@ -1270,12 +1274,14 @@ private struct CanvasFormulaCard: View {
 
                     ProdraftsToolbarIconButton(icon: "textformat.size.smaller") {
                         var copy = item
+                        if isEditingFormula && formulaText != item.formula { copy.formula = formulaText }
                         copy.fontSize = max(14, copy.fontSize - 3)
                         onUpdate(copy)
                     }
 
                     ProdraftsToolbarIconButton(icon: "textformat.size.larger") {
                         var copy = item
+                        if isEditingFormula && formulaText != item.formula { copy.formula = formulaText }
                         copy.fontSize = min(76, copy.fontSize + 3)
                         onUpdate(copy)
                     }
@@ -1333,7 +1339,7 @@ private struct CanvasShapeCard: View {
     @State private var showColorRow = false
     @GestureState private var isDragGestureActive = false
 
-    private let handlePad: CGFloat = 34
+    private let handlePad: CGFloat = 42
     private let strokePalette = ["#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE", "#1C1C1E"]
 
     private var effectiveW: CGFloat { max(56, min(1600, CGFloat(item.width) + liveRectDelta.widthDelta)) }
@@ -1501,6 +1507,7 @@ private struct CanvasShapeCard: View {
             }
         }
         .frame(width: stageW, height: stageH)
+        .rotationEffect(.degrees(item.rotationDegrees))
     }
 
     @ViewBuilder
@@ -1569,6 +1576,13 @@ private struct CanvasShapeCard: View {
                     }
                     .help("切换填充透明度")
 
+                    ProdraftsToolbarIconButton(icon: "rotate.right") {
+                        var copy = itemWithPendingLabel()
+                        copy.rotationDegrees = (copy.rotationDegrees + 45).truncatingRemainder(dividingBy: 360)
+                        onUpdate(copy)
+                    }
+                    .help("顺时针旋转 45°")
+
                     Divider().frame(height: 18).padding(.horizontal, 3)
 
                     ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
@@ -1621,13 +1635,14 @@ private struct CanvasShapeCard: View {
                             centerY: origCY,
                             origWidth: origW,
                             origHeight: origH,
+                            rotationDegrees: item.rotationDegrees,
                             signX: signX,
                             signY: signY,
                             startWorld: startWorld,
                             currentWorld: currentWorld,
-                            minWidth: 48,
+                            minWidth: 56,
                             maxWidth: 1600,
-                            minHeight: 36,
+                            minHeight: 40,
                             maxHeight: 1400,
                             aspectLocked: false
                         )
@@ -1638,19 +1653,20 @@ private struct CanvasShapeCard: View {
                             centerY: origCY,
                             origWidth: origW,
                             origHeight: origH,
+                            rotationDegrees: item.rotationDegrees,
                             signX: signX,
                             signY: signY,
                             startWorld: startWorld,
                             currentWorld: finalWorld,
-                            minWidth: 48,
+                            minWidth: 56,
                             maxWidth: 1600,
-                            minHeight: 36,
+                            minHeight: 40,
                             maxHeight: 1400,
                             aspectLocked: false
                         )
                         var copy = item
-                        let newW = max(48, min(1600, item.width + Double(delta.widthDelta)))
-                        let newH = max(36, min(1400, item.height + Double(delta.heightDelta)))
+                        let newW = max(56, min(1600, item.width + Double(delta.widthDelta)))
+                        let newH = max(40, min(1400, item.height + Double(delta.heightDelta)))
                         let newCX = item.x + item.width * 0.5 + Double(delta.centerShiftX)
                         let newCY = item.y + item.height * 0.5 + Double(delta.centerShiftY)
                         copy.width = newW
@@ -1719,11 +1735,14 @@ private struct TriangleShape: Shape {
 private struct ArrowRightShape: Shape {
     func path(in rect: CGRect) -> Path {
         var p = Path()
-        p.move(to: CGPoint(x: rect.minX + 6, y: rect.midY))
-        p.addLine(to: CGPoint(x: rect.maxX - 10, y: rect.midY))
-        p.move(to: CGPoint(x: rect.maxX - 24, y: rect.midY - 14))
-        p.addLine(to: CGPoint(x: rect.maxX - 6, y: rect.midY))
-        p.addLine(to: CGPoint(x: rect.maxX - 24, y: rect.midY + 14))
+        let padX = min(8, rect.width * 0.06)
+        let headLen = max(10, min(rect.width * 0.28, rect.height * 0.45))
+        let wingY = max(8, min(rect.height * 0.42, headLen * 0.85))
+        p.move(to: CGPoint(x: rect.minX + padX, y: rect.midY))
+        p.addLine(to: CGPoint(x: rect.maxX - padX - 2, y: rect.midY))
+        p.move(to: CGPoint(x: rect.maxX - padX - headLen, y: rect.midY - wingY))
+        p.addLine(to: CGPoint(x: rect.maxX - padX, y: rect.midY))
+        p.addLine(to: CGPoint(x: rect.maxX - padX - headLen, y: rect.midY + wingY))
         return p
     }
 }
@@ -1751,9 +1770,23 @@ private struct CanvasTableCard: View {
     @State private var isResizing = false
     @State private var isEditingCells = false
     @State private var isDeleted = false
+    @State private var pendingCellEdits: [String: String] = [:]
     @GestureState private var isDragGestureActive = false
 
-    private let handlePad: CGFloat = 30
+    private let handlePad: CGFloat = 38
+
+    private func itemWithPendingCellEdits() -> CanvasTableItem {
+        var copy = item
+        for (key, val) in pendingCellEdits {
+            let parts = key.split(separator: "_")
+            if parts.count == 2,
+               let r = Int(parts[0]), let c = Int(parts[1]),
+               r < copy.rows.count, c < copy.rows[r].count {
+                copy.rows[r][c] = val
+            }
+        }
+        return copy
+    }
     private var colCount: Int { max(1, item.rows.first?.count ?? 3) }
     private var rowCount: Int { max(1, item.rows.count) }
     private var effectiveColWidth: CGFloat {
@@ -1831,9 +1864,13 @@ private struct CanvasTableCard: View {
                                 isParentDeleted: isDeleted,
                                 width: effectiveColWidth,
                                 height: effectiveRowHeight,
+                                onDraftChange: { liveVal in
+                                    pendingCellEdits["\(rIdx)_\(cIdx)"] = liveVal
+                                },
                                 onCommit: { newVal in
                                     guard !isDeleted else { return }
-                                    var copy = item
+                                    pendingCellEdits.removeValue(forKey: "\(rIdx)_\(cIdx)")
+                                    var copy = itemWithPendingCellEdits()
                                     if rIdx < copy.rows.count && cIdx < copy.rows[rIdx].count {
                                         copy.rows[rIdx][cIdx] = newVal
                                         onUpdate(copy)
@@ -1904,7 +1941,9 @@ private struct CanvasTableCard: View {
             // Right-edge blue column-width handle + bottom-right green W+H handle (Native UIKit World Drag!)
             if showBlue && !isEditingCells {
                 let registry = hitTestRegistry
-                let hitSide = min(48 * handleScale, max(26, min(totalTableWidth, totalTableHeight) * 0.42))
+                let staticW = CGFloat(Double(colCount) * item.columnWidth)
+                let staticH = CGFloat(32.0 + Double(rowCount) * (item.rowHeight ?? 44.0))
+                let hitSide = min(48 * handleScale, max(26, min(staticW, staticH) * 0.42))
                 ProdraftsSelectionDot(color: Color(hex: "#007AFF"), size: 11 * min(1.3, handleScale))
                     .frame(width: hitSide, height: hitSide)
                     .overlay(
@@ -1982,6 +2021,7 @@ private struct CanvasTableCard: View {
             }
         }
         .frame(width: stageW, height: stageH)
+        .rotationEffect(.degrees(item.rotationDegrees))
     }
 
     @ViewBuilder
@@ -2007,7 +2047,8 @@ private struct CanvasTableCard: View {
                 Divider().frame(height: 18).padding(.horizontal, 2)
 
                 tableActionPill("+行", tint: .accentColor) {
-                    var copy = item
+                    var copy = itemWithPendingCellEdits()
+                    pendingCellEdits.removeAll()
                     let cols = max(1, copy.rows.first?.count ?? 3)
                     copy.rows.append(Array(repeating: "", count: cols))
                     onUpdate(copy)
@@ -2015,14 +2056,16 @@ private struct CanvasTableCard: View {
                 }
 
                 tableActionPill("-行", tint: .secondary) {
-                    guard item.rows.count > 1 else { return }
-                    var copy = item
+                    var copy = itemWithPendingCellEdits()
+                    guard copy.rows.count > 1 else { return }
+                    pendingCellEdits.removeAll()
                     copy.rows.removeLast()
                     onUpdate(copy)
                 }
 
                 tableActionPill("+列", tint: .accentColor) {
-                    var copy = item
+                    var copy = itemWithPendingCellEdits()
+                    pendingCellEdits.removeAll()
                     for idx in copy.rows.indices {
                         copy.rows[idx].append(idx == 0 ? "新列" : "")
                     }
@@ -2031,8 +2074,9 @@ private struct CanvasTableCard: View {
                 }
 
                 tableActionPill("-列", tint: .secondary) {
-                    guard (item.rows.first?.count ?? 0) > 1 else { return }
-                    var copy = item
+                    var copy = itemWithPendingCellEdits()
+                    guard (copy.rows.first?.count ?? 0) > 1 else { return }
+                    pendingCellEdits.removeAll()
                     for idx in copy.rows.indices where copy.rows[idx].count > 1 {
                         copy.rows[idx].removeLast()
                     }
@@ -2106,6 +2150,7 @@ private struct TableCellField: View {
     let isParentDeleted: Bool
     let width: CGFloat
     let height: CGFloat
+    var onDraftChange: ((String) -> Void)? = nil
     let onCommit: (String) -> Void
 
     @State private var draftText: String = ""
@@ -2123,10 +2168,14 @@ private struct TableCellField: View {
     var body: some View {
         Group {
             if isEditing {
-                TextField(isHeader ? "列标题" : "内容", text: $draftText)
+                TextField(isHeader ? "列标题" : "内容", text: $draftText, axis: .vertical)
                     .font(isHeader ? .subheadline.bold() : .subheadline)
                     .textFieldStyle(.plain)
+                    .lineLimit(1...4)
                     .focused($isCellFocused)
+                    .onChange(of: draftText) { _, v in
+                        onDraftChange?(v)
+                    }
                     .onSubmit {
                         commitIfNeeded()
                         isCellFocused = false
@@ -2134,7 +2183,7 @@ private struct TableCellField: View {
             } else {
                 Text(value.isEmpty ? " " : value)
                     .font(isHeader ? .subheadline.bold() : .subheadline)
-                    .lineLimit(2)
+                    .lineLimit(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }

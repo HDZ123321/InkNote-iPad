@@ -23,15 +23,16 @@ struct CanvasFileCard: View {
     @State private var isResizing = false
     @State private var isRasterizing = false
     @State private var quickLookURL: URL? = nil
+    @State private var cachedFileExists: Bool = true
     @GestureState private var isDragGestureActive = false
 
-    private let handlePad: CGFloat = 34
+    private let handlePad: CGFloat = 42
     private var effectiveW: CGFloat { max(180, min(1600, CGFloat(item.width) + liveRectDelta.widthDelta)) }
     private var effectiveH: CGFloat { max(220, min(2000, CGFloat(item.height) + liveRectDelta.heightDelta)) }
     private var handleScale: CGFloat { max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale))) }
     private var cornerHitSide: CGFloat { min(48 * handleScale, max(28, min(CGFloat(item.width), CGFloat(item.height)) * 0.42)) }
     private var isTransforming: Bool { isDragging || isResizing }
-    private var fileExists: Bool { FileManager.default.fileExists(atPath: fileURL.path) }
+    private var fileExists: Bool { cachedFileExists }
 
     private var badgeColor: Color {
         switch item.fileExtension.lowercased() {
@@ -71,6 +72,13 @@ struct CanvasFileCard: View {
                 isDragging = false
                 dragOffset = .zero
             }
+        }
+        .task(id: fileURL.path) {
+            let path = fileURL.path
+            let exists = await Task.detached(priority: .utility) {
+                FileManager.default.fileExists(atPath: path)
+            }.value
+            cachedFileExists = exists
         }
         .quickLookPreview($quickLookURL)
     }
@@ -133,8 +141,34 @@ struct CanvasFileCard: View {
                 Divider()
 
                 if fileExists {
-                    LocalFileWebPreview(fileURL: fileURL)
-                        .allowsHitTesting(isInteractive && !isTransforming)
+                    ZStack {
+                        LocalFileWebPreview(fileURL: fileURL)
+                            .allowsHitTesting(isInteractive && isSelected && !isTransforming)
+                        if isInteractive && !isSelected {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    withAnimation(InkMotion.popover) { onSelect() }
+                                }
+                                .gesture(
+                                    DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
+                                        .updating($isDragGestureActive) { _, state, _ in state = true }
+                                        .onChanged { value in
+                                            onSelect()
+                                            isDragging = true
+                                            dragOffset = value.translation
+                                        }
+                                        .onEnded { value in
+                                            isDragging = false
+                                            var copy = item
+                                            copy.x += Double(value.translation.width)
+                                            copy.y += Double(value.translation.height)
+                                            onUpdate(copy)
+                                            dragOffset = .zero
+                                        }
+                                )
+                        }
+                    }
                 } else {
                     VStack(spacing: 10) {
                         Image(systemName: "doc.questionmark")
@@ -319,25 +353,34 @@ struct CanvasFileCard: View {
 private struct LocalFileWebPreview: UIViewRepresentable {
     let fileURL: URL
 
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIView(context: Context) -> WKWebView {
         let wv = WKWebView(frame: .zero)
         wv.backgroundColor = .white
         wv.isOpaque = true
         wv.scrollView.bounces = true
+        context.coordinator.loadedStandardizedPath = fileURL.standardizedFileURL.path
         wv.loadFileURL(fileURL, allowingReadAccessTo: fileURL.deletingLastPathComponent())
         return wv
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
-        if uiView.url != fileURL {
+        let nextPath = fileURL.standardizedFileURL.path
+        if context.coordinator.loadedStandardizedPath != nextPath {
+            context.coordinator.loadedStandardizedPath = nextPath
             uiView.loadFileURL(fileURL, allowingReadAccessTo: fileURL.deletingLastPathComponent())
         }
     }
 
-    static func dismantleUIView(_ uiView: WKWebView, coordinator: ()) {
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         uiView.stopLoading()
         uiView.navigationDelegate = nil
         uiView.uiDelegate = nil
         uiView.loadHTMLString("", baseURL: nil)
+    }
+
+    final class Coordinator {
+        var loadedStandardizedPath: String = ""
     }
 }

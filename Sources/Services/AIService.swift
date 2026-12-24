@@ -241,21 +241,41 @@ enum AIService {
     private static let maxCanvasContextChars = 16_000
 
     static func normalizedChatCompletionsURL(from rawBaseURL: String) -> URL? {
-        let trimmed = rawBaseURL
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let trimmed = rawBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              let parsed = URL(string: trimmed),
-              let scheme = parsed.scheme?.lowercased(),
+              var components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
               (scheme == "http" || scheme == "https"),
-              let host = parsed.host,
+              let host = components.host,
               !host.isEmpty else {
             return nil
         }
-        if trimmed.lowercased().hasSuffix("/chat/completions") {
-            return URL(string: trimmed)
+        var cleanPath = components.path
+        while cleanPath.hasSuffix("/") {
+            cleanPath.removeLast()
         }
-        return URL(string: "\(trimmed)/chat/completions")
+        if !cleanPath.lowercased().hasSuffix("/chat/completions") {
+            cleanPath += "/chat/completions"
+        }
+        components.path = cleanPath
+        return components.url
+    }
+
+    private static func isLocalNetworkHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        if lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower.hasSuffix(".local") {
+            return true
+        }
+        if lower.hasPrefix("192.168.") || lower.hasPrefix("10.") {
+            return true
+        }
+        if lower.hasPrefix("172.") {
+            let parts = lower.split(separator: ".")
+            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func isReasoningModel(_ model: String) -> Bool {
@@ -269,27 +289,62 @@ enum AIService {
             || lower.contains("r1")
     }
 
-    static func encodeImageAsJPEGDataURL(_ image: UIImage, maxDimension: CGFloat = 1600, quality: CGFloat = 0.86) -> String? {
-        let rawSize = image.size
-        guard rawSize.width > 4, rawSize.height > 4 else { return nil }
-        let maxSide = max(rawSize.width, rawSize.height)
-        let targetImage: UIImage
-        if maxSide > maxDimension {
-            let ratio = maxDimension / maxSide
-            let targetSize = CGSize(width: max(1, (rawSize.width * ratio).rounded()), height: max(1, (rawSize.height * ratio).rounded()))
+    /// Encodes a UIImage onto an opaque white backing at exact pixel dimensions (1x scale)
+    /// and enforces a <=1.2 MB JPEG budget to prevent transparent-ink blackouts and HTTP 413 errors.
+    static func encodeImageAsJPEGDataURL(_ image: UIImage, maxDimension: CGFloat = 1600, quality: CGFloat = 0.84) -> String? {
+        let scale = max(1.0, image.scale)
+        let pixelW = image.size.width * scale
+        let pixelH = image.size.height * scale
+        guard pixelW > 4, pixelH > 4, pixelW.isFinite, pixelH.isFinite else { return nil }
+
+        func renderOpaqueWhite(maxSideLimit: CGFloat) -> UIImage {
+            let maxSide = max(pixelW, pixelH)
+            let ratio = maxSide > maxSideLimit ? (maxSideLimit / maxSide) : 1.0
+            let targetSize = CGSize(
+                width: max(1, (pixelW * ratio).rounded()),
+                height: max(1, (pixelH * ratio).rounded())
+            )
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1.0
             format.opaque = true
-            targetImage = UIGraphicsImageRenderer(size: targetSize, format: format).image { ctx in
+            return UIGraphicsImageRenderer(size: targetSize, format: format).image { ctx in
                 UIColor.white.setFill()
                 ctx.fill(CGRect(origin: .zero, size: targetSize))
                 image.draw(in: CGRect(origin: .zero, size: targetSize))
             }
-        } else {
-            targetImage = image
         }
-        guard let data = targetImage.jpegData(compressionQuality: quality), !data.isEmpty else { return nil }
-        return "data:image/jpeg;base64,\(data.base64EncodedString())"
+
+        let maxBytes = 1_200_000
+        var dim = maxDimension
+        var q = min(0.92, max(0.35, quality))
+        var bestData: Data? = nil
+
+        for attempt in 0..<4 {
+            let rendered = renderOpaqueWhite(maxSideLimit: dim)
+            if let data = rendered.jpegData(compressionQuality: q), !data.isEmpty {
+                bestData = data
+                if data.count <= maxBytes {
+                    break
+                }
+            }
+            if attempt % 2 == 0 {
+                q = max(0.46, q - 0.16)
+            } else {
+                dim = max(768, (dim * 0.75).rounded())
+            }
+        }
+
+        guard let finalData = bestData, !finalData.isEmpty else { return nil }
+        return "data:image/jpeg;base64,\(finalData.base64EncodedString())"
+    }
+
+    private static func extractReasoningString(from dict: [String: Any]) -> String? {
+        for key in ["reasoning_content", "reasoning", "thinking"] {
+            if let str = dict[key] as? String, !str.isEmpty {
+                return str
+            }
+        }
+        return nil
     }
 
     private static func extractAssistantContentAndReasoning(from json: [String: Any]) throws -> (answer: String, reasoning: String?)? {
@@ -308,7 +363,7 @@ enum AIService {
             return nil
         }
 
-        let reasoning = (message["reasoning_content"] as? String)?
+        var reasoning = extractReasoningString(from: message)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         if let strContent = message["content"] as? String {
@@ -317,11 +372,26 @@ enum AIService {
                 return (cleaned, (reasoning?.isEmpty == false) ? reasoning : nil)
             }
         } else if let parts = message["content"] as? [[String: Any]] {
-            let joined = parts.compactMap { part -> String? in
-                if let text = part["text"] as? String { return text }
-                if let textObj = part["text"] as? [String: Any], let val = textObj["value"] as? String { return val }
-                return nil
-            }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            var answerParts: [String] = []
+            var thinkingParts: [String] = []
+            for part in parts {
+                let pType = (part["type"] as? String)?.lowercased() ?? ""
+                if pType == "thinking" || pType == "reasoning" {
+                    if let t = (part["thinking"] as? String) ?? (part["text"] as? String), !t.isEmpty {
+                        thinkingParts.append(t)
+                    }
+                    continue
+                }
+                if let text = part["text"] as? String, !text.isEmpty {
+                    answerParts.append(text)
+                } else if let textObj = part["text"] as? [String: Any], let val = textObj["value"] as? String, !val.isEmpty {
+                    answerParts.append(val)
+                }
+            }
+            if (reasoning?.isEmpty ?? true), !thinkingParts.isEmpty {
+                reasoning = thinkingParts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let joined = answerParts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             if !joined.isEmpty {
                 return (joined, (reasoning?.isEmpty == false) ? reasoning : nil)
             }
@@ -339,14 +409,19 @@ enum AIService {
         canvasContext: String,
         imageDataURL: String?,
         stream: Bool,
+        maxTokens: Int? = nil,
         settings: AppSettings
     ) throws -> URLRequest {
-        let key = settings.aiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            throw AIServiceError.missingAPIKey
-        }
         guard let url = normalizedChatCompletionsURL(from: settings.aiBaseURL) else {
             throw AIServiceError.invalidURL
+        }
+        var key = settings.aiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if key.lowercased().hasPrefix("bearer ") {
+            key = String(key.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let allowKeylessLocal = url.host.map { isLocalNetworkHost($0) } ?? false
+        guard !key.isEmpty || allowKeylessLocal else {
+            throw AIServiceError.missingAPIKey
         }
 
         let maxDepth = max(2, min(6, settings.aiOutlineMaxDepth))
@@ -372,7 +447,12 @@ enum AIService {
             ]
         ]
 
-        for msg in history.suffix(8) {
+        // Filter empty placeholders and avoid sending consecutive trailing `user` turns
+        var recentHistory = Array(history.filter { !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.suffix(8))
+        while let last = recentHistory.last, last.isUser {
+            recentHistory.removeLast()
+        }
+        for msg in recentHistory {
             payloadMessages.append([
                 "role": msg.isUser ? "user" : "assistant",
                 "content": msg.content
@@ -411,6 +491,11 @@ enum AIService {
         ]
         if !isReasoningModel(resolvedModel) {
             body["temperature"] = 0.6
+            if let maxTokens {
+                body["max_tokens"] = maxTokens
+            }
+        } else if let maxTokens {
+            body["max_completion_tokens"] = max(maxTokens, 64)
         }
 
         var request = URLRequest(url: url)
@@ -419,7 +504,9 @@ enum AIService {
         if stream {
             request.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
         }
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        if !key.isEmpty {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.timeoutInterval = 120
         return request
@@ -434,6 +521,11 @@ enum AIService {
             || lower.contains("unknown variant")
             || lower.contains("invalid_type")
             || lower.contains("expected a string")
+            || lower.contains("image_url")
+            || body.contains("不支持图片")
+            || body.contains("不支持图像")
+            || body.contains("不支持视觉")
+            || body.contains("多模态")
     }
 
     /// Streams an OpenAI-compatible chat completion with real-time token callbacks, multimodal vision attachment,
@@ -501,7 +593,7 @@ enum AIService {
         if !stream {
             let (data, response) = try await URLSession.shared.data(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                let errText = String(data: data, encoding: .utf8) ?? ""
+                let errText = String(decoding: data, as: UTF8.self)
                 throw AIServiceError.httpError(http.statusCode, errText)
             }
             if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -523,7 +615,7 @@ enum AIService {
                 errData.append(b)
                 if errData.count >= 4096 { break }
             }
-            let errText = String(data: errData, encoding: .utf8) ?? ""
+            let errText = String(decoding: errData, as: UTF8.self)
             throw AIServiceError.httpError(http.statusCode, errText)
         }
 
@@ -555,11 +647,15 @@ enum AIService {
             let jsonPayload: String
             if line.hasPrefix("data:") {
                 jsonPayload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-            } else if line.hasPrefix("{") {
-                rawFallbackLines.append(line)
-                jsonPayload = line
-            } else {
+            } else if line.hasPrefix("event:") || line.hasPrefix("id:") || line.hasPrefix("retry:") || line.hasPrefix(":") {
                 continue
+            } else {
+                // Buffer any non-SSE body lines so pretty-printed multiline JSON responses/errors still parse cleanly
+                if rawFallbackLines.count < 512 {
+                    rawFallbackLines.append(line)
+                }
+                guard line.hasPrefix("{") else { continue }
+                jsonPayload = line
             }
 
             if jsonPayload == "[DONE]" { break }
@@ -587,10 +683,13 @@ enum AIService {
                         if let t = part["text"] as? String, !t.isEmpty {
                             accumulatedAnswer += t
                             didAppend = true
+                        } else if let textObj = part["text"] as? [String: Any], let val = textObj["value"] as? String, !val.isEmpty {
+                            accumulatedAnswer += val
+                            didAppend = true
                         }
                     }
                 }
-                if let rPiece = delta["reasoning_content"] as? String, !rPiece.isEmpty {
+                if let rPiece = extractReasoningString(from: delta), !rPiece.isEmpty {
                     accumulatedReasoning += rPiece
                     didAppend = true
                 }
@@ -599,7 +698,7 @@ enum AIService {
                     accumulatedAnswer = full
                     didAppend = true
                 }
-                if let rFull = msg["reasoning_content"] as? String, !rFull.isEmpty {
+                if let rFull = extractReasoningString(from: msg), !rFull.isEmpty {
                     accumulatedReasoning = rFull
                     didAppend = true
                 }
@@ -671,6 +770,7 @@ enum AIService {
                 canvasContext: "",
                 imageDataURL: nil,
                 stream: false,
+                maxTokens: 16,
                 settings: testSettings
             )
             var shortReq = request
@@ -681,7 +781,7 @@ enum AIService {
                 return (false, elapsed, "未收到有效 HTTP 响应")
             }
             if !(200...299).contains(http.statusCode) {
-                let body = String(data: data, encoding: .utf8) ?? ""
+                let body = String(decoding: data, as: UTF8.self)
                 return (false, elapsed, "HTTP \(http.statusCode)：\(String(body.prefix(140)))")
             }
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

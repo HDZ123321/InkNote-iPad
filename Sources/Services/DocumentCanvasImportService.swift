@@ -11,6 +11,13 @@ import WebKit
 struct RenderedDocumentResult {
     let pages: [UIImage]
     let extractedText: String
+    let totalPageCount: Int
+
+    init(pages: [UIImage], extractedText: String, totalPageCount: Int? = nil) {
+        self.pages = pages
+        self.extractedText = extractedText
+        self.totalPageCount = max(pages.count, totalPageCount ?? pages.count)
+    }
 }
 
 /// Lightweight descriptor for a rendered canvas page already written to disk (zero peak bitmap retention).
@@ -183,45 +190,46 @@ enum DocumentCanvasImportService {
                 NativeDocxParser.parse(url: url, fallbackTitle: title)
             }.value
             if let parsed {
-                let pages = renderAttributedStringToA4Pages(parsed.attributedText, documentTitle: title, maxPages: maxPages)
-                if !pages.isEmpty {
-                    return RenderedDocumentResult(pages: pages, extractedText: parsed.plainText)
+                let paginated = renderAttributedStringToA4Pages(parsed.attributedText, documentTitle: title, maxPages: maxPages)
+                if !paginated.pages.isEmpty {
+                    return RenderedDocumentResult(
+                        pages: paginated.pages,
+                        extractedText: parsed.plainText,
+                        totalPageCount: paginated.totalPageCount
+                    )
                 }
             }
         }
 
-        // TIER 2: Native Apple `NSAttributedString` for `.rtf` / `.rtfd` / `.html` / `.htm`
-        if ["rtf", "rtfd", "html", "htm"].contains(ext) {
-            let docType: NSAttributedString.DocumentType = {
-                if ext == "html" || ext == "htm" { return .html }
-                if ext == "rtfd" { return .rtfd }
-                return .rtf
-            }()
-            var opts: [NSAttributedString.DocumentReadingOptionKey: Any] = [.documentType: docType]
-            if ext != "rtfd" {
-                opts[.characterEncoding] = String.Encoding.utf8.rawValue
-            }
+        // TIER 2: Native Apple `NSAttributedString` for `.rtf` / `.rtfd` (auto-detect RTF encoding; never run synchronous HTML WebCore on main thread)
+        if ext == "rtf" || ext == "rtfd" {
+            let docType: NSAttributedString.DocumentType = (ext == "rtfd") ? .rtfd : .rtf
+            let opts: [NSAttributedString.DocumentReadingOptionKey: Any] = [.documentType: docType]
             if let attr = try? NSAttributedString(
                 url: url,
                 options: opts,
                 documentAttributes: nil
             ), attr.length > 0 {
-                let pages = renderAttributedStringToA4Pages(attr, documentTitle: title, maxPages: maxPages)
-                if !pages.isEmpty {
-                    return RenderedDocumentResult(pages: pages, extractedText: attr.string)
+                let paginated = renderAttributedStringToA4Pages(attr, documentTitle: title, maxPages: maxPages)
+                if !paginated.pages.isEmpty {
+                    return RenderedDocumentResult(
+                        pages: paginated.pages,
+                        extractedText: attr.string,
+                        totalPageCount: paginated.totalPageCount
+                    )
                 }
             }
         }
 
-        // TIER 3A: Hardened `WKWebView` Snapshotter (rejects blank white pages via pixel-variance check!)
-        let webImages = await renderViaVerifiedWebView(url: url, pageWidth: 960, maxPages: min(maxPages, 10))
-        if !webImages.isEmpty {
-            return RenderedDocumentResult(pages: webImages, extractedText: "")
+        // TIER 3A: Hardened async `WKWebView` Snapshotter (safe for `.html`/`.htm`/Office; rejects blank captures & extracts text)
+        let webResult = await renderViaVerifiedWebView(url: url, pageWidth: 960, maxPages: min(maxPages, 10))
+        if !webResult.pages.isEmpty {
+            return webResult
         }
 
         // TIER 3B: Native Apple `QLThumbnailGenerator` (works for `.doc`, `.pptx`, `.xlsx`, `.pages`, `.docx`)
         if let qlImage = await renderViaQuickLookThumbnail(url: url), !isImageVisiblyBlank(qlImage) {
-            return RenderedDocumentResult(pages: [qlImage], extractedText: "")
+            return RenderedDocumentResult(pages: [qlImage], extractedText: "", totalPageCount: 1)
         }
 
         // TIER 3C: Legacy `.doc` / binary fallback text extraction so we NEVER return empty on readable Word files
@@ -231,14 +239,18 @@ enum DocumentCanvasImportService {
             }.value
             if !fallbackText.isEmpty {
                 let attr = buildCleanStyledDocument(title: title, body: fallbackText)
-                let pages = renderAttributedStringToA4Pages(attr, documentTitle: title, maxPages: maxPages)
-                if !pages.isEmpty {
-                    return RenderedDocumentResult(pages: pages, extractedText: fallbackText)
+                let paginated = renderAttributedStringToA4Pages(attr, documentTitle: title, maxPages: maxPages)
+                if !paginated.pages.isEmpty {
+                    return RenderedDocumentResult(
+                        pages: paginated.pages,
+                        extractedText: fallbackText,
+                        totalPageCount: paginated.totalPageCount
+                    )
                 }
             }
         }
 
-        return RenderedDocumentResult(pages: [], extractedText: "")
+        return RenderedDocumentResult(pages: [], extractedText: "", totalPageCount: 0)
     }
 
     static func renderOfficeDocumentImages(url: URL, pageWidth: CGFloat = 960, maxPages: Int = 10) async -> [UIImage] {
@@ -251,8 +263,8 @@ enum DocumentCanvasImportService {
         _ attributed: NSAttributedString,
         documentTitle: String,
         maxPages: Int
-    ) -> [UIImage] {
-        guard attributed.length > 0 else { return [] }
+    ) -> (pages: [UIImage], totalPageCount: Int) {
+        guard attributed.length > 0 else { return ([], 0) }
 
         let pageSize = CGSize(width: 960, height: 1358) // Crisp A4 ratio
         let marginX: CGFloat = 68
@@ -266,14 +278,40 @@ enum DocumentCanvasImportService {
         )
 
         let textStorage = NSTextStorage(attributedString: attributed)
+        // Clamp oversized embedded NSTextAttachment images so they fit cleanly within A4 margins without clipping or stall
+        let maxAttachW = contentRect.width
+        let maxAttachH = contentRect.height * 0.85
+        textStorage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: textStorage.length)) { value, _, _ in
+            guard let attachment = value as? NSTextAttachment else { return }
+            let rawSize: CGSize
+            if attachment.bounds.width > 1 && attachment.bounds.height > 1 {
+                rawSize = attachment.bounds.size
+            } else if let img = attachment.image, img.size.width > 1, img.size.height > 1 {
+                rawSize = img.size
+            } else {
+                return
+            }
+            let scale = min(1.0, min(maxAttachW / rawSize.width, maxAttachH / rawSize.height))
+            if scale < 0.999 || attachment.bounds.size == .zero {
+                attachment.bounds = CGRect(
+                    x: 0,
+                    y: 0,
+                    width: max(24, (rawSize.width * scale).rounded()),
+                    height: max(24, (rawSize.height * scale).rounded())
+                )
+            }
+        }
+
         let layoutManager = NSLayoutManager()
         textStorage.addLayoutManager(layoutManager)
 
         var containers: [NSTextContainer] = []
         var lastGlyphIndex = 0
         let totalGlyphs = layoutManager.numberOfGlyphs
+        let maxCountScan = max(maxPages, 120)
+        var measuredTotalPages = 0
 
-        while lastGlyphIndex < totalGlyphs && containers.count < maxPages {
+        while lastGlyphIndex < totalGlyphs && measuredTotalPages < maxCountScan {
             let container = NSTextContainer(size: contentRect.size)
             container.lineFragmentPadding = 0
             layoutManager.addTextContainer(container)
@@ -281,7 +319,10 @@ enum DocumentCanvasImportService {
             if range.length == 0 {
                 break
             }
-            containers.append(container)
+            measuredTotalPages += 1
+            if containers.count < maxPages {
+                containers.append(container)
+            }
             lastGlyphIndex = NSMaxRange(range)
         }
 
@@ -289,6 +330,7 @@ enum DocumentCanvasImportService {
             let fallbackContainer = NSTextContainer(size: contentRect.size)
             layoutManager.addTextContainer(fallbackContainer)
             containers.append(fallbackContainer)
+            measuredTotalPages = 1
         }
 
         let format = UIGraphicsImageRendererFormat()
@@ -301,7 +343,7 @@ enum DocumentCanvasImportService {
         ]
 
         var pages: [UIImage] = []
-        let totalPages = containers.count
+        let displayTotalPages = max(containers.count, measuredTotalPages)
         for (idx, container) in containers.enumerated() {
             autoreleasepool {
                 let glyphRange = layoutManager.glyphRange(for: container)
@@ -322,7 +364,7 @@ enum DocumentCanvasImportService {
                     layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: contentRect.origin)
 
                     // Clean footer with document title & page number
-                    let footerText = "\(documentTitle)   ·   第 \(idx + 1) / \(totalPages) 页"
+                    let footerText = "\(documentTitle)   ·   第 \(idx + 1) / \(displayTotalPages) 页"
                     let footerSize = footerText.size(withAttributes: footerAttrs)
                     let footerPt = CGPoint(
                         x: (pageSize.width - footerSize.width) * 0.5,
@@ -334,7 +376,7 @@ enum DocumentCanvasImportService {
             }
         }
 
-        return pages
+        return (pages, displayTotalPages)
     }
 
     private static func buildCleanStyledDocument(title: String, body: String) -> NSAttributedString {
@@ -360,14 +402,14 @@ enum DocumentCanvasImportService {
 
     // MARK: - Tier 3A: Verified WKWebView Snapshotter (Rejects Blank White Captures!)
 
-    private static func renderViaVerifiedWebView(url: URL, pageWidth: CGFloat, maxPages: Int) async -> [UIImage] {
+    private static func renderViaVerifiedWebView(url: URL, pageWidth: CGFloat, maxPages: Int) async -> RenderedDocumentResult {
         await withCheckedContinuation { continuation in
             let helper = OffscreenDocumentSnapshotter(
                 fileURL: url,
                 pageWidth: pageWidth,
                 maxPages: maxPages
-            ) { images in
-                continuation.resume(returning: images)
+            ) { result in
+                continuation.resume(returning: result)
             }
             helper.start()
         }
@@ -1057,9 +1099,14 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
 private enum LegacyDocTextExtractor {
     static func extractReadableText(from url: URL) -> String {
         guard let data = try? Data(contentsOf: url), !data.isEmpty else { return "" }
-        let even = scanUTF16LE(data: data, startOffset: 0)
-        if !even.isEmpty { return even }
-        return scanUTF16LE(data: data, startOffset: 1)
+        let utf16Even = scanUTF16LE(data: data, startOffset: 0)
+        let utf16Odd = utf16Even.count >= 40 ? "" : scanUTF16LE(data: data, startOffset: 1)
+        let bestUTF16 = utf16Even.count >= utf16Odd.count ? utf16Even : utf16Odd
+        if bestUTF16.count >= 24 {
+            return bestUTF16
+        }
+        let asciiFallback = scanPrintableASCII(data: data)
+        return asciiFallback.count > bestUTF16.count ? asciiFallback : bestUTF16
     }
 
     private static func scanUTF16LE(data: Data, startOffset: Int) -> String {
@@ -1067,19 +1114,36 @@ private enum LegacyDocTextExtractor {
         data.withUnsafeBytes { rawBuf in
             let bytes = rawBuf.bindMemory(to: UInt8.self)
             var current = ""
+            var cjkCount = 0
+            var asciiPairDisguisedAsCJK = 0
             var i = startOffset
+
             let flushCurrent = {
                 let cleaned = current.trimmingCharacters(in: .whitespacesAndNewlines)
-                if cleaned.count >= 8 && cleaned.contains(where: { $0.isLetter || ($0.unicodeScalars.first.map { $0.value >= 0x4E00 && $0.value <= 0x9FFF } ?? false) }) {
+                let looksLikeASCIIPairMojibake = cjkCount >= 4 && (Double(asciiPairDisguisedAsCJK) / Double(max(1, cjkCount)) >= 0.72)
+                if !looksLikeASCIIPairMojibake && cleaned.count >= 8 && cleaned.contains(where: { $0.isLetter || ($0.unicodeScalars.first.map { $0.value >= 0x4E00 && $0.value <= 0x9FA5 } ?? false) }) {
                     bestChunks.append(cleaned)
                 }
                 current = ""
+                cjkCount = 0
+                asciiPairDisguisedAsCJK = 0
             }
+
             while i + 1 < bytes.count {
-                let code = UInt16(bytes[i]) | (UInt16(bytes[i + 1]) << 8)
-                let isCJK = (code >= 0x4E00 && code <= 0x9FFF) || (code >= 0x3000 && code <= 0x303F) || (code >= 0xFF00 && code <= 0xFFEF)
+                let lo = bytes[i]
+                let hi = bytes[i + 1]
+                let code = UInt16(lo) | (UInt16(hi) << 8)
+                let isCJK = (code >= 0x4E00 && code <= 0x9FA5) || (code >= 0x3000 && code <= 0x303F) || (code >= 0xFF00 && code <= 0xFFEF)
                 let isPrintableASCII = (code >= 0x20 && code <= 0x7E) || code == 0x0A || code == 0x0D || code == 0x09
                 if isCJK || isPrintableASCII, let scalar = UnicodeScalar(code) {
+                    if isCJK {
+                        cjkCount += 1
+                        let loASCII = (lo >= 0x20 && lo <= 0x7E)
+                        let hiASCII = (hi >= 0x20 && hi <= 0x7E)
+                        if loASCII && hiASCII {
+                            asciiPairDisguisedAsCJK += 1
+                        }
+                    }
                     current.append(Character(scalar))
                 } else {
                     flushCurrent()
@@ -1089,6 +1153,32 @@ private enum LegacyDocTextExtractor {
             flushCurrent()
         }
         let joined = bestChunks.prefix(120).joined(separator: "\n\n")
+        return String(joined.prefix(16_000))
+    }
+
+    private static func scanPrintableASCII(data: Data) -> String {
+        var chunks: [String] = []
+        data.withUnsafeBytes { rawBuf in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            var current = ""
+            let flush = {
+                let cleaned = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                let letterCount = cleaned.filter(\.isLetter).count
+                if cleaned.count >= 16 && letterCount >= 8 && !cleaned.hasPrefix("Root Entry") && !cleaned.hasPrefix("WordDocument") {
+                    chunks.append(cleaned)
+                }
+                current = ""
+            }
+            for b in bytes {
+                if (b >= 0x20 && b <= 0x7E) || b == 0x0A || b == 0x0D || b == 0x09 {
+                    current.append(Character(UnicodeScalar(b)))
+                } else {
+                    flush()
+                }
+            }
+            flush()
+        }
+        let joined = chunks.prefix(100).joined(separator: "\n\n")
         return String(joined.prefix(16_000))
     }
 }
@@ -1114,14 +1204,14 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
     private let pageWidth: CGFloat
     private let pageHeight: CGFloat
     private let maxPages: Int
-    private let completion: ([UIImage]) -> Void
+    private let completion: (RenderedDocumentResult) -> Void
 
     private var hostContainer: UIView?
     private var webView: WKWebView?
     private var timeoutWorkItem: DispatchWorkItem?
     private var finished = false
 
-    init(fileURL: URL, pageWidth: CGFloat, maxPages: Int, completion: @escaping ([UIImage]) -> Void) {
+    init(fileURL: URL, pageWidth: CGFloat, maxPages: Int, completion: @escaping (RenderedDocumentResult) -> Void) {
         self.fileURL = fileURL
         self.pageWidth = pageWidth
         self.pageHeight = (pageWidth * 1.414).rounded()
@@ -1133,7 +1223,7 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
     private func scheduleTimeout(seconds: TimeInterval) {
         timeoutWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            self?.finish(with: [])
+            self?.finish(with: RenderedDocumentResult(pages: [], extractedText: "", totalPageCount: 0))
         }
         timeoutWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
@@ -1176,50 +1266,81 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !finished else { return }
         // Renew deadline now that initial document load completed so multi-page snapshots are not prematurely aborted
-        scheduleTimeout(seconds: 15.0)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.95) { [weak self] in
-            self?.captureSlices()
+        scheduleTimeout(seconds: 16.0)
+        Task { @MainActor [weak self] in
+            await self?.waitForStableLayoutAndCapture()
         }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        finish(with: [])
+        finish(with: RenderedDocumentResult(pages: [], extractedText: "", totalPageCount: 0))
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        finish(with: [])
+        finish(with: RenderedDocumentResult(pages: [], extractedText: "", totalPageCount: 0))
     }
 
-    private func captureSlices() {
+    private func waitForStableLayoutAndCapture() async {
         guard !finished, let wv = webView else { return }
-        let contentHeight = max(pageHeight, wv.scrollView.contentSize.height)
-        let pageCount = min(maxPages, max(1, Int(ceil(contentHeight / pageHeight))))
-
-        Task { @MainActor in
-            var images: [UIImage] = []
-            for idx in 0..<pageCount {
-                if self.finished { return }
-                let offsetY = CGFloat(idx) * pageHeight
-                let sliceHeight = min(pageHeight, max(240, contentHeight - offsetY))
-                wv.frame = CGRect(x: 0, y: 0, width: pageWidth, height: sliceHeight)
-                wv.scrollView.contentOffset = CGPoint(x: 0, y: offsetY)
-                try? await Task.sleep(nanoseconds: 180_000_000)
-
-                if self.finished { return }
-                let snapConfig = WKSnapshotConfiguration()
-                snapConfig.rect = CGRect(x: 0, y: 0, width: pageWidth, height: sliceHeight)
-                snapConfig.snapshotWidth = NSNumber(value: Double(pageWidth * 1.5))
-
-                if let image = try? await wv.takeSnapshot(configuration: snapConfig),
-                   !DocumentCanvasImportService.isImageVisiblyBlank(image) {
-                    images.append(image)
-                }
+        var previousHeight: CGFloat = -1
+        var stableTicks = 0
+        for _ in 0..<12 {
+            if finished { return }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            if finished { return }
+            let jsHeight = (try? await wv.evaluateJavaScript("Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")) as? Double
+            let measured = max(wv.scrollView.contentSize.height, CGFloat(jsHeight ?? 0))
+            if measured > 40 && abs(measured - previousHeight) <= 2.0 {
+                stableTicks += 1
+                if stableTicks >= 2 { break }
+            } else {
+                stableTicks = 0
+                previousHeight = measured
             }
-            self.finish(with: images)
         }
+        await captureSlices()
     }
 
-    private func finish(with images: [UIImage]) {
+    private func captureSlices() async {
+        guard !finished, let wv = webView else { return }
+        let jsHeight = (try? await wv.evaluateJavaScript("Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")) as? Double
+        let extractedRaw = (try? await wv.evaluateJavaScript("(document.body && document.body.innerText) ? document.body.innerText.slice(0, 18000) : ''")) as? String ?? ""
+        let extractedText = extractedRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let contentHeight = max(pageHeight, max(wv.scrollView.contentSize.height, CGFloat(jsHeight ?? 0)))
+        let totalPages = max(1, Int(ceil(contentHeight / pageHeight)))
+        let pageCount = min(maxPages, totalPages)
+
+        // Keep WebView frame constant at full pageHeight so resizing frame never triggers HTML reflow on the last slice
+        wv.frame = CGRect(x: 0, y: 0, width: pageWidth, height: pageHeight)
+
+        var images: [UIImage] = []
+        let maxScrollY = max(0, contentHeight - pageHeight)
+        for idx in 0..<pageCount {
+            if finished { return }
+            let logicalOffsetY = CGFloat(idx) * pageHeight
+            let remainingHeight = max(120, min(pageHeight, contentHeight - logicalOffsetY))
+            let clampedScrollY = min(logicalOffsetY, maxScrollY)
+            let cropStartY = max(0, logicalOffsetY - clampedScrollY)
+            let cropHeight = min(remainingHeight, max(120, pageHeight - cropStartY))
+
+            wv.scrollView.contentOffset = CGPoint(x: 0, y: clampedScrollY)
+            try? await Task.sleep(nanoseconds: 180_000_000)
+
+            if finished { return }
+            let snapConfig = WKSnapshotConfiguration()
+            snapConfig.rect = CGRect(x: 0, y: cropStartY, width: pageWidth, height: cropHeight)
+            snapConfig.snapshotWidth = NSNumber(value: Double(pageWidth * 1.5))
+
+            if let image = try? await wv.takeSnapshot(configuration: snapConfig),
+               !DocumentCanvasImportService.isImageVisiblyBlank(image) {
+                images.append(image)
+            }
+        }
+        finish(with: RenderedDocumentResult(pages: images, extractedText: extractedText, totalPageCount: totalPages))
+    }
+
+    private func finish(with result: RenderedDocumentResult) {
         guard !finished else { return }
         finished = true
         timeoutWorkItem?.cancel()
@@ -1232,6 +1353,6 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
         hostContainer = nil
         let cb = completion
         Self.retainedHelpers.removeValue(forKey: id)
-        cb(images)
+        cb(result)
     }
 }

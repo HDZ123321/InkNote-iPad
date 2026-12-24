@@ -22,10 +22,10 @@ struct PencilQuickWheelOverlayView: View {
     ]
 
     private func clampedAnchorPosition(in size: CGSize) -> CGPoint? {
-        guard let pt = anchorPoint, size.width > 300, size.height > 340 else { return nil }
-        let padX: CGFloat = 148
-        let padTop: CGFloat = 140
-        let padBottom: CGFloat = 180
+        guard let pt = anchorPoint, size.width > 280, size.height > 320 else { return nil }
+        let padX: CGFloat = min(148, size.width * 0.45)
+        let padTop: CGFloat = min(140, size.height * 0.42)
+        let padBottom: CGFloat = min(176, size.height * 0.46)
         let cx = min(max(pt.x, padX), max(padX, size.width - padX))
         let cy = min(max(pt.y, padTop), max(padTop, size.height - padBottom))
         return CGPoint(x: cx, y: cy)
@@ -97,7 +97,7 @@ struct PencilQuickWheelOverlayView: View {
                                     if isRealisticTool {
                                         RealisticPenGraphicView(
                                             tool: tool,
-                                            accentColor: tool == .highlighter ? Color(hex: "#FFCC00") : Color(hex: activeColorHex),
+                                            accentColor: (tool == .highlighter && activeTool != .highlighter) ? Color(hex: "#FFCC00") : Color(hex: activeColorHex),
                                             isSelected: false,
                                             sizeScale: 0.62,
                                             rotationDegrees: 18

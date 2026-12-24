@@ -226,12 +226,231 @@ enum ExportService {
     private static func measuredTextHeight(for item: CanvasTextItem) -> CGFloat {
         let attrs = textAttributes(for: item)
         let box = (item.text as NSString).boundingRect(
-            with: CGSize(width: max(80, CGFloat(item.width)), height: 4000),
+            with: CGSize(width: max(80, CGFloat(item.width) - (item.cardTitle != nil ? 28 : 0)), height: 4000),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: attrs,
             context: nil
         )
-        return max(item.isSticky ? 120 : 48, ceil(box.height) + (item.isSticky ? 28 : 16))
+        let headerExtra: CGFloat = (item.cardTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? 48 : 0
+        let computed = max(item.isSticky ? 120 : 48, ceil(box.height) + (item.isSticky ? 28 : 16) + headerExtra)
+        if let explicit = item.height, explicit > 40 {
+            return max(CGFloat(explicit), computed)
+        }
+        return computed
+    }
+
+    private static func downsampledImageForPDF(_ image: UIImage, targetSize: CGSize) -> UIImage {
+        let pixelW = image.size.width * image.scale
+        let pixelH = image.size.height * image.scale
+        let desiredW = min(2400, max(64, (targetSize.width * 2.2).rounded()))
+        let desiredH = min(2400, max(64, (targetSize.height * 2.2).rounded()))
+        guard pixelW > desiredW * 1.25 || pixelH > desiredH * 1.25 else {
+            return image
+        }
+        let scale = min(desiredW / max(1, pixelW), desiredH / max(1, pixelH))
+        let outSize = CGSize(
+            width: max(1, (pixelW * scale).rounded()),
+            height: max(1, (pixelH * scale).rounded())
+        )
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        fmt.opaque = false
+        return UIGraphicsImageRenderer(size: outSize, format: fmt).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: outSize))
+        }
+    }
+
+    private struct PDFMindMapBox {
+        let title: String
+        let rect: CGRect
+        let depth: Int
+        let children: [PDFMindMapBox]
+    }
+
+    private static func layoutMindMapSubtree(
+        node: MindMapNode,
+        depth: Int,
+        x: CGFloat,
+        startY: CGFloat
+    ) -> (box: PDFMindMapBox, totalHeight: CGFloat, maxX: CGFloat) {
+        let font = UIFont.systemFont(ofSize: depth == 0 ? 16 : (depth == 1 ? 14 : 13), weight: depth == 0 ? .bold : .semibold)
+        let titleText = node.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "节点" : node.title
+        let measured = (titleText as NSString).boundingRect(
+            with: CGSize(width: 220, height: 120),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font],
+            context: nil
+        )
+        let boxW = max(92, min(244, ceil(measured.width) + 26))
+        let boxH = max(34, ceil(measured.height) + 16)
+
+        guard !node.children.isEmpty else {
+            let rect = CGRect(x: x, y: startY, width: boxW, height: boxH)
+            return (PDFMindMapBox(title: titleText, rect: rect, depth: depth, children: []), boxH, rect.maxX)
+        }
+
+        let hGap: CGFloat = 46
+        let vGap: CGFloat = 14
+        var childY = startY
+        var childBoxes: [PDFMindMapBox] = []
+        var maxRight = x + boxW
+
+        for child in node.children {
+            let sub = layoutMindMapSubtree(node: child, depth: depth + 1, x: x + boxW + hGap, startY: childY)
+            childBoxes.append(sub.box)
+            childY += sub.totalHeight + vGap
+            maxRight = max(maxRight, sub.maxX)
+        }
+        let childrenSpan = max(boxH, childY - startY - vGap)
+        let selfY = startY + (childrenSpan - boxH) * 0.5
+        let rect = CGRect(x: x, y: selfY, width: boxW, height: boxH)
+        return (PDFMindMapBox(title: titleText, rect: rect, depth: depth, children: childBoxes), childrenSpan, maxRight)
+    }
+
+    private static func drawMindMapTree(
+        box: PDFMindMapBox,
+        accent: UIColor,
+        isDark: Bool,
+        in cg: CGContext
+    ) {
+        let lineColor = accent.withAlphaComponent(0.55)
+        for child in box.children {
+            let start = CGPoint(x: box.rect.maxX, y: box.rect.midY)
+            let end = CGPoint(x: child.rect.minX, y: child.rect.midY)
+            let midX = (start.x + end.x) * 0.5
+            let curve = UIBezierPath()
+            curve.move(to: start)
+            curve.addCurve(
+                to: end,
+                controlPoint1: CGPoint(x: midX, y: start.y),
+                controlPoint2: CGPoint(x: midX, y: end.y)
+            )
+            curve.lineWidth = box.depth == 0 ? 2.2 : 1.6
+            lineColor.setStroke()
+            curve.stroke()
+            drawMindMapTree(box: child, accent: accent, isDark: isDark, in: cg)
+        }
+
+        let pill = UIBezierPath(roundedRect: box.rect, cornerRadius: box.depth == 0 ? 12 : 10)
+        if box.depth == 0 {
+            accent.setFill()
+            pill.fill()
+        } else {
+            let fill = isDark
+                ? UIColor(white: 0.18, alpha: 0.94)
+                : UIColor.white.withAlphaComponent(0.95)
+            fill.setFill()
+            pill.fill()
+            accent.withAlphaComponent(box.depth == 1 ? 0.55 : 0.30).setStroke()
+            pill.lineWidth = box.depth == 1 ? 1.5 : 1.1
+            pill.stroke()
+        }
+
+        let font = UIFont.systemFont(ofSize: box.depth == 0 ? 16 : (box.depth == 1 ? 14 : 13), weight: box.depth == 0 ? .bold : .semibold)
+        let para = NSMutableParagraphStyle()
+        para.alignment = .center
+        para.lineBreakMode = .byWordWrapping
+        let textColor: UIColor = (box.depth == 0) ? .white : (isDark ? .white : UIColor(white: 0.12, alpha: 1.0))
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: textColor,
+            .paragraphStyle: para
+        ]
+        let textRect = box.rect.insetBy(dx: 10, dy: 7)
+        box.title.draw(in: textRect, withAttributes: attrs)
+    }
+
+    private static let pdfSuperscriptMap: [Character: Character] = [
+        "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴", "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",
+        "+": "⁺", "-": "⁻", "=": "⁼", "(": "⁽", ")": "⁾", "n": "ⁿ", "i": "ⁱ"
+    ]
+
+    private static let pdfSubscriptMap: [Character: Character] = [
+        "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄", "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
+        "+": "₊", "-": "₋", "=": "₌", "(": "₍", ")": "₎", "a": "ₐ", "e": "ₑ", "i": "ᵢ", "j": "ⱼ", "k": "ₖ", "n": "ₙ", "x": "ₓ"
+    ]
+
+    private static func convertScripts(_ text: String, map: [Character: Character], fallbackPrefix: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.allSatisfy({ map[$0] != nil }) {
+            return String(trimmed.compactMap { map[$0] })
+        }
+        return trimmed.count == 1 ? "\(fallbackPrefix)\(trimmed)" : "\(fallbackPrefix)(\(trimmed))"
+    }
+
+    private static func stringifyMathNode(_ node: MathASTNode) -> String {
+        switch node {
+        case .row(let items):
+            return items.map(stringifyMathNode).joined()
+        case .text(let s, _, _):
+            return s
+        case .op(let s):
+            return " \(s) "
+        case .space:
+            return " "
+        case .fraction(let num, let den):
+            let n = stringifyMathNode(num).trimmingCharacters(in: .whitespaces)
+            let d = stringifyMathNode(den).trimmingCharacters(in: .whitespaces)
+            let nWrap = (n.count > 2 && n.contains(" ")) ? "(\(n))" : n
+            let dWrap = (d.count > 2 && d.contains(" ")) ? "(\(d))" : d
+            return "\(nWrap)/\(dWrap)"
+        case .sqrt(let idx, let body):
+            let b = stringifyMathNode(body).trimmingCharacters(in: .whitespaces)
+            if let idx {
+                let iStr = convertScripts(stringifyMathNode(idx), map: pdfSuperscriptMap, fallbackPrefix: "^")
+                return "\(iStr)√(\(b))"
+            }
+            return b.count <= 2 ? "√\(b)" : "√(\(b))"
+        case .script(let base, let sub, let sup):
+            var out = stringifyMathNode(base)
+            if let sub { out += convertScripts(stringifyMathNode(sub), map: pdfSubscriptMap, fallbackPrefix: "_") }
+            if let sup { out += convertScripts(stringifyMathNode(sup), map: pdfSuperscriptMap, fallbackPrefix: "^") }
+            return out
+        case .bigOp(let sym, let sub, let sup, _):
+            var out = sym
+            if let sub { out += convertScripts(stringifyMathNode(sub), map: pdfSubscriptMap, fallbackPrefix: "_") }
+            if let sup { out += convertScripts(stringifyMathNode(sup), map: pdfSuperscriptMap, fallbackPrefix: "^") }
+            return out + " "
+        case .accent(let kind, let body):
+            let b = stringifyMathNode(body).trimmingCharacters(in: .whitespaces)
+            switch kind {
+            case .vec, .overarrow: return "\(b)\u{20D7}"
+            case .overline: return "\(b)\u{0304}"
+            case .hat: return "\(b)\u{0302}"
+            case .tilde: return "\(b)\u{0303}"
+            case .dot: return "\(b)\u{0307}"
+            case .ddot: return "\(b)\u{0308}"
+            }
+        case .boxed(let inner):
+            return "[ \(stringifyMathNode(inner)) ]"
+        case .stack(let base, let above, let below):
+            var out = stringifyMathNode(base)
+            if let above { out += "(\(stringifyMathNode(above)))" }
+            if let below { out += "[\(stringifyMathNode(below))]" }
+            return out
+        case .colored(_, let inner), .styled(_, _, let inner):
+            return stringifyMathNode(inner)
+        case .delimited(let left, let right, let body):
+            return "\(left)\(stringifyMathNode(body))\(right)"
+        case .matrix(let left, let right, let rows, _):
+            let body = rows.map { $0.map(stringifyMathNode).joined(separator: ", ") }.joined(separator: "; ")
+            return "\(left)\(body)\(right)"
+        case .alignedRows(let rows):
+            return rows.map { $0.map(stringifyMathNode).joined(separator: " ") }.joined(separator: "\n")
+        case .tallBar:
+            return " | "
+        }
+    }
+
+    private static func prettyFormulaString(from raw: String) -> String {
+        let lines = NativeMathParser.parseLines(raw)
+        guard !lines.isEmpty else { return raw }
+        let formatted = lines
+            .map { stringifyMathNode($0).replacingOccurrences(of: "  ", with: " ").trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        return formatted.isEmpty ? raw : formatted
     }
 
     static func exportPDF(
@@ -271,11 +490,18 @@ enum ExportService {
                 contentRect = contentRect.isNull ? r : contentRect.union(r)
             }
             for map in draft.mindMaps {
-                let r = CGRect(x: map.x, y: map.y, width: 640, height: 340)
+                let laidOut = layoutMindMapSubtree(node: map.root, depth: 0, x: CGFloat(map.x), startY: CGFloat(map.y))
+                let r = CGRect(
+                    x: CGFloat(map.x) - 16,
+                    y: CGFloat(map.y) - 16,
+                    width: max(320, laidOut.maxX - CGFloat(map.x) + 32),
+                    height: max(180, laidOut.totalHeight + 32)
+                )
                 contentRect = contentRect.isNull ? r : contentRect.union(r)
             }
             for sticker in draft.stickerItems {
-                let r = CGRect(x: sticker.x - 60, y: sticker.y - 40, width: 120, height: 80)
+                let sc = max(0.5, min(3.5, sticker.scale))
+                let r = CGRect(x: sticker.x - 80 * sc, y: sticker.y - 44 * sc, width: 160 * sc, height: 88 * sc)
                 contentRect = contentRect.isNull ? r : contentRect.union(r)
             }
             for formula in draft.formulaItems {
@@ -304,11 +530,19 @@ enum ExportService {
             }
         }
 
-        let pageSize = CGSize(
+        let rawPageSize = CGSize(
             width: max(contentRect.width, 612),
             height: max(contentRect.height, 792)
         )
+        // Enforce PDF 1.7 spec maximum page size (14,400 pt = 200 in) so massive infinite canvases remain valid across PDF viewers
+        let maxPDFDim: CGFloat = 14_400
+        let exportScale = min(1.0, maxPDFDim / max(rawPageSize.width, rawPageSize.height, 1.0))
+        let pageSize = CGSize(
+            width: max(1, (rawPageSize.width * exportScale).rounded()),
+            height: max(1, (rawPageSize.height * exportScale).rounded())
+        )
         let pageRect = CGRect(origin: .zero, size: pageSize)
+        let logicalRect = CGRect(origin: .zero, size: rawPageSize)
         let originOffset = CGPoint(x: -contentRect.minX, y: -contentRect.minY)
         let url = try makeUniqueExportURL(title: draft.displayTitle, ext: "pdf")
 
@@ -316,27 +550,35 @@ enum ExportService {
         try renderer.writePDF(to: url) { ctx in
             ctx.beginPage()
             let cg = ctx.cgContext
+            cg.saveGState()
+            if exportScale < 0.999 {
+                cg.scaleBy(x: exportScale, y: exportScale)
+            }
 
             draft.canvasTheme.uiColor.setFill()
-            cg.fill(pageRect)
+            cg.fill(logicalRect)
 
             drawPaperPatternPublic(
                 in: cg,
-                rect: pageRect,
+                rect: logicalRect,
                 style: draft.paperStyle,
                 color: draft.canvasTheme.patternStrokeColor,
                 isDark: draft.canvasTheme.isDark
             )
 
-            // Images (with autoreleasepool, rotation, opacity & cornerRadius)
+            // Images (downsampled inside autoreleasepool with rotation, opacity & cornerRadius)
             for imgItem in draft.imageItems {
                 autoreleasepool {
-                    guard let uiImage = loadImage(imgItem.fileName) else { return }
+                    guard let rawImg = loadImage(imgItem.fileName) else { return }
                     let r = CGRect(
                         x: imgItem.x + originOffset.x,
                         y: imgItem.y + originOffset.y,
                         width: imgItem.width,
                         height: imgItem.height
+                    )
+                    let drawImg = downsampledImageForPDF(
+                        rawImg,
+                        targetSize: CGSize(width: r.width * exportScale, height: r.height * exportScale)
                     )
                     cg.saveGState()
                     cg.setAlpha(CGFloat(max(0.05, min(1.0, imgItem.opacity))))
@@ -347,20 +589,29 @@ enum ExportService {
                         if imgItem.cornerRadius > 0.5 {
                             UIBezierPath(roundedRect: localRect, cornerRadius: CGFloat(imgItem.cornerRadius)).addClip()
                         }
-                        uiImage.draw(in: localRect)
+                        drawImg.draw(in: localRect)
                     } else {
                         if imgItem.cornerRadius > 0.5 {
                             UIBezierPath(roundedRect: r, cornerRadius: CGFloat(imgItem.cornerRadius)).addClip()
                         }
-                        uiImage.draw(in: r)
+                        drawImg.draw(in: r)
                     }
                     cg.restoreGState()
                 }
             }
 
-            // Shapes
+            // Shapes (with optional rotation)
             for shape in draft.shapeItems {
-                let r = CGRect(x: shape.x + originOffset.x, y: shape.y + originOffset.y, width: shape.width, height: shape.height)
+                let worldRect = CGRect(x: shape.x + originOffset.x, y: shape.y + originOffset.y, width: shape.width, height: shape.height)
+                cg.saveGState()
+                let r: CGRect
+                if abs(shape.rotationDegrees) > 0.01 {
+                    cg.translateBy(x: worldRect.midX, y: worldRect.midY)
+                    cg.rotate(by: CGFloat(shape.rotationDegrees) * .pi / 180.0)
+                    r = CGRect(x: -worldRect.width * 0.5, y: -worldRect.height * 0.5, width: worldRect.width, height: worldRect.height)
+                } else {
+                    r = worldRect
+                }
                 let strokeCol = UIColor(hex: shape.strokeColorHex)
                 strokeCol.withAlphaComponent(CGFloat(shape.fillOpacity)).setFill()
                 strokeCol.setStroke()
@@ -420,29 +671,80 @@ enum ExportService {
                     )
                     trimmedLabel.draw(in: labelRect, withAttributes: labelAttrs)
                 }
+                cg.restoreGState()
             }
 
-            // Text items (with bold/underline and dynamic sticky height)
+            // Text items, Stickies & AI Structured Study Cards (with headers, accent bars & rotation)
             for textItem in draft.textItems {
                 let textH = measuredTextHeight(for: textItem)
-                let r = CGRect(
+                let worldR = CGRect(
                     x: textItem.x + originOffset.x,
                     y: textItem.y + originOffset.y,
                     width: textItem.width,
                     height: Double(textH)
                 )
-                if textItem.isSticky {
-                    let cardRect = CGRect(
-                        x: r.minX - 10,
-                        y: r.minY - 8,
-                        width: r.width + 20,
-                        height: max(120, r.height + 16)
-                    )
-                    UIColor(hex: textItem.stickyColorHex).setFill()
-                    UIBezierPath(roundedRect: cardRect, cornerRadius: 12).fill()
+                cg.saveGState()
+                let r: CGRect
+                if abs(textItem.rotationDegrees) > 0.01 {
+                    cg.translateBy(x: worldR.midX, y: worldR.midY)
+                    cg.rotate(by: CGFloat(textItem.rotationDegrees) * .pi / 180.0)
+                    r = CGRect(x: -worldR.width * 0.5, y: -worldR.height * 0.5, width: worldR.width, height: worldR.height)
+                } else {
+                    r = worldR
                 }
-                let attrs = textAttributes(for: textItem)
-                textItem.text.draw(in: r, withAttributes: attrs)
+
+                let trimmedCardTitle = textItem.cardTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !trimmedCardTitle.isEmpty {
+                    let accent = UIColor(hex: textItem.cardAccentHex ?? "#007AFF")
+                    let cardRect = CGRect(x: r.minX - 10, y: r.minY - 8, width: r.width + 20, height: r.height + 16)
+                    let cardPath = UIBezierPath(roundedRect: cardRect, cornerRadius: 16)
+                    let bg = draft.canvasTheme.isDark
+                        ? UIColor(white: 0.15, alpha: 0.96)
+                        : UIColor.white.withAlphaComponent(0.96)
+                    bg.setFill()
+                    cardPath.fill()
+                    accent.withAlphaComponent(0.32).setStroke()
+                    cardPath.lineWidth = 1.4
+                    cardPath.stroke()
+
+                    // Left accent bar
+                    let barRect = CGRect(x: cardRect.minX + 6, y: cardRect.minY + 12, width: 4, height: max(20, cardRect.height - 24))
+                    accent.setFill()
+                    UIBezierPath(roundedRect: barRect, cornerRadius: 2).fill()
+
+                    // Card header title
+                    let headerAttrs: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.systemFont(ofSize: 15, weight: .bold),
+                        .foregroundColor: accent
+                    ]
+                    trimmedCardTitle.draw(
+                        in: CGRect(x: cardRect.minX + 20, y: cardRect.minY + 12, width: max(40, cardRect.width - 32), height: 24),
+                        withAttributes: headerAttrs
+                    )
+                    accent.withAlphaComponent(0.16).setFill()
+                    cg.fill(CGRect(x: cardRect.minX + 20, y: cardRect.minY + 40, width: max(40, cardRect.width - 32), height: 1))
+
+                    let bodyRect = CGRect(
+                        x: cardRect.minX + 20,
+                        y: cardRect.minY + 48,
+                        width: max(40, cardRect.width - 32),
+                        height: max(24, cardRect.height - 58)
+                    )
+                    textItem.text.draw(in: bodyRect, withAttributes: textAttributes(for: textItem))
+                } else {
+                    if textItem.isSticky {
+                        let cardRect = CGRect(
+                            x: r.minX - 10,
+                            y: r.minY - 8,
+                            width: r.width + 20,
+                            height: max(120, r.height + 16)
+                        )
+                        UIColor(hex: textItem.stickyColorHex).setFill()
+                        UIBezierPath(roundedRect: cardRect, cornerRadius: 12).fill()
+                    }
+                    textItem.text.draw(in: r, withAttributes: textAttributes(for: textItem))
+                }
+                cg.restoreGState()
             }
 
             // Tables (with title header & dynamic rowHeight)
@@ -484,15 +786,16 @@ enum ExportService {
                 }
             }
 
-            // Mind maps
+            // Vector Mind maps (Bezier branches + styled node pills)
             for map in draft.mindMaps {
-                let summary = renderMindMapMarkdown(node: map.root, level: 0)
-                let r = CGRect(x: map.x + originOffset.x, y: map.y + originOffset.y, width: 560, height: 500)
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 16, weight: .medium),
-                    .foregroundColor: draft.canvasTheme.isDark ? UIColor.white : UIColor.black
-                ]
-                summary.draw(in: r, withAttributes: attrs)
+                let laidOut = layoutMindMapSubtree(
+                    node: map.root,
+                    depth: 0,
+                    x: CGFloat(map.x) + originOffset.x,
+                    startY: CGFloat(map.y) + originOffset.y
+                )
+                let accent = UIColor(hex: map.themeColorHex)
+                drawMindMapTree(box: laidOut.box, accent: accent, isDark: draft.canvasTheme.isDark, in: cg)
             }
 
             // File cards (clean document summary card)
@@ -576,8 +879,9 @@ enum ExportService {
                     .foregroundColor: textColor,
                     .paragraphStyle: para
                 ]
+                let displayFormula = prettyFormulaString(from: f.formula)
                 let textBox = cardRect.insetBy(dx: 18, dy: 14)
-                let bounding = (f.formula as NSString).boundingRect(
+                let bounding = (displayFormula as NSString).boundingRect(
                     with: CGSize(width: textBox.width, height: textBox.height),
                     options: [.usesLineFragmentOrigin, .usesFontLeading],
                     attributes: attrs,
@@ -590,17 +894,61 @@ enum ExportService {
                     width: textBox.width,
                     height: max(bounding.height, textBox.height - yOffset)
                 )
-                f.formula.draw(in: drawRect, withAttributes: attrs)
+                displayFormula.draw(in: drawRect, withAttributes: attrs)
             }
 
-            // Stickers
+            // Stickers (with badge capsule, SF Symbol icon, scale & rotation)
             for st in draft.stickerItems {
-                let pt = CGPoint(x: st.x + originOffset.x - 24, y: st.y + originOffset.y - 16)
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.boldSystemFont(ofSize: st.isBadge ? 16 : 32),
-                    .foregroundColor: UIColor(hex: st.colorHex)
-                ]
-                st.text.draw(at: pt, withAttributes: attrs)
+                let cx = CGFloat(st.x) + originOffset.x
+                let cy = CGFloat(st.y) + originOffset.y
+                let sc = CGFloat(max(0.5, min(3.5, st.scale)))
+                let tint = UIColor(hex: st.colorHex)
+
+                cg.saveGState()
+                cg.translateBy(x: cx, y: cy)
+                if abs(st.rotationDegrees) > 0.01 {
+                    cg.rotate(by: CGFloat(st.rotationDegrees) * .pi / 180.0)
+                }
+                cg.scaleBy(x: sc, y: sc)
+
+                if st.isBadge {
+                    let font = UIFont.boldSystemFont(ofSize: 15)
+                    let textSize = (st.text as NSString).size(withAttributes: [.font: font])
+                    let hasIcon = (st.symbolName?.isEmpty == false)
+                    let iconW: CGFloat = hasIcon ? 20 : 0
+                    let pillW = max(68, textSize.width + iconW + 28)
+                    let pillH = max(34, textSize.height + 16)
+                    let pillRect = CGRect(x: -pillW * 0.5, y: -pillH * 0.5, width: pillW, height: pillH)
+                    let pillPath = UIBezierPath(roundedRect: pillRect, cornerRadius: pillH * 0.5)
+                    tint.withAlphaComponent(0.16).setFill()
+                    pillPath.fill()
+                    tint.withAlphaComponent(0.70).setStroke()
+                    pillPath.lineWidth = 1.6
+                    pillPath.stroke()
+
+                    var textX = pillRect.minX + 14
+                    if let symName = st.symbolName, !symName.isEmpty,
+                       let symImg = UIImage(systemName: symName)?.withTintColor(tint, renderingMode: .alwaysOriginal) {
+                        symImg.draw(in: CGRect(x: textX, y: -8, width: 16, height: 16))
+                        textX += 20
+                    }
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: font,
+                        .foregroundColor: tint
+                    ]
+                    st.text.draw(at: CGPoint(x: textX, y: -textSize.height * 0.5), withAttributes: attrs)
+                } else {
+                    if let symName = st.symbolName, !symName.isEmpty,
+                       let symImg = UIImage(systemName: symName)?.withTintColor(tint, renderingMode: .alwaysOriginal) {
+                        symImg.draw(in: CGRect(x: -22, y: -22, width: 44, height: 44))
+                    } else {
+                        let font = UIFont.boldSystemFont(ofSize: 32)
+                        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: tint]
+                        let sz = (st.text as NSString).size(withAttributes: attrs)
+                        st.text.draw(at: CGPoint(x: -sz.width * 0.5, y: -sz.height * 0.5), withAttributes: attrs)
+                    }
+                }
+                cg.restoreGState()
             }
 
             // PencilKit ink (clamped scale prevents >2GB Jetsam bitmap OOM on infinite canvases)
@@ -645,6 +993,8 @@ enum ExportService {
                     )
                 }
             }
+
+            cg.restoreGState()
         }
 
         return url

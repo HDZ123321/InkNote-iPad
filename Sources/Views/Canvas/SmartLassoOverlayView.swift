@@ -9,6 +9,7 @@ struct SmartLassoOverlayView: View {
     let drawing: PKDrawing
     @ObservedObject var canvasController: InfiniteCanvasController
     let isDarkCanvas: Bool
+    var draftId: UUID? = nil
 
     let onMoveStrokes: (Set<Int>, CGSize) -> Void
     let onScaleStrokes: (Set<Int>, CGFloat, CGPoint) -> Void
@@ -182,7 +183,15 @@ struct SmartLassoOverlayView: View {
                                                 let finalScale = computeMonotonicScale(box: box, value: val)
                                                 scaleFactor = 1.0
                                                 if let cb = strokeSelectionCanvasBounds, abs(finalScale - 1.0) > 0.02 {
-                                                    onScaleStrokes(selectedIndices, finalScale, CGPoint(x: cb.midX, y: cb.midY))
+                                                    let center = CGPoint(x: cb.midX, y: cb.midY)
+                                                    if let rb = regionSelectionCanvasBounds {
+                                                        let newW = rb.width * finalScale
+                                                        let newH = rb.height * finalScale
+                                                        let newMidX = center.x + (rb.midX - center.x) * finalScale
+                                                        let newMidY = center.y + (rb.midY - center.y) * finalScale
+                                                        regionSelectionCanvasBounds = CGRect(x: newMidX - newW * 0.5, y: newMidY - newH * 0.5, width: newW, height: newH)
+                                                    }
+                                                    onScaleStrokes(selectedIndices, finalScale, center)
                                                 }
                                             }
                                     )
@@ -205,12 +214,15 @@ struct SmartLassoOverlayView: View {
                                 .onEnded { val in
                                     guard !isRegionOnlySelection else { return }
                                     isDraggingSelection = false
-                                    let scale = max(0.1, canvasController.zoomScale)
+                                    let scale = max(0.1, canvasController.currentLiveZoomScale)
                                     let canvasDelta = CGSize(
                                         width: val.translation.width / scale,
                                         height: val.translation.height / scale
                                     )
                                     moveDeltaScreen = .zero
+                                    if let rb = regionSelectionCanvasBounds {
+                                        regionSelectionCanvasBounds = rb.offsetBy(dx: canvasDelta.width, dy: canvasDelta.height)
+                                    }
                                     onMoveStrokes(selectedIndices, canvasDelta)
                                 }
                         )
@@ -257,12 +269,24 @@ struct SmartLassoOverlayView: View {
             .coordinateSpace(name: "SmartLassoSpace")
         }
         .ignoresSafeArea()
+        .onChange(of: draftId) { _, _ in
+            clearSelection()
+            lassoScreenPoints.removeAll()
+        }
         .onChange(of: drawing.strokes.count) { _, newCount in
             selectedIndices = selectedIndices.filter { $0 < newCount }
+            if selectedIndices.isEmpty && !isRegionOnlySelection {
+                regionSelectionCanvasBounds = nil
+            }
         }
         .onChange(of: isLassoDragActive) { _, active in
             if !active && !lassoScreenPoints.isEmpty {
-                lassoScreenPoints.removeAll()
+                // Defer clearing by one runloop tick so `.onEnded` always receives `lassoScreenPoints` first
+                DispatchQueue.main.async {
+                    if !isLassoDragActive && !lassoScreenPoints.isEmpty {
+                        lassoScreenPoints.removeAll()
+                    }
+                }
             }
         }
         .onChange(of: isMoveGestureActive) { _, active in
@@ -292,16 +316,17 @@ struct SmartLassoOverlayView: View {
     }
 
     private func computeMonotonicScale(box: CGRect, value: DragGesture.Value) -> CGFloat {
-        let halfW = max(20, box.width * 0.5)
-        let halfH = max(20, box.height * 0.5)
-        let diag = max(28, hypot(halfW, halfH))
-        let touchOffsetX = box.maxX - value.startLocation.x
-        let touchOffsetY = box.maxY - value.startLocation.y
-        let vx = (value.location.x + touchOffsetX) - box.midX
-        let vy = (value.location.y + touchOffsetY) - box.midY
-        // Signed projection along center -> bottomTrailing diagonal (never rebounds positive past center!)
-        let proj = vx * (halfW / diag) + vy * (halfH / diag)
-        return max(0.35, min(3.0, proj / diag))
+        // Compute vector from box center using actual handle start position so first frame is guaranteed 1.0x even on tiny boxes!
+        let startVX = max(12, value.startLocation.x - box.midX)
+        let startVY = max(12, value.startLocation.y - box.midY)
+        let startDiag = max(18, hypot(startVX, startVY))
+        let ux = startVX / startDiag
+        let uy = startVY / startDiag
+        let curVX = value.location.x - box.midX
+        let curVY = value.location.y - box.midY
+        // Signed projection along center -> initial handle direction (never rebounds positive past center!)
+        let proj = curVX * ux + curVY * uy
+        return max(0.35, min(3.0, proj / startDiag))
     }
 
     // MARK: - Smart Liquid Glass Action Bar
@@ -455,19 +480,37 @@ struct SmartLassoOverlayView: View {
                 let path = stroke.path
                 let count = path.count
                 guard count > 0 else { continue }
-                let step = max(1, count / 18)
                 var insideCount = 0
                 var sampledCount = 0
-                var i = 0
-                while i < count {
-                    let pt = path[i].location.applying(stroke.transform)
-                    sampledCount += 1
-                    if pointInPolygon(pt, polygon: polygonCanvas) {
-                        insideCount += 1
+                if count < 8 && count >= 2 {
+                    // Interpolate sparse straight/geometric strokes (e.g. PerfectShape lines with 2-3 control points)
+                    for segIdx in 0..<(count - 1) {
+                        let a = path[segIdx].location.applying(stroke.transform)
+                        let b = path[segIdx + 1].location.applying(stroke.transform)
+                        let segLen = hypot(b.x - a.x, b.y - a.y)
+                        let subSteps = max(2, min(16, Int((segLen / 18.0).rounded(.up))))
+                        for s in 0...subSteps {
+                            let t = CGFloat(s) / CGFloat(subSteps)
+                            let pt = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+                            sampledCount += 1
+                            if pointInPolygon(pt, polygon: polygonCanvas) {
+                                insideCount += 1
+                            }
+                        }
                     }
-                    i += step
+                } else {
+                    let step = max(1, count / 18)
+                    var i = 0
+                    while i < count {
+                        let pt = path[i].location.applying(stroke.transform)
+                        sampledCount += 1
+                        if pointInPolygon(pt, polygon: polygonCanvas) {
+                            insideCount += 1
+                        }
+                        i += step
+                    }
                 }
-                if insideCount > 0 && Double(insideCount) / Double(max(1, sampledCount)) >= 0.35 {
+                if insideCount > 0 && Double(insideCount) / Double(max(1, sampledCount)) >= 0.30 {
                     matched.insert(idx)
                 }
             }

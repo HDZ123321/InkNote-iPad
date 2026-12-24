@@ -20,6 +20,7 @@ struct AIAssistantPopoverView: View {
     var fullCanvasContextProvider: (@MainActor () async -> String)? = nil
     var canvasSnapshotProvider: (@MainActor () async -> UIImage?)? = nil
     var lassoSnapshotImage: UIImage? = nil
+    var lassoSnapshotId: UUID? = nil
     var selectionBanner: String? = nil
     var onClearSelection: (() -> Void)? = nil
     let onInsertTextToCanvas: (String) -> Void
@@ -79,6 +80,8 @@ struct AIAssistantPopoverView: View {
     @State private var dragStartOffset: CGSize? = nil
     @State private var isDraggingPanel: Bool = false
     @GestureState private var isDragGestureActive: Bool = false
+    @State private var isPinnedToBottom: Bool = true
+    @State private var lastAutoScrollTime: CFTimeInterval = 0
 
     private var activeLayoutMode: AIPanelLayoutMode {
         externalLayoutMode?.wrappedValue ?? localLayoutMode
@@ -272,11 +275,25 @@ struct AIAssistantPopoverView: View {
             manualAttachedImage = nil
             manualAttachedImageHint = nil
             dismissAutoLassoImage = false
+            errorMessage = nil
+            errorNeedsDoubaoWeb = false
+            parsedFlashcardsCache.removeAll()
+            extractedFormulaCache.removeAll()
+            extractedFormulaCountCache.removeAll()
+            extractedTableCache.removeAll()
+            studyCardsCache.removeAll()
+            expandedReasoningIds.removeAll()
+            isPinnedToBottom = true
             hydrateHistory(from: persistedMessages)
             hydrateDoubaoHistory(from: persistedDoubaoMessages, draftId: newDraftId)
         }
         .onChange(of: lassoSnapshotImage != nil) { _, hasLassoImg in
             if hasLassoImg {
+                dismissAutoLassoImage = false
+            }
+        }
+        .onChange(of: lassoSnapshotId) { _, _ in
+            if lassoSnapshotImage != nil {
                 dismissAutoLassoImage = false
             }
         }
@@ -290,6 +307,7 @@ struct AIAssistantPopoverView: View {
         }
         .onChange(of: isPanelVisible) { _, visible in
             if !visible {
+                isInputFocused = false
                 clearStatusToast()
             } else if isDoubaoMode {
                 doubaoController.refreshBackendStatus()
@@ -639,6 +657,7 @@ struct AIAssistantPopoverView: View {
             // Keep alpha=0.005 when acting as live headless web backend so WebKit never suspends layout/rAF/getBoundingClientRect
             .opacity(isShowingRawDoubaoWeb ? 1 : (isDoubaoMode ? 0.005 : 0))
             .allowsHitTesting(isShowingRawDoubaoWeb)
+            .accessibilityHidden(!isShowingRawDoubaoWeb)
             .zIndex(isShowingRawDoubaoWeb ? 2 : 0)
         }
     }
@@ -1223,6 +1242,7 @@ struct AIAssistantPopoverView: View {
                 let trimmed: String = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let canSendWithImageOnly = effectiveAttachedImage != nil
                 let isDisabled: Bool = trimmed.isEmpty && !canSendWithImageOnly
+                let allowShortcut: Bool = isPanelVisible && !isShowingRawDoubaoWeb && !isDisabled
 
                 Button {
                     let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1251,7 +1271,7 @@ struct AIAssistantPopoverView: View {
                     )
                 }
                 .buttonStyle(.liquidGlassPress(material: .tinted))
-                .keyboardShortcut(.return, modifiers: .command)
+                .keyboardShortcut(allowShortcut ? KeyEquivalent.return : KeyEquivalent("\u{0}"), modifiers: allowShortcut ? .command : [])
                 .disabled(isDisabled)
                 .help(canSendWithImageOnly && trimmed.isEmpty ? "直接发送套索原图给 AI 识图讲解" : "发送提问（⌘↵）")
             }
@@ -1392,36 +1412,74 @@ struct AIAssistantPopoverView: View {
 
     private var chatScrollView: some View {
         ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: true) {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(activeMessages) { msg in
-                        messageBubbleRow(msg)
-                    }
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(activeMessages) { msg in
+                            messageBubbleRow(msg)
+                        }
 
-                    if isLoading && streamingMessageId == nil {
-                        chatLoadingIndicatorView
-                    }
+                        if isLoading && streamingMessageId == nil {
+                            chatLoadingIndicatorView
+                        }
 
-                    Color.clear
-                        .frame(height: 1)
-                        .id("chat-bottom-anchor")
+                        Color.clear
+                            .frame(height: 1)
+                            .id("chat-bottom-anchor")
+                            .onAppear {
+                                isPinnedToBottom = true
+                            }
+                            .onDisappear {
+                                isPinnedToBottom = false
+                            }
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.top, 10)
+                    .padding(.bottom, 16)
                 }
-                .padding(.horizontal, 13)
-                .padding(.top, 10)
-                .padding(.bottom, 16)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onChange(of: activeMessages.count) { _, _ in
-                withAnimation(.easeOut(duration: 0.2)) {
-                    proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onChange(of: activeMessages.count) { _, _ in
+                    isPinnedToBottom = true
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+                    }
                 }
-            }
-            .onChange(of: activeMessages.last?.content.count ?? 0) { _, _ in
-                if isLoading {
-                    proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+                .onChange(of: activeMessages.last?.content.count ?? 0) { _, _ in
+                    scrollToBottomIfPinned(proxy: proxy)
+                }
+                .onChange(of: activeMessages.last?.reasoningSummary?.count ?? 0) { _, _ in
+                    scrollToBottomIfPinned(proxy: proxy)
+                }
+
+                if !isPinnedToBottom && activeMessages.count >= 2 {
+                    Button {
+                        isPinnedToBottom = true
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 30, height: 30)
+                            .liquidGlassPill(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 10)
+                    .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                    .help("回到底部最新回复")
                 }
             }
         }
+    }
+
+    private func scrollToBottomIfPinned(proxy: ScrollViewProxy) {
+        guard isLoading && isPinnedToBottom else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastAutoScrollTime >= 0.12 else { return }
+        lastAutoScrollTime = now
+        proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
     }
 
     private var chatLoadingIndicatorView: some View {
@@ -1743,7 +1801,12 @@ struct AIAssistantPopoverView: View {
                         tint: .secondary,
                         prominent: false
                     ) {
-                        sendPrompt(retryPrompt, isMindMap: msg.canImportAsMindMap, appendUserBubble: false)
+                        if activeMessages.last?.id == msg.id {
+                            removeLastActiveMessageIfAssistant()
+                            sendPrompt(retryPrompt, isMindMap: msg.canImportAsMindMap, appendUserBubble: false)
+                        } else {
+                            sendPrompt(retryPrompt, isMindMap: msg.canImportAsMindMap, appendUserBubble: true)
+                        }
                     }
                 }
             }
@@ -1846,6 +1909,10 @@ struct AIAssistantPopoverView: View {
 
     @MainActor
     private func captureViewportSnapshotForAPI() {
+        if !isDoubaoMode && !settings.aiVisionEnabled {
+            showStatusToast("已在「AI 设置」关闭视觉识图，请先开启或切至网页豆包")
+            return
+        }
         guard let provider = canvasSnapshotProvider, !isCapturingSnapshot else { return }
         isCapturingSnapshot = true
         Task { @MainActor in
@@ -1980,21 +2047,34 @@ struct AIAssistantPopoverView: View {
         if isDoubaoMode {
             if doubaoController.bridgeMessages.last?.isUser == false {
                 doubaoController.bridgeMessages.removeLast()
+                onDoubaoMessagesChanged?(doubaoController.bridgeMessages)
             }
         } else {
             if messages.last?.isUser == false {
                 messages.removeLast()
+                onMessagesChanged?(messages)
             }
         }
     }
 
     private func cancelActiveRequest() {
+        let stalePlaceholderId = streamingMessageId
         sessionEpoch &+= 1
         activeRequestTask?.cancel()
         activeRequestTask = nil
         streamingMessageId = nil
         doubaoLiveStatusHint = nil
         isLoading = false
+        if let staleId = stalePlaceholderId {
+            if let idx = messages.firstIndex(where: { $0.id == staleId }),
+               messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                messages.remove(at: idx)
+            }
+            if let idx = doubaoController.bridgeMessages.firstIndex(where: { $0.id == staleId }),
+               doubaoController.bridgeMessages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                doubaoController.bridgeMessages.remove(at: idx)
+            }
+        }
     }
 
     private func stopActiveGenerationKeepingPartial() {
@@ -2038,14 +2118,31 @@ struct AIAssistantPopoverView: View {
         }
 
         let attachment = effectiveAttachedImage
-        let attachedImage = attachment?.image
-        let attachedHint = attachment?.hint
-        if attachment?.isManual == true {
-            manualAttachedImage = nil
-            manualAttachedImageHint = nil
+        let shouldSendImage = (targetMode == .doubaoWeb) || settings.aiVisionEnabled
+        let attachedImage = shouldSendImage ? attachment?.image : nil
+        let attachedHint = shouldSendImage ? attachment?.hint : nil
+        if let attachment {
+            if attachment.isManual {
+                manualAttachedImage = nil
+                manualAttachedImageHint = nil
+            } else {
+                // Consume the one-shot lasso screenshot on send so subsequent follow-ups never re-send stale crops
+                if let onClearSelection {
+                    onClearSelection()
+                } else {
+                    dismissAutoLassoImage = true
+                }
+            }
         }
 
-        let historySnapshot = (targetMode == .api) ? messages : doubaoController.bridgeMessages
+        var historySnapshot = (targetMode == .api) ? messages : doubaoController.bridgeMessages
+        if !appendUserBubble {
+            // When regenerating the previous user turn, exclude that trailing user message from history to prevent double user roles
+            while let last = historySnapshot.last, last.isUser {
+                historySnapshot.removeLast()
+            }
+        }
+        isPinnedToBottom = true
         if appendUserBubble {
             appendActiveMessage(
                 AIMessage(

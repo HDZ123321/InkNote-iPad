@@ -21,15 +21,26 @@ struct LaserPointerOverlayView: View {
     private func finishLaserStroke() {
         headPoint = nil
         currentStrokeId = UUID()
+        scheduleFadeCompletion()
+    }
+
+    private func scheduleFadeCompletion() {
         idleStopTask?.cancel()
-        let delayNs = UInt64((fadeDuration + 0.15) * 1_000_000_000)
+        let now = Date()
+        let maxRemaining = points.map { fadeDuration - now.timeIntervalSince($0.time) }.max() ?? 0
+        let waitSec = max(0.12, maxRemaining + 0.08)
+        let delayNs = UInt64(waitSec * 1_000_000_000)
         idleStopTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: delayNs)
             guard !Task.isCancelled else { return }
-            let now = Date()
-            points.removeAll { now.timeIntervalSince($0.time) >= fadeDuration }
-            if headPoint == nil && points.isEmpty {
-                isAnimatingFade = false
+            let checkNow = Date()
+            points.removeAll { checkNow.timeIntervalSince($0.time) >= fadeDuration }
+            if headPoint == nil {
+                if points.isEmpty {
+                    isAnimatingFade = false
+                } else {
+                    scheduleFadeCompletion()
+                }
             }
         }
     }
@@ -38,29 +49,34 @@ struct LaserPointerOverlayView: View {
         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isAnimatingFade && headPoint == nil)) { timeline in
             let now = timeline.date
             Canvas { context, _ in
-                // Draw ordered segments directly without per-frame Dictionary allocation
+                // Bucket segments into 6 alpha tiers so draw calls stay <= 12 instead of 480/frame
+                let bucketCount = 6
                 if points.count >= 2 {
+                    var buckets = Array(repeating: Path(), count: bucketCount)
+                    var hasAnyInBucket = Array(repeating: false, count: bucketCount)
                     for i in 1..<points.count {
                         let p0 = points[i - 1]
                         let p1 = points[i]
                         guard p0.strokeId == p1.strokeId else { continue }
                         let age = now.timeIntervalSince(p1.time)
                         guard age >= 0 && age < fadeDuration else { continue }
-                        let progress = max(0, 1.0 - age / fadeDuration)
-                        var seg = Path()
-                        seg.move(to: p0.point)
-                        seg.addLine(to: p1.point)
-
-                        // Outer glow
+                        let progress = max(0, min(0.999, 1.0 - age / fadeDuration))
+                        let b = Int(progress * Double(bucketCount))
+                        buckets[b].move(to: p0.point)
+                        buckets[b].addLine(to: p1.point)
+                        hasAnyInBucket[b] = true
+                    }
+                    for b in 0..<bucketCount where hasAnyInBucket[b] {
+                        let progress = (Double(b) + 0.5) / Double(bucketCount)
+                        let path = buckets[b]
                         context.stroke(
-                            seg,
-                            with: .color(laserColor.opacity(progress * 0.45)),
+                            path,
+                            with: .color(laserColor.opacity(progress * 0.46)),
                             style: StrokeStyle(lineWidth: 12 * progress + 3, lineCap: .round, lineJoin: .round)
                         )
-                        // Bright inner core
                         context.stroke(
-                            seg,
-                            with: .color(Color.white.opacity(progress * 0.9)),
+                            path,
+                            with: .color(Color.white.opacity(progress * 0.90)),
                             style: StrokeStyle(lineWidth: 4 * progress + 1, lineCap: .round, lineJoin: .round)
                         )
                     }
@@ -87,11 +103,15 @@ struct LaserPointerOverlayView: View {
                         }
                         headPoint = value.location
                         let nowTime = Date()
+                        if let last = points.last, last.strokeId == currentStrokeId {
+                            let d = hypot(value.location.x - last.point.x, value.location.y - last.point.y)
+                            if d < 3.0 { return }
+                        }
                         points.append(TrailPoint(point: value.location, time: nowTime, strokeId: currentStrokeId))
-                        if points.count > 240 {
+                        if points.count > 260 {
                             points.removeAll { nowTime.timeIntervalSince($0.time) > fadeDuration }
-                            if points.count > 240 {
-                                points.removeFirst(points.count - 240)
+                            if points.count > 260 {
+                                points.removeFirst(points.count - 260)
                             }
                         }
                     }

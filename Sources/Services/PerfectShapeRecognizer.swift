@@ -32,14 +32,18 @@ enum PerfectShapeRecognizer {
         let pathLen = polylineLength(rawPoints)
         guard pathLen >= 28.0 * invScale else { return nil }
 
+        // Uniform arc-length resampling eliminates speed-induced point clustering at corners & stroke endpoints
+        let points = resampleByArcLength(rawPoints, targetCount: 96)
+        guard points.count >= 6 else { return nil }
+
         let metrics = averageMetrics(of: stroke)
         let interpStep = max(1.2, min(6.0, 4.0 * invScale))
-        let startPt = rawPoints.first!
-        let endPt = rawPoints.last!
+        let startPt = points.first!
+        let endPt = points.last!
         let endGap = hypot(endPt.x - startPt.x, endPt.y - startPt.y)
 
         // 1. Check Arrow (open stroke with a straight shaft + sharp barb at the end)
-        if endGap > diag * 0.25, let arrowPoints = detectArrow(points: rawPoints, invScale: invScale, step: interpStep) {
+        if endGap > diag * 0.25, let arrowPoints = detectArrow(points: points, invScale: invScale, step: interpStep) {
             return SnapResult(
                 stroke: buildPKStroke(points: arrowPoints, ink: stroke.ink, metrics: metrics),
                 shapeName: "箭头"
@@ -47,7 +51,7 @@ enum PerfectShapeRecognizer {
         }
 
         // 2. Check Straight Line (very low max deviation from segment start->end)
-        let lineDev = maxPerpendicularDistance(points: rawPoints, a: startPt, b: endPt)
+        let lineDev = maxPerpendicularDistance(points: points, a: startPt, b: endPt)
         if endGap > diag * 0.65 && lineDev <= max(10.0 * invScale, diag * 0.085) {
             let snappedEnd = snapLineAngle(from: startPt, to: endPt)
             let dense = interpolatePolyline([startPt, snappedEnd], step: interpStep)
@@ -60,14 +64,19 @@ enum PerfectShapeRecognizer {
         // 3. Closed shapes (start and end reasonably close, or path loops around centroid)
         let isClosed = endGap <= max(32.0 * invScale, diag * 0.34)
         if isClosed {
-            let simplified = rdpSimplify(points: rawPoints + [startPt], epsilon: max(8.0 * invScale, diag * 0.065))
-            let corners = dedupeClosedCorners(simplified, minDist: max(18.0 * invScale, diag * 0.14))
-
-            // 3a. Check Circle / Ellipse first by radial fit
             let center = CGPoint(x: bbox.midX, y: bbox.midY)
+            // Anchor closed RDP at the point farthest from center so starting mid-edge never creates a phantom vertex!
+            let corners = extractClosedCorners(
+                points: points,
+                center: center,
+                epsilon: max(8.0 * invScale, diag * 0.062),
+                minDist: max(18.0 * invScale, diag * 0.14)
+            )
+
+            // 3a. Check Circle / Ellipse radial fit on uniformly resampled perimeter
             let rx = max(8.0 * invScale, bbox.width * 0.5)
             let ry = max(8.0 * invScale, bbox.height * 0.5)
-            let ellipseErr = normalizedEllipseError(points: rawPoints, center: center, rx: rx, ry: ry)
+            let ellipseErr = normalizedEllipseError(points: points, center: center, rx: rx, ry: ry)
 
             // 3b. Polygon corner count
             if corners.count == 3 && ellipseErr > 0.11 {
@@ -111,7 +120,7 @@ enum PerfectShapeRecognizer {
         }
 
         // 4. Open 2-segment crisp angle / polyline (e.g., L-shape or V-shape)
-        let openCorners = rdpSimplify(points: rawPoints, epsilon: max(9.0 * invScale, diag * 0.075))
+        let openCorners = rdpSimplify(points: points, epsilon: max(9.0 * invScale, diag * 0.075))
         if openCorners.count == 3 {
             let dense = interpolatePolyline(openCorners, step: interpStep)
             return SnapResult(
@@ -120,14 +129,14 @@ enum PerfectShapeRecognizer {
             )
         }
 
-        // 5. Smooth quadratic Bézier arc ONLY if the arc genuinely fits the stroke (never flatten S-curves or handwriting!)
-        let midPt = rawPoints[rawPoints.count / 2]
+        // 5. Smooth quadratic Bézier arc ONLY if the arc genuinely fits the stroke (arc-length midpoint!)
+        let midPt = points[points.count / 2]
         let control = CGPoint(
             x: 2 * midPt.x - 0.5 * (startPt.x + endPt.x),
             y: 2 * midPt.y - 0.5 * (startPt.y + endPt.y)
         )
         let arcPts = buildQuadraticBezier(p0: startPt, p1: control, p2: endPt, steps: 64)
-        let maxArcErr = maxCurveDeviation(source: rawPoints, curve: arcPts)
+        let maxArcErr = maxCurveDeviation(source: points, curve: arcPts)
         guard maxArcErr <= max(16.0 * invScale, diag * 0.14) else {
             return nil
         }
@@ -314,6 +323,96 @@ enum PerfectShapeRecognizer {
         } else {
             return [first, last]
         }
+    }
+
+    private static func resampleByArcLength(_ pts: [CGPoint], targetCount: Int) -> [CGPoint] {
+        guard pts.count >= 2, targetCount >= 2 else { return pts }
+        let total = polylineLength(pts)
+        guard total > 0.001 else { return pts }
+        let step = total / CGFloat(targetCount - 1)
+        var out: [CGPoint] = [pts[0]]
+        out.reserveCapacity(targetCount)
+        var accum: CGFloat = 0
+        var prev = pts[0]
+        var idx = 1
+        while idx < pts.count && out.count < targetCount - 1 {
+            let curr = pts[idx]
+            let segLen = hypot(curr.x - prev.x, curr.y - prev.y)
+            if segLen < 0.0001 {
+                idx += 1
+                continue
+            }
+            if accum + segLen >= step {
+                let remain = step - accum
+                let t = remain / segLen
+                let interp = CGPoint(x: prev.x + (curr.x - prev.x) * t, y: prev.y + (curr.y - prev.y) * t)
+                out.append(interp)
+                prev = interp
+                accum = 0
+            } else {
+                accum += segLen
+                prev = curr
+                idx += 1
+            }
+        }
+        if let last = pts.last {
+            out.append(last)
+        }
+        return out
+    }
+
+    private static func extractClosedCorners(
+        points: [CGPoint],
+        center: CGPoint,
+        epsilon: CGFloat,
+        minDist: CGFloat
+    ) -> [CGPoint] {
+        guard points.count >= 4 else { return points }
+        // Rotate ring to start at the point farthest from the bounding-box center (a guaranteed vertex on triangles/rectangles)
+        var farIdx = 0
+        var maxDistSq: CGFloat = -1
+        for i in 0..<points.count {
+            let dx = points[i].x - center.x
+            let dy = points[i].y - center.y
+            let dSq = dx * dx + dy * dy
+            if dSq > maxDistSq {
+                maxDistSq = dSq
+                farIdx = i
+            }
+        }
+        var rotated: [CGPoint] = []
+        rotated.reserveCapacity(points.count + 1)
+        rotated.append(contentsOf: points[farIdx...])
+        if farIdx > 0 {
+            rotated.append(contentsOf: points[..<farIdx])
+        }
+        rotated.append(points[farIdx])
+
+        let simplified = rdpSimplify(points: rotated, epsilon: epsilon)
+        var corners = dedupeClosedCorners(simplified, minDist: minDist)
+
+        // Prune nearly collinear pseudo-corners (interior turn angle < 22 degrees)
+        var pruned = true
+        while pruned && corners.count > 3 {
+            pruned = false
+            for i in 0..<corners.count {
+                let prev = corners[(i - 1 + corners.count) % corners.count]
+                let curr = corners[i]
+                let next = corners[(i + 1) % corners.count]
+                let v1x = curr.x - prev.x, v1y = curr.y - prev.y
+                let v2x = next.x - curr.x, v2y = next.y - curr.y
+                let len1 = hypot(v1x, v1y)
+                let len2 = hypot(v2x, v2y)
+                guard len1 > 0.001, len2 > 0.001 else { continue }
+                let cosTurn = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (len1 * len2)))
+                if cosTurn > cos(22.0 * .pi / 180.0) {
+                    corners.remove(at: i)
+                    pruned = true
+                    break
+                }
+            }
+        }
+        return corners
     }
 
     private static func dedupeClosedCorners(_ pts: [CGPoint], minDist: CGFloat) -> [CGPoint] {

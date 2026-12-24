@@ -39,27 +39,47 @@ struct NativeDocumentPickerSheet: UIViewControllerRepresentable {
         picker.allowsMultipleSelection = false
         picker.shouldShowFileExtensions = true
         picker.delegate = context.coordinator
+        picker.presentationController?.delegate = context.coordinator
         return picker
     }
 
     func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {
         context.coordinator.onPicked = onPicked
         context.coordinator.onCancelled = onCancelled
+        if uiViewController.presentationController?.delegate !== context.coordinator {
+            uiViewController.presentationController?.delegate = context.coordinator
+        }
     }
 
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+    final class Coordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
         var onPicked: (URL) -> Void
         var onCancelled: () -> Void
+        private var hasDeliveredOutcome = false
 
         init(onPicked: @escaping (URL) -> Void, onCancelled: @escaping () -> Void) {
             self.onPicked = onPicked
             self.onCancelled = onCancelled
         }
 
-        private func copySynchronouslyIntoSandbox(from sourceURL: URL) -> URL {
-            let accessing = sourceURL.startAccessingSecurityScopedResource()
-            defer { if accessing { sourceURL.stopAccessingSecurityScopedResource() } }
+        private static func cleanupStalePickedFiles() {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent("InkNotePicked", isDirectory: true)
+            guard let dirs = try? fm.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+            let cutoff = Date().addingTimeInterval(-3600 * 12)
+            for item in dirs {
+                let mdate = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if mdate < cutoff {
+                    try? fm.removeItem(at: item)
+                }
+            }
+        }
 
+        private static func copyIntoSandboxOffMain(from sourceURL: URL) -> URL {
+            cleanupStalePickedFiles()
             let fm = FileManager.default
             let stagingDir = fm.temporaryDirectory
                 .appendingPathComponent("InkNotePicked", isDirectory: true)
@@ -90,18 +110,38 @@ struct NativeDocumentPickerSheet: UIViewControllerRepresentable {
         }
 
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard !hasDeliveredOutcome else { return }
+            hasDeliveredOutcome = true
             guard let first = urls.first else {
                 DispatchQueue.main.async { self.onCancelled() }
                 return
             }
-            // Copy synchronously before the document picker dismisses & reclaims its transient URL
-            let stableURL = copySynchronouslyIntoSandbox(from: first)
-            DispatchQueue.main.async {
-                self.onPicked(stableURL)
+            // Start security-scoped access synchronously before picker tears down, then copy off-main to avoid blocking UI on iCloud downloads
+            let accessing = first.startAccessingSecurityScopedResource()
+            Task.detached(priority: .userInitiated) { [weak self] in
+                defer {
+                    if accessing {
+                        first.stopAccessingSecurityScopedResource()
+                    }
+                }
+                let stableURL = Self.copyIntoSandboxOffMain(from: first)
+                await MainActor.run {
+                    self?.onPicked(stableURL)
+                }
             }
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            guard !hasDeliveredOutcome else { return }
+            hasDeliveredOutcome = true
+            DispatchQueue.main.async {
+                self.onCancelled()
+            }
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            guard !hasDeliveredOutcome else { return }
+            hasDeliveredOutcome = true
             DispatchQueue.main.async {
                 self.onCancelled()
             }

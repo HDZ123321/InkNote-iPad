@@ -96,6 +96,12 @@ private final class PDFPageRenderCache: ObservableObject {
         renderer.configure(url: pdfURL)
     }
 
+    func releaseDocument() {
+        configuredURL = nil
+        clearAll()
+        renderer.configure(url: nil)
+    }
+
     func clearAll() {
         thumbCache.removeAllObjects()
         pageCache.removeAllObjects()
@@ -217,6 +223,9 @@ private final class PagedScrollDelegateProxy: NSObject, UIScrollViewDelegate {
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { owner?.container }
     func scrollViewDidZoom(_ scrollView: UIScrollView) { owner?.handleScrollDidZoom(scrollView) }
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        owner?.handleScrollDidEndZooming(scrollView)
+    }
     func scrollViewDidScroll(_ scrollView: UIScrollView) { owner?.handleScrollDidScroll(scrollView) }
 }
 
@@ -456,7 +465,9 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             if abs(pk.zoomScale - sv.zoomScale) > 0.0005 { pk.zoomScale = sv.zoomScale }
-            if pk.contentInset != sv.contentInset { pk.contentInset = sv.contentInset }
+            if !sv.isZooming && !pk.isZooming && pk.contentInset != sv.contentInset {
+                pk.contentInset = sv.contentInset
+            }
             if pk.contentOffset != sv.contentOffset { pk.contentOffset = sv.contentOffset }
             CATransaction.commit()
         }
@@ -467,13 +478,22 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
             CATransaction.setDisableActions(true)
             let clamped = max(sv.minimumZoomScale, min(sv.maximumZoomScale, pk.zoomScale))
             if abs(sv.zoomScale - clamped) > 0.0005 { sv.zoomScale = clamped }
-            centerPageIfNeeded(in: sv)
-            if !pk.isZooming && pk.contentInset != sv.contentInset { pk.contentInset = sv.contentInset }
+            if !pk.isZooming && !sv.isZooming {
+                centerPageIfNeeded(in: sv)
+                if pk.contentInset != sv.contentInset { pk.contentInset = sv.contentInset }
+            }
             if sv.contentOffset != pk.contentOffset { sv.contentOffset = pk.contentOffset }
             CATransaction.commit()
         }
 
         func handleScrollDidZoom(_ scrollView: UIScrollView) {
+            guard !isSyncing else { return }
+            isSyncing = true
+            syncPKFromScroll()
+            isSyncing = false
+        }
+
+        func handleScrollDidEndZooming(_ scrollView: UIScrollView) {
             guard !isSyncing else { return }
             isSyncing = true
             centerPageIfNeeded(in: scrollView)
@@ -495,6 +515,17 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
             isSyncing = false
         }
 
+        func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+            guard scrollView === pkCanvas, !isSyncing else { return }
+            isSyncing = true
+            syncScrollFromPK()
+            if let sv = self.scrollView {
+                centerPageIfNeeded(in: sv)
+                syncPKFromScroll()
+            }
+            isSyncing = false
+        }
+
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard scrollView === pkCanvas, !isSyncing else { return }
             isSyncing = true
@@ -503,16 +534,17 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         }
 
         func centerPageIfNeeded(in scrollView: UIScrollView) {
+            guard !scrollView.isZooming, pkCanvas?.isZooming != true else { return }
             let boundsSize = scrollView.bounds.size
             guard boundsSize.width > 50 && boundsSize.height > 50 else { return }
             let contentSize = scrollView.contentSize
             let insetX = max(24, (boundsSize.width - contentSize.width) * 0.5)
             let insetY = max(76, (boundsSize.height - contentSize.height) * 0.5)
             let newInset = UIEdgeInsets(top: insetY, left: insetX, bottom: max(76, insetY), right: insetX)
-            if !scrollView.isZooming && scrollView.contentInset != newInset {
+            if scrollView.contentInset != newInset {
                 scrollView.contentInset = newInset
             }
-            if let pk = pkCanvas, !pk.isZooming && pk.contentInset != newInset {
+            if let pk = pkCanvas, pk.contentInset != newInset {
                 pk.contentInset = newInset
             }
         }
@@ -833,7 +865,27 @@ struct PagedPDFEditorView: View {
             exportTask?.cancel()
             pdfToastTask?.cancel()
             saveCurrentPageDrawing(flushSync: true)
-            renderCache.clearAll()
+            let currentDraft = draft
+            if let firstPage = currentDraft.pages.first {
+                let firstDrawing = store.loadPageDrawing(draftId: draftId, pageId: firstPage.id)
+                store.regenerateThumbnail(for: currentDraft, drawing: firstDrawing, force: true)
+            }
+            if store.settings.ocrNotesEnabled && !currentDrawing.strokes.isEmpty {
+                let drawingCopy = currentDrawing
+                let isDark = (activePage.pdfPageIndex == nil) ? currentDraft.canvasTheme.isDark : false
+                let targetId = draftId
+                let storeRef = store
+                Task { @MainActor in
+                    let recognized = await HandwritingOCRService.recognizeText(from: drawingCopy, darkCanvas: isDark)
+                    let clean = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty {
+                        storeRef.updateRecognizedText(clean, for: targetId)
+                    }
+                }
+            }
+            renderCache.releaseDocument()
+            pdfDocument = nil
+            renderedPageImage = nil
             DiagnosticsService.shared.setActiveContext("首页")
         }
         .sheet(isPresented: $showAISettings) {
@@ -904,6 +956,7 @@ struct PagedPDFEditorView: View {
 
             ForEach(tools) { tool in
                 Button {
+                    showNativePicker = false
                     activeTool = tool
                 } label: {
                     Image(systemName: tool.systemImage)
@@ -920,6 +973,7 @@ struct PagedPDFEditorView: View {
 
             ForEach(colors, id: \.self) { hex in
                 Button {
+                    showNativePicker = false
                     selectedColorHex = hex
                     if activeTool == .eraser || activeTool == .lasso { activeTool = .pen }
                 } label: {
@@ -1342,6 +1396,7 @@ struct PagedPDFEditorView: View {
         isExportingPDF = true
 
         let title = draft.displayTitle
+        let theme = draft.canvasTheme
         let sourceURL = draft.pdfFileName.map { store.pdfURL(named: $0) }
         let specs: [PDFDocumentService.ExportPageSpec] = pages.map { pageItem in
             PDFDocumentService.ExportPageSpec(
@@ -1359,7 +1414,8 @@ struct PagedPDFEditorView: View {
                 let url = try await PDFDocumentService.exportAnnotatedPDFAsync(
                     displayTitle: title,
                     sourcePDFURL: sourceURL,
-                    pages: specs
+                    pages: specs,
+                    canvasTheme: theme
                 )
                 guard !Task.isCancelled else { return }
                 self.isExportingPDF = false
@@ -1396,18 +1452,26 @@ struct PagedPDFEditorView: View {
     @MainActor
     private func buildFullPDFAIContext() async -> String {
         var parts: [String] = ["PDF 文档全文：\(draft.displayTitle)（共 \(pages.count) 页，当前位于第 \(currentPageIndex + 1) 页）"]
-        if let doc = pdfDocument {
-            var remainingChars = 14_000
-            var pageTexts: [String] = []
-            for pIdx in 0..<doc.pageCount where remainingChars > 0 {
-                if let raw = doc.page(at: pIdx)?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-                    let snippet = String(raw.prefix(remainingChars))
-                    pageTexts.append("--- 第 \(pIdx + 1) 页 ---\n\(snippet)")
-                    remainingChars -= snippet.count
+        if let pdfName = draft.pdfFileName {
+            let pdfURL = store.pdfURL(named: pdfName)
+            let extractedDocText = await Task.detached(priority: .userInitiated) { () -> String in
+                guard let doc = PDFDocument(url: pdfURL) else { return "" }
+                var remainingChars = 14_000
+                var pageTexts: [String] = []
+                for pIdx in 0..<doc.pageCount where remainingChars > 0 {
+                    if Task.isCancelled { break }
+                    autoreleasepool {
+                        if let raw = doc.page(at: pIdx)?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                            let snippet = String(raw.prefix(remainingChars))
+                            pageTexts.append("--- 第 \(pIdx + 1) 页 ---\n\(snippet)")
+                            remainingChars -= snippet.count
+                        }
+                    }
                 }
-            }
-            if !pageTexts.isEmpty {
-                parts.append(pageTexts.joined(separator: "\n\n"))
+                return pageTexts.joined(separator: "\n\n")
+            }.value
+            if !extractedDocText.isEmpty {
+                parts.append(extractedDocText)
             }
         }
         if !currentDrawing.strokes.isEmpty {
@@ -1431,6 +1495,7 @@ struct PagedPDFEditorView: View {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = true
+        let inkAppearance: UIUserInterfaceStyle = (renderedPageImage != nil) ? .light : (draft.canvasTheme.isDark ? .dark : .light)
         return UIGraphicsImageRenderer(size: outSize, format: format).image { ctx in
             let bgColor = (renderedPageImage != nil) ? UIColor.white : draft.canvasTheme.uiColor
             bgColor.setFill()
@@ -1439,8 +1504,11 @@ struct PagedPDFEditorView: View {
                 pdfImg.draw(in: CGRect(origin: .zero, size: outSize))
             }
             if !currentDrawing.strokes.isEmpty {
-                let inkImg = currentDrawing.image(from: CGRect(origin: .zero, size: size), scale: scale)
-                inkImg.draw(in: CGRect(origin: .zero, size: outSize))
+                var inkImg: UIImage?
+                UITraitCollection(userInterfaceStyle: inkAppearance).performAsCurrent {
+                    inkImg = currentDrawing.image(from: CGRect(origin: .zero, size: size), scale: scale)
+                }
+                inkImg?.draw(in: CGRect(origin: .zero, size: outSize))
             }
         }
     }

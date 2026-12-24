@@ -599,6 +599,7 @@ struct ProdraftsTextStickyCard: View {
     @State private var isEditingText = false
     @State private var isDeleted = false
     @State private var measuredBoxHeight: CGFloat = 0
+    @State private var frozenResizeOrigH: CGFloat? = nil
     @FocusState private var isTextFieldFocused: Bool
     @State private var moveOffset: CGSize = .zero
     @State private var isDraggingMove = false
@@ -612,7 +613,7 @@ struct ProdraftsTextStickyCard: View {
 
     private enum TextSubPanel { case color, fontSize, style }
 
-    private let handlePad: CGFloat = 36
+    private let handlePad: CGFloat = 44
     private let textColors = ["#1C1C1E", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE", "#FFFFFF"]
     private let stickyColors = ["#FFF3B0", "#D8F5E3", "#FFE0EC", "#DCEEFF", "#FFFFFF", "#EDE4FF"]
 
@@ -658,8 +659,9 @@ struct ProdraftsTextStickyCard: View {
     }
 
     var body: some View {
+        let displayH = renderedBoxHeight
         let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + moveOffset.width + liveCenterShiftX
-        let centerY = CGFloat(item.y) + baseHeight * 0.5 + moveOffset.height + liveCenterShiftY
+        let centerY = CGFloat(item.y) + displayH * 0.5 + moveOffset.height + liveCenterShiftY
 
         ZStack {
             cardWithHandlesView
@@ -763,8 +765,8 @@ struct ProdraftsTextStickyCard: View {
         let showBlueBorder = isCanvasSelectMode && isSelected
         let isStudyCard = (item.cardTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
         let accentColor = Color(hex: item.cardAccentHex ?? "#007AFF")
-        let fillColor: Color = (item.isSticky || isStudyCard) ? Color(hex: item.stickyColorHex).opacity(0.97) : (showBlueBorder ? Color.white.opacity(0.06) : .clear)
-        let shadowColor: Color = (item.isSticky || isStudyCard) ? Color.black.opacity(0.10) : .clear
+        let fillColor: Color = item.isSticky ? Color(hex: item.stickyColorHex).opacity(0.97) : (showBlueBorder ? Color.white.opacity(0.06) : .clear)
+        let shadowColor: Color = item.isSticky ? Color.black.opacity(0.10) : .clear
         let borderColor: Color = showBlueBorder
             ? (isEditingText ? Color(hex: "#34C759") : Color(hex: "#007AFF"))
             : (isStudyCard ? accentColor.opacity(0.28) : (item.isSticky ? Color.black.opacity(0.06) : .clear))
@@ -1233,7 +1235,7 @@ struct ProdraftsTextStickyCard: View {
 
     private func boxCornerResizeHandle(signX: CGFloat, signY: CGFloat, dotColor: Color) -> some View {
         let origW = CGFloat(item.width)
-        let origH = baseHeight
+        let origH = frozenResizeOrigH ?? renderedBoxHeight
         let origCX = CGFloat(item.x) + origW * 0.5
         let origCY = CGFloat(item.y) + origH * 0.5
         let rot = item.rotationDegrees
@@ -1248,17 +1250,20 @@ struct ProdraftsTextStickyCard: View {
                     onBegan: { _ in
                         isEditingText = false
                         isTextFieldFocused = false
+                        frozenResizeOrigH = renderedBoxHeight
                         isResizing = true
                     },
                     onChanged: { startWorld, currentWorld in
+                        let lockedH = frozenResizeOrigH ?? renderedBoxHeight
+                        let lockedCY = CGFloat(item.y) + lockedH * 0.5
                         isEditingText = false
                         isTextFieldFocused = false
                         isResizing = true
                         let delta = CanvasResizeMath.monotonicCornerDelta(
                             centerX: origCX,
-                            centerY: origCY,
+                            centerY: lockedCY,
                             origWidth: origW,
-                            origHeight: origH,
+                            origHeight: lockedH,
                             rotationDegrees: rot,
                             signX: signX,
                             signY: signY,
@@ -1267,20 +1272,22 @@ struct ProdraftsTextStickyCard: View {
                             minWidth: 120,
                             maxWidth: 1100,
                             minHeight: 48,
-                            maxHeight: 1100,
+                            maxHeight: 1600,
                             aspectLocked: false
                         )
                         liveWidthDelta = delta.widthDelta
-                        liveHeightDelta = delta.heightDelta
+                        liveHeightDelta = (lockedH - baseHeight) + delta.heightDelta
                         liveCenterShiftX = delta.centerShiftX
                         liveCenterShiftY = delta.centerShiftY
                     },
                     onEnded: { startWorld, finalWorld in
+                        let lockedH = frozenResizeOrigH ?? renderedBoxHeight
+                        let lockedCY = CGFloat(item.y) + lockedH * 0.5
                         let delta = CanvasResizeMath.monotonicCornerDelta(
                             centerX: origCX,
-                            centerY: origCY,
+                            centerY: lockedCY,
                             origWidth: origW,
-                            origHeight: origH,
+                            origHeight: lockedH,
                             rotationDegrees: rot,
                             signX: signX,
                             signY: signY,
@@ -1289,14 +1296,14 @@ struct ProdraftsTextStickyCard: View {
                             minWidth: 120,
                             maxWidth: 1100,
                             minHeight: 48,
-                            maxHeight: 1100,
+                            maxHeight: 1600,
                             aspectLocked: false
                         )
                         var copy = item
                         let newW = max(120, min(1100, item.width + Double(delta.widthDelta)))
-                        let newH = max(48, min(1100, Double(origH) + Double(delta.heightDelta)))
+                        let newH = max(48, min(1600, Double(lockedH) + Double(delta.heightDelta)))
                         let newCenterX = item.x + item.width * 0.5 + Double(delta.centerShiftX)
-                        let newCenterY = item.y + Double(origH) * 0.5 + Double(delta.centerShiftY)
+                        let newCenterY = item.y + Double(lockedH) * 0.5 + Double(delta.centerShiftY)
                         copy.width = newW
                         copy.height = newH
                         copy.x = newCenterX - newW * 0.5
@@ -1306,6 +1313,7 @@ struct ProdraftsTextStickyCard: View {
                         liveHeightDelta = 0
                         liveCenterShiftX = 0
                         liveCenterShiftY = 0
+                        frozenResizeOrigH = nil
                         isResizing = false
                     },
                     onCancelled: {
@@ -1313,6 +1321,7 @@ struct ProdraftsTextStickyCard: View {
                         liveHeightDelta = 0
                         liveCenterShiftX = 0
                         liveCenterShiftY = 0
+                        frozenResizeOrigH = nil
                         isResizing = false
                     }
                 )
@@ -1353,12 +1362,14 @@ struct ProdraftsTextStickyCard: View {
         case text(String)
     }
 
+    private static let studyStepRegex = try? NSRegularExpression(pattern: #"^(\d{1,2})[\.、\)]\s+(.+)$"#)
+
     private func parseStudyCardLines(_ raw: String) -> [CanvasStudyLine] {
         let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var result: [CanvasStudyLine] = []
         var inMath = false
         var mathBuf: [String] = []
-        let stepRegex = try? NSRegularExpression(pattern: #"^(\d{1,2})[\.、\)]\s+(.+)$"#)
+        let stepRegex = Self.studyStepRegex
 
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)

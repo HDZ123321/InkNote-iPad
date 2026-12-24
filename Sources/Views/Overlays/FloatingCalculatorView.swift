@@ -18,6 +18,7 @@ struct FloatingCalculatorView: View {
     @State private var expression: String = ""
     @State private var displayText: String = "0"
     @State private var lastEvaluatedFormula: String? = nil
+    @State private var lastRepeatSuffix: String? = nil
     @State private var isErrorDisplay: Bool = false
     @State private var justEvaluated: Bool = false
     @State private var history: [CalcHistoryEntry] = []
@@ -29,21 +30,18 @@ struct FloatingCalculatorView: View {
     @State private var positionOffset: CGSize = .zero
     @State private var dragStartOffset: CGSize? = nil
     @State private var isDragging: Bool = false
+    @State private var measuredCardHeight: CGFloat = 440
     @GestureState private var isDragGestureActive: Bool = false
 
     private var dragBounds: (minX: CGFloat, maxX: CGFloat, minY: CGFloat, maxY: CGFloat) {
         // FloatingCalculatorView is inset at leading: 22, top: 84 in CanvasWorkspaceView
         let safeW = max(containerSize.width, 360)
         let safeH = max(containerSize.height, 480)
-        var estimatedH: CGFloat = 415
-        if aiHintText != nil { estimatedH += 64 }
-        if showHistory { estimatedH += 92 }
-        if showScientific { estimatedH += 84 }
-        let clampedEstH = min(estimatedH, safeH - 120)
+        let clampedH = min(max(300, measuredCardHeight), safeH - 104)
         let minX: CGFloat = -14
         let maxX: CGFloat = max(minX, safeW - cardWidth - 36)
         let minY: CGFloat = -68
-        let maxY: CGFloat = max(minY, safeH - clampedEstH - 96)
+        let maxY: CGFloat = max(minY, safeH - clampedH - 96)
         return (minX, maxX, minY, maxY)
     }
 
@@ -256,6 +254,23 @@ struct FloatingCalculatorView: View {
             .frame(width: cardWidth)
             .darkLiquidGlassCard(cornerRadius: 30)
         }
+        .background(
+            GeometryReader { cardGeo in
+                Color.clear
+                    .onAppear {
+                        if abs(cardGeo.size.height - measuredCardHeight) > 2 {
+                            measuredCardHeight = cardGeo.size.height
+                            clampOffsetToBounds(animated: false)
+                        }
+                    }
+                    .onChange(of: cardGeo.size.height) { _, newH in
+                        if abs(newH - measuredCardHeight) > 2 {
+                            measuredCardHeight = newH
+                            clampOffsetToBounds(animated: true)
+                        }
+                    }
+            }
+        )
         .offset(x: positionOffset.width, y: positionOffset.height)
         .transaction { txn in
             if isDragging { txn.animation = nil }
@@ -433,6 +448,26 @@ struct FloatingCalculatorView: View {
         displayText = expression
     }
 
+    private func currentOperandContainsDecimal(in expr: String) -> Bool {
+        var idx = expr.endIndex
+        while idx > expr.startIndex {
+            let prev = expr.index(before: idx)
+            let ch = expr[prev]
+            if ch == "." { return true }
+            if !(ch.isNumber) { return false }
+            idx = prev
+        }
+        return false
+    }
+
+    private func extractTrailingRepeatSuffix(from expr: String) -> String? {
+        let pattern = #"([+\-×÷^])(\(?-?[0-9]*\.?[0-9]+(?:[eE][+-]?[0-9]+)?%?\)?)$"#
+        guard let range = expr.range(of: pattern, options: .regularExpression) else { return nil }
+        // Avoid matching a pure leading negative number like "-5"
+        if range.lowerBound == expr.startIndex { return nil }
+        return String(expr[range])
+    }
+
     private func handleKey(_ key: String) {
         let binaryOps: Set<String> = ["+", "-", "×", "÷"]
         switch key {
@@ -440,11 +475,13 @@ struct FloatingCalculatorView: View {
             expression = ""
             displayText = "0"
             lastEvaluatedFormula = nil
+            lastRepeatSuffix = nil
             isErrorDisplay = false
             justEvaluated = false
         case "⌫":
             justEvaluated = false
             lastEvaluatedFormula = nil
+            lastRepeatSuffix = nil
             if isErrorDisplay {
                 expression = ""
                 displayText = "0"
@@ -456,20 +493,36 @@ struct FloatingCalculatorView: View {
         case "+/-":
             toggleSign()
         case "=":
-            let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
+            let baseTrimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !baseTrimmed.isEmpty else {
                 displayText = "0"
                 isErrorDisplay = false
                 justEvaluated = false
                 lastEvaluatedFormula = nil
+                lastRepeatSuffix = nil
                 return
             }
-            let evalResult = MathEvaluator.evaluateDetailed(trimmed)
+
+            let exprToEvaluate: String
+            if justEvaluated {
+                // Repeat '=' replays last binary operation (e.g. 12+3=15 -> =18 -> =21) instead of spamming "15 = 15"
+                guard let repeatSuffix = lastRepeatSuffix, !repeatSuffix.isEmpty else {
+                    return
+                }
+                exprToEvaluate = "\(displayText)\(repeatSuffix)"
+            } else {
+                exprToEvaluate = baseTrimmed
+                lastRepeatSuffix = extractTrailingRepeatSuffix(from: baseTrimmed)
+            }
+
+            let evalResult = MathEvaluator.evaluateDetailed(exprToEvaluate)
             switch evalResult {
             case .value(let value):
                 let formatted = MathEvaluator.formatNumber(value)
-                appendHistory(formula: trimmed, result: formatted)
-                lastEvaluatedFormula = trimmed
+                if exprToEvaluate != formatted {
+                    appendHistory(formula: exprToEvaluate, result: formatted)
+                }
+                lastEvaluatedFormula = exprToEvaluate
                 displayText = formatted
                 expression = formatted
                 isErrorDisplay = false
@@ -479,6 +532,7 @@ struct FloatingCalculatorView: View {
                 isErrorDisplay = true
                 justEvaluated = false
                 lastEvaluatedFormula = nil
+                lastRepeatSuffix = nil
             }
         default:
             if isErrorDisplay {
@@ -486,6 +540,7 @@ struct FloatingCalculatorView: View {
                 isErrorDisplay = false
                 justEvaluated = false
                 lastEvaluatedFormula = nil
+                lastRepeatSuffix = nil
             }
 
             let isContinuationOp = binaryOps.contains(key) || key == "%"
@@ -499,17 +554,63 @@ struct FloatingCalculatorView: View {
                 }
                 justEvaluated = false
                 lastEvaluatedFormula = nil
+                lastRepeatSuffix = nil
             }
 
-            if binaryOps.contains(key), let last = expression.last, binaryOps.contains(String(last)) {
-                expression.removeLast()
+            if key == "." {
+                if currentOperandContainsDecimal(in: expression) {
+                    return
+                }
+                if expression.isEmpty {
+                    expression = "0."
+                } else if let last = expression.last, !last.isNumber {
+                    expression += "0."
+                } else {
+                    expression += "."
+                }
+                displayText = expression
+                return
             }
 
-            if key == "." && expression.isEmpty {
-                expression = "0."
-            } else {
-                expression += key
+            if binaryOps.contains(key) {
+                if expression.isEmpty {
+                    if key == "-" {
+                        expression = "-"
+                    } else {
+                        expression = "0" + key
+                    }
+                    displayText = expression
+                    return
+                }
+                if let last = expression.last {
+                    let lastStr = String(last)
+                    // Allow unary minus after ×, ÷, ^, or ( (e.g., "5×-2", "2^-3", "(-4")
+                    if key == "-" && (lastStr == "×" || lastStr == "÷" || lastStr == "^" || lastStr == "(") {
+                        expression += "-"
+                        displayText = expression
+                        return
+                    }
+                    if binaryOps.contains(lastStr) {
+                        // Guard against replacing unary minus in "5×-" with "+" leaving "5×+"
+                        if expression.count >= 2 && lastStr == "-" {
+                            let prevIdx = expression.index(before: expression.index(before: expression.endIndex))
+                            let prevStr = String(expression[prevIdx])
+                            if prevStr == "×" || prevStr == "÷" || prevStr == "^" {
+                                if key != "-" {
+                                    expression.removeLast()
+                                    expression.removeLast()
+                                    expression += key
+                                }
+                                displayText = expression
+                                return
+                            }
+                        }
+                        expression.removeLast()
+                    }
+                }
             }
+
+            expression += key
             displayText = expression
         }
     }
@@ -521,8 +622,8 @@ struct FloatingCalculatorView: View {
         }
         guard !expression.isEmpty && expression != "0" else { return }
 
-        // 1. Single number (with optional leading '-') -> toggle leading '-'
-        if expression.range(of: #"^-?[0-9]*\.?[0-9]+$"#, options: .regularExpression) != nil {
+        // 1. Single number (including scientific notation like -1.5e+12) -> toggle leading '-'
+        if expression.range(of: #"^-?[0-9]*\.?[0-9]+(?:[eE][+-]?[0-9]+)?$"#, options: .regularExpression) != nil {
             if expression.hasPrefix("-") {
                 expression.removeFirst()
             } else {
@@ -531,11 +632,12 @@ struct FloatingCalculatorView: View {
             displayText = expression.isEmpty ? "0" : expression
             justEvaluated = false
             lastEvaluatedFormula = nil
+            lastRepeatSuffix = nil
             return
         }
 
         // 2. Ends with parenthesized negative number "(-N)" -> unwrap to "N"
-        if let negRange = expression.range(of: #"\(-([0-9]*\.?[0-9]+)\)$"#, options: .regularExpression) {
+        if let negRange = expression.range(of: #"\(-([0-9]*\.?[0-9]+(?:[eE][+-]?[0-9]+)?)\)$"#, options: .regularExpression) {
             let inner = String(expression[negRange])
                 .dropFirst(2) // drop "(-"
                 .dropLast(1)  // drop ")"
@@ -543,16 +645,18 @@ struct FloatingCalculatorView: View {
             displayText = expression
             justEvaluated = false
             lastEvaluatedFormula = nil
+            lastRepeatSuffix = nil
             return
         }
 
         // 3. Ends with positive trailing number "N" -> wrap as "(-N)"
-        if let numRange = expression.range(of: #"([0-9]*\.?[0-9]+)$"#, options: .regularExpression) {
+        if let numRange = expression.range(of: #"([0-9]*\.?[0-9]+(?:[eE][+-]?[0-9]+)?)$"#, options: .regularExpression) {
             let num = String(expression[numRange])
             expression.replaceSubrange(numRange, with: "(-\(num))")
             displayText = expression
             justEvaluated = false
             lastEvaluatedFormula = nil
+            lastRepeatSuffix = nil
         }
     }
 

@@ -6,15 +6,20 @@ final class AudioRecorderService: NSObject, ObservableObject {
     @Published var isRecording = false
     @Published var recordingElapsed: TimeInterval = 0
     @Published var playingRecordingId: UUID? = nil
+    @Published var isPlaybackPaused = false
     @Published var playbackProgress: TimeInterval = 0
     @Published var playbackDuration: TimeInterval = 0
     @Published var playbackRate: Float = 1.0
     @Published var lastError: String? = nil
 
+    /// Fired when a system interruption / media reset auto-stops an active recording so the owner can persist it.
+    var onRecordingAutoStopped: ((AudioRecordingItem) -> Void)?
+
     private var recorder: AVAudioRecorder?
     private var player: AVAudioPlayer?
     private var timer: Timer?
     private var activeFileName: String?
+    private var recordingStartDate: Date?
     private var pendingRecordRequestId: UUID?
     private var observerTokens: [NSObjectProtocol] = []
 
@@ -41,8 +46,10 @@ final class AudioRecorderService: NSObject, ObservableObject {
                 guard let self, let typeRaw, let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
                 if type == .began {
                     if self.isRecording {
-                        self.lastError = "系统音频中断，已自动暂停录音"
-                        _ = self.stopRecording()
+                        self.lastError = "系统音频中断，已自动保存当前录音"
+                        if let item = self.stopRecording() {
+                            self.onRecordingAutoStopped?(item)
+                        }
                     } else if self.playingRecordingId != nil {
                         self.stopPlayback()
                     }
@@ -59,7 +66,21 @@ final class AudioRecorderService: NSObject, ObservableObject {
                 self.stopPlayback()
             }
         }
-        observerTokens = [t1, t2]
+        let t3 = nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                DiagnosticsService.log(.error, level: .warn, source: "AudioRecorder", "系统音频服务已重置，清理活动会话")
+                if self.isRecording {
+                    self.lastError = "系统音频服务已重置，已自动保存当前录音"
+                    if let item = self.stopRecording() {
+                        self.onRecordingAutoStopped?(item)
+                    }
+                } else if self.playingRecordingId != nil {
+                    self.stopPlayback()
+                }
+            }
+        }
+        observerTokens = [t1, t2, t3]
     }
 
     func startRecording(targetURL: URL, fileName: String) {
@@ -114,6 +135,7 @@ final class AudioRecorderService: NSObject, ObservableObject {
 
             let rec = try AVAudioRecorder(url: targetURL, settings: settings)
             guard rec.prepareToRecord(), rec.record() else {
+                self.removeEmptyOrFailedFile(at: targetURL, forceRemove: true)
                 self.lastError = "音频引擎未能启动录音，请稍后重试。"
                 DiagnosticsService.log(.error, level: .error, source: "AudioRecorder", "AVAudioRecorder.record() 返回 false")
                 self.deactivateAudioSessionIfIdle()
@@ -122,24 +144,42 @@ final class AudioRecorderService: NSObject, ObservableObject {
 
             self.recorder = rec
             self.activeFileName = fileName
+            self.recordingStartDate = Date()
             self.recordingElapsed = 0
             self.isRecording = true
             self.startTickTimer()
             DiagnosticsService.log(.feature, level: .info, source: "AudioRecorder", "开始录音: \(fileName)")
         } catch {
+            self.removeEmptyOrFailedFile(at: targetURL, forceRemove: false)
             self.lastError = "无法开始录音：\(error.localizedDescription)"
             DiagnosticsService.log(.error, level: .error, source: "AudioRecorder", "无法开始录音: \(error.localizedDescription)")
             self.deactivateAudioSessionIfIdle()
         }
     }
 
+    private func removeEmptyOrFailedFile(at url: URL, forceRemove: Bool) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return }
+        if forceRemove {
+            try? fm.removeItem(at: url)
+            return
+        }
+        if let attrs = try? fm.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? NSNumber,
+           size.int64Value == 0 {
+            try? fm.removeItem(at: url)
+        }
+    }
+
     func stopRecording() -> AudioRecordingItem? {
         pendingRecordRequestId = nil
         guard isRecording, let rec = recorder, let fileName = activeFileName else { return nil }
-        let duration = max(rec.currentTime, recordingElapsed)
+        let wallClock = recordingStartDate.map { Date().timeIntervalSince($0) } ?? 0
+        let duration = max(rec.currentTime, recordingElapsed, wallClock)
         rec.stop()
         recorder = nil
         activeFileName = nil
+        recordingStartDate = nil
         isRecording = false
         stopTickTimer()
         deactivateAudioSessionIfIdle()
@@ -160,8 +200,29 @@ final class AudioRecorderService: NSObject, ObservableObject {
             lastError = "正在录音中，请先停止录音后再播放回放。"
             return
         }
-        if playingRecordingId == recording.id {
-            stopPlayback()
+        if playingRecordingId == recording.id, let p = player {
+            if p.isPlaying {
+                p.pause()
+                isPlaybackPaused = true
+                playbackProgress = p.currentTime
+                stopTickTimer()
+            } else {
+                do {
+                    let session = AVAudioSession.sharedInstance()
+                    try session.setCategory(.playback, mode: .default)
+                    try session.setActive(true)
+                } catch {
+                    DiagnosticsService.log(.error, level: .warn, source: "AudioRecorder", "恢复播放激活会话失败: \(error.localizedDescription)")
+                }
+                p.enableRate = true
+                p.rate = playbackRate
+                if p.play() {
+                    isPlaybackPaused = false
+                    startTickTimer()
+                } else {
+                    stopPlayback()
+                }
+            }
             return
         }
 
@@ -185,6 +246,7 @@ final class AudioRecorderService: NSObject, ObservableObject {
 
             self.player = p
             self.playingRecordingId = recording.id
+            self.isPlaybackPaused = false
             self.playbackDuration = p.duration
             self.playbackProgress = 0
             self.startTickTimer()
@@ -208,6 +270,7 @@ final class AudioRecorderService: NSObject, ObservableObject {
         player?.stop()
         player = nil
         playingRecordingId = nil
+        isPlaybackPaused = false
         playbackProgress = 0
         playbackDuration = 0
         if !isRecording {
@@ -232,11 +295,12 @@ final class AudioRecorderService: NSObject, ObservableObject {
             }
             Task { @MainActor in
                 if self.isRecording, let rec = self.recorder {
-                    self.recordingElapsed = rec.currentTime
+                    let wallClock = self.recordingStartDate.map { Date().timeIntervalSince($0) } ?? 0
+                    self.recordingElapsed = max(rec.currentTime, wallClock)
                 } else if let p = self.player {
                     if p.isPlaying {
                         self.playbackProgress = p.currentTime
-                    } else {
+                    } else if !self.isPlaybackPaused {
                         self.stopPlayback()
                     }
                 }

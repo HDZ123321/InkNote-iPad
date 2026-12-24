@@ -20,6 +20,8 @@ enum ScribbleEraseService {
         guard mode != .off else { return nil }
         let allStrokes = newDrawing.strokes
         guard allStrokes.count >= 2, let scribble = allStrokes.last else { return nil }
+        // Never treat highlighter/marker strokes as scribble-to-erase
+        guard scribble.ink.inkType != .marker else { return nil }
 
         let pts = samplePoints(from: scribble)
         guard pts.count >= 14 else { return nil }
@@ -41,9 +43,10 @@ enum ScribbleEraseService {
         let reversals = countSharpReversals(points: pts, minStep: max(2.0, 7.0 * invScale))
         guard reversals >= minReversals else { return nil }
 
-        // Find earlier strokes that actually intersect this scribble's points/segments
-        let pad = max(4.0, 12.0 * invScale)
-        let overlapThreshold = max(5.0, 16.0 * invScale)
+        // Find earlier strokes that actually intersect this scribble's points/segments (width-aware & safely clamped)
+        let scribbleWidth = scribble.path.first?.size.width ?? 4.0
+        let pad = min(28.0, max(5.0, 12.0 * invScale + scribbleWidth * 0.5))
+        let overlapThreshold = min(26.0, max(6.0, 14.0 * invScale + scribbleWidth * 0.5))
         let expandedBox = bbox.insetBy(dx: -pad, dy: -pad)
         var remaining: [PKStroke] = []
         var erased: [PKStroke] = []
@@ -100,21 +103,34 @@ enum ScribbleEraseService {
         guard anchors.count >= 4 else { return 0 }
 
         var reversals = 0
-        var prevDir: CGVector? = nil
+        var refDir: CGVector? = nil
+        var cumulativeTurn: CGFloat = 0
         for i in 1..<anchors.count {
             let dx = anchors[i].x - anchors[i - 1].x
             let dy = anchors[i].y - anchors[i - 1].y
             let len = hypot(dx, dy)
             guard len > 0.1 else { continue }
             let dir = CGVector(dx: dx / len, dy: dy / len)
-            if let prev = prevDir {
-                let dot = prev.dx * dir.dx + prev.dy * dir.dy
-                // cos(115°) ≈ -0.422
+            if let prev = refDir {
+                let dot = max(-1.0, min(1.0, prev.dx * dir.dx + prev.dy * dir.dy))
+                let angle = acos(dot)
                 if dot < -0.42 {
+                    // Instant sharp reversal (> 115°)
                     reversals += 1
+                    refDir = dir
+                    cumulativeTurn = 0
+                } else {
+                    // Accumulate smoother rounded U-turn reversals (> 125° total turn)
+                    cumulativeTurn += angle
+                    if cumulativeTurn >= 2.18 {
+                        reversals += 1
+                        refDir = dir
+                        cumulativeTurn = 0
+                    }
                 }
+            } else {
+                refDir = dir
             }
-            prevDir = dir
         }
         return reversals
     }

@@ -187,16 +187,31 @@ struct FormulaInputSheetView: View {
         }
     }
 
-    private var previewText: String {
+    private static func containsStructuredLaTeX(_ text: String) -> Bool {
+        let structuredCommands = [
+            "\\frac", "\\dfrac", "\\tfrac", "\\sqrt", "\\sum", "\\int", "\\iint", "\\oint",
+            "\\prod", "\\lim", "\\begin{", "\\vec", "\\overline", "\\bar", "\\hat", "\\tilde",
+            "\\dot", "\\ddot", "\\boxed", "\\overset", "\\underset", "\\xrightarrow", "\\xleftarrow",
+            "\\binom", "\\ce", "\\left", "\\right", "\\mathbf", "\\mathrm", "\\mathbb", "\\text"
+        ]
+        return structuredCommands.contains(where: { text.contains($0) })
+    }
+
+    /// Single unified formula pipeline shared by both Live Preview and Canvas Insert (true WYSIWYG).
+    /// Structured LaTeX (fractions, roots, integrals, matrices, etc.) is ALWAYS preserved intact for NativeMathFormulaView!
+    private var resolvedFormulaOutput: String {
         let trimmed = formulaInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "∫₀^∞ e^(-x²) dx = √π / 2" }
+        guard !trimmed.isEmpty else { return "" }
         let balanced = balanceUnmatchedParentheses(trimmed)
-        return autoPrettifyLaTeX ? AIFormulaExtractor.prettifyLaTeX(balanced) : balanced
+        if autoPrettifyLaTeX && !Self.containsStructuredLaTeX(balanced) {
+            return AIFormulaExtractor.prettifyLaTeX(balanced)
+        }
+        return balanced
     }
 
     private var hasPrettifiableLaTeX: Bool {
         let trimmed = formulaInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
+        guard !trimmed.isEmpty, !Self.containsStructuredLaTeX(trimmed) else { return false }
         return AIFormulaExtractor.prettifyLaTeX(trimmed) != trimmed
     }
 
@@ -246,7 +261,7 @@ struct FormulaInputSheetView: View {
 
                         ScrollView(.horizontal, showsIndicators: false) {
                             NativeMathFormulaView(
-                                formula: canInsert ? balanceUnmatchedParentheses(formulaInput.trimmingCharacters(in: .whitespacesAndNewlines)) : "\\int_{0}^{\\infty} e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}",
+                                formula: canInsert ? resolvedFormulaOutput : "\\int_{0}^{\\infty} e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}",
                                 fontSize: CGFloat(selectedFontSize),
                                 textColor: isDarkCanvas ? .white : Color(hex: selectedAccentHex)
                             )
@@ -473,9 +488,7 @@ struct FormulaInputSheetView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
                         guard canInsert else { return }
-                        let raw = formulaInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let balanced = balanceUnmatchedParentheses(raw)
-                        let output = autoPrettifyLaTeX ? AIFormulaExtractor.prettifyLaTeX(balanced) : balanced
+                        let output = resolvedFormulaOutput
                         guard !output.trimmingCharacters(in: CharacterSet(charactersIn: "()[]{} \t\n")).isEmpty else { return }
                         onInsert(output, selectedAccentHex, selectedFontSize)
                     } label: {

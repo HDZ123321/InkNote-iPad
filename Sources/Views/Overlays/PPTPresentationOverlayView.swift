@@ -44,6 +44,7 @@ struct PPTPresentationOverlayView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.liquidGlassPress)
+                .keyboardShortcut(.leftArrow, modifiers: [])
                 .disabled(safeIndex <= 0)
                 .opacity(safeIndex <= 0 ? 0.35 : 1.0)
 
@@ -68,6 +69,7 @@ struct PPTPresentationOverlayView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.liquidGlassPress)
+                .keyboardShortcut(.rightArrow, modifiers: [])
                 .disabled(safeIndex >= slides.count - 1)
                 .opacity(safeIndex >= slides.count - 1 ? 0.35 : 1.0)
 
@@ -101,6 +103,7 @@ struct PPTPresentationOverlayView: View {
                     .contentShape(Circle())
             }
             .buttonStyle(.liquidGlassPress)
+            .keyboardShortcut(.escape, modifiers: [])
             .help("退出 PPT 演示模式")
         }
         .padding(.horizontal, 14)

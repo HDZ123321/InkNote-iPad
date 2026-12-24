@@ -61,8 +61,6 @@ final class LiquidGlassMotionLight: ObservableObject {
     static let defaultAngleRadians: Double = -0.663
 
     @Published private(set) var lightAngleRadians: Double = LiquidGlassMotionLight.defaultAngleRadians
-    @Published private(set) var tiltX: Double = 0
-    @Published private(set) var tiltY: Double = 0
 
     private let manager = CMMotionManager()
     private let motionQueue: OperationQueue = {
@@ -122,10 +120,8 @@ final class LiquidGlassMotionLight: ObservableObject {
             manager.stopDeviceMotionUpdates()
             isRunning = false
         }
-        if abs(lightAngleRadians - Self.defaultAngleRadians) > 0.005 || abs(tiltX) > 0.005 || abs(tiltY) > 0.005 {
+        if abs(lightAngleRadians - Self.defaultAngleRadians) > 0.005 {
             lightAngleRadians = Self.defaultAngleRadians
-            tiltX = 0
-            tiltY = 0
         }
     }
 
@@ -137,14 +133,10 @@ final class LiquidGlassMotionLight: ObservableObject {
 
         // Exponential smoothing for silky optical glide without jitter.
         let nextAngle = lightAngleRadians + (targetAngle - lightAngleRadians) * 0.18
-        let nextTX = tiltX + (clampedX - tiltX) * 0.18
-        let nextTY = tiltY + (clampedY - tiltY) * 0.18
 
         // Quantize threshold so stationary iPads emit 0 SwiftUI redraws.
-        if abs(nextAngle - lightAngleRadians) > 0.018 || abs(nextTX - tiltX) > 0.025 {
+        if abs(nextAngle - lightAngleRadians) > 0.022 {
             lightAngleRadians = nextAngle
-            tiltX = nextTX
-            tiltY = nextTY
         }
     }
 }
@@ -288,9 +280,10 @@ struct LiquidGlassShimmerBand<S: Shape>: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.liquidGlassConfig) private var glassConfig
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        if active && !reduceMotion && !glassConfig.powerSavingActive {
+        if active && scenePhase == .active && !reduceMotion && !glassConfig.powerSavingActive {
             TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
                 let elapsed = timeline.date.timeIntervalSinceReferenceDate
                 let phase = (elapsed / max(0.8, duration)).truncatingRemainder(dividingBy: 1.0)
@@ -313,6 +306,21 @@ struct LiquidGlassShimmerBand<S: Shape>: View {
     }
 }
 
+/// Isolated observer wrapper so glass rims ONLY subscribe to `LiquidGlassMotionLight.shared`
+/// when dynamic tilt lighting is actually enabled (zero observation cost in static/eco mode).
+private struct LiquidGlassMotionLightSubscriber<Content: View>: View {
+    @ObservedObject private var motionLight = LiquidGlassMotionLight.shared
+    let content: (Double, UnitPoint, UnitPoint) -> Content
+
+    var body: some View {
+        content(
+            motionLight.lightAngleRadians,
+            motionLight.specularStartPoint,
+            motionLight.specularEndPoint
+        )
+    }
+}
+
 // MARK: - Optical Specular Dual-Bevel Rim & Chromatic Prismatic Overlay (Liquid Glass 3.0)
 
 /// Renders InkNote's signature Liquid Glass 3.0 studio lighting finish over any glass shape:
@@ -332,29 +340,29 @@ struct LiquidGlassOpticalRimOverlay<S: InsettableShape>: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.liquidGlassConfig) private var glassConfig
-    @ObservedObject private var motionLight = LiquidGlassMotionLight.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var darkLook: Bool {
         isDarkSurface || colorScheme == .dark
     }
 
-    private var activeAngleRad: Double {
-        glassConfig.motionTiltHighlight ? motionLight.lightAngleRadians : LiquidGlassMotionLight.defaultAngleRadians
-    }
-
-    private var activeAngleDeg: Double {
-        activeAngleRad * 180.0 / .pi
-    }
-
-    private var keyStart: UnitPoint {
-        glassConfig.motionTiltHighlight ? motionLight.specularStartPoint : .topLeading
-    }
-
-    private var keyEnd: UnitPoint {
-        glassConfig.motionTiltHighlight ? motionLight.specularEndPoint : .bottomTrailing
-    }
-
     var body: some View {
+        if glassConfig.motionTiltHighlight && !glassConfig.powerSavingActive && !reduceMotion {
+            LiquidGlassMotionLightSubscriber { angleRad, keyStart, keyEnd in
+                rimContent(activeAngleRad: angleRad, keyStart: keyStart, keyEnd: keyEnd)
+            }
+        } else {
+            rimContent(
+                activeAngleRad: LiquidGlassMotionLight.defaultAngleRadians,
+                keyStart: .topLeading,
+                keyEnd: .bottomTrailing
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func rimContent(activeAngleRad: Double, keyStart: UnitPoint, keyEnd: UnitPoint) -> some View {
+        let activeAngleDeg = activeAngleRad * 180.0 / .pi
         ZStack {
             if !nativeGlassMode {
                 // 1. Native Metal 3 Fresnel / meniscus / caustic / micro-crystal surface optics
@@ -537,8 +545,11 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.liquidGlassConfig) private var glassConfig
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private var effectiveClear: Bool {
+        if reduceTransparency { return false }
         if let material {
             return material == .clear
         }
@@ -552,7 +563,28 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
+        if reduceTransparency {
+            let opaqueBase: Color = {
+                if let tint {
+                    return tint.opacity(colorScheme == .dark ? 0.34 : 0.20)
+                }
+                return colorScheme == .dark
+                    ? Color(uiColor: .secondarySystemGroupedBackground).opacity(0.96)
+                    : Color(uiColor: .systemBackground).opacity(0.96)
+            }()
+            content
+                .background(
+                    shape.fill(opaqueBase)
+                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.34 : 0.12), radius: shadowRadius * 0.65, y: 2)
+                )
+                .overlay(
+                    shape.strokeBorder(
+                        Color.primary.opacity(colorSchemeContrast == .increased ? 0.42 : 0.18),
+                        lineWidth: colorSchemeContrast == .increased ? 1.25 : 0.85
+                    )
+                    .allowsHitTesting(false)
+                )
+        } else if #available(iOS 26.0, *) {
             content
                 .glassEffect(resolvedGlass, in: shape)
                 .overlay {
@@ -565,6 +597,12 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
                             isDarkSurface: false,
                             nativeGlassMode: true
                         )
+                    }
+                }
+                .overlay {
+                    if colorSchemeContrast == .increased {
+                        shape.strokeBorder(Color.primary.opacity(0.32), lineWidth: 1.0)
+                            .allowsHitTesting(false)
                     }
                 }
         } else {
@@ -867,8 +905,8 @@ struct LiquidGlassBrandIconView: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         ZStack {
-            if let uiImage = UIImage(named: "BrandIcon") {
-                Image(uiImage: uiImage)
+            if UIImage(named: "BrandIcon") != nil {
+                Image("BrandIcon")
                     .resizable()
                     .interpolation(.high)
                     .scaledToFill()
@@ -1125,10 +1163,25 @@ extension View {
 struct DarkLiquidGlassCardModifier: ViewModifier {
     let cornerRadius: CGFloat
     @Environment(\.liquidGlassConfig) private var glassConfig
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if #available(iOS 26.0, *) {
+        if reduceTransparency {
+            content
+                .background(
+                    shape.fill(Color(red: 0.08, green: 0.09, blue: 0.13))
+                        .shadow(color: .black.opacity(0.38), radius: 14, y: 6)
+                )
+                .overlay(
+                    shape.strokeBorder(
+                        Color.white.opacity(colorSchemeContrast == .increased ? 0.45 : 0.22),
+                        lineWidth: colorSchemeContrast == .increased ? 1.25 : 0.85
+                    )
+                    .allowsHitTesting(false)
+                )
+        } else if #available(iOS 26.0, *) {
             content
                 .glassEffect(
                     .regular.tint(Color(red: 0.055, green: 0.06, blue: 0.095).opacity(0.84)),
@@ -1345,6 +1398,14 @@ struct LiquidGlassGelPullModifier: ViewModifier {
             .onChange(of: isGestureActive) { _, active in
                 if !active && (isPulling || pullOffset != .zero || scaleX != 1.0 || scaleY != 1.0) {
                     resetPull()
+                }
+            }
+            .onDisappear {
+                if isPulling || pullOffset != .zero || scaleX != 1.0 || scaleY != 1.0 {
+                    isPulling = false
+                    pullOffset = .zero
+                    scaleX = 1.0
+                    scaleY = 1.0
                 }
             }
     }

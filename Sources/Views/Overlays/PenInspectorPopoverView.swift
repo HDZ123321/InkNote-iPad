@@ -26,6 +26,21 @@ struct PenInspectorPopoverView: View {
         return hex == "#FFFFFF" || hex == "#FFF" || hex == "FFFFFF"
     }
 
+    private var sliderContrastTint: Color {
+        (isLightInk && colorScheme == .light) ? Color(white: 0.34) : Color(hex: colorHex)
+    }
+
+    private var previewStrokeWidth: CGFloat {
+        switch tool {
+        case .highlighter:
+            return min(30, max(12, strokeWidth * 1.85))
+        case .pencil:
+            return max(3.0, strokeWidth)
+        default:
+            return strokeWidth
+        }
+    }
+
     var body: some View {
         let headerTint: Color = tool == .eraser
             ? .pink
@@ -114,7 +129,7 @@ struct PenInspectorPopoverView: View {
                 .stroke(
                     Color(hex: colorHex).opacity(tool == .highlighter ? highlighterOpacity : 1.0),
                     style: StrokeStyle(
-                        lineWidth: min(28, tool == .highlighter ? max(10, strokeWidth * 1.4) : strokeWidth),
+                        lineWidth: previewStrokeWidth,
                         lineCap: .round,
                         lineJoin: .round
                     )
@@ -168,7 +183,7 @@ struct PenInspectorPopoverView: View {
             }
             .frame(maxWidth: .infinity)
 
-            LiquidGlassSlider(value: $strokeWidth, in: 1.0...24.0, step: 0.5, tint: Color(hex: colorHex))
+            LiquidGlassSlider(value: $strokeWidth, in: 1.0...24.0, step: 0.5, tint: sliderContrastTint)
         }
 
         if tool == .highlighter {
@@ -182,7 +197,7 @@ struct PenInspectorPopoverView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                LiquidGlassSlider(value: $highlighterOpacity, in: 0.18...0.75, step: 0.02, tint: Color(hex: colorHex))
+                LiquidGlassSlider(value: $highlighterOpacity, in: 0.18...0.75, step: 0.02, tint: sliderContrastTint)
             }
         }
 

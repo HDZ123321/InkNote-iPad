@@ -31,30 +31,43 @@ struct ErasedStrokeGhost: Identifiable {
 
 @MainActor
 final class EraserAnimationController: ObservableObject {
-    @Published var isActive: Bool = false
-    @Published var currentPoint: CGPoint = .zero
-    @Published var eraserDiameter: CGFloat = 26.0
-    @Published var trailPoints: [EraserTrailPoint] = []
-    @Published var particles: [EraserCrumbParticle] = []
-    @Published var ghosts: [ErasedStrokeGhost] = []
-    @Published var holdSnapPoint: CGPoint? = nil
-    @Published var holdSnapTimestamp: TimeInterval = 0
+    /// Only `isRunning` is `@Published` so 120-240Hz eraser point updates emit ZERO SwiftUI tree diffs!
+    @Published private(set) var isRunning: Bool = false
+
+    private(set) var isActive: Bool = false
+    private(set) var currentPoint: CGPoint = .zero
+    private(set) var eraserDiameter: CGFloat = 26.0
+    private(set) var trailPoints: [EraserTrailPoint] = []
+    private(set) var particles: [EraserCrumbParticle] = []
+    private(set) var ghosts: [ErasedStrokeGhost] = []
+    private(set) var holdSnapPoint: CGPoint? = nil
+    private(set) var holdSnapTimestamp: TimeInterval = 0
 
     private var lastCrumbTime: TimeInterval = 0
     private var pruneWorkItem: DispatchWorkItem? = nil
     private var holdSnapClearWorkItem: DispatchWorkItem? = nil
+    private var scrubWatchdogWorkItem: DispatchWorkItem? = nil
+
+    private func refreshRunningState() {
+        let shouldRun = isActive || holdSnapPoint != nil || !ghosts.isEmpty || !particles.isEmpty || !trailPoints.isEmpty
+        if isRunning != shouldRun {
+            isRunning = shouldRun
+        }
+    }
 
     func showHoldSnapHalo(at point: CGPoint) {
         holdSnapPoint = point
         holdSnapTimestamp = Date.timeIntervalSinceReferenceDate
+        refreshRunningState()
         holdSnapClearWorkItem?.cancel()
         let clearItem = DispatchWorkItem { [weak self] in
             Task { @MainActor in
-                self?.holdSnapPoint = nil
+                guard let self else { return }
+                self.holdSnapPoint = nil
+                self.refreshRunningState()
             }
         }
         holdSnapClearWorkItem = clearItem
-        // Auto-clear safety net so an interrupted stroke never leaves the 60fps pulse running forever
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: clearItem)
     }
 
@@ -62,6 +75,39 @@ final class EraserAnimationController: ObservableObject {
         holdSnapClearWorkItem?.cancel()
         holdSnapClearWorkItem = nil
         holdSnapPoint = nil
+        refreshRunningState()
+    }
+
+    func cancelAllTimers() {
+        pruneWorkItem?.cancel()
+        pruneWorkItem = nil
+        holdSnapClearWorkItem?.cancel()
+        holdSnapClearWorkItem = nil
+        scrubWatchdogWorkItem?.cancel()
+        scrubWatchdogWorkItem = nil
+        isActive = false
+        holdSnapPoint = nil
+        trailPoints.removeAll()
+        particles.removeAll()
+        ghosts.removeAll()
+        refreshRunningState()
+    }
+
+    func shiftEffects(dx: CGFloat, dy: CGFloat) {
+        guard dx != 0 || dy != 0 else { return }
+        currentPoint = CGPoint(x: currentPoint.x + dx, y: currentPoint.y + dy)
+        if let snap = holdSnapPoint {
+            holdSnapPoint = CGPoint(x: snap.x + dx, y: snap.y + dy)
+        }
+        trailPoints = trailPoints.map {
+            EraserTrailPoint(point: CGPoint(x: $0.point.x + dx, y: $0.point.y + dy), radius: $0.radius, createdAt: $0.createdAt)
+        }
+        particles = particles.map {
+            EraserCrumbParticle(origin: CGPoint(x: $0.origin.x + dx, y: $0.origin.y + dy), velocity: $0.velocity, size: $0.size, color: $0.color, createdAt: $0.createdAt, lifetime: $0.lifetime)
+        }
+        ghosts = ghosts.map {
+            ErasedStrokeGhost(points: $0.points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }, color: $0.color, lineWidth: $0.lineWidth, createdAt: $0.createdAt, duration: $0.duration)
+        }
     }
 
     private func scheduleCleanup() {
@@ -71,6 +117,7 @@ final class EraserAnimationController: ObservableObject {
                 guard let self else { return }
                 let now = Date.timeIntervalSinceReferenceDate
                 self.prune(now: now)
+                self.refreshRunningState()
                 if !self.isActive && (!self.trailPoints.isEmpty || !self.particles.isEmpty || !self.ghosts.isEmpty || self.holdSnapPoint != nil) {
                     self.scheduleCleanup()
                 }
@@ -80,11 +127,25 @@ final class EraserAnimationController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.62, execute: item)
     }
 
+    private func bumpScrubWatchdog() {
+        scrubWatchdogWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self, self.isActive else { return }
+                self.endScrub()
+            }
+        }
+        scrubWatchdogWorkItem = item
+        // Auto-terminate scrub ring if touch is interrupted by system gesture or double-tap tool switch
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: item)
+    }
+
     func updateCursor(point: CGPoint, diameter: CGFloat, isDarkCanvas: Bool) {
         let now = Date.timeIntervalSinceReferenceDate
         isActive = true
         currentPoint = point
         eraserDiameter = max(14, diameter)
+        bumpScrubWatchdog()
         trailPoints.append(EraserTrailPoint(point: point, radius: eraserDiameter * 0.52, createdAt: now))
         if trailPoints.count > 48 {
             trailPoints.removeFirst(trailPoints.count - 48)
@@ -113,11 +174,15 @@ final class EraserAnimationController: ObservableObject {
             }
             prune(now: now)
         }
+        refreshRunningState()
     }
 
     func endScrub() {
+        scrubWatchdogWorkItem?.cancel()
+        scrubWatchdogWorkItem = nil
         isActive = false
         prune(now: Date.timeIntervalSinceReferenceDate)
+        refreshRunningState()
         scheduleCleanup()
     }
 
@@ -143,7 +208,8 @@ final class EraserAnimationController: ObservableObject {
             }
 
             let inkColor = Color(uiColor: stroke.ink.color)
-            let approxWidth = max(2.2, min(14.0, (path.first?.size.width ?? 3.5)))
+            let txScale = max(0.3, hypot(stroke.transform.a, stroke.transform.b))
+            let approxWidth = max(2.2, min(28.0, (path.first?.size.width ?? 3.5) * txScale))
             ghosts.append(
                 ErasedStrokeGhost(
                     points: sampled,
@@ -173,6 +239,7 @@ final class EraserAnimationController: ObservableObject {
             }
         }
         prune(now: now)
+        refreshRunningState()
         scheduleCleanup()
     }
 
@@ -207,9 +274,9 @@ struct EraserAnimationOverlayView: View {
     let isDarkCanvas: Bool
 
     var body: some View {
-        TimelineView(.animation(paused: !controller.isActive && controller.holdSnapPoint == nil && controller.ghosts.isEmpty && controller.particles.isEmpty && controller.trailPoints.isEmpty)) { timeline in
+        TimelineView(.animation(paused: !controller.isRunning)) { timeline in
             let now = timeline.date.timeIntervalSinceReferenceDate
-            let zoom = max(0.15, canvasController.zoomScale)
+            let zoom = max(0.15, canvasController.currentLiveZoomScale)
             Canvas { ctx, _ in
                 // 0. Perfect-Shape Hold-to-Snap luminous pulse ring
                 if let snapCanvasPt = controller.holdSnapPoint {
@@ -302,5 +369,8 @@ struct EraserAnimationOverlayView: View {
             .allowsHitTesting(false)
         }
         .allowsHitTesting(false)
+        .onDisappear {
+            controller.cancelAllTimers()
+        }
     }
 }

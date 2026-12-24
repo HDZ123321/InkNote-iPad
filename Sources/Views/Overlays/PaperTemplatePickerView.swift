@@ -192,7 +192,7 @@ struct PaperTemplatePickerView: View {
             }
         }
         .padding(18)
-        .frame(width: 404)
+        .frame(maxWidth: 404)
         .liquidGlassCard(cornerRadius: 28)
     }
 

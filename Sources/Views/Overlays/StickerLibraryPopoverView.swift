@@ -221,7 +221,7 @@ struct StickerLibraryPopoverView: View {
             .frame(maxHeight: 290)
         }
         .padding(18)
-        .frame(width: 382)
+        .frame(maxWidth: 382)
         .liquidGlassCard(cornerRadius: 28)
     }
 
@@ -320,19 +320,22 @@ struct StickerLibraryPopoverView: View {
                     TextField("输入标签文字（如：二刷、背诵）", text: $newLabel)
                         .textFieldStyle(.roundedBorder)
                         .font(.caption)
+                        .submitLabel(.done)
+                        .onChange(of: newLabel) { _, val in
+                            if val.count > 14 {
+                                newLabel = String(val.prefix(14))
+                            }
+                        }
+                        .onSubmit {
+                            saveCustomSticker()
+                        }
 
                     Button("保存") {
-                        let clean = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !clean.isEmpty else { return }
-                        store.settings.customStickers.insert(
-                            CustomStickerPreset(text: clean, symbolName: newSymbolName, colorHex: newColorHex, isBadge: true),
-                            at: 0
-                        )
-                        store.saveSettings()
-                        newLabel = ""
+                        saveCustomSticker()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .disabled(newLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
 
                 // Symbol picker row
@@ -435,5 +438,16 @@ struct StickerLibraryPopoverView: View {
                 }
             }
         }
+    }
+
+    private func saveCustomSticker() {
+        let clean = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        store.settings.customStickers.insert(
+            CustomStickerPreset(text: clean, symbolName: newSymbolName, colorHex: newColorHex, isBadge: true),
+            at: 0
+        )
+        store.saveSettings()
+        newLabel = ""
     }
 }

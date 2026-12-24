@@ -17,11 +17,12 @@ struct SettingsModalView: View {
     @State private var isTestingAI = false
     @State private var aiTestResult: (ok: Bool, text: String)? = nil
     @State private var aiTestTask: Task<Void, Never>? = nil
+    @State private var debouncedSaveTask: Task<Void, Never>? = nil
     @State private var navigationPath: [SettingsDestination] = []
 
     private var appVersionDisplayString: String {
-        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.1"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "40"
+        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "41"
         return "\(marketing) (Build \(build))"
     }
 
@@ -145,9 +146,13 @@ struct SettingsModalView: View {
                             icon: "sparkles",
                             tint: .pink
                         ) {
-                            store.clearCache()
-                            cacheSize = store.cacheSizeDescription()
-                            statusBanner = "已清理临时导出缓存并重建缩略图。"
+                            cacheSize = "清理中..."
+                            store.clearCache {
+                                Task { @MainActor in
+                                    cacheSize = await store.cacheSizeDescriptionAsync()
+                                }
+                            }
+                            statusBanner = "已清理临时导出缓存、孤立媒体并重建缩略图。"
                         }
                     }
                     .padding(.horizontal, 16)
@@ -186,12 +191,19 @@ struct SettingsModalView: View {
                     }
             }
             .onAppear {
-                cacheSize = store.cacheSizeDescription()
+                Task { @MainActor in
+                    cacheSize = await store.cacheSizeDescriptionAsync()
+                }
                 if let initial = initialSection, navigationPath.isEmpty {
                     navigationPath = [initial]
                 }
             }
             .onDisappear {
+                if debouncedSaveTask != nil {
+                    debouncedSaveTask?.cancel()
+                    debouncedSaveTask = nil
+                    store.saveSettings()
+                }
                 batchOCRTask?.cancel()
                 batchOCRTask = nil
                 aiTestTask?.cancel()
@@ -253,6 +265,22 @@ struct SettingsModalView: View {
                 store.settings[keyPath: keyPath] = $0
                 store.saveSettings()
                 DiagnosticsService.shared.applySettings(store.settings)
+            }
+        )
+    }
+
+    private func debouncedTextBinding(_ keyPath: WritableKeyPath<AppSettings, String>) -> Binding<String> {
+        Binding(
+            get: { store.settings[keyPath: keyPath] },
+            set: { newValue in
+                store.settings[keyPath: keyPath] = newValue
+                debouncedSaveTask?.cancel()
+                debouncedSaveTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    guard !Task.isCancelled else { return }
+                    store.saveSettings()
+                    debouncedSaveTask = nil
+                }
             }
         )
     }
@@ -547,12 +575,10 @@ struct SettingsModalView: View {
                         isOn: settingBinding(\.showNativePencilBar)
                     )
 
-                    glassToggleRow("完美形状", isOn: settingBinding(\.perfectShapeEnabled))
-
                     glassToggleRow(
-                        "手写美化",
-                        subtitle: "自动优化新写入文字的整齐度，并尽量保留原有书写风格",
-                        isOn: settingBinding(\.handwritingBeautify)
+                        "完美形状",
+                        subtitle: "画完直线、圆、矩形或箭头后停顿片刻自动规整为矢量图形",
+                        isOn: settingBinding(\.perfectShapeEnabled)
                     )
 
                     glassToggleRow("马克笔的混合模式", isOn: settingBinding(\.markerBlendMode))
@@ -595,12 +621,6 @@ struct SettingsModalView: View {
                         }
                     }
 
-                    glassToggleRow(
-                        "智能字号对齐",
-                        subtitle: "美化后的字号与上次相差不超过 5 pt 时，沿用上次的字号。",
-                        isOn: settingBinding(\.smartFontSizeAlign)
-                    )
-
                     Stepper("默认字号：\(Int(store.settings.defaultFontSize)) pt", value: settingBinding(\.defaultFontSize), in: 14...36, step: 2)
                 }
                 .listRowBackground(glassRowFill)
@@ -629,22 +649,7 @@ struct SettingsModalView: View {
                 }
                 .listRowBackground(glassRowFill)
 
-                Section {
-                    glassToggleRow(
-                        "演示模式",
-                        subtitle: "在触摸屏幕时，显示触碰点",
-                        isOn: settingBinding(\.presentationTouchDots)
-                    )
-                }
-                .listRowBackground(glassRowFill)
-
                 Section("通用") {
-                    glassToggleRow(
-                        "锁定比例尺",
-                        subtitle: "屏幕方向锁定，锁定方向同时锁定缩放比例",
-                        isOn: settingBinding(\.lockScaleRatio)
-                    )
-
                     Picker("画布滑动灵敏度", selection: settingBinding(\.scrollSensitivity)) {
                         ForEach(CanvasScrollSensitivity.allCases) { sens in
                             Text(sens.rawValue).tag(sens)
@@ -692,12 +697,6 @@ struct SettingsModalView: View {
                         "压缩添加的图片 (笔记)",
                         subtitle: "压缩将占用更小的内存，但可能会损失一些清晰度，应用于笔记/PDF",
                         isOn: settingBinding(\.compressImagesNotes)
-                    )
-
-                    glassToggleRow(
-                        "GIF 支持暂停或者播放",
-                        subtitle: "如果打开，默认 GIF 将是暂停",
-                        isOn: settingBinding(\.gifPauseByDefault)
                     )
                 }
                 .listRowBackground(glassRowFill)
@@ -816,10 +815,11 @@ struct SettingsModalView: View {
                                 store.settings.doubaoCustomPrompt = AppSettings.defaultDoubaoAdaptationPrompt
                                 store.saveSettings()
                             }
+                            .buttonStyle(.borderless)
                             .font(.caption.weight(.semibold))
                         }
 
-                        TextEditor(text: settingBinding(\.doubaoCustomPrompt))
+                        TextEditor(text: debouncedTextBinding(\.doubaoCustomPrompt))
                             .font(.caption)
                             .frame(minHeight: 110)
                             .scrollContentBackground(.hidden)
@@ -844,15 +844,18 @@ struct SettingsModalView: View {
         case .aiProvider:
             Form {
                 Section("OpenAI 兼容接口配置") {
-                    TextField("Base URL", text: settingBinding(\.aiBaseURL))
+                    TextField("Base URL", text: debouncedTextBinding(\.aiBaseURL))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    SecureField("API Key (sk-...)", text: settingBinding(\.aiAPIKey))
-                    TextField("模型名称", text: settingBinding(\.aiModel))
+                    SecureField("API Key (sk-...)", text: debouncedTextBinding(\.aiAPIKey))
+                    TextField("模型名称", text: debouncedTextBinding(\.aiModel))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
                     Button {
+                        debouncedSaveTask?.cancel()
+                        debouncedSaveTask = nil
+                        store.saveSettings()
                         runAIConnectionTest()
                     } label: {
                         HStack(spacing: 8) {
@@ -867,7 +870,7 @@ struct SettingsModalView: View {
                                 .fontWeight(.semibold)
                         }
                     }
-                    .disabled(isTestingAI || store.settings.aiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(isTestingAI || store.settings.aiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     if let res = aiTestResult {
                         HStack(alignment: .top, spacing: 8) {
@@ -1047,7 +1050,7 @@ struct SettingsModalView: View {
                     glassToggleRow("标尺", isOn: settingBinding(\.showRulerTool), tint: .orange)
                     glassToggleRow("PPT 视图", isOn: settingBinding(\.enablePPTView), tint: .orange)
                 } footer: {
-                    Text("开启「标尺」会在画布上显示可自由拖动和双指旋转的半透明标尺；开启「PPT 视图」可在画布右上角菜单一键进入基于大头针的逐帧演示模式。")
+                    Text("开启「标尺」会呼出原生 PencilKit 标尺（支持双指自由旋转并沿尺边直画精准直线）；开启「PPT 视图」可在画布右上角菜单一键进入基于大头针的逐帧演示模式。")
                 }
                 .listRowBackground(glassRowFill)
             }
@@ -1059,6 +1062,15 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 5.1.0 全量深度检修 · 画布/AI/公式/导入导出/液态玻璃全方位加固") {
+                    Label("液态玻璃 3.0 光学内核与交互修复：修正 Metal 3 着色器光轴方向与纯白过曝饱和问题，补齐 Reduce Transparency / 高对比度适配、滑块与确认轨竖滑让权、切后台停流光省电与 VoiceOver 无障碍动作", systemImage: "sparkles.rectangle.stack.fill")
+                    Label("数据零丢失与防 Watchdog 闪退架构：Keychain 错误码精准区分锁屏暂不可用，元数据滚动双备份 + 模型容错解码防损坏丢稿，切后台全异步刷盘消除 0x8badf00d，设置落盘差量防抖、后台孤儿文件自动回收与深度链接跳转", systemImage: "lock.shield.fill")
+                    Label("无限画布、手写笔与全卡片引擎大修：修复收起导航球回弹、替换原生 PencilKit 标尺、禁止涂抹误擦荧光笔、消除低倍率画布失控扩张、补齐旋转后缩放方向映射、按弧长重采样与顶点锚定提升完美图形拟合精度", systemImage: "pencil.and.outline")
+                    Label("AI 双引擎与原生矢量排版满血进化：修复豆包新一轮回退抓取旧答案、嵌套真分数与 .pstrut 单下标还原、不定积分防误伤、AI 多图白底压缩防黑底/413、原生数学引擎扩展 \\boxed/\\overset/\\binom/\\ce 与单遍 Markdown+LaTeX 混排", systemImage: "function")
+                    Label("PDF/Word/Markdown/导出与浮窗全面打磨：分页 PDF 捏合防漂移 + 后台抽文本 + 退出释放内存、Markdown 全功能预览与矢量公式、PDF 导出 14400pt 合规缩放 + 矢量导图/AI卡片/美化公式、3D 翻牌闪卡与科学计算器全边界修复", systemImage: "doc.richtext.fill")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 5.0.1 真分数与定积分四层无损提取 · 行内矢量混排 · 学习卡片前端重构") {
                     Label("彻底根治分数与积分粘连（如 7/3 变 73、∫12x2dx）：豆包网页引擎升级四层无损提取——真实 DOM React Fiber 源码直取、完整 MathML (<munderover>/<munder>/<mfrac>)、以及纯视觉 .katex-html 按 CSS top 物理坐标逆向 AST 还原器，分数、上下标、根号与矩阵 100% 精准还原为标准 LaTeX", systemImage: "function")
                     Label("行内图文 + 矢量真分数流式混排（InlineMathRichTextView）：无论独立公式行（单 $ 与双 $$ 自动识别）还是嵌入步骤文字中的行内分数、定积分求值竖线（\\Big|_1^2）与多行对齐推导（aligned），均以出版级上下横线矢量分数渲染，并彻底修复中文紧贴标点导致 **[1,2]** 星号裸露的问题", systemImage: "text.badge.checkmark")
@@ -1069,7 +1081,7 @@ struct SettingsModalView: View {
                 Section("InkNote 5.0.0 原生矢量数学排版 · AI 彩色学习卡片贴画布 · 豆包深度闭环") {
                     Label("出版级原生矢量数学排版引擎（NativeMathFormulaView）：纯 SwiftUI 递归 LaTeX 引擎，零 WebView 内存负担、放大 500% 全矢量无锯齿；支持真水平分数线（\\frac）、矢量根号盖帽（\\sqrt[n]）、大积分/求和/极限上下限堆栈、任意字母上下标、矩阵与分段函数括号，全面覆盖画布公式卡片、公式录入实时预览与 AI 气泡公式", systemImage: "function")
                     Label("AI 视觉学习卡片单卡 / 整套彩色直贴画布：每张视觉卡片右上角新增一键「贴画布」，多卡回复底部提供「整套卡片贴画布(N)」，按语义配色（蓝/靛/紫/绿/橙/青）自动双列排布在套索题目正下方或视口中央，卡片内同步原生矢量公式排版与编号步骤", systemImage: "rectangle.3.group.fill")
-                    Label("豆包原生控制与交互闭环：顶栏新增「深度思考」「联网搜索」一键透传开关（免切网页）；按草稿本地开机自启动保存豆包原生对话记录（重进 App 零丢失）；全气泡支持「编辑重发」与单条回复「重试」", systemImage: "brain.head.profile")
+                    Label("豆包原生控制与交互闭环：顶栏新增「深度思考」「联网搜索」一键透传开关（免切网页）；按草稿本地持久化保存豆包原生对话记录（重进 App 零丢失）；全气泡支持「编辑重发」与单条回复「重试」", systemImage: "brain.head.profile")
                 }
                 .listRowBackground(glassRowFill)
 
@@ -1341,14 +1353,38 @@ struct SettingsModalView: View {
             for (idx, draft) in targetDrafts.enumerated() {
                 guard !Task.isCancelled else { break }
                 batchOCRStatus = "正在处理 (\(idx + 1)/\(targetDrafts.count))：\(draft.displayTitle)"
-                let drawing = store.loadDrawing(for: draft.id)
-                guard !drawing.strokes.isEmpty else {
-                    skippedEmptyCount += 1
-                    continue
+                var recognizedChunks: [String] = []
+                if draft.kind == .pagedPDF {
+                    var hasAnyPageStroke = false
+                    for page in draft.pages {
+                        guard !Task.isCancelled else { break }
+                        let pageDrawing = store.loadPageDrawing(draftId: draft.id, pageId: page.id)
+                        guard !pageDrawing.strokes.isEmpty else { continue }
+                        hasAnyPageStroke = true
+                        let text = await HandwritingOCRService.recognizeText(from: pageDrawing, darkCanvas: draft.canvasTheme.isDark)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty {
+                            recognizedChunks.append(text)
+                        }
+                    }
+                    if !hasAnyPageStroke {
+                        skippedEmptyCount += 1
+                        continue
+                    }
+                } else {
+                    let drawing = store.loadDrawing(for: draft.id)
+                    guard !drawing.strokes.isEmpty else {
+                        skippedEmptyCount += 1
+                        continue
+                    }
+                    let recognized = await HandwritingOCRService.recognizeText(from: drawing, darkCanvas: draft.canvasTheme.isDark)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !recognized.isEmpty {
+                        recognizedChunks.append(recognized)
+                    }
                 }
-                let recognized = await HandwritingOCRService.recognizeText(from: drawing, darkCanvas: draft.canvasTheme.isDark)
                 guard !Task.isCancelled else { break }
-                let clean = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
+                let clean = recognizedChunks.joined(separator: "\n")
                 if !clean.isEmpty {
                     // Preserve existing imported PDF / Office text while merging newly recognized handwriting
                     let existing = store.draft(for: draft.id)?.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1416,7 +1452,8 @@ private struct LiquidGlassLivePreviewStage: View {
                 selection: $tab,
                 title: \.rawValue,
                 compact: true,
-                embeddedInGlass: false
+                embeddedInGlass: false,
+                darkSurface: true
             )
 
             LiquidGlassSlider(value: $sliderVal, in: 0...1, tint: .white, trackHeight: 11)

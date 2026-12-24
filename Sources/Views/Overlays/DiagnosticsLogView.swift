@@ -11,6 +11,7 @@ struct DiagnosticsLogView: View {
     @State private var expandedEntryIds: Set<UUID> = []
     @State private var shareFile: ShareableFile? = nil
     @State private var isExportingReport: Bool = false
+    @State private var exportReportTask: Task<Void, Never>? = nil
     @State private var toastMessage: String? = nil
     @State private var toastTask: Task<Void, Never>? = nil
     @State private var isConfirmingClear: Bool = false
@@ -86,6 +87,9 @@ struct DiagnosticsLogView: View {
         .onDisappear {
             toastTask?.cancel()
             toastTask = nil
+            exportReportTask?.cancel()
+            exportReportTask = nil
+            isExportingReport = false
         }
         .sheet(item: $shareFile) { file in
             ActivityShareSheet(url: file.url)
@@ -403,8 +407,10 @@ struct DiagnosticsLogView: View {
                 isExportingReport = true
                 let settingsSnapshot = store.settings
                 let draftCount = store.drafts.count
-                Task {
+                exportReportTask?.cancel()
+                exportReportTask = Task {
                     let url = await diagnostics.exportDiagnosticReportAsync(settings: settingsSnapshot, draftCount: draftCount)
+                    guard !Task.isCancelled else { return }
                     await MainActor.run {
                         isExportingReport = false
                         if let url {

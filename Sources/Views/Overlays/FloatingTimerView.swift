@@ -261,6 +261,7 @@ final class FocusTimerController: ObservableObject {
 struct FloatingTimerView: View {
     @ObservedObject var controller: FocusTimerController
     var containerSize: CGSize = CGSize(width: 1194, height: 834)
+    var originInset: CGSize = CGSize(width: 22, height: 84)
     let onClose: () -> Void
 
     @Environment(\.scenePhase) private var scenePhase
@@ -274,14 +275,13 @@ struct FloatingTimerView: View {
     @GestureState private var isWindowGestureActive: Bool = false
 
     private var dragBounds: (minX: CGFloat, maxX: CGFloat, minY: CGFloat, maxY: CGFloat) {
-        // FloatingTimerView is inset at leading: 22, top: 84 in CanvasWorkspaceView
         let safeW = max(containerSize.width, 360)
         let safeH = max(containerSize.height, 420)
         let estimatedCardH: CGFloat = (controller.mode == .countdown && !controller.isCountdownRunning) ? 310 : 220
-        let minX: CGFloat = -14
-        let maxX: CGFloat = max(minX, safeW - cardWidth - 36)
-        let minY: CGFloat = -68
-        let maxY: CGFloat = max(minY, safeH - estimatedCardH - 96)
+        let minX: CGFloat = 8 - originInset.width
+        let maxX: CGFloat = max(minX, safeW - cardWidth - 14 - originInset.width)
+        let minY: CGFloat = 16 - originInset.height
+        let maxY: CGFloat = max(minY, safeH - estimatedCardH - 16 - originInset.height)
         return (minX, maxX, minY, maxY)
     }
 

@@ -56,13 +56,15 @@ struct CanvasTapeOverlayLayerView: View {
                             }
                         }
                     },
-                    onUpdate: { updated in
+                    onUpdate: { updated, shouldSnap in
                         applyMutation { d in
                             if let idx = d.tapeItems.firstIndex(where: { $0.id == tape.id }) {
-                                var snapped = updated
-                                snapped.x = snap(snapped.x)
-                                snapped.y = snap(snapped.y)
-                                d.tapeItems[idx] = snapped
+                                var next = updated
+                                if shouldSnap {
+                                    next.x = snap(next.x)
+                                    next.y = snap(next.y)
+                                }
+                                d.tapeItems[idx] = next
                             }
                         }
                     },
@@ -104,9 +106,14 @@ struct CanvasTapeOverlayLayerView: View {
             if !active { selectedTapeId = nil }
         }
         .onChange(of: draft.tapeItems.count) { oldCount, newCount in
-            if newCount > oldCount, let last = draft.tapeItems.last {
+            if isSelectMode && newCount > oldCount, let last = draft.tapeItems.last {
                 selectedTapeId = last.id
             } else if let sel = selectedTapeId, !draft.tapeItems.contains(where: { $0.id == sel }) {
+                selectedTapeId = nil
+            }
+        }
+        .onChange(of: hitTestRegistry?.activeSelectedId) { _, activeId in
+            if let sel = selectedTapeId, activeId != sel {
                 selectedTapeId = nil
             }
         }
@@ -122,7 +129,7 @@ private struct OpaqueReviewTapeCard: View {
     let canvasZoomScale: CGFloat
     let onSelect: () -> Void
     let onToggleReveal: () -> Void
-    let onUpdate: (CanvasTapeItem) -> Void
+    let onUpdate: (CanvasTapeItem, Bool) -> Void
     let onDuplicate: () -> Void
     let onDelete: () -> Void
     var hitTestRegistry: CanvasHitTestRegistry? = nil
@@ -131,9 +138,8 @@ private struct OpaqueReviewTapeCard: View {
     @State private var isDragging = false
     @State private var liveRectDelta: CanvasResizeDelta = .zero
     @State private var isResizing = false
-    @GestureState private var isDragGestureActive = false
 
-    private let handlePad: CGFloat = 34
+    private let handlePad: CGFloat = 40
     private let tapePalette = ["#FFCC00", "#34C759", "#5AC8FA", "#FF9500", "#AF52DE", "#FF6B81"]
 
     private var effectiveW: CGFloat { max(64, min(1600, CGFloat(item.width) + liveRectDelta.widthDelta)) }
@@ -155,12 +161,6 @@ private struct OpaqueReviewTapeCard: View {
         .position(x: centerX, y: centerY)
         .transaction { txn in
             if isTransforming { txn.animation = nil }
-        }
-        .onChange(of: isDragGestureActive) { _, active in
-            if !active && (isDragging || dragOffset != .zero) {
-                isDragging = false
-                dragOffset = .zero
-            }
         }
         .zIndex(isSelected ? 60 : 5)
     }
@@ -243,6 +243,35 @@ private struct OpaqueReviewTapeCard: View {
             }
             .frame(width: effectiveW, height: effectiveH)
             .contentShape(Rectangle())
+            .overlay {
+                if isSelectMode {
+                    let registry = hitTestRegistry
+                    CanvasWorldDragOverlay(
+                        worldViewProvider: { registry?.tapeWorldView },
+                        onBegan: { _ in
+                            if !isSelected { onSelect() }
+                            isDragging = true
+                            dragOffset = .zero
+                        },
+                        onChanged: { startWorld, currentWorld in
+                            isDragging = true
+                            dragOffset = CGSize(width: currentWorld.x - startWorld.x, height: currentWorld.y - startWorld.y)
+                        },
+                        onEnded: { startWorld, finalWorld in
+                            isDragging = false
+                            var copy = item
+                            copy.x += Double(finalWorld.x - startWorld.x)
+                            copy.y += Double(finalWorld.y - startWorld.y)
+                            onUpdate(copy, true)
+                            dragOffset = .zero
+                        },
+                        onCancelled: {
+                            isDragging = false
+                            dragOffset = .zero
+                        }
+                    )
+                }
+            }
             .onTapGesture {
                 if isSelectMode {
                     if isSelected {
@@ -256,27 +285,6 @@ private struct OpaqueReviewTapeCard: View {
                     withAnimation(.easeInOut(duration: 0.16)) { onToggleReveal() }
                 }
             }
-            .gesture(
-                DragGesture(minimumDistance: 4, coordinateSpace: .named("CanvasTapeSpace"))
-                    .updating($isDragGestureActive) { _, state, _ in
-                        state = true
-                    }
-                    .onChanged { val in
-                        guard isSelectMode else { return }
-                        if !isSelected { onSelect() }
-                        isDragging = true
-                        dragOffset = val.translation
-                    }
-                    .onEnded { val in
-                        guard isSelectMode else { return }
-                        isDragging = false
-                        var copy = item
-                        copy.x += Double(val.translation.width)
-                        copy.y += Double(val.translation.height)
-                        onUpdate(copy)
-                        dragOffset = .zero
-                    }
-            )
 
             // Selected blue border + 6 generous handles (4 corners + left/right width dots)
             if isSelectMode && isSelected {
@@ -333,7 +341,7 @@ private struct OpaqueReviewTapeCard: View {
                     Button {
                         var copy = item
                         copy.colorHex = hex
-                        onUpdate(copy)
+                        onUpdate(copy, false)
                     } label: {
                         Circle()
                             .fill(Color(hex: hex))
@@ -428,7 +436,7 @@ private struct OpaqueReviewTapeCard: View {
                         copy.height = newH
                         copy.x = newCX - newW * 0.5
                         copy.y = newCY - newH * 0.5
-                        onUpdate(copy)
+                        onUpdate(copy, false)
                         liveRectDelta = .zero
                         isResizing = false
                     },
@@ -441,33 +449,34 @@ private struct OpaqueReviewTapeCard: View {
     }
 }
 
-/// Hand-torn stationery washi tape silhouette with crisp pinked/serrated left & right edges.
+/// Hand-torn stationery washi tape silhouette whose teeth extend OUTWARD beyond `rect`
+/// so the full `effectiveW × effectiveH` bounding box stays 100% opaque with zero ink bleed at edges.
 private struct WashiTapeShape: Shape {
     func path(in rect: CGRect) -> Path {
         var p = Path()
-        let toothDepth: CGFloat = min(4.5, rect.width * 0.06)
+        let toothDepth: CGFloat = min(4.5, max(2.0, rect.width * 0.05))
         let toothCount = max(3, min(14, Int((rect.height / 7.5).rounded())))
         let stepY = rect.height / CGFloat(toothCount)
 
-        p.move(to: CGPoint(x: rect.minX + toothDepth, y: rect.minY))
-        p.addLine(to: CGPoint(x: rect.maxX - toothDepth, y: rect.minY))
+        p.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
 
-        // Right serrated torn edge
+        // Right serrated torn edge extending outward by toothDepth
         for i in 0..<toothCount {
             let yMid = rect.minY + (CGFloat(i) + 0.5) * stepY
             let yEnd = rect.minY + CGFloat(i + 1) * stepY
-            p.addLine(to: CGPoint(x: rect.maxX, y: yMid))
-            p.addLine(to: CGPoint(x: rect.maxX - toothDepth, y: yEnd))
+            p.addLine(to: CGPoint(x: rect.maxX + toothDepth, y: yMid))
+            p.addLine(to: CGPoint(x: rect.maxX, y: yEnd))
         }
 
-        p.addLine(to: CGPoint(x: rect.minX + toothDepth, y: rect.maxY))
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
 
-        // Left serrated torn edge
+        // Left serrated torn edge extending outward by toothDepth
         for i in (0..<toothCount).reversed() {
             let yMid = rect.minY + (CGFloat(i) + 0.5) * stepY
             let yTop = rect.minY + CGFloat(i) * stepY
-            p.addLine(to: CGPoint(x: rect.minX, y: yMid))
-            p.addLine(to: CGPoint(x: rect.minX + toothDepth, y: yTop))
+            p.addLine(to: CGPoint(x: rect.minX - toothDepth, y: yMid))
+            p.addLine(to: CGPoint(x: rect.minX, y: yTop))
         }
 
         p.closeSubpath()

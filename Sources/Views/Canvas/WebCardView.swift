@@ -4,17 +4,25 @@ import WebKit
 private struct EmbeddedWKWebView: UIViewRepresentable {
     let urlString: String
     let reloadToken: Int
+    var onLoadingChanged: ((Bool) -> Void)? = nil
+    var onErrorChanged: ((String?) -> Void)? = nil
+    var onNavigated: ((String, String) -> Void)? = nil
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         let web = WKWebView(frame: .zero, configuration: config)
         web.isOpaque = true
+        web.navigationDelegate = context.coordinator
+        web.uiDelegate = context.coordinator
+        context.coordinator.lastURL = urlString
+        context.coordinator.lastToken = reloadToken
         loadRequest(into: web)
         return web
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
+        context.coordinator.parent = self
         if context.coordinator.lastURL != urlString || context.coordinator.lastToken != reloadToken {
             context.coordinator.lastURL = urlString
             context.coordinator.lastToken = reloadToken
@@ -22,7 +30,7 @@ private struct EmbeddedWKWebView: UIViewRepresentable {
         }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
         webView.stopLoading()
@@ -45,9 +53,59 @@ private struct EmbeddedWKWebView: UIViewRepresentable {
         webView.load(URLRequest(url: url))
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        var parent: EmbeddedWKWebView
         var lastURL: String = ""
         var lastToken: Int = -1
+
+        init(parent: EmbeddedWKWebView) {
+            self.parent = parent
+        }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            DispatchQueue.main.async {
+                self.parent.onErrorChanged?(nil)
+                self.parent.onLoadingChanged?(true)
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            let finalURL = webView.url?.absoluteString ?? ""
+            let pageTitle = webView.title ?? ""
+            DispatchQueue.main.async {
+                self.parent.onLoadingChanged?(false)
+                self.parent.onErrorChanged?(nil)
+                if !finalURL.isEmpty && finalURL != "about:blank" {
+                    self.lastURL = finalURL
+                    self.parent.onNavigated?(finalURL, pageTitle)
+                }
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
+            DispatchQueue.main.async {
+                self.parent.onLoadingChanged?(false)
+                self.parent.onErrorChanged?(error.localizedDescription)
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
+            DispatchQueue.main.async {
+                self.parent.onLoadingChanged?(false)
+                self.parent.onErrorChanged?(error.localizedDescription)
+            }
+        }
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+                webView.load(URLRequest(url: url))
+            }
+            return nil
+        }
     }
 }
 
@@ -71,9 +129,11 @@ struct CanvasWebCardView: View {
     @FocusState private var isURLFocused: Bool
     @State private var urlDraft: String = ""
     @State private var reloadToken: Int = 0
+    @State private var isLoadingWeb: Bool = false
+    @State private var webLoadError: String? = nil
     @GestureState private var isDragGestureActive = false
 
-    private let handlePad: CGFloat = 34
+    private let handlePad: CGFloat = 42
     private var effectiveW: CGFloat { max(240, min(1400, CGFloat(item.width) + liveRectDelta.widthDelta)) }
     private var effectiveH: CGFloat { max(180, min(1400, CGFloat(item.height) + liveRectDelta.heightDelta)) }
     private var handleScale: CGFloat { max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale))) }
@@ -230,8 +290,82 @@ struct CanvasWebCardView: View {
 
                 Divider()
 
-                EmbeddedWKWebView(urlString: item.urlString, reloadToken: reloadToken)
-                    .allowsHitTesting(isInteractive && !isTransforming)
+                ZStack {
+                    EmbeddedWKWebView(
+                        urlString: item.urlString,
+                        reloadToken: reloadToken,
+                        onLoadingChanged: { isLoadingWeb = $0 },
+                        onErrorChanged: { webLoadError = $0 },
+                        onNavigated: { finalURL, pageTitle in
+                            if finalURL != item.urlString || (!pageTitle.isEmpty && item.title.isEmpty) {
+                                var copy = item
+                                copy.urlString = finalURL
+                                if !pageTitle.isEmpty { copy.title = pageTitle }
+                                onUpdate(copy)
+                            }
+                        }
+                    )
+                    .allowsHitTesting(isInteractive && isSelected && !isTransforming)
+
+                    if isLoadingWeb {
+                        VStack {
+                            ProgressView()
+                                .progressViewStyle(.linear)
+                                .tint(Color.accentColor)
+                            Spacer()
+                        }
+                        .allowsHitTesting(false)
+                    }
+
+                    if let err = webLoadError {
+                        VStack(spacing: 8) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.title2)
+                                .foregroundStyle(.orange)
+                            Text("网页加载失败")
+                                .font(.subheadline.weight(.semibold))
+                            Text(err)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 18)
+                            Button("重试") {
+                                webLoadError = nil
+                                reloadToken += 1
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(uiColor: .systemBackground).opacity(0.94))
+                    }
+
+                    if isInteractive && !isSelected {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(InkMotion.popover) { onSelect() }
+                            }
+                            .gesture(
+                                DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
+                                    .updating($isDragGestureActive) { _, state, _ in state = true }
+                                    .onChanged { val in
+                                        onSelect()
+                                        isDragging = true
+                                        dragOffset = val.translation
+                                    }
+                                    .onEnded { val in
+                                        isDragging = false
+                                        var copy = item
+                                        copy.x += Double(val.translation.width)
+                                        copy.y += Double(val.translation.height)
+                                        onUpdate(copy)
+                                        dragOffset = .zero
+                                    }
+                            )
+                    }
+                }
             }
             .frame(width: effectiveW, height: effectiveH)
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -275,9 +409,17 @@ struct CanvasWebCardView: View {
                 .help("编辑网址")
 
                 ProdraftsToolbarIconButton(icon: "arrow.clockwise") {
+                    webLoadError = nil
                     reloadToken += 1
                 }
                 .help("刷新网页")
+
+                if let openURL = URL(string: normalizedURLString(item.urlString)) {
+                    ProdraftsToolbarIconButton(icon: "safari") {
+                        UIApplication.shared.open(openURL)
+                    }
+                    .help("在 Safari 中打开")
+                }
 
                 Divider().frame(height: 18).padding(.horizontal, 3)
 
