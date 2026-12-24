@@ -625,7 +625,7 @@ struct HomeGalleryView: View {
         return content.confirmationDialog(dialogTitle, isPresented: presented, titleVisibility: .visible) {
             if let folder = deletingFolder {
                 Button("删除分类", role: .destructive) {
-                    store.deleteFolder(folder.id)
+                    store.deleteFolder(folder)
                 }
             }
             Button("取消", role: .cancel) {}
@@ -698,7 +698,7 @@ struct HomeGalleryView: View {
             Button("取消", role: .cancel) {}
             Button("保存") {
                 if let folder = renamingFolder {
-                    store.renameFolder(folder.id, newName: renameFolderText)
+                    store.renameFolder(folder, newName: renameFolderText)
                 }
             }
         }
