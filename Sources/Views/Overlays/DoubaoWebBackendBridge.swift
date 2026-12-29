@@ -768,7 +768,7 @@ extension DoubaoWebController {
                             }
                         }
 
-                        // 4f2. Suppress outer .mopen/.mclose delimiters already absorbed by sibling .mtable (\begin{pmatrix/bmatrix/vmatrix/cases})
+                        // 4f2. Suppress outer .mopen/.mclose delimiters already absorbed by sibling .mtable (pmatrix/bmatrix/vmatrix/cases)
                         if (cl && cl.contains('mopen')) {
                             const nextEl = node.nextElementSibling;
                             if (nextEl && nextEl.classList && nextEl.classList.contains('mtable')) {
