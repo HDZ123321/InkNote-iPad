@@ -2132,7 +2132,7 @@ struct SavedPenPreset: Identifiable, Codable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
         name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
-        toolRaw = (try? c.decodeIfPresent(String.self, forKey: .toolRaw)) ?? CanvasTool.pen.rawValue
+        toolRaw = (try? c.decodeIfPresent(String.self, forKey: .toolRaw)) ?? CanvasToolKind.pen.rawValue
         colorHex = (try? c.decodeIfPresent(String.self, forKey: .colorHex)) ?? "#1C1C1E"
         let w = (try? c.decodeIfPresent(Double.self, forKey: .width)) ?? 4.0
         width = w.isFinite ? max(1.0, min(48.0, w)) : 4.0

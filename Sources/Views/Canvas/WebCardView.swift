@@ -61,8 +61,8 @@ private struct EmbeddedWKWebView: UIViewRepresentable {
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
         coordinator.invalidateObservers()
         webView.stopLoading()
-        webView.pauseAllMediaPlayback()
-        webView.closeAllMediaPresentations()
+        webView.pauseAllMediaPlayback(completionHandler: nil)
+        webView.closeAllMediaPresentations(completionHandler: nil)
         webView.configuration.userContentController.removeAllScriptMessageHandlers()
         webView.configuration.userContentController.removeAllUserScripts()
         webView.navigationDelegate = nil

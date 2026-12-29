@@ -993,10 +993,11 @@ final class DraftStore: ObservableObject {
         for (id, rec) in persistedViewports where activeIds.contains(id) {
             dict[id.uuidString] = rec
         }
+        let snapshot = dict
         let url = viewportsURL
         let task: @Sendable () -> Void = {
             let enc = JSONEncoder()
-            guard let data = try? enc.encode(dict) else { return }
+            guard let data = try? enc.encode(snapshot) else { return }
             try? data.write(to: url, options: .atomic)
         }
         if async {

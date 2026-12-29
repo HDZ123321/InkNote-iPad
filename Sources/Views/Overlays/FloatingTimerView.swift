@@ -259,24 +259,24 @@ final class FocusTimerController: ObservableObject {
 
     private func scheduleCountdownNotification(after seconds: TimeInterval) {
         guard seconds >= 2 else { return }
-        let center = UNUserNotificationCenter.current()
         let notifId = Self.countdownNotificationID
         let mins = presetMinutes
-        center.getNotificationSettings { settings in
-            let enqueue = {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let enqueue: @Sendable () -> Void = {
                 let content = UNMutableNotificationContent()
                 content.title = "InkNote 专注倒计时结束"
                 content.body = "\(mins) 分钟专注学习已完成，记得适当休息。"
                 content.sound = .default
                 let trigger = UNTimeIntervalNotificationTrigger(timeInterval: seconds, repeats: false)
                 let req = UNNotificationRequest(identifier: notifId, content: content, trigger: trigger)
+                let center = UNUserNotificationCenter.current()
                 center.removePendingNotificationRequests(withIdentifiers: [notifId])
                 center.add(req, withCompletionHandler: nil)
             }
             if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
                 enqueue()
             } else if settings.authorizationStatus == .notDetermined {
-                center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
                     if granted { enqueue() }
                 }
             }

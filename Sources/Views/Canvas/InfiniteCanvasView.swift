@@ -7,7 +7,6 @@ import UIKit.UIGestureRecognizerSubclass
 
 final class CanvasHitTestRegistry {
     /// Lightweight reactive relay ONLY for cross-layer selection mutual exclusion (objects <-> top tapes).
-    @MainActor
     final class SelectionRelay: ObservableObject {
         @Published var activeSelectedId: UUID? = nil
     }

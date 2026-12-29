@@ -46,6 +46,416 @@ struct HomeGalleryView: View {
         [GridItem(.adaptive(minimum: isNarrow ? 142 : 175, maximum: 220), spacing: isNarrow ? 16 : 22)]
     }
 
+    @ViewBuilder
+    private func batchSelectionBar(displayedDrafts: [Draft], hPad: CGFloat) -> some View {
+        let allDisplayedIds = Set(displayedDrafts.map(\.id))
+        let allSelected = !allDisplayedIds.isEmpty && allDisplayedIds.isSubset(of: selectedIds)
+        let selectedDraftsList = displayedDrafts.filter { selectedIds.contains($0.id) }
+        let allSelectedFavorited = !selectedDraftsList.isEmpty && selectedDraftsList.allSatisfy(\.isFavorite)
+
+        HStack(spacing: 14) {
+            Text("已选择 \(selectedIds.count) 项")
+                .font(.subheadline.weight(.semibold))
+                .monospacedDigit()
+
+            Button(allSelected ? "取消全选" : "全选") {
+                if allSelected {
+                    selectedIds.removeAll()
+                } else {
+                    selectedIds = allDisplayedIds
+                }
+            }
+            .font(.subheadline.weight(.medium))
+            .disabled(allDisplayedIds.isEmpty)
+
+            Spacer()
+
+            if store.homeTab == .trash {
+                Button("还原") {
+                    let count = selectedIds.count
+                    for id in selectedIds {
+                        store.restoreFromTrash(draftId: id)
+                    }
+                    selectedIds.removeAll()
+                    isSelectMode = false
+                    if count > 0 {
+                        toastMessage = "已还原 \(count) 份草稿"
+                    }
+                }
+                .disabled(selectedIds.isEmpty)
+            } else {
+                if !store.folders.isEmpty {
+                    Menu("移动到分类") {
+                        Button("未分类") {
+                            store.moveDrafts(selectedIds, toFolder: nil)
+                            selectedIds.removeAll()
+                            isSelectMode = false
+                        }
+                        ForEach(store.folders) { folder in
+                            Button(folder.name) {
+                                store.moveDrafts(selectedIds, toFolder: folder.id)
+                                selectedIds.removeAll()
+                                isSelectMode = false
+                            }
+                        }
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .disabled(selectedDraftsList.isEmpty)
+                }
+
+                Button(allSelectedFavorited ? "取消收藏" : "收藏") {
+                    let targetFav = !allSelectedFavorited
+                    for d in selectedDraftsList where d.isFavorite != targetFav {
+                        store.toggleFavorite(draftId: d.id)
+                    }
+                    selectedIds.removeAll()
+                    isSelectMode = false
+                }
+                .disabled(selectedDraftsList.isEmpty)
+            }
+
+            Button(store.homeTab == .trash ? "永久删除" : "移到废纸篓", role: .destructive) {
+                if store.homeTab == .trash {
+                    isConfirmingBatchPermanentDelete = true
+                } else {
+                    let movedIds = Array(selectedIds)
+                    for id in movedIds {
+                        store.moveToTrash(draftId: id)
+                    }
+                    selectedIds.removeAll()
+                    isSelectMode = false
+                    presentUndoTrashToast(ids: movedIds, label: "已将 \(movedIds.count) 份草稿移入废纸篓")
+                }
+            }
+            .disabled(selectedIds.isEmpty)
+
+            Button("完成") {
+                selectedIds.removeAll()
+                isSelectMode = false
+            }
+            .bold()
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 11)
+        .liquidGlassPill(interactive: false)
+        .padding(.horizontal, hPad)
+        .padding(.bottom, 16)
+    }
+
+    private var emptyGalleryStateView: some View {
+        let isSearching = !store.searchText.isEmpty
+        let titleText: String = {
+            if isSearching { return "未找到匹配草稿" }
+            switch store.homeTab {
+            case .trash: return "废纸篓为空"
+            case .favorites: return "还没有收藏的草稿"
+            case .drafts: return "开启一张新的灵感画布"
+            }
+        }()
+        let subtitleText: String = {
+            if isSearching { return "支持搜索标题、文本框、思维导图和已识别的手写笔记内容" }
+            if store.homeTab == .trash {
+                return "移入废纸篓的文稿会暂时保留在这里，随时可以还原"
+            }
+            return "支持无限无边画布、A4/B5 学科纸张、PDF 批注、Word 导入与 AI 深度联动"
+        }()
+
+        return VStack(spacing: 18) {
+            if !isSearching && store.homeTab != .trash {
+                LiquidGlassBrandIconView(size: 78, showShimmer: true)
+            } else {
+                LiquidGlassIconBadge(
+                    systemName: isSearching ? "magnifyingglass" : "trash.fill",
+                    tint: isSearching ? .blue : .pink,
+                    secondaryTint: isSearching ? .indigo : .red,
+                    size: 64,
+                    iconScale: 0.44,
+                    cornerRadius: 18
+                )
+            }
+
+            VStack(spacing: 6) {
+                Text(titleText)
+                    .font(.title3.bold())
+                    .foregroundStyle(.primary)
+
+                Text(subtitleText)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
+            }
+
+            if !isSearching && store.homeTab != .trash {
+                HStack(spacing: 12) {
+                    Button {
+                        isShowingNewDraftSheet = true
+                    } label: {
+                        Label("新建画布 / 文稿", systemImage: "plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20)
+                            .frame(height: 44)
+                            .background(Color.accentColor.gradient, in: Capsule())
+                            .overlay(
+                                Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.9)
+                            )
+                            .shadow(color: Color.accentColor.opacity(0.30), radius: 10, y: 4)
+                    }
+                    .buttonStyle(.liquidGlassPress)
+
+                    Button {
+                        isShowingImporter = true
+                    } label: {
+                        Label("导入 PDF / Word", systemImage: "square.and.arrow.down")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 18)
+                            .frame(height: 44)
+                            .liquidGlassPill(interactive: false)
+                    }
+                    .buttonStyle(.liquidGlassPress)
+                    .disabled(isImportingDocument)
+                }
+                .padding(.top, 4)
+            }
+        }
+        .padding(.horizontal, 36)
+        .padding(.vertical, 34)
+        .liquidGlassCard(cornerRadius: 32, interactive: false)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 26)
+        .padding(.top, 56)
+    }
+
+    private func draftsGridSection(displayedDrafts: [Draft], isNarrow: Bool, hPad: CGFloat) -> some View {
+        LazyVGrid(columns: gridColumns(isNarrow: isNarrow), alignment: .leading, spacing: isNarrow ? 18 : 26) {
+            ForEach(displayedDrafts) { draft in
+                let hitSnippet = store.searchText.isEmpty ? nil : draft.searchSnippet(matching: store.searchText)
+                DraftGridCard(
+                    draft: draft,
+                    searchSnippet: hitSnippet,
+                    cachedThumbnail: store.cachedThumbnailImage(for: draft.id),
+                    loadThumbnailAsync: { await store.loadThumbnailImageAsync(for: draft.id, maxPixelSize: 480) },
+                    thumbVersion: store.thumbnailVersion[draft.id] ?? 0,
+                    isSelectMode: isSelectMode,
+                    isSelected: selectedIds.contains(draft.id),
+                    onTap: {
+                        if isSelectMode {
+                            toggleSelection(draft.id)
+                        } else if draft.isTrashed {
+                            trashActionDraft = draft
+                        } else {
+                            onOpenDraft(draft.id)
+                        }
+                    },
+                    onToggleFavorite: {
+                        store.toggleFavorite(draftId: draft.id)
+                    }
+                )
+                .contextMenu { draftContextMenu(for: draft) }
+            }
+        }
+        .padding(.horizontal, hPad)
+        .padding(.bottom, 56)
+    }
+
+    private func draftsListSection(displayedDrafts: [Draft], hPad: CGFloat) -> some View {
+        LazyVStack(spacing: 12) {
+            ForEach(displayedDrafts) { draft in
+                draftListRow(draft)
+            }
+        }
+        .padding(.horizontal, hPad)
+        .padding(.bottom, 56)
+    }
+
+    private func draftListRow(_ draft: Draft) -> some View {
+        let isRowSelected = selectedIds.contains(draft.id)
+        let hitSnippet = store.searchText.isEmpty ? nil : draft.searchSnippet(matching: store.searchText)
+        return HStack(spacing: 12) {
+            Button {
+                if isSelectMode {
+                    toggleSelection(draft.id)
+                } else if draft.isTrashed {
+                    trashActionDraft = draft
+                } else {
+                    onOpenDraft(draft.id)
+                }
+            } label: {
+                HStack(spacing: 14) {
+                    if isSelectMode {
+                        Image(systemName: isRowSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(isRowSelected ? Color.accentColor : .secondary)
+                    }
+
+                    DraftListThumbnailView(
+                        draft: draft,
+                        cachedThumbnail: store.cachedThumbnailImage(for: draft.id),
+                        loadThumbnailAsync: { await store.loadThumbnailImageAsync(for: draft.id, maxPixelSize: 120) },
+                        thumbVersion: store.thumbnailVersion[draft.id] ?? 0
+                    )
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(draft.displayTitle)
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(draft.kind.shortName)
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        if let hitSnippet {
+                            Text(hitSnippet)
+                                .font(.caption)
+                                .foregroundStyle(Color.accentColor)
+                                .lineLimit(1)
+                        }
+                        Text(Self.formatCardDate(draft.updatedAt))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !isSelectMode && !draft.isTrashed {
+                Button {
+                    store.toggleFavorite(draftId: draft.id)
+                } label: {
+                    Image(systemName: draft.isFavorite ? "star.fill" : "star")
+                        .foregroundStyle(draft.isFavorite ? .orange : .secondary)
+                        .frame(width: 34, height: 34)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(
+                            Circle().strokeBorder(
+                                colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
+                                lineWidth: 0.65
+                            )
+                        )
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.tactile(0.90))
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .plainSurfacePanel(cornerRadius: 20)
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(isRowSelected ? Color.accentColor : Color.clear, lineWidth: 2)
+        )
+        .contextMenu { draftContextMenu(for: draft) }
+    }
+
+    private var topScrollEdgeVeil: some View {
+        LinearGradient(
+            stops: [
+                .init(color: Color(uiColor: .systemBackground).opacity(0.90), location: 0.0),
+                .init(color: Color(uiColor: .systemBackground).opacity(0.62), location: 0.45),
+                .init(color: Color(uiColor: .systemBackground).opacity(0.18), location: 0.78),
+                .init(color: Color(uiColor: .systemBackground).opacity(0.0), location: 1.0)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .frame(height: 82)
+        .ignoresSafeArea(edges: .top)
+        .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
+    private var undoTrashToastOverlay: some View {
+        if let undoMsg = undoTrashToastMessage, !undoTrashedDraftIds.isEmpty {
+            VStack {
+                Spacer()
+                HStack(spacing: 12) {
+                    Image(systemName: "trash")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Text(undoMsg)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Button("撤销") {
+                        undoLastTrashAction()
+                    }
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .liquidGlassPill(interactive: false)
+                .padding(.bottom, 28)
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .zIndex(38)
+        }
+    }
+
+    private var importingDocumentOverlay: some View {
+        VStack {
+            Spacer()
+            LiquidGlassToastPill(
+                icon: "doc.fill",
+                message: "正在解析文档并生成高清画布页...",
+                tint: .accentColor,
+                isLoading: true
+            )
+            .padding(.bottom, 36)
+        }
+        .transition(.inkMaterialize(anchor: .bottom))
+        .zIndex(40)
+    }
+
+    @ViewBuilder
+    private func importLayoutPickerOverlay(for importURL: URL) -> some View {
+        Color.black.opacity(0.24)
+            .ignoresSafeArea()
+            .onTapGesture { pendingImportURL = nil }
+            .zIndex(48)
+
+        ImportLayoutPickerView(
+            fileName: importURL.deletingPathExtension().lastPathComponent,
+            fileExtension: importURL.pathExtension.lowercased(),
+            initialDirection: store.settings.scanLayoutDirection,
+            showPDFNotebookOption: true,
+            onConfirm: { direction, setAsDefault, asPagedPDF in
+                pendingImportURL = nil
+                if !asPagedPDF {
+                    store.settings.scanLayoutDirection = direction
+                }
+                if setAsDefault {
+                    store.settings.askImportLayoutDirection = false
+                    if importURL.pathExtension.lowercased() == "pdf" {
+                        store.settings.defaultPDFImportAsCanvas = !asPagedPDF
+                    }
+                }
+                store.saveSettings()
+                executeImportFile(importURL, layoutDirection: direction, importPDFAsCanvas: !asPagedPDF)
+            },
+            onCancel: {
+                pendingImportURL = nil
+            }
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .transition(.inkMaterialize(anchor: .center, reduceMotion: reduceMotion))
+        .zIndex(49)
+    }
+
     private var mainGalleryContent: some View {
         GeometryReader { geo in
             let isNarrow = geo.size.width < 680 || horizontalSizeClass == .compact
@@ -85,316 +495,23 @@ struct HomeGalleryView: View {
 
                     // Batch selection glass bar
                     if isSelectMode {
-                        let allDisplayedIds = Set(displayedDrafts.map(\.id))
-                        let allSelected = !allDisplayedIds.isEmpty && allDisplayedIds.isSubset(of: selectedIds)
-                        let selectedDraftsList = displayedDrafts.filter { selectedIds.contains($0.id) }
-                        let allSelectedFavorited = !selectedDraftsList.isEmpty && selectedDraftsList.allSatisfy(\.isFavorite)
-
-                        HStack(spacing: 14) {
-                            Text("已选择 \(selectedIds.count) 项")
-                                .font(.subheadline.weight(.semibold))
-                                .monospacedDigit()
-
-                            Button(allSelected ? "取消全选" : "全选") {
-                                if allSelected {
-                                    selectedIds.removeAll()
-                                } else {
-                                    selectedIds = allDisplayedIds
-                                }
-                            }
-                            .font(.subheadline.weight(.medium))
-                            .disabled(allDisplayedIds.isEmpty)
-
-                            Spacer()
-
-                            if store.homeTab == .trash {
-                                Button("还原") {
-                                    let count = selectedIds.count
-                                    for id in selectedIds {
-                                        store.restoreFromTrash(draftId: id)
-                                    }
-                                    selectedIds.removeAll()
-                                    isSelectMode = false
-                                    if count > 0 {
-                                        toastMessage = "已还原 \(count) 份草稿"
-                                    }
-                                }
-                                .disabled(selectedIds.isEmpty)
-                            } else {
-                                if !store.folders.isEmpty {
-                                    Menu("移动到分类") {
-                                        Button("未分类") {
-                                            store.moveDrafts(selectedIds, toFolder: nil)
-                                            selectedIds.removeAll()
-                                            isSelectMode = false
-                                        }
-                                        ForEach(store.folders) { folder in
-                                            Button(folder.name) {
-                                                store.moveDrafts(selectedIds, toFolder: folder.id)
-                                                selectedIds.removeAll()
-                                                isSelectMode = false
-                                            }
-                                        }
-                                    }
-                                    .font(.subheadline.weight(.medium))
-                                    .disabled(selectedDraftsList.isEmpty)
-                                }
-
-                                Button(allSelectedFavorited ? "取消收藏" : "收藏") {
-                                    let targetFav = !allSelectedFavorited
-                                    for d in selectedDraftsList where d.isFavorite != targetFav {
-                                        store.toggleFavorite(draftId: d.id)
-                                    }
-                                    selectedIds.removeAll()
-                                    isSelectMode = false
-                                }
-                                .disabled(selectedDraftsList.isEmpty)
-                            }
-
-                            Button(store.homeTab == .trash ? "永久删除" : "移到废纸篓", role: .destructive) {
-                                if store.homeTab == .trash {
-                                    isConfirmingBatchPermanentDelete = true
-                                } else {
-                                    let movedIds = Array(selectedIds)
-                                    for id in movedIds {
-                                        store.moveToTrash(draftId: id)
-                                    }
-                                    selectedIds.removeAll()
-                                    isSelectMode = false
-                                    presentUndoTrashToast(ids: movedIds, label: "已将 \(movedIds.count) 份草稿移入废纸篓")
-                                }
-                            }
-                            .disabled(selectedIds.isEmpty)
-
-                            Button("完成") {
-                                selectedIds.removeAll()
-                                isSelectMode = false
-                            }
-                            .bold()
-                        }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 11)
-                        .liquidGlassPill(interactive: false)
-                        .padding(.horizontal, hPad)
-                        .padding(.bottom, 16)
+                        batchSelectionBar(displayedDrafts: displayedDrafts, hPad: hPad)
                     }
 
                     // Drafts grid or list
                     if displayedDrafts.isEmpty {
-                        VStack(spacing: 18) {
-                            if store.searchText.isEmpty && store.homeTab != .trash {
-                                LiquidGlassBrandIconView(size: 78, showShimmer: true)
-                            } else {
-                                LiquidGlassIconBadge(
-                                    systemName: store.searchText.isEmpty ? "trash.fill" : "magnifyingglass",
-                                    tint: store.searchText.isEmpty ? .pink : .blue,
-                                    secondaryTint: store.searchText.isEmpty ? .red : .indigo,
-                                    size: 64,
-                                    iconScale: 0.44,
-                                    cornerRadius: 18
-                                )
-                            }
-
-                            VStack(spacing: 6) {
-                                Text(
-                                    store.searchText.isEmpty
-                                        ? (store.homeTab == .trash ? "废纸篓为空" : (store.homeTab == .favorites ? "还没有收藏的草稿" : "开启一张新的灵感画布"))
-                                        : "未找到匹配草稿"
-                                )
-                                .font(.title3.bold())
-                                .foregroundStyle(.primary)
-
-                                Text(
-                                    store.searchText.isEmpty
-                                        ? (store.homeTab == .trash ? "移入废纸篓的文稿会暂时保留在这里，随时可以还原" : "支持无限无边画布、A4/B5 学科纸张、PDF 批注、Word 导入与 AI 深度联动")
-                                        : "支持搜索标题、文本框、思维导图和已识别的手写笔记内容"
-                                )
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                                .frame(maxWidth: 380)
-                            }
-
-                            if store.searchText.isEmpty && store.homeTab != .trash {
-                                HStack(spacing: 12) {
-                                    Button {
-                                        isShowingNewDraftSheet = true
-                                    } label: {
-                                        Label("新建画布 / 文稿", systemImage: "plus")
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.white)
-                                            .padding(.horizontal, 20)
-                                            .frame(height: 44)
-                                            .background(Color.accentColor.gradient, in: Capsule())
-                                            .overlay(
-                                                Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.9)
-                                            )
-                                            .shadow(color: Color.accentColor.opacity(0.30), radius: 10, y: 4)
-                                    }
-                                    .buttonStyle(.liquidGlassPress)
-
-                                    Button {
-                                        isShowingImporter = true
-                                    } label: {
-                                        Label("导入 PDF / Word", systemImage: "square.and.arrow.down")
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                            .padding(.horizontal, 18)
-                                            .frame(height: 44)
-                                            .liquidGlassPill(interactive: false)
-                                    }
-                                    .buttonStyle(.liquidGlassPress)
-                                    .disabled(isImportingDocument)
-                                }
-                                .padding(.top, 4)
-                            }
-                        }
-                        .padding(.horizontal, 36)
-                        .padding(.vertical, 34)
-                        .liquidGlassCard(cornerRadius: 32, interactive: false)
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 26)
-                        .padding(.top, 56)
+                        emptyGalleryStateView
                     } else if isGridView {
-                        LazyVGrid(columns: gridColumns(isNarrow: isNarrow), alignment: .leading, spacing: isNarrow ? 18 : 26) {
-                            ForEach(displayedDrafts) { draft in
-                                let hitSnippet = store.searchText.isEmpty ? nil : draft.searchSnippet(matching: store.searchText)
-                                DraftGridCard(
-                                    draft: draft,
-                                    searchSnippet: hitSnippet,
-                                    cachedThumbnail: store.cachedThumbnailImage(for: draft.id),
-                                    loadThumbnailAsync: { await store.loadThumbnailImageAsync(for: draft.id, maxPixelSize: 480) },
-                                    thumbVersion: store.thumbnailVersion[draft.id] ?? 0,
-                                    isSelectMode: isSelectMode,
-                                    isSelected: selectedIds.contains(draft.id),
-                                    onTap: {
-                                        if isSelectMode {
-                                            toggleSelection(draft.id)
-                                        } else if draft.isTrashed {
-                                            trashActionDraft = draft
-                                        } else {
-                                            onOpenDraft(draft.id)
-                                        }
-                                    },
-                                    onToggleFavorite: {
-                                        store.toggleFavorite(draftId: draft.id)
-                                    }
-                                )
-                                .contextMenu { draftContextMenu(for: draft) }
-                            }
-                        }
-                        .padding(.horizontal, hPad)
-                        .padding(.bottom, 56)
+                        draftsGridSection(displayedDrafts: displayedDrafts, isNarrow: isNarrow, hPad: hPad)
                     } else {
-                        LazyVStack(spacing: 12) {
-                            ForEach(displayedDrafts) { draft in
-                                let isRowSelected = selectedIds.contains(draft.id)
-                                let hitSnippet = store.searchText.isEmpty ? nil : draft.searchSnippet(matching: store.searchText)
-                                HStack(spacing: 12) {
-                                    Button {
-                                        if isSelectMode {
-                                            toggleSelection(draft.id)
-                                        } else if draft.isTrashed {
-                                            trashActionDraft = draft
-                                        } else {
-                                            onOpenDraft(draft.id)
-                                        }
-                                    } label: {
-                                        HStack(spacing: 14) {
-                                            if isSelectMode {
-                                                Image(systemName: isRowSelected ? "checkmark.circle.fill" : "circle")
-                                                    .font(.title3)
-                                                    .foregroundStyle(isRowSelected ? Color.accentColor : .secondary)
-                                            }
-
-                                            DraftListThumbnailView(
-                                                draft: draft,
-                                                cachedThumbnail: store.cachedThumbnailImage(for: draft.id),
-                                                loadThumbnailAsync: { await store.loadThumbnailImageAsync(for: draft.id, maxPixelSize: 120) },
-                                                thumbVersion: store.thumbnailVersion[draft.id] ?? 0
-                                            )
-
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                HStack(spacing: 6) {
-                                                    Text(draft.displayTitle)
-                                                        .font(.headline)
-                                                        .foregroundStyle(.primary)
-                                                        .lineLimit(1)
-                                                    Text(draft.kind.shortName)
-                                                        .font(.caption2.bold())
-                                                        .padding(.horizontal, 6)
-                                                        .padding(.vertical, 2)
-                                                        .background(Color.accentColor.opacity(0.12), in: Capsule())
-                                                        .foregroundStyle(Color.accentColor)
-                                                }
-                                                if let hitSnippet {
-                                                    Text(hitSnippet)
-                                                        .font(.caption)
-                                                        .foregroundStyle(Color.accentColor)
-                                                        .lineLimit(1)
-                                                }
-                                                Text(Self.formatCardDate(draft.updatedAt))
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                            }
-
-                                            Spacer(minLength: 4)
-                                        }
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    if !isSelectMode && !draft.isTrashed {
-                                        Button {
-                                            store.toggleFavorite(draftId: draft.id)
-                                        } label: {
-                                            Image(systemName: draft.isFavorite ? "star.fill" : "star")
-                                                .foregroundStyle(draft.isFavorite ? .orange : .secondary)
-                                                .frame(width: 34, height: 34)
-                                                .background(.ultraThinMaterial, in: Circle())
-                                                .overlay(
-                                                    Circle().strokeBorder(
-                                                        colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
-                                                        lineWidth: 0.65
-                                                    )
-                                                )
-                                                .frame(width: 44, height: 44)
-                                                .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.tactile(0.90))
-                                    }
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 12)
-                                .plainSurfacePanel(cornerRadius: 20)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                        .strokeBorder(isRowSelected ? Color.accentColor : Color.clear, lineWidth: 2)
-                                )
-                                .contextMenu { draftContextMenu(for: draft) }
-                            }
-                        }
-                        .padding(.horizontal, hPad)
-                        .padding(.bottom, 56)
+                        draftsListSection(displayedDrafts: displayedDrafts, hPad: hPad)
                     }
                 }
             }
 
             // Eased top scroll-edge gradient veil (scroll edge effect, not a hard divider!)
-            LinearGradient(
-                stops: [
-                    .init(color: Color(uiColor: .systemBackground).opacity(0.90), location: 0.0),
-                    .init(color: Color(uiColor: .systemBackground).opacity(0.62), location: 0.45),
-                    .init(color: Color(uiColor: .systemBackground).opacity(0.18), location: 0.78),
-                    .init(color: Color(uiColor: .systemBackground).opacity(0.0), location: 1.0)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .frame(height: 82)
-            .ignoresSafeArea(edges: .top)
-            .allowsHitTesting(false)
-            .zIndex(9)
+            topScrollEdgeVeil
+                .zIndex(9)
 
             // Floating iPadOS 26 Liquid Glass Navigation Bar (floats over scrolled content!)
             topLiquidGlassNavBar(isCompactWidth: isNarrow)
@@ -402,83 +519,14 @@ struct HomeGalleryView: View {
                 .padding(.top, 12)
                 .zIndex(10)
 
-            if let undoMsg = undoTrashToastMessage, !undoTrashedDraftIds.isEmpty {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 12) {
-                        Image(systemName: "trash")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.orange)
-                        Text(undoMsg)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Button("撤销") {
-                            undoLastTrashAction()
-                        }
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.accentColor.opacity(0.14), in: Capsule())
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .liquidGlassPill(interactive: false)
-                    .padding(.bottom, 28)
-                }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-                .zIndex(38)
-            }
+            undoTrashToastOverlay
 
             if isImportingDocument {
-                VStack {
-                    Spacer()
-                    LiquidGlassToastPill(
-                        icon: "doc.fill",
-                        message: "正在解析文档并生成高清画布页...",
-                        tint: .accentColor,
-                        isLoading: true
-                    )
-                    .padding(.bottom, 36)
-                }
-                .transition(.inkMaterialize(anchor: .bottom))
-                .zIndex(40)
+                importingDocumentOverlay
             }
 
             if let importURL = pendingImportURL {
-                Color.black.opacity(0.24)
-                    .ignoresSafeArea()
-                    .onTapGesture { pendingImportURL = nil }
-                    .zIndex(48)
-
-                ImportLayoutPickerView(
-                    fileName: importURL.deletingPathExtension().lastPathComponent,
-                    fileExtension: importURL.pathExtension.lowercased(),
-                    initialDirection: store.settings.scanLayoutDirection,
-                    showPDFNotebookOption: true,
-                    onConfirm: { direction, setAsDefault, asPagedPDF in
-                        pendingImportURL = nil
-                        if !asPagedPDF {
-                            store.settings.scanLayoutDirection = direction
-                        }
-                        if setAsDefault {
-                            store.settings.askImportLayoutDirection = false
-                            if importURL.pathExtension.lowercased() == "pdf" {
-                                store.settings.defaultPDFImportAsCanvas = !asPagedPDF
-                            }
-                        }
-                        store.saveSettings()
-                        executeImportFile(importURL, layoutDirection: direction, importPDFAsCanvas: !asPagedPDF)
-                    },
-                    onCancel: {
-                        pendingImportURL = nil
-                    }
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .transition(.inkMaterialize(anchor: .center, reduceMotion: reduceMotion))
-                .zIndex(49)
+                importLayoutPickerOverlay(for: importURL)
             }
         }
         }
