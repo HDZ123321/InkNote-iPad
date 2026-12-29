@@ -228,10 +228,18 @@ struct HomeGalleryView: View {
         .padding(.top, 56)
     }
 
+    private func formattedSearchSnippet(for draft: Draft) -> String? {
+        guard !store.searchText.isEmpty,
+              let hit = draft.searchSnippet(matching: store.searchText) else {
+            return nil
+        }
+        return "\(hit.source)：\(hit.excerpt)"
+    }
+
     private func draftsGridSection(displayedDrafts: [Draft], isNarrow: Bool, hPad: CGFloat) -> some View {
         LazyVGrid(columns: gridColumns(isNarrow: isNarrow), alignment: .leading, spacing: isNarrow ? 18 : 26) {
             ForEach(displayedDrafts) { draft in
-                let hitSnippet = store.searchText.isEmpty ? nil : draft.searchSnippet(matching: store.searchText)
+                let hitSnippet = formattedSearchSnippet(for: draft)
                 DraftGridCard(
                     draft: draft,
                     searchSnippet: hitSnippet,
@@ -272,7 +280,7 @@ struct HomeGalleryView: View {
 
     private func draftListRow(_ draft: Draft) -> some View {
         let isRowSelected = selectedIds.contains(draft.id)
-        let hitSnippet = store.searchText.isEmpty ? nil : draft.searchSnippet(matching: store.searchText)
+        let hitSnippet = formattedSearchSnippet(for: draft)
         return HStack(spacing: 12) {
             Button {
                 if isSelectMode {
