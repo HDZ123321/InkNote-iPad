@@ -13,6 +13,7 @@ struct AudioRecorderPopoverView: View {
     @State private var renamingItem: AudioRecordingItem? = nil
     @State private var renameInput: String = ""
     @State private var pendingDeleteItem: AudioRecordingItem? = nil
+    @State private var scrubbingProgress: Double? = nil
 
     private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
@@ -126,7 +127,7 @@ struct AudioRecorderPopoverView: View {
                                             .lineLimit(1)
                                         Text(
                                             isCurrentTrack
-                                            ? "\(AudioRecorderService.formatDuration(audioService.playbackProgress)) / \(AudioRecorderService.formatDuration(max(item.duration, audioService.playbackDuration)))\(audioService.isPlaybackPaused ? " · 已暂停" : "")"
+                                            ? "\(AudioRecorderService.formatDuration(scrubbingProgress ?? audioService.playbackProgress)) / \(AudioRecorderService.formatDuration(max(item.duration, audioService.playbackDuration)))\(audioService.isPlaybackPaused ? " · 已暂停" : "")"
                                             : AudioRecorderService.formatDuration(item.duration)
                                         )
                                         .font(.caption2.monospacedDigit())
@@ -191,10 +192,16 @@ struct AudioRecorderPopoverView: View {
 
                                         Slider(
                                             value: Binding(
-                                                get: { min(audioService.playbackProgress, totalDur) },
-                                                set: { audioService.seek(to: $0) }
+                                                get: { min(scrubbingProgress ?? audioService.playbackProgress, totalDur) },
+                                                set: { scrubbingProgress = $0 }
                                             ),
-                                            in: 0...totalDur
+                                            in: 0...totalDur,
+                                            onEditingChanged: { editing in
+                                                if !editing, let targetTime = scrubbingProgress {
+                                                    audioService.seek(to: targetTime)
+                                                    scrubbingProgress = nil
+                                                }
+                                            }
                                         )
                                         .tint(Color.accentColor)
 
@@ -221,6 +228,9 @@ struct AudioRecorderPopoverView: View {
         .padding(18)
         .frame(minWidth: 288, idealWidth: 344, maxWidth: 360)
         .liquidGlassCard(cornerRadius: 26)
+        .onChange(of: audioService.playingRecordingId) { _, _ in
+            scrubbingProgress = nil
+        }
         .alert("重命名录音", isPresented: Binding(
             get: { renamingItem != nil },
             set: { if !$0 { renamingItem = nil } }
@@ -247,6 +257,10 @@ struct AudioRecorderPopoverView: View {
         ) {
             if let target = pendingDeleteItem {
                 Button("删除录音", role: .destructive) {
+                    if audioService.playingRecordingId == target.id {
+                        audioService.stopPlayback()
+                        scrubbingProgress = nil
+                    }
                     pendingDeleteItem = nil
                     onDelete(target)
                 }

@@ -787,7 +787,7 @@ private struct ParsedDocxContent {
 
 private enum NativeDocxParser {
     static func parse(url: URL, fallbackTitle: String) -> ParsedDocxContent? {
-        guard let data = try? Data(contentsOf: url), data.count > 22 else { return nil }
+        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]), data.count > 22 else { return nil }
         let entries = ZipCentralDirectoryReader.readEntries(from: data)
         guard let docEntry = entries["word/document.xml"],
               let docXML = ZipCentralDirectoryReader.extract(entry: docEntry, from: data) else {
@@ -895,6 +895,22 @@ private enum ZipCentralDirectoryReader {
         return parts.joined(separator: "/")
     }
 
+    private static let gb18030Encoding: String.Encoding = {
+        let cfEnc = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEnc))
+    }()
+
+    private static func decodeEntryName(_ bytes: UnsafeBufferPointer<UInt8>, start: Int, end: Int) -> String {
+        let sliceData = Data(bytes[start..<end])
+        if let utf8 = String(data: sliceData, encoding: .utf8), !utf8.contains("\u{FFFD}") {
+            return utf8
+        }
+        if let gb = String(data: sliceData, encoding: gb18030Encoding) {
+            return gb
+        }
+        return String(decoding: sliceData, as: UTF8.self)
+    }
+
     static func readEntries(from data: Data) -> [String: ZipEntryInfo] {
         let count = data.count
         guard count >= 22 else { return [:] }
@@ -936,7 +952,7 @@ private enum ZipCentralDirectoryReader {
                 let nameStart = cursor + 46
                 let nameEnd = nameStart + nameLen
                 guard nameEnd <= count else { break }
-                let rawName = String(decoding: bytes[nameStart..<nameEnd], as: UTF8.self)
+                let rawName = decodeEntryName(bytes, start: nameStart, end: nameEnd)
                 let normalized = normalizePath(rawName)
                 let info = ZipEntryInfo(
                     name: normalized,
@@ -1160,15 +1176,156 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
     private var inTextElement = false
     private var currentTextBuffer = ""
 
+    private struct OMMLFrame {
+        let kind: String
+        var slots: [String: [String]] = [:]
+        var activeSlot: String = "body"
+        var operatorChar: String = ""
+        var begChar: String = "("
+        var endChar: String = ")"
+
+        mutating func beginSlot(_ name: String) {
+            activeSlot = name
+            slots[name, default: []].append("")
+        }
+
+        mutating func append(_ text: String) {
+            guard !text.isEmpty else { return }
+            if slots[activeSlot] == nil || slots[activeSlot]!.isEmpty {
+                slots[activeSlot] = [text]
+            } else {
+                let idx = slots[activeSlot]!.count - 1
+                slots[activeSlot]![idx] += text
+            }
+        }
+
+        private func slotText(_ name: String) -> String {
+            (slots[name] ?? []).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        private static func needsParens(_ s: String) -> Bool {
+            guard s.count > 1 else { return false }
+            if s.hasPrefix("(") && s.hasSuffix(")") { return false }
+            return s.contains("+") || s.contains("-") || s.contains(" ") || s.contains("/") || s.contains("=")
+        }
+
+        private static func wrapScript(_ s: String) -> String {
+            s.count <= 1 ? s : "(\(s))"
+        }
+
+        func render() -> String {
+            switch kind {
+            case "oMath", "oMathPara":
+                return (slots["body"] ?? []).joined()
+            case "f":
+                let num = slotText("num")
+                let den = slotText("den")
+                guard !num.isEmpty || !den.isEmpty else { return "" }
+                let n = Self.needsParens(num) ? "(\(num))" : num
+                let d = Self.needsParens(den) ? "(\(den))" : den
+                return "\(n)/\(d)"
+            case "sSup":
+                let base = slotText("e")
+                let sup = slotText("sup")
+                return sup.isEmpty ? base : "\(base)^\(Self.wrapScript(sup))"
+            case "sSub":
+                let base = slotText("e")
+                let sub = slotText("sub")
+                return sub.isEmpty ? base : "\(base)_\(Self.wrapScript(sub))"
+            case "sSubSup":
+                let base = slotText("e")
+                let sub = slotText("sub")
+                let sup = slotText("sup")
+                var out = base
+                if !sub.isEmpty { out += "_\(Self.wrapScript(sub))" }
+                if !sup.isEmpty { out += "^\(Self.wrapScript(sup))" }
+                return out
+            case "rad":
+                let base = slotText("e")
+                let deg = slotText("deg")
+                return deg.isEmpty ? "√(\(base))" : "^\(Self.wrapScript(deg))√(\(base))"
+            case "nary":
+                let op = operatorChar.isEmpty ? "∫" : operatorChar
+                let sub = slotText("sub")
+                let sup = slotText("sup")
+                let body = slotText("e")
+                var out = op
+                if !sub.isEmpty { out += "_\(Self.wrapScript(sub))" }
+                if !sup.isEmpty { out += "^\(Self.wrapScript(sup))" }
+                if !body.isEmpty { out += " \(body)" }
+                return out
+            case "d":
+                let elems = (slots["e"] ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                return "\(begChar)\(elems.joined(separator: ", "))\(endChar)"
+            case "mr":
+                let cells = (slots["e"] ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                return cells.joined(separator: ", ")
+            case "m":
+                let rows = (slots["row"] ?? []).filter { !$0.isEmpty }
+                return "[\(rows.joined(separator: "; "))]"
+            case "limLow":
+                let base = slotText("e")
+                let lim = slotText("lim")
+                return lim.isEmpty ? base : "\(base)_(\(lim))"
+            case "limUpp":
+                let base = slotText("e")
+                let lim = slotText("lim")
+                return lim.isEmpty ? base : "\(base)^(\(lim))"
+            case "acc", "bar":
+                return slotText("e")
+            default:
+                return (slots["body"] ?? []).joined()
+            }
+        }
+    }
+
+    private var ommlStack: [OMMLFrame] = []
+    private static let ommlContainerTags: Set<String> = [
+        "oMath", "oMathPara", "f", "sSup", "sSub", "sSubSup",
+        "rad", "nary", "d", "m", "mr", "acc", "bar", "limLow", "limUpp"
+    ]
+    private static let ommlSlotTags: Set<String> = ["num", "den", "e", "sup", "sub", "deg", "lim"]
+
     private var isInTable: Bool { !tableStack.isEmpty }
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         let tag = elementName.components(separatedBy: ":").last ?? elementName
+        let isMathNS = elementName.hasPrefix("m:")
         if tag == "Fallback" {
             fallbackDepth += 1
             return
         }
         guard fallbackDepth == 0 else { return }
+
+        if isMathNS || !ommlStack.isEmpty {
+            if Self.ommlContainerTags.contains(tag) {
+                ommlStack.append(OMMLFrame(kind: tag))
+                return
+            }
+            if !ommlStack.isEmpty {
+                if Self.ommlSlotTags.contains(tag) {
+                    ommlStack[ommlStack.count - 1].beginSlot(tag)
+                    return
+                }
+                if tag == "chr", let val = attributeDict["m:val"] ?? attributeDict["val"] {
+                    ommlStack[ommlStack.count - 1].operatorChar = val
+                    return
+                }
+                if tag == "begChr", let val = attributeDict["m:val"] ?? attributeDict["val"] {
+                    ommlStack[ommlStack.count - 1].begChar = val
+                    return
+                }
+                if tag == "endChr", let val = attributeDict["m:val"] ?? attributeDict["val"] {
+                    ommlStack[ommlStack.count - 1].endChar = val
+                    return
+                }
+                if tag == "t" {
+                    inTextElement = true
+                    currentTextBuffer = ""
+                    return
+                }
+            }
+        }
 
         switch tag {
         case "tbl":
@@ -1228,8 +1385,8 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
             appendRunText("    ")
         case "br", "cr":
             appendRunText("\n")
-        case "blip":
-            if let rId = attributeDict["r:embed"] ?? attributeDict["embed"] {
+        case "blip", "imagedata":
+            if let rId = attributeDict["r:embed"] ?? attributeDict["embed"] ?? attributeDict["r:id"] ?? attributeDict["o:relid"] {
                 if isInTable {
                     tableStack[tableStack.count - 1].embeddedImageIds.append(rId)
                 } else if !paragraphStack.isEmpty {
@@ -1257,6 +1414,35 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
             return
         }
         guard fallbackDepth == 0 else { return }
+
+        if !ommlStack.isEmpty {
+            if tag == "t" {
+                inTextElement = false
+                if !currentTextBuffer.isEmpty {
+                    ommlStack[ommlStack.count - 1].append(currentTextBuffer)
+                    currentTextBuffer = ""
+                }
+                return
+            }
+            if Self.ommlSlotTags.contains(tag) {
+                ommlStack[ommlStack.count - 1].activeSlot = "body"
+                return
+            }
+            if Self.ommlContainerTags.contains(tag), ommlStack.last?.kind == tag {
+                let finished = ommlStack.removeLast()
+                let rendered = finished.render()
+                if !ommlStack.isEmpty {
+                    if finished.kind == "mr" {
+                        ommlStack[ommlStack.count - 1].slots["row", default: []].append(rendered)
+                    } else {
+                        ommlStack[ommlStack.count - 1].append(rendered)
+                    }
+                } else if !rendered.isEmpty {
+                    appendRunText(rendered)
+                }
+                return
+            }
+        }
 
         switch tag {
         case "t":
@@ -1601,7 +1787,9 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
     ) {
         self.fileURL = fileURL
         self.pageWidth = pageWidth
-        self.pageHeight = (pageWidth * 1.414).rounded()
+        let ext = fileURL.pathExtension.lowercased()
+        let isPresentation = (ext == "pptx" || ext == "ppt" || ext == "dps")
+        self.pageHeight = (pageWidth * (isPresentation ? 0.625 : 1.414)).rounded()
         self.maxPages = maxPages
         self.outputMediaDir = outputMediaDir
         self.jpegQuality = jpegQuality
@@ -1692,13 +1880,22 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
     }
 
     private func waitForStableLayoutAndCapture() async {
-        guard !finished, let wv = webView else { return }
+        guard !finished, let wv = webView else {
+            if !finished { finishEmpty() }
+            return
+        }
         var previousHeight: CGFloat = -1
         var stableTicks = 0
         for _ in 0..<12 {
-            if finished || Task.isCancelled { return }
+            if finished || Task.isCancelled {
+                if !finished { finishEmpty() }
+                return
+            }
             try? await Task.sleep(nanoseconds: 200_000_000)
-            if finished || Task.isCancelled { return }
+            if finished || Task.isCancelled {
+                if !finished { finishEmpty() }
+                return
+            }
             let jsHeight = (try? await wv.evaluateJavaScript("Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")) as? Double
             let measured = max(wv.scrollView.contentSize.height, CGFloat(jsHeight ?? 0))
             if measured > 40 && abs(measured - previousHeight) <= 2.0 {
@@ -1713,7 +1910,10 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
     }
 
     private func captureSlices() async {
-        guard !finished, let wv = webView else { return }
+        guard !finished, let wv = webView else {
+            if !finished { finishEmpty() }
+            return
+        }
         let jsHeight = (try? await wv.evaluateJavaScript("Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")) as? Double
         let extractedRaw = (try? await wv.evaluateJavaScript("(document.body && document.body.innerText) ? document.body.innerText.slice(0, 18000) : ''")) as? String ?? ""
         let extractedText = extractedRaw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1729,7 +1929,10 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
         var savedFiles: [SavedCanvasPageFile] = []
         let maxScrollY = max(0, contentHeight - pageHeight)
         for idx in 0..<pageCount {
-            if finished || Task.isCancelled { return }
+            if finished || Task.isCancelled {
+                if !finished { finishEmpty() }
+                return
+            }
             let logicalOffsetY = CGFloat(idx) * pageHeight
             let remainingHeight = max(120, min(pageHeight, contentHeight - logicalOffsetY))
             let clampedScrollY = min(logicalOffsetY, maxScrollY)
@@ -1739,7 +1942,10 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
             wv.scrollView.contentOffset = CGPoint(x: 0, y: clampedScrollY)
             try? await Task.sleep(nanoseconds: 180_000_000)
 
-            if finished || Task.isCancelled { return }
+            if finished || Task.isCancelled {
+                if !finished { finishEmpty() }
+                return
+            }
             let snapConfig = WKSnapshotConfiguration()
             snapConfig.rect = CGRect(x: 0, y: cropStartY, width: pageWidth, height: cropHeight)
             snapConfig.snapshotWidth = NSNumber(value: Double(pageWidth * 1.5))

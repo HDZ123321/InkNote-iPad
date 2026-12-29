@@ -92,8 +92,8 @@ enum HandwritingOCRService {
             return recognized
         }
 
-        // Infinite-canvas spatial chunking (1400pt bands/grid, up to 12 chunks ordered top-to-bottom)
-        let chunks = clusterStrokes(drawing.strokes, origin: drawing.bounds.origin, bandSize: 1400, maxChunks: 12)
+        // Infinite-canvas gap-aware spatial clustering (never slices characters mid-stroke; up to 32 chunks in reading order)
+        let chunks = clusterStrokes(drawing.strokes, origin: drawing.bounds.origin, bandSize: 1400, maxChunks: 32)
         var results: [String] = []
         var chunkScales: [CGFloat] = []
 
@@ -136,28 +136,62 @@ enum HandwritingOCRService {
         bandSize: CGFloat,
         maxChunks: Int
     ) -> [[PKStroke]] {
-        var buckets: [SpatialCellKey: [PKStroke]] = [:]
-        for stroke in strokes {
-            let b = stroke.renderBounds
-            guard !b.isNull, b.midX.isFinite, b.midY.isFinite else { continue }
-            let row = Int(floor((b.midY - origin.y) / bandSize))
-            let col = Int(floor((b.midX - origin.x) / bandSize))
-            buckets[SpatialCellKey(row: row, col: col), default: []].append(stroke)
+        struct StrokeCluster {
+            var bounds: CGRect
+            var strokes: [PKStroke]
         }
 
-        let selectedKeys: [SpatialCellKey]
-        if buckets.count <= maxChunks {
-            selectedKeys = buckets.keys.sorted { ($0.row, $0.col) < ($1.row, $1.col) }
+        let valid: [(bounds: CGRect, stroke: PKStroke)] = strokes.compactMap { s in
+            let b = s.renderBounds
+            guard !b.isNull, !b.isEmpty, b.minX.isFinite, b.minY.isFinite, b.width.isFinite, b.height.isFinite else {
+                return nil
+            }
+            return (b, s)
+        }.sorted { lhs, rhs in
+            if abs(lhs.bounds.midY - rhs.bounds.midY) > 48 {
+                return lhs.bounds.midY < rhs.bounds.midY
+            }
+            return lhs.bounds.minX < rhs.bounds.minX
+        }
+
+        var clusters: [StrokeCluster] = []
+        let maxClusterSpan = max(900, bandSize)
+
+        for item in valid {
+            var mergedIdx: Int? = nil
+            // Scan recent clusters first for fast O(N) paragraph/column grouping without splitting CJK glyphs across grid seams
+            let scanStart = max(0, clusters.count - 18)
+            for idx in stride(from: clusters.count - 1, through: scanStart, by: -1) {
+                let cb = clusters[idx].bounds
+                let expanded = cb.insetBy(dx: -160, dy: -96)
+                guard expanded.intersects(item.bounds) else { continue }
+                let candidateUnion = cb.union(item.bounds)
+                if candidateUnion.width <= maxClusterSpan && candidateUnion.height <= maxClusterSpan {
+                    mergedIdx = idx
+                    break
+                }
+            }
+            if let idx = mergedIdx {
+                clusters[idx].bounds = clusters[idx].bounds.union(item.bounds)
+                clusters[idx].strokes.append(item.stroke)
+            } else {
+                clusters.append(StrokeCluster(bounds: item.bounds, strokes: [item.stroke]))
+            }
+        }
+
+        let ordered: [StrokeCluster]
+        if clusters.count <= maxChunks {
+            ordered = clusters
         } else {
-            // Keep the densest spatial clusters while preserving top-to-bottom reading order
-            let densest = buckets
-                .sorted { $0.value.count > $1.value.count }
-                .prefix(maxChunks)
-                .map(\.key)
-            selectedKeys = densest.sorted { ($0.row, $0.col) < ($1.row, $1.col) }
+            ordered = Array(clusters.sorted { $0.strokes.count > $1.strokes.count }.prefix(maxChunks))
         }
 
-        return selectedKeys.compactMap { buckets[$0] }
+        return ordered.sorted { a, b in
+            let rowBandA = Int(floor((a.bounds.minY - origin.y) / 260.0))
+            let rowBandB = Int(floor((b.bounds.minY - origin.y) / 260.0))
+            if rowBandA != rowBandB { return rowBandA < rowBandB }
+            return a.bounds.minX < b.bounds.minX
+        }.map(\.strokes)
     }
 
     private static func colorLuminance(_ color: UIColor) -> CGFloat {
@@ -264,6 +298,7 @@ enum HandwritingOCRService {
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = usesLanguageCorrection
+            request.automaticallyDetectsLanguage = true
             request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
 
             let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
@@ -271,7 +306,17 @@ enum HandwritingOCRService {
                 try handler.perform([request])
                 if Task.isCancelled { return "" }
                 let observations = request.results ?? []
-                let lines = observations.compactMap { $0.topCandidates(1).first?.string }
+                // Sort observations top-to-bottom (Vision normalized Y is bottom-up) and left-to-right on the same line
+                let sortedObs = observations.sorted { lhs, rhs in
+                    let lb = lhs.boundingBox
+                    let rb = rhs.boundingBox
+                    let lineTolerance = max(0.012, min(lb.height, rb.height) * 0.55)
+                    if abs(lb.midY - rb.midY) > lineTolerance {
+                        return lb.midY > rb.midY
+                    }
+                    return lb.minX < rb.minX
+                }
+                let lines = sortedObs.compactMap { $0.topCandidates(1).first?.string }
                 return lines.joined(separator: "\n")
             } catch {
                 DiagnosticsService.log(.error, level: .error, source: "HandwritingOCR", "Vision OCR 执行异常: \(error.localizedDescription)")

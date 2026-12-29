@@ -35,8 +35,8 @@ enum ScribbleEraseService {
 
         let pathLen = polylineLength(pts)
         let densityRatio = pathLen / max(1, diag)
-        let minReversals = (mode == .auto) ? 3 : 4
-        let minDensity: CGFloat = (mode == .auto) ? 2.45 : 2.95
+        let minReversals = 4
+        let minDensity: CGFloat = (mode == .auto) ? 2.90 : 3.15
 
         guard densityRatio >= minDensity else { return nil }
 
@@ -53,7 +53,7 @@ enum ScribbleEraseService {
 
         for idx in 0..<(allStrokes.count - 1) {
             let candidate = allStrokes[idx]
-            if candidate.renderBounds.intersects(expandedBox) && strokesOverlap(scribblePoints: pts, target: candidate, threshold: overlapThreshold) {
+            if candidate.renderBounds.intersects(expandedBox) && strokesOverlap(scribblePoints: pts, scribbleDiag: diag, target: candidate, threshold: overlapThreshold) {
                 erased.append(candidate)
             } else {
                 remaining.append(candidate)
@@ -169,9 +169,14 @@ enum ScribbleEraseService {
         return reversals
     }
 
-    private static func strokesOverlap(scribblePoints: [CGPoint], target: PKStroke, threshold: CGFloat) -> Bool {
+    private static func strokesOverlap(scribblePoints: [CGPoint], scribbleDiag: CGFloat, target: PKStroke, threshold: CGFloat) -> Bool {
         let targetPts = samplePoints(from: target)
         guard !targetPts.isEmpty else { return false }
+        let targetBounds = target.renderBounds
+        let targetDiag = hypot(targetBounds.width, targetBounds.height)
+        // Protect large structural frames / axes from accidental 1-pixel edge grazing
+        let requiredHitPoints = (targetDiag > max(120.0, scribbleDiag * 3.0)) ? 4 : 1
+        var matchedPoints = 0
         let threshSq = threshold * threshold
         if targetPts.count == 1 {
             let tp = targetPts[0]
@@ -182,11 +187,15 @@ enum ScribbleEraseService {
             }
             return false
         }
-        // Point-to-segment distance check ensures even sparse/snapped long straight strokes are reliably erased
+        // Point-to-segment distance check ensures even sparse/snapped long straight strokes are reliably erased when genuinely scribbled over
         for sp in scribblePoints {
             for i in 0..<(targetPts.count - 1) {
                 if pointToSegmentDistanceSquared(p: sp, a: targetPts[i], b: targetPts[i + 1]) <= threshSq {
-                    return true
+                    matchedPoints += 1
+                    if matchedPoints >= requiredHitPoints {
+                        return true
+                    }
+                    break
                 }
             }
         }

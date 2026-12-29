@@ -10,6 +10,7 @@ import UIKit.UIGestureRecognizerSubclass
 /// a zoomed `UIHostingController`.
 final class ImmediateWorldDragGestureRecognizer: UIGestureRecognizer {
     var worldViewProvider: (() -> UIView?)?
+    var slopThreshold: CGFloat = 2.5
     private(set) var startWorldPoint: CGPoint = .zero
     private(set) var currentWorldPoint: CGPoint = .zero
 
@@ -99,7 +100,7 @@ final class ImmediateWorldDragGestureRecognizer: UIGestureRecognizer {
         if !hasExceededSlop {
             let winPt = activeTouch.location(in: nil)
             let dist = hypot(winPt.x - startWindowPoint.x, winPt.y - startWindowPoint.y)
-            guard dist >= 2.5 else { return }
+            guard dist >= slopThreshold else { return }
             hasExceededSlop = true
             state = .began
         }
@@ -161,6 +162,7 @@ final class ImmediateWorldDragGestureRecognizer: UIGestureRecognizer {
 /// (`startWorld`, `currentWorld`) for resize and rotation handles.
 struct CanvasWorldDragOverlay: UIViewRepresentable {
     var worldViewProvider: (() -> UIView?)? = nil
+    var slopThreshold: CGFloat = 2.5
     var onBegan: ((_ startWorld: CGPoint) -> Void)? = nil
     var onChanged: (_ startWorld: CGPoint, _ currentWorld: CGPoint) -> Void
     var onEnded: (_ startWorld: CGPoint, _ finalWorld: CGPoint) -> Void
@@ -182,6 +184,7 @@ struct CanvasWorldDragOverlay: UIViewRepresentable {
             action: #selector(Coordinator.handleDrag(_:))
         )
         recognizer.worldViewProvider = worldViewProvider
+        recognizer.slopThreshold = slopThreshold
         recognizer.delegate = context.coordinator
         view.addGestureRecognizer(recognizer)
         context.coordinator.recognizer = recognizer
@@ -191,6 +194,7 @@ struct CanvasWorldDragOverlay: UIViewRepresentable {
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.parent = self
         context.coordinator.recognizer?.worldViewProvider = worldViewProvider
+        context.coordinator.recognizer?.slopThreshold = slopThreshold
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
@@ -220,7 +224,13 @@ struct CanvasWorldDragOverlay: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            otherGestureRecognizer is UIPinchGestureRecognizer
+            if otherGestureRecognizer is UIPinchGestureRecognizer {
+                return true
+            }
+            if let pan = otherGestureRecognizer as? UIPanGestureRecognizer, pan.minimumNumberOfTouches >= 2 {
+                return true
+            }
+            return false
         }
     }
 }

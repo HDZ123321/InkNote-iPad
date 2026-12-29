@@ -317,6 +317,7 @@ private struct PDFSidebarThumbnailCell: View {
     let pdfIndex: Int
     let pdfCacheToken: String
     let renderCache: PDFPageRenderCache
+    var rotationDegrees: Int = 0
 
     @State private var thumbnail: UIImage? = nil
 
@@ -326,6 +327,7 @@ private struct PDFSidebarThumbnailCell: View {
                 Image(uiImage: img)
                     .resizable()
                     .scaledToFit()
+                    .rotationEffect(.degrees(Double(((rotationDegrees % 360) + 360) % 360)))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
             } else {
                 VStack(spacing: 4) {
@@ -363,6 +365,7 @@ private final class PagedCanvasController: ObservableObject {
 
     weak var pkCanvas: PKCanvasView?
     var activePageId: UUID? = nil
+    var loadedCanvasPageId: UUID? = nil
     var onApplyProgrammaticDrawing: ((UUID, PKDrawing) -> Void)?
     @Published var canUndo = false
     @Published var canRedo = false
@@ -463,6 +466,8 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
     let controller: PagedCanvasController
     let onZoomScaleSettled: (CGFloat) -> Void
     let onDrawingChanged: (UUID, PKDrawing) -> Void
+    var onPencilDoubleTap: (() -> Void)? = nil
+    var onTwoFingerTapUndo: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -556,6 +561,21 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         c.toolPicker.addObserver(pk)
         controller.pkCanvas = pk
         controller.activePageId = pageId
+        controller.loadedCanvasPageId = pageId
+
+        // Apple Pencil double-tap interaction + 2-finger tap undo
+        let pencilInteraction = UIPencilInteraction()
+        pencilInteraction.delegate = c
+        host.addInteraction(pencilInteraction)
+        c.pencilInteraction = pencilInteraction
+
+        let twoFingerTap = UITapGestureRecognizer(target: c, action: #selector(Coordinator.handleTwoFingerTap))
+        twoFingerTap.numberOfTouchesRequired = 2
+        twoFingerTap.numberOfTapsRequired = 1
+        twoFingerTap.cancelsTouchesInView = false
+        twoFingerTap.delegate = c
+        host.addGestureRecognizer(twoFingerTap)
+
         applyTool(to: pk)
 
         DispatchQueue.main.async {
@@ -612,6 +632,7 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
             c.isUpdatingFromModel = true
             pk.drawing = drawing
             c.isUpdatingFromModel = false
+            controller.loadedCanvasPageId = pageId
             if pageChanged {
                 c.fitAndCenterPage(in: scroll, pageSize: pageSize)
             }
@@ -667,19 +688,23 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: InfiniteCanvasHostView, coordinator: Coordinator) {
+        if let interaction = coordinator.pencilInteraction {
+            uiView.removeInteraction(interaction)
+        }
         if let pk = coordinator.pkCanvas {
             coordinator.toolPicker.setVisible(false, forFirstResponder: pk)
             coordinator.toolPicker.removeObserver(pk)
         }
     }
 
-    final class Coordinator: NSObject, PKCanvasViewDelegate {
+    final class Coordinator: NSObject, PKCanvasViewDelegate, UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
         var parent: ZoomablePageCanvasView
         weak var scrollView: InfiniteScrollView?
         var container: UIView?
         var bgPattern: CanvasBackgroundUIView?
         var imageView: UIImageView?
         weak var pkCanvas: PKCanvasView?
+        var pencilInteraction: UIPencilInteraction?
         let scrollProxy = PagedScrollDelegateProxy()
         let toolPicker = PKToolPicker()
         var loadedPageId: UUID?
@@ -834,6 +859,22 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
                 self.parent.onDrawingChanged(sourcePageId, d)
             }
         }
+
+        func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onPencilDoubleTap?()
+            }
+        }
+
+        @objc func handleTwoFingerTap() {
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onTwoFingerTapUndo?()
+            }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
+        }
     }
 }
 
@@ -863,8 +904,10 @@ struct PagedPDFEditorView: View {
     @State private var isSearchingPDF = false
     @State private var showPageJumpPopover = false
     @State private var pageJumpInput = ""
+    @State private var scrubbingPageNumber: Double? = nil
 
     @State private var activeTool: CanvasToolKind = .pen
+    @State private var previousToolBeforeEraser: CanvasToolKind = .pen
     @State private var selectedColorHex: String = "#FF3B30"
     @State private var strokeWidth: CGFloat = 3.5
     @State private var showNativePicker = false
@@ -933,6 +976,21 @@ struct PagedPDFEditorView: View {
                         },
                         onDrawingChanged: { sourcePageId, updated in
                             store.savePageDrawing(updated, draftId: draftId, pageId: sourcePageId)
+                        },
+                        onPencilDoubleTap: {
+                            if activeTool == .eraser {
+                                activeTool = previousToolBeforeEraser
+                            } else {
+                                previousToolBeforeEraser = activeTool
+                                activeTool = .eraser
+                            }
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        },
+                        onTwoFingerTapUndo: {
+                            guard pageController.canUndo else { return }
+                            pageController.undo()
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            showPDFToast("已撤销上一笔")
                         }
                     )
                     .ignoresSafeArea(edges: .bottom)
@@ -978,7 +1036,8 @@ struct PagedPDFEditorView: View {
                                 pageJumpInput = "\(currentPageIndex + 1)"
                                 showPageJumpPopover = true
                             } label: {
-                                Text("第 \(currentPageIndex + 1) / \(pages.count) 页")
+                                let shownPage = scrubbingPageNumber.map { Int($0.rounded()) } ?? (currentPageIndex + 1)
+                                Text("第 \(shownPage) / \(pages.count) 页")
                                     .font(.subheadline.weight(.semibold).monospacedDigit())
                                     .foregroundStyle(.primary)
                                     .padding(.horizontal, 8)
@@ -988,6 +1047,26 @@ struct PagedPDFEditorView: View {
                             .buttonStyle(.plain)
                             .popover(isPresented: $showPageJumpPopover, arrowEdge: .bottom) {
                                 pageJumpPopoverContent
+                            }
+
+                            if pages.count >= 4 {
+                                Slider(
+                                    value: Binding(
+                                        get: { scrubbingPageNumber ?? Double(currentPageIndex + 1) },
+                                        set: { scrubbingPageNumber = $0 }
+                                    ),
+                                    in: 1...Double(pages.count),
+                                    step: 1,
+                                    onEditingChanged: { editing in
+                                        if !editing, let targetNum = scrubbingPageNumber {
+                                            let targetIdx = max(0, min(pages.count - 1, Int(targetNum.rounded()) - 1))
+                                            scrubbingPageNumber = nil
+                                            goToPage(targetIdx)
+                                        }
+                                    }
+                                )
+                                .tint(Color.accentColor)
+                                .frame(width: min(190, max(96, geo.size.width * 0.20)))
                             }
 
                             Button {
@@ -1147,7 +1226,8 @@ struct PagedPDFEditorView: View {
                     }
                 }
             }
-            loadPage(at: 0)
+            let initialPageIdx = max(0, min(draft.lastPageIndex, max(0, pages.count - 1)))
+            loadPage(at: initialPageIdx)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
@@ -1174,11 +1254,19 @@ struct PagedPDFEditorView: View {
                 let isDark = (activePage.pdfPageIndex == nil) ? currentDraft.canvasTheme.isDark : false
                 let targetId = draftId
                 let storeRef = store
+                let existingRecognized = currentDraft.recognizedText
                 Task { @MainActor in
                     let recognized = await HandwritingOCRService.recognizeText(from: drawingCopy, darkCanvas: isDark)
                     let clean = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !clean.isEmpty {
-                        storeRef.updateRecognizedText(clean, for: targetId)
+                    if !clean.isEmpty && !existingRecognized.contains(clean) {
+                        let merged: String
+                        if existingRecognized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            merged = clean
+                        } else {
+                            let combined = existingRecognized + "\n" + clean
+                            merged = combined.count > 16_000 ? String(combined.suffix(16_000)) : combined
+                        }
+                        storeRef.updateRecognizedText(merged, for: targetId)
                     }
                 }
             }
@@ -1447,7 +1535,8 @@ struct PagedPDFEditorView: View {
                                                 PDFSidebarThumbnailCell(
                                                     pdfIndex: pdfIdx,
                                                     pdfCacheToken: pdfCacheToken,
-                                                    renderCache: renderCache
+                                                    renderCache: renderCache,
+                                                    rotationDegrees: page.rotationDegrees
                                                 )
                                             } else {
                                                 VStack(spacing: 4) {
@@ -1620,6 +1709,19 @@ struct PagedPDFEditorView: View {
     }
 
     private func rotateCurrentPage() {
+        saveCurrentPageDrawing()
+        let oldSize = currentPageSize()
+        let targetPageId = activePage.id
+        let oldDrawing = currentDrawing
+        if !oldDrawing.strokes.isEmpty && oldSize.width > 1 && oldSize.height > 1 {
+            // Clockwise 90-degree rotation mapping (x, y) in [0..W]x[0..H] -> (H - y, x) in [0..H]x[0..W]
+            let rotateCW90 = CGAffineTransform(translationX: oldSize.height, y: 0).rotated(by: .pi / 2.0)
+            let transformed = oldDrawing.transformed(using: rotateCW90)
+            currentDrawing = transformed
+            pageController.recordDrawingChange(pageId: targetPageId, newDrawing: transformed)
+            store.savePageDrawing(transformed, draftId: draftId, pageId: targetPageId)
+            drawingRevision += 1
+        }
         store.mutateDraft(id: draftId, bumpDate: false) { copy in
             guard currentPageIndex >= 0 && currentPageIndex < copy.pages.count else { return }
             copy.pages[currentPageIndex].rotationDegrees = (copy.pages[currentPageIndex].rotationDegrees + 90) % 360
@@ -1648,7 +1750,9 @@ struct PagedPDFEditorView: View {
         guard currentPageIndex >= 0 && currentPageIndex < safePages.count else { return }
         let targetPageId = safePages[currentPageIndex].id
         let latestDrawing: PKDrawing
-        if let livePK = pageController.pkCanvas, pageController.activePageId == targetPageId {
+        if let livePK = pageController.pkCanvas,
+           pageController.activePageId == targetPageId,
+           pageController.loadedCanvasPageId == targetPageId {
             latestDrawing = livePK.drawing
             currentDrawing = latestDrawing
         } else {
@@ -1675,6 +1779,11 @@ struct PagedPDFEditorView: View {
         guard !safePages.isEmpty else { return }
         let clamped = max(0, min(index, safePages.count - 1))
         currentPageIndex = clamped
+        if draft.lastPageIndex != clamped {
+            store.mutateDraft(id: draftId, bumpDate: false) { copy in
+                copy.lastPageIndex = clamped
+            }
+        }
         let page = safePages[clamped]
         let loadedDrawing = store.loadPageDrawing(draftId: draftId, pageId: page.id)
         currentDrawing = loadedDrawing
@@ -1792,6 +1901,7 @@ struct PagedPDFEditorView: View {
                 id: pageItem.id,
                 pdfPageIndex: pageItem.pdfPageIndex,
                 paperStyle: pageItem.paperStyle,
+                rotationDegrees: pageItem.rotationDegrees,
                 drawingURL: store.pageDrawingFileURL(draftId: draftId, pageId: pageItem.id),
                 pendingDrawingData: store.pendingPageDrawingData(draftId: draftId, pageId: pageItem.id)
             )

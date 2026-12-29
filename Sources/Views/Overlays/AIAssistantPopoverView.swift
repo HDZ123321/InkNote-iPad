@@ -71,6 +71,9 @@ struct AIAssistantPopoverView: View {
     @GestureState private var isResizeGestureActive: Bool = false
     @State private var hasMountedDoubao: Bool = false
     @State private var hasHydratedHistory: Bool = false
+    @State private var loadedDraftId: UUID? = nil
+    @State private var keyboardHeight: CGFloat = 0
+    @State private var lastTurnAttachedImage: (image: UIImage, hint: String)? = nil
     @State private var errorMessage: String?
     @State private var copiedMessageId: UUID? = nil
     @State private var statusToastMessage: String? = nil
@@ -131,18 +134,19 @@ struct AIAssistantPopoverView: View {
     }
 
     private var resolvedPanelSize: CGSize {
+        let effectiveContainerH = max(280, containerSize.height - keyboardHeight)
         let maxW = max(280, containerSize.width - 24)
-        let maxH = max(260, containerSize.height - 28)
+        let maxH = max(260, effectiveContainerH - 28)
         let isRawWeb = isShowingRawDoubaoWeb
         switch activeLayoutMode {
         case .floating:
             if isRawWeb {
                 let targetW = max(320, min(512, containerSize.width * 0.45))
-                let targetH = max(340, min(containerSize.height - 86, 736))
+                let targetH = max(300, min(effectiveContainerH - 86, 736))
                 return CGSize(width: min(maxW, targetW), height: min(maxH, targetH))
             } else {
                 let targetW = max(336, min(484, containerSize.width * 0.42))
-                let targetH = max(360, min(containerSize.height - 82, 712))
+                let targetH = max(300, min(effectiveContainerH - 82, 712))
                 return CGSize(width: min(maxW, targetW), height: min(maxH, targetH))
             }
         case .sideDock:
@@ -157,8 +161,9 @@ struct AIAssistantPopoverView: View {
 
     private var dragBounds: (minX: CGFloat, maxX: CGFloat, minY: CGFloat, maxY: CGFloat) {
         let size = resolvedPanelSize
+        let effectiveContainerH = max(280, containerSize.height - keyboardHeight)
         let leftRoom = max(12, containerSize.width - size.width - 28)
-        let bottomRoom = max(0, containerSize.height - size.height - 28)
+        let bottomRoom = max(0, effectiveContainerH - size.height - 28)
         return (-leftRoom, 8, 0, bottomRoom)
     }
 
@@ -264,16 +269,39 @@ struct AIAssistantPopoverView: View {
                 hasMountedDoubao = true
             }
             if !hasHydratedHistory {
+                loadedDraftId = draftSyncId
                 hydrateHistory(from: persistedMessages)
                 hydrateDoubaoHistory(from: persistedDoubaoMessages, draftId: draftSyncId)
                 hasHydratedHistory = true
             }
             panelOffset = defaultOffsetForCurrentMode
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            let screenH = UIScreen.main.bounds.height
+            let overlap = max(0, screenH - frame.minY)
+            let clamped = (overlap > 80) ? min(overlap, containerSize.height * 0.52) : 0
+            if abs(keyboardHeight - clamped) > 4 {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    keyboardHeight = clamped
+                    finishPanelDrag()
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            if keyboardHeight > 0 {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    keyboardHeight = 0
+                    finishPanelDrag()
+                }
+            }
+        }
         .onChange(of: draftSyncId) { _, newDraftId in
-            cancelActiveRequest()
+            cancelActiveRequest(persistPartial: false)
+            loadedDraftId = newDraftId
             manualAttachedImage = nil
             manualAttachedImageHint = nil
+            lastTurnAttachedImage = nil
             dismissAutoLassoImage = false
             errorMessage = nil
             errorNeedsDoubaoWeb = false
@@ -320,7 +348,7 @@ struct AIAssistantPopoverView: View {
             }
         }
         .onDisappear {
-            cancelActiveRequest()
+            cancelActiveRequest(persistPartial: false)
             clearStatusToast()
         }
         .onChange(of: isDragGestureActive) { _, active in
@@ -628,6 +656,7 @@ struct AIAssistantPopoverView: View {
                 useDesktopUA: $doubaoUseDesktopUA,
                 isExpanded: activeLayoutMode == .widescreen,
                 isActive: isPanelVisible && isDoubaoMode,
+                headlessBackendOnly: !isShowingRawDoubaoWeb,
                 canvasContextProvider: canvasContextProvider,
                 fullCanvasContextProvider: fullCanvasContextProvider,
                 canvasSnapshotProvider: canvasSnapshotProvider,
@@ -989,72 +1018,76 @@ struct AIAssistantPopoverView: View {
 
         return VStack(spacing: 8) {
             if let attachment = effectiveAttachedImage {
-                HStack(spacing: 8) {
-                    Image(uiImage: attachment.image)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 44, height: 32)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(Color.indigo.opacity(0.40), lineWidth: 0.9)
-                        )
+                VStack(spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(uiImage: attachment.image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 44, height: 32)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(Color.indigo.opacity(0.40), lineWidth: 0.9)
+                            )
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(attachment.hint)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Text("点右下角「发送」或输入问题直接识图")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(attachment.hint)
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text("点快捷指令或直接输入问题识图")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            withAnimation(.snappy) {
+                                if attachment.isManual {
+                                    manualAttachedImage = nil
+                                    manualAttachedImageHint = nil
+                                } else if let onClearSelection {
+                                    onClearSelection()
+                                } else {
+                                    dismissAutoLassoImage = true
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
                     }
-
-                    Spacer(minLength: 4)
 
                     if !isLoading {
-                        Button {
-                            let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let resolvedPrompt = q.isEmpty
-                                ? "请识别并详细讲解这张画布截图中的核心内容或题目，严格按 `## 题目识别`、`## 思路拆解`、`## 关键步骤`（用 1. 2. 编号）、`## 最终结论`、`## 易错提醒` 分块输出；所有分数必须用 `\\frac{分子}{分母}`、定积分用 `\\int_{下限}^{上限}`、所有变量幂次公式用标准 LaTeX `$...$` 或独立行 `$$...$$` 包裹。"
-                                : q
-                            inputText = ""
-                            sendPrompt(resolvedPrompt, isMindMap: false)
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "paperplane.fill")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                Text("发图讲解")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Color.indigo.gradient, in: Capsule())
-                        }
-                        .buttonStyle(.liquidGlassPress(material: .tinted))
-                        .fixedSize()
-                    }
-
-                    Button {
-                        withAnimation(.snappy) {
-                            if attachment.isManual {
-                                manualAttachedImage = nil
-                                manualAttachedImageHint = nil
-                            } else if let onClearSelection {
-                                onClearSelection()
-                            } else {
-                                dismissAutoLassoImage = true
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                imageIntentPill("解题推导", icon: "function", tint: .indigo) {
+                                    let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let resolvedPrompt = q.isEmpty
+                                        ? "请识别并详细讲解这张画布截图中的核心内容或题目，严格按 `## 题目识别`、`## 思路拆解`、`## 关键步骤`（用 1. 2. 编号）、`## 最终结论`、`## 易错提醒` 分块输出；所有分数必须用 `\\frac{分子}{分母}`、定积分用 `\\int_{下限}^{上限}`、所有变量幂次公式用标准 LaTeX `$...$` 或独立行 `$$...$$` 包裹。"
+                                        : q
+                                    inputText = ""
+                                    sendPrompt(resolvedPrompt, isMindMap: false)
+                                }
+                                imageIntentPill("批改纠错", icon: "checkmark.seal", tint: .orange) {
+                                    inputText = ""
+                                    sendPrompt("请仔细核对这张画布截图中的解题过程与手写步骤，逐行批改并指出错因，给出正确的修正推导与最终答案，按 `## 批改结论`、`## 错误定位`、`## 正确推导`、`## 易错提醒` 输出，所有公式使用标准 LaTeX。", isMindMap: false)
+                                }
+                                imageIntentPill("手写转公式", icon: "textformat.abc", tint: .blue) {
+                                    inputText = ""
+                                    sendPrompt("请精准识别图片中的所有手写/印刷数学公式与推导过程，转换为干净、无错漏的标准 LaTeX（每条核心公式独立一行 `$$...$$`），并附简明符号说明。", isMindMap: false)
+                                }
+                                imageIntentPill("表格/导图", icon: "point.3.connected.trianglepath.dotted", tint: .teal) {
+                                    inputText = ""
+                                    sendPrompt("请提炼这张画布截图的核心知识点，先输出标准 Markdown 思维导图层级（`# 主题` / `## 分支` / `- 要点`），如适合对比请附一张精炼的 Markdown 对比表格。", isMindMap: true)
+                                }
                             }
                         }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
@@ -1108,6 +1141,31 @@ struct AIAssistantPopoverView: View {
 
                     if canvasSnapshotProvider != nil {
                         apiAttachSnapshotButton
+                    }
+
+                    if effectiveAttachedImage == nil, let cached = lastTurnAttachedImage {
+                        Button {
+                            withAnimation(.snappy) {
+                                manualAttachedImage = cached.image
+                                manualAttachedImageHint = cached.hint
+                            }
+                            showStatusToast("已重新附回上一轮截图")
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrow.uturn.backward.circle")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text("复用上图")
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.indigo)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.indigo.opacity(0.11), in: Capsule())
+                            .fixedSize()
+                        }
+                        .buttonStyle(.liquidGlassPress)
+                        .disabled(isLoading)
                     }
                 }
                 .padding(.vertical, 1)
@@ -2056,9 +2114,28 @@ struct AIAssistantPopoverView: View {
         }
     }
 
-    private func cancelActiveRequest() {
+    private func imageIntentPill(_ title: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 9.5, weight: .bold))
+                Text(title)
+                    .font(.system(size: 10.5, weight: .bold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4.5)
+            .background(tint.opacity(0.14), in: Capsule())
+            .fixedSize()
+        }
+        .buttonStyle(.liquidGlassPress(material: .tinted))
+    }
+
+    private func cancelActiveRequest(persistPartial: Bool = true) {
         let stalePlaceholderId = streamingMessageId
         let wasDoubao = (aiMode == .doubaoWeb)
+        let matchesCurrentDraft = (loadedDraftId == nil || loadedDraftId == draftSyncId)
         sessionEpoch &+= 1
         activeRequestTask?.cancel()
         activeRequestTask = nil
@@ -2075,14 +2152,14 @@ struct AIAssistantPopoverView: View {
             if let idx = messages.firstIndex(where: { $0.id == staleId }) {
                 if messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     messages.remove(at: idx)
-                } else {
+                } else if persistPartial && matchesCurrentDraft {
                     onMessagesChanged?(messages)
                 }
             }
             if let idx = doubaoController.bridgeMessages.firstIndex(where: { $0.id == staleId }) {
                 if doubaoController.bridgeMessages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     doubaoController.bridgeMessages.remove(at: idx)
-                } else {
+                } else if persistPartial && matchesCurrentDraft {
                     onDoubaoMessagesChanged?(doubaoController.bridgeMessages)
                 }
             }
@@ -2138,6 +2215,9 @@ struct AIAssistantPopoverView: View {
         let shouldSendImage = (targetMode == .doubaoWeb) || settings.aiVisionEnabled
         let attachedImage = shouldSendImage ? attachment?.image : nil
         let attachedHint = shouldSendImage ? attachment?.hint : nil
+        if let img = attachedImage {
+            lastTurnAttachedImage = (img, attachedHint ?? "上一轮截图")
+        }
         if let attachment {
             if attachment.isManual {
                 manualAttachedImage = nil

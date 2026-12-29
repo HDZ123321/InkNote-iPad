@@ -248,18 +248,32 @@ struct ContentView: View {
                     // Multi-page layout direction picker (Vertical vs Horizontal) for PDF & Word/Office shares
                     if file.isPDF || file.isOfficeOrRichDoc {
                         VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Label("多页画布排布方向", systemImage: "square.grid.2x2")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                LiquidGlassTravellingTabs(
-                                    items: [ScanLayoutDirection.vertical, ScanLayoutDirection.horizontal],
-                                    selection: $incomingLayoutDirection,
-                                    title: { $0 == .vertical ? "竖向（上→下）" : "横向（左→右）" },
-                                    compact: true,
-                                    embeddedInGlass: true
-                                )
+                            ViewThatFits(in: .horizontal) {
+                                HStack {
+                                    Label("多页画布排布方向", systemImage: "square.grid.2x2")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    LiquidGlassTravellingTabs(
+                                        items: [ScanLayoutDirection.vertical, ScanLayoutDirection.horizontal],
+                                        selection: $incomingLayoutDirection,
+                                        title: { $0 == .vertical ? "竖向（上→下）" : "横向（左→右）" },
+                                        compact: true,
+                                        embeddedInGlass: true
+                                    )
+                                }
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Label("多页画布排布方向", systemImage: "square.grid.2x2")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    LiquidGlassTravellingTabs(
+                                        items: [ScanLayoutDirection.vertical, ScanLayoutDirection.horizontal],
+                                        selection: $incomingLayoutDirection,
+                                        title: { $0 == .vertical ? "竖向（上→下）" : "横向（左→右）" },
+                                        compact: true,
+                                        embeddedInGlass: true
+                                    )
+                                }
                             }
 
                             if let target = (activeCanvasDraft ?? latestCanvasDraft),
@@ -370,8 +384,9 @@ struct ContentView: View {
             }
         }
         .padding(22)
-        .frame(width: 440)
+        .frame(maxWidth: 440)
         .liquidGlassCard(cornerRadius: 30, interactive: false)
+        .padding(.horizontal, 16)
     }
 
     private func incomingActionButton(title: String, subtitle: String, icon: String, tint: Color, primary: Bool, action: @escaping () -> Void) -> some View {
@@ -465,9 +480,9 @@ struct ContentView: View {
     private func iconForExtension(_ ext: String) -> String {
         switch ext.lowercased() {
         case "pdf": return "doc.richtext.fill"
-        case "doc", "docx", "rtf": return "doc.text.fill"
-        case "ppt", "pptx": return "rectangle.on.rectangle.angled"
-        case "xls", "xlsx": return "tablecells.fill"
+        case "doc", "docx", "rtf", "wps": return "doc.text.fill"
+        case "ppt", "pptx", "dps": return "rectangle.on.rectangle.angled"
+        case "xls", "xlsx", "et": return "tablecells.fill"
         case "png", "jpg", "jpeg", "heic", "webp": return "photo.fill"
         default: return "doc.fill"
         }
@@ -476,9 +491,9 @@ struct ContentView: View {
     private func colorForExtension(_ ext: String) -> Color {
         switch ext.lowercased() {
         case "pdf": return .red
-        case "doc", "docx", "rtf": return .blue
-        case "ppt", "pptx": return .orange
-        case "xls", "xlsx": return .green
+        case "doc", "docx", "rtf", "wps": return .blue
+        case "ppt", "pptx", "dps": return .orange
+        case "xls", "xlsx", "et": return .green
         case "png", "jpg", "jpeg", "heic", "webp": return .purple
         default: return .indigo
         }

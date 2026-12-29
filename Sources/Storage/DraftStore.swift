@@ -91,6 +91,10 @@ final class DraftStore: ObservableObject {
         cache.totalCostLimit = 36 * 1024 * 1024
         return cache
     }()
+    /// Optional callback registered by an open `CanvasWorkspaceView` so `clearCache()` never deletes media/files referenced in active Undo/Redo history.
+    var activeWorkspaceReferencedFilesProvider: (() -> Set<String>)? = nil
+    private var activeStagingFileNames: Set<String> = []
+    private var protectedDataCancellable: AnyCancellable? = nil
     private var lastThumbnailSignatures: [UUID: String] = [:]
     private var memoryWarningCancellable: AnyCancellable? = nil
     private let baseDir: URL
@@ -154,6 +158,20 @@ final class DraftStore: ObservableObject {
                 self?.purgeMemoryCaches(reason: "系统内存警告")
             }
 
+        protectedDataCancellable = NotificationCenter.default
+            .publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, self.keychainLoadFailed else { return }
+                if case .success(let secureKey) = KeychainHelper.loadStringResult(account: Self.apiKeyKeychainAccount) {
+                    self.keychainLoadFailed = false
+                    if let secureKey, !secureKey.isEmpty, self.settings.aiAPIKey.isEmpty {
+                        self.settings.aiAPIKey = secureKey
+                        self.lastSavedKeychainAPIKey = secureKey
+                    }
+                }
+            }
+
         UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
 
         if drafts.isEmpty && !metadataLoadFailed {
@@ -197,14 +215,7 @@ final class DraftStore: ObservableObject {
         }
 
         if !query.isEmpty {
-            result = result.filter { draft in
-                draft.title.localizedCaseInsensitiveContains(query) ||
-                draft.recognizedText.localizedCaseInsensitiveContains(query) ||
-                draft.pdfExtractedText.localizedCaseInsensitiveContains(query) ||
-                draft.documentMarkdown.localizedCaseInsensitiveContains(query) ||
-                draft.textItems.contains(where: { $0.text.localizedCaseInsensitiveContains(query) }) ||
-                draft.mindMaps.contains(where: { Self.mindMapContains($0.root, query: query) })
-            }
+            result = result.filter { $0.matchesSearchQuery(query) }
         }
 
         switch sortOption {
@@ -586,10 +597,16 @@ final class DraftStore: ObservableObject {
         }
         copy.pages = newPages
 
+        if let srcVP = latestViewportState(for: source.id) {
+            persistedViewports[copy.id] = SavedViewportRecord(centerX: srcVP.centerX, centerY: srcVP.centerY, zoomScale: srcVP.zoomScale)
+            persistViewportsFile(async: true)
+        }
+
         drafts.insert(copy, at: 0)
         if copy.kind == .infinite || copy.kind == .vertical {
             let drawing = loadDrawing(for: source.id)
             saveDrawing(drawing, for: copy.id)
+            regenerateThumbnail(for: copy, drawing: drawing, force: true)
         } else if copy.kind == .pagedPDF, !copy.pages.isEmpty {
             regenerateThumbnail(for: copy, drawing: firstPageDrawingForThumb, force: true)
         } else {
@@ -623,6 +640,10 @@ final class DraftStore: ObservableObject {
         viewportSaveWorkItems.removeValue(forKey: draftId)?.cancel()
         pendingDrawingsToFlush.removeValue(forKey: draftId)
         pendingViewports.removeValue(forKey: draftId)
+        if persistedViewports.removeValue(forKey: draftId) != nil {
+            scheduleViewportsFileWrite()
+        }
+        drawingMutationCounters.removeValue(forKey: draftId)
         for key in Array(pageDrawingSaveWorkItems.keys) where key.draftId == draftId {
             pageDrawingSaveWorkItems.removeValue(forKey: key)?.cancel()
         }
@@ -633,6 +654,9 @@ final class DraftStore: ObservableObject {
             pageDrawingSaveGenerations.removeValue(forKey: key)
         }
         thumbnailCache.removeObject(forKey: draftId.uuidString as NSString)
+        for b in stride(from: 120, through: 540, by: 120) {
+            thumbnailCache.removeObject(forKey: "\(draftId.uuidString)#\(b)" as NSString)
+        }
         lastThumbnailSignatures.removeValue(forKey: draftId)
 
         var urlsToRemove: [URL] = [
@@ -858,16 +882,19 @@ final class DraftStore: ObservableObject {
             let url = pageDrawingURL(draftId: key.draftId, pageId: key.pageId)
             let rawData = drawing.dataRepresentation()
             if synchronous {
-                pendingPageDrawingsToFlush.removeValue(forKey: key)
-                let writeBlock: @Sendable () -> Void = {
+                var wroteOK = false
+                ioQueue.sync {
                     do {
                         try rawData.write(to: url, options: .atomic)
+                        wroteOK = true
                     } catch {
                         log.error("Failed to flush page drawing: \(error.localizedDescription, privacy: .public)")
                         DiagnosticsService.log(.error, level: .error, source: "DraftStore", "刷新保存分页笔迹失败: \(error.localizedDescription)")
                     }
                 }
-                ioQueue.sync(execute: writeBlock)
+                if wroteOK && pageDrawingSaveGenerations[key] == generation {
+                    pendingPageDrawingsToFlush.removeValue(forKey: key)
+                }
             } else {
                 // Keep pending entry in memory until async write completes so intermediate loads never read stale disk data
                 ioQueue.async { [weak self] in
@@ -889,7 +916,7 @@ final class DraftStore: ObservableObject {
     /// Records the user's latest viewport center & zoom scale into decoupled lightweight viewports.json
     /// (ZERO `@Published drafts` mutations, ZERO full-app SwiftUI re-renders, ZERO metadata.json rewrites!).
     func saveViewportState(for draftId: UUID, center: CGPoint, zoomScale: CGFloat, immediate: Bool = false) {
-        guard center.x.isFinite, center.y.isFinite, zoomScale.isFinite, zoomScale >= 0.1 else { return }
+        guard center.x.isFinite, center.y.isFinite, zoomScale.isFinite, zoomScale >= 0.04 else { return }
         pendingViewports[draftId] = (center: center, zoom: zoomScale)
         viewportSaveWorkItems[draftId]?.cancel()
 
@@ -925,14 +952,14 @@ final class DraftStore: ObservableObject {
             return (Double(pending.center.x), Double(pending.center.y), Double(pending.zoom))
         }
         if let saved = persistedViewports[draftId],
-           saved.centerX.isFinite, saved.centerY.isFinite, saved.zoomScale.isFinite, saved.zoomScale >= 0.1 {
+           saved.centerX.isFinite, saved.centerY.isFinite, saved.zoomScale.isFinite, saved.zoomScale >= 0.04 {
             return (saved.centerX, saved.centerY, saved.zoomScale)
         }
         if let d = draft(for: draftId),
            let cx = d.lastViewportCenterX,
            let cy = d.lastViewportCenterY,
            let zs = d.lastZoomScale,
-           cx.isFinite, cy.isFinite, zs.isFinite, zs >= 0.1 {
+           cx.isFinite, cy.isFinite, zs.isFinite, zs >= 0.04 {
             return (cx, cy, zs)
         }
         return nil
@@ -967,7 +994,7 @@ final class DraftStore: ObservableObject {
         var loaded: [UUID: SavedViewportRecord] = [:]
         for (k, v) in raw {
             if let uuid = UUID(uuidString: k),
-               v.centerX.isFinite, v.centerY.isFinite, v.zoomScale.isFinite, v.zoomScale >= 0.1 {
+               v.centerX.isFinite, v.centerY.isFinite, v.zoomScale.isFinite, v.zoomScale >= 0.04 {
                 loaded[uuid] = v
             }
         }
@@ -1554,81 +1581,167 @@ final class DraftStore: ObservableObject {
         }
         for file in sorted {
             if recentlyStagedInboxPaths[file.path] != nil { continue }
-            if stageIncomingSharedFile(file) == nil {
-                // Quarantine unreadable Inbox file so it won't loop forever on every foreground activation
-                let quarantineDir = baseDir.appendingPathComponent("InboxFailed", isDirectory: true)
-                try? fm.createDirectory(at: quarantineDir, withIntermediateDirectories: true)
-                let dest = quarantineDir.appendingPathComponent("\(UUID().uuidString)-\(file.lastPathComponent)")
-                try? fm.moveItem(at: file, to: dest)
+            recentlyStagedInboxPaths[file.path] = now
+            stageIncomingSharedFileAsync(file, quarantineInboxOnFailure: true)
+        }
+    }
+
+    nonisolated private static func streamCopyFile(from src: URL, to dst: URL) -> Bool {
+        guard let input = InputStream(url: src), let output = OutputStream(url: dst, append: false) else {
+            return false
+        }
+        input.open()
+        output.open()
+        defer {
+            input.close()
+            output.close()
+        }
+        let bufSize = 128 * 1024
+        var buffer = [UInt8](repeating: 0, count: bufSize)
+        while input.hasBytesAvailable {
+            let readCount = input.read(&buffer, maxLength: bufSize)
+            if readCount < 0 { return false }
+            if readCount == 0 { break }
+            var written = 0
+            while written < readCount {
+                let w = buffer.withUnsafeBytes { raw -> Int in
+                    guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+                    return output.write(base.advanced(by: written), maxLength: readCount - written)
+                }
+                if w <= 0 { return false }
+                written += w
             }
         }
+        return true
+    }
+
+    nonisolated private static func coordinateAndStageToDest(source url: URL, dest: URL) -> Result<Void, Error> {
+        let localFM = FileManager.default
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+
+        var stagedSuccess = false
+        var lastError: Error? = nil
+        var coordError: NSError?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordError) { coordinatedURL in
+            do {
+                if localFM.fileExists(atPath: dest.path) {
+                    try localFM.removeItem(at: dest)
+                }
+                do {
+                    try localFM.copyItem(at: coordinatedURL, to: dest)
+                    stagedSuccess = true
+                } catch {
+                    if streamCopyFile(from: coordinatedURL, to: dest) {
+                        stagedSuccess = true
+                    } else {
+                        lastError = error
+                    }
+                }
+            } catch {
+                lastError = error
+            }
+        }
+        if !stagedSuccess {
+            if streamCopyFile(from: url, to: dest) {
+                stagedSuccess = true
+            } else if lastError == nil {
+                lastError = coordError
+            }
+        }
+        if stagedSuccess {
+            // Touch modification date so clearCache() orphan GC never mistakes a freshly staged old file as >5m stale
+            try? localFM.setAttributes([.modificationDate: Date()], ofItemAtPath: dest.path)
+            return .success(())
+        }
+        let err = lastError ?? NSError(domain: "InkNote", code: 257, userInfo: [NSLocalizedDescriptionKey: "权限不足或文件尚未从云端下载"])
+        return .failure(err)
     }
 
     /// Pure sandbox staging helper (copies any picked/shared URL into `filesDir` without touching `pendingIncomingFile` UI queue).
     @discardableResult
     func stageFileToSandbox(_ url: URL) -> IncomingSharedFile? {
         guard url.isFileURL else { return nil }
-        let accessing = url.startAccessingSecurityScopedResource()
-        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-
         let ext = url.pathExtension.lowercased()
         let displayName = url.deletingPathExtension().lastPathComponent
         let safeExt = ext.isEmpty ? "dat" : ext
         let storedName = "\(UUID().uuidString).\(safeExt)"
         let dest = fileURL(named: storedName)
+        activeStagingFileNames.insert(storedName)
+        defer { activeStagingFileNames.remove(storedName) }
 
-        var stagedSuccess = false
-        var lastError: Error? = nil
-
-        let fileManager = self.fm
-        var coordError: NSError?
-        let coordinator = NSFileCoordinator()
-        coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &coordError) { coordinatedURL in
-            do {
-                if fileManager.fileExists(atPath: dest.path) {
-                    try fileManager.removeItem(at: dest)
-                }
-                do {
-                    try fileManager.copyItem(at: coordinatedURL, to: dest)
-                    stagedSuccess = true
-                } catch {
-                    let rawData = try Data(contentsOf: coordinatedURL)
-                    try rawData.write(to: dest, options: .atomic)
-                    stagedSuccess = true
-                }
-            } catch {
-                lastError = error
+        switch Self.coordinateAndStageToDest(source: url, dest: dest) {
+        case .success:
+            if url.path.contains("/Documents/Inbox/") {
+                recentlyStagedInboxPaths[url.path] = Date()
+                try? fm.removeItem(at: url)
             }
-        }
-
-        if !stagedSuccess {
-            do {
-                let rawData = try Data(contentsOf: url)
-                try rawData.write(to: dest, options: .atomic)
-                stagedSuccess = true
-            } catch {
-                lastError = lastError ?? coordError ?? error
-            }
-        }
-
-        guard stagedSuccess else {
-            let msg = lastError?.localizedDescription ?? "权限不足或文件尚未从云端下载"
+            return IncomingSharedFile(
+                stagedURL: dest,
+                fileName: storedName,
+                displayName: displayName.isEmpty ? "导入文件" : displayName,
+                fileExtension: safeExt
+            )
+        case .failure(let err):
+            let msg = err.localizedDescription
             logger.error("Failed to stage file: \(msg, privacy: .public)")
             incomingErrorMessage = "读取文件失败：\(msg)"
             return nil
         }
+    }
 
-        if url.path.contains("/Documents/Inbox/") {
-            recentlyStagedInboxPaths[url.path] = Date()
-            try? fm.removeItem(at: url)
+    /// Off-main non-blocking file staging for `onOpenURL`, Split-View Drag & Drop, and large iCloud documents (128KB streaming copy, zero UI freeze!).
+    func stageFileToSandboxAsync(_ url: URL) async -> IncomingSharedFile? {
+        guard url.isFileURL else { return nil }
+        let ext = url.pathExtension.lowercased()
+        let displayName = url.deletingPathExtension().lastPathComponent
+        let safeExt = ext.isEmpty ? "dat" : ext
+        let storedName = "\(UUID().uuidString).\(safeExt)"
+        let dest = fileURL(named: storedName)
+        activeStagingFileNames.insert(storedName)
+        defer { activeStagingFileNames.remove(storedName) }
+
+        let outcome = await Task.detached(priority: .userInitiated) {
+            Self.coordinateAndStageToDest(source: url, dest: dest)
+        }.value
+
+        switch outcome {
+        case .success:
+            if url.path.contains("/Documents/Inbox/") {
+                recentlyStagedInboxPaths[url.path] = Date()
+                try? fm.removeItem(at: url)
+            }
+            return IncomingSharedFile(
+                stagedURL: dest,
+                fileName: storedName,
+                displayName: displayName.isEmpty ? "导入文件" : displayName,
+                fileExtension: safeExt
+            )
+        case .failure(let err):
+            let msg = err.localizedDescription
+            logger.error("Failed to stage file async: \(msg, privacy: .public)")
+            incomingErrorMessage = "读取文件失败：\(msg)"
+            return nil
         }
+    }
 
-        return IncomingSharedFile(
-            stagedURL: dest,
-            fileName: storedName,
-            displayName: displayName.isEmpty ? "导入文件" : displayName,
-            fileExtension: safeExt
-        )
+    func stageIncomingSharedFileAsync(_ url: URL, quarantineInboxOnFailure: Bool = false) {
+        let baseDirCopy = baseDir
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let incoming = await self.stageFileToSandboxAsync(url) {
+                if self.pendingIncomingFile == nil {
+                    self.pendingIncomingFile = incoming
+                } else {
+                    self.incomingFileQueue.append(incoming)
+                }
+            } else if quarantineInboxOnFailure && url.path.contains("/Documents/Inbox/") {
+                let quarantineDir = baseDirCopy.appendingPathComponent("InboxFailed", isDirectory: true)
+                try? FileManager.default.createDirectory(at: quarantineDir, withIntermediateDirectories: true)
+                let dest = quarantineDir.appendingPathComponent("\(UUID().uuidString)-\(url.lastPathComponent)")
+                try? FileManager.default.moveItem(at: url, to: dest)
+            }
+        }
     }
 
     /// Stages an incoming file received via iPadOS Share / "Open In InkNote" into our local sandbox and enqueues the share UI prompt.
@@ -1762,19 +1875,36 @@ final class DraftStore: ObservableObject {
         if file.isPlainTextOrMarkdown {
             if let text = Self.decodeTextFile(at: file.stagedURL) {
                 guard var latest = draft(for: draftId), !latest.isTrashed else { return "未找到目标画布" }
-                let preview = String(text.prefix(1800))
-                latest.textItems.append(
-                    CanvasTextItem(
-                        text: preview,
-                        x: max(40, originX - 240),
-                        y: max(40, originY - 120),
-                        width: 480,
-                        fontSize: 17,
-                        colorHex: latest.canvasTheme.defaultTextColorHex,
-                        isSticky: true,
-                        stickyColorHex: "#FFFFFF"
+                let chunkLimit = 3600
+                let capped = String(text.prefix(chunkLimit * 6))
+                var chunks: [String] = []
+                var start = capped.startIndex
+                while start < capped.endIndex {
+                    let end = capped.index(start, offsetBy: chunkLimit, limitedBy: capped.endIndex) ?? capped.endIndex
+                    chunks.append(String(capped[start..<end]))
+                    start = end
+                }
+                if chunks.isEmpty { chunks = [""] }
+                var yCursor = max(40, originY - 140)
+                for (idx, chunk) in chunks.enumerated() {
+                    latest.textItems.append(
+                        CanvasTextItem(
+                            text: chunk,
+                            x: max(40, originX - 250),
+                            y: yCursor,
+                            width: 500,
+                            fontSize: 17,
+                            colorHex: latest.canvasTheme.defaultTextColorHex,
+                            isSticky: true,
+                            stickyColorHex: "#FFFFFF",
+                            cardTitle: chunks.count > 1 ? "\(file.displayName) (\(idx + 1)/\(chunks.count))" : nil
+                        )
                     )
-                )
+                    yCursor += 560
+                }
+                if yCursor + 220 > latest.canvasHeight && !latest.sizePreset.isFixedPaper {
+                    latest.canvasHeight = min(32_000, yCursor + 360)
+                }
                 updateDraft(latest)
                 regenerateThumbnail(for: latest, drawing: loadDrawing(for: latest.id))
                 cleanupFileCardIfUnreferenced(file.fileName)
@@ -1790,7 +1920,7 @@ final class DraftStore: ObservableObject {
                 DocumentCanvasImportService.renderAndSavePDFBatch(
                     url: stagedURL,
                     into: targetMediaDir,
-                    maxPages: 12,
+                    maxPages: 40,
                     targetWidth: 1400,
                     jpegQuality: 0.90
                 )
@@ -1828,7 +1958,7 @@ final class DraftStore: ObservableObject {
             let batch = await DocumentCanvasImportService.renderAndSaveOfficeBatch(
                 url: file.stagedURL,
                 into: mediaDir,
-                maxPages: 14,
+                maxPages: 32,
                 jpegQuality: 0.90
             )
             if !batch.pages.isEmpty {
@@ -2018,11 +2148,15 @@ final class DraftStore: ObservableObject {
         let exportTmpDir = fm.temporaryDirectory.appendingPathComponent("InkNoteExports", isDirectory: true)
         let pickedTmpDir = fm.temporaryDirectory.appendingPathComponent("InkNotePicked", isDirectory: true)
 
-        // Snapshot referenced asset sets for safe background orphan GC
+        // Snapshot referenced asset sets for safe background orphan GC (including open workspace Undo/Redo & active staging!)
+        let workspaceProtected = activeWorkspaceReferencedFilesProvider?() ?? []
         let referencedMedia = Set(drafts.flatMap { $0.imageItems.map(\.fileName) })
+            .union(workspaceProtected)
         let referencedFiles = Set(drafts.flatMap { $0.fileCardItems.map(\.fileName) })
             .union(pendingIncomingFile.map { [$0.fileName] } ?? [])
             .union(incomingFileQueue.map(\.fileName))
+            .union(activeStagingFileNames)
+            .union(workspaceProtected)
         let referencedAudio = Set(drafts.flatMap { $0.recordings.map(\.fileName) })
         let referencedPdfs = Set(drafts.compactMap(\.pdfFileName))
         var referencedDrawings = Set(drafts.map { "\($0.id.uuidString).pkdrawing" })
@@ -2037,6 +2171,7 @@ final class DraftStore: ObservableObject {
         let pDir = pdfsDir
         let dDir = drawingsDir
         let bDir = baseDir
+        let activeIds = drafts.filter { !$0.isTrashed }.map(\.id)
 
         ioQueue.async {
             let localFM = FileManager.default
@@ -2080,27 +2215,25 @@ final class DraftStore: ObservableObject {
             if let onDiskCleared {
                 DispatchQueue.main.async { onDiskCleared() }
             }
-        }
-
-        let activeIds = drafts.filter { !$0.isTrashed }.map(\.id)
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            var rebuilt = 0
-            for draftId in activeIds {
-                guard let latest = self.draft(for: draftId), !latest.isTrashed else { continue }
-                let drawing: PKDrawing
-                if latest.kind == .pagedPDF, let firstPage = latest.pages.first {
-                    drawing = self.loadPageDrawing(draftId: latest.id, pageId: firstPage.id)
-                } else if latest.kind == .document {
-                    drawing = PKDrawing()
-                } else {
-                    drawing = self.loadDrawing(for: latest.id)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                var rebuilt = 0
+                for draftId in activeIds {
+                    guard let latest = self.draft(for: draftId), !latest.isTrashed else { continue }
+                    let drawing: PKDrawing
+                    if latest.kind == .pagedPDF, let firstPage = latest.pages.first {
+                        drawing = self.loadPageDrawing(draftId: latest.id, pageId: firstPage.id)
+                    } else if latest.kind == .document {
+                        drawing = PKDrawing()
+                    } else {
+                        drawing = self.loadDrawing(for: latest.id)
+                    }
+                    self.regenerateThumbnail(for: latest, drawing: drawing, force: true)
+                    rebuilt += 1
+                    await Task.yield()
                 }
-                self.regenerateThumbnail(for: latest, drawing: drawing, force: true)
-                rebuilt += 1
-                await Task.yield()
+                DiagnosticsService.log(.feature, level: .info, source: "DraftStore", "已清理磁盘缓存与孤儿文件，并异步重建 \(rebuilt) 份缩略图")
             }
-            DiagnosticsService.log(.feature, level: .info, source: "DraftStore", "已清理磁盘缓存与孤儿文件，并异步重建 \(rebuilt) 份缩略图")
         }
     }
 
@@ -2141,9 +2274,9 @@ final class DraftStore: ObservableObject {
         importPDFAsCanvas: Bool = false
     ) async throws -> (message: String, createdDraftId: UUID?) {
         let ext = url.pathExtension.lowercased()
-        let isOffice = ["docx", "doc", "rtf", "rtfd", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm"].contains(ext)
+        let isOffice = ["docx", "doc", "rtf", "rtfd", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm", "wps", "et", "dps"].contains(ext)
         if isOffice || (ext == "pdf" && importPDFAsCanvas) {
-            guard let staged = stageFileToSandbox(url) else {
+            guard let staged = await stageFileToSandboxAsync(url) else {
                 throw NSError(domain: "InkNote", code: 4, userInfo: [NSLocalizedDescriptionKey: incomingErrorMessage ?? "无法读取所选文档"])
             }
             let newDraft = createDraft(kind: .infinite, title: staged.displayName)
@@ -2306,7 +2439,7 @@ final class DraftStore: ObservableObject {
             regenerateThumbnail(for: draft, drawing: PKDrawing())
             return ("已将图片导入为新草稿「\(baseName)」", draft.id)
 
-        } else if ["docx", "doc", "rtf", "rtfd", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm"].contains(ext) {
+        } else if ["docx", "doc", "rtf", "rtfd", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm", "wps", "et", "dps"].contains(ext) {
             let storedName = "\(UUID().uuidString).\(ext)"
             let dest = fileURL(named: storedName)
             try fm.copyItem(at: readableURL, to: dest)

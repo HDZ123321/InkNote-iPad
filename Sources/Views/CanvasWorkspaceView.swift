@@ -191,6 +191,7 @@ struct CanvasWorkspaceView: View {
     @State private var undoTimeline: [UndoTimelineKind] = []
     @State private var redoTimeline: [UndoTimelineKind] = []
     @State private var isReplayingObjectHistory: Bool = false
+    @State private var programmaticDrawingChangeDepth: Int = 0
     @State private var deferredMediaCleanups: Set<String> = []
     @State private var deferredFileCardCleanups: Set<String> = []
 
@@ -261,7 +262,11 @@ struct CanvasWorkspaceView: View {
                 undoTimeline.remove(at: lastIdx)
             }
             redoTimeline.append(.drawing)
+            programmaticDrawingChangeDepth += 1
             canvasController.undo()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                programmaticDrawingChangeDepth = max(0, programmaticDrawingChangeDepth - 1)
+            }
             triggerLightHaptic()
         }
     }
@@ -296,7 +301,11 @@ struct CanvasWorkspaceView: View {
                 redoTimeline.remove(at: lastIdx)
             }
             undoTimeline.append(.drawing)
+            programmaticDrawingChangeDepth += 1
             canvasController.redo()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                programmaticDrawingChangeDepth = max(0, programmaticDrawingChangeDepth - 1)
+            }
             triggerLightHaptic()
         }
     }
@@ -485,6 +494,7 @@ struct CanvasWorkspaceView: View {
                 Button("清空手写", role: .destructive) {
                     canvasController.clearDrawing { empty in
                         drawing = empty
+                        hasDirtyDrawing = true
                         store.saveDrawing(empty, for: draftId)
                     }
                 }
@@ -602,6 +612,18 @@ struct CanvasWorkspaceView: View {
         canvasController.onViewportCenterChanged = { pt in
             store.activeViewportCenter = pt
         }
+        store.activeWorkspaceReferencedFilesProvider = {
+            var refs = Set<String>()
+            for snap in objectUndoStack {
+                for img in snap.imageItems { refs.insert(img.fileName) }
+                for card in snap.fileCardItems { refs.insert(card.fileName) }
+            }
+            for snap in objectRedoStack {
+                for img in snap.imageItems { refs.insert(img.fileName) }
+                for card in snap.fileCardItems { refs.insert(card.fileName) }
+            }
+            return refs
+        }
         let shouldShowRuler = store.settings.showRulerTool
         DispatchQueue.main.async {
             canvasController.setSystemRulerActive(shouldShowRuler)
@@ -675,6 +697,7 @@ struct CanvasWorkspaceView: View {
         stopAndPersistAudioIfNeeded(for: draftId)
         flushDeferredAssetCleanups()
         clearUnifiedHistory()
+        store.activeWorkspaceReferencedFilesProvider = nil
         DiagnosticsService.shared.setActiveContext("首页")
         if !hasAlreadyExitedWorkspace {
             flushViewportAndDrawingNow(for: draftId)
@@ -770,9 +793,11 @@ struct CanvasWorkspaceView: View {
                 },
                 onDrawingChanged: { updatedDrawing in
                     hasDirtyDrawing = true
-                    undoTimeline.append(.drawing)
-                    if undoTimeline.count > 90 { undoTimeline.removeFirst(undoTimeline.count - 90) }
-                    redoTimeline.removeAll()
+                    if programmaticDrawingChangeDepth == 0 {
+                        undoTimeline.append(.drawing)
+                        if undoTimeline.count > 90 { undoTimeline.removeFirst(undoTimeline.count - 90) }
+                        redoTimeline.removeAll()
+                    }
                     store.saveDrawing(updatedDrawing, for: draftId)
                 },
                 onViewportStateChanged: { center, scale in
@@ -807,6 +832,7 @@ struct CanvasWorkspaceView: View {
                             showHandwritingToast("轻捏切换为临时橡皮擦")
                         }
                     } else {
+                        quickWheelAnchor = nil
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
                             closeAllTopPopovers()
                             showQuickWheel.toggle()
@@ -821,12 +847,15 @@ struct CanvasWorkspaceView: View {
                         canvasLongPressContext = CanvasLongPressContext(screenPoint: screenPt, canvasPoint: canvasPt)
                     }
                 },
-                onCanvasExpanded: { updatedDraft, shiftedDrawing in
-                    let oldDraft = currentDraft
-                    let dx = (updatedDraft.lastViewportCenterX ?? 0) - (oldDraft.lastViewportCenterX ?? 0)
-                    let dy = (updatedDraft.lastViewportCenterY ?? 0) - (oldDraft.lastViewportCenterY ?? 0)
-                    if dx != 0 || dy != 0 {
-                        store.shiftPersistedViewport(for: draftId, dx: dx, dy: dy)
+                onCanvasExpanded: { updatedDraft, shiftedDrawing, shiftDelta in
+                    if shiftDelta.x != 0 || shiftDelta.y != 0 {
+                        store.shiftPersistedViewport(for: draftId, dx: Double(shiftDelta.x), dy: Double(shiftDelta.y))
+                        if let activeCenter = store.activeViewportCenter {
+                            store.activeViewportCenter = CGPoint(x: activeCenter.x + shiftDelta.x, y: activeCenter.y + shiftDelta.y)
+                        }
+                        if let lassoRect = lastLassoWorldRect {
+                            lastLassoWorldRect = lassoRect.offsetBy(dx: shiftDelta.x, dy: shiftDelta.y)
+                        }
                     }
                     store.updateDraft(updatedDraft, bumpDate: false, preserveViewport: false)
                     if let shiftedDrawing {
@@ -930,6 +959,9 @@ struct CanvasWorkspaceView: View {
                     },
                     onRasterizeToImage: { subDrawing, bounds in
                         rasterizeLassoToImage(subDrawing: subDrawing, bounds: bounds)
+                    },
+                    onCopySnapshot: { subDrawing, bounds in
+                        copyLassoSnapshotToClipboard(subDrawing: subDrawing, bounds: bounds)
                     },
                     onDeleteStrokes: { indices in
                         applyLassoDelete(indices: indices)
@@ -1061,7 +1093,7 @@ struct CanvasWorkspaceView: View {
                                         slides: currentDraft.bookmarks,
                                         currentSlideIndex: $currentPPTSlideIndex,
                                         isLaserActive: activeTool == .laser,
-                                        disableBareShortcuts: isTextInputModalOpen,
+                                        disableBareShortcuts: isTextInputModalOpen || isAnyTextInputFirstResponder,
                                         onGoToSlide: { idx in
                                             if idx >= 0 && idx < currentDraft.bookmarks.count {
                                                 canvasController.zoomTo(bookmark: currentDraft.bookmarks[idx])
@@ -1076,6 +1108,9 @@ struct CanvasWorkspaceView: View {
                                         },
                                         onToggleLaser: {
                                             selectTool(activeTool == .laser ? previousPenTool : .laser)
+                                        },
+                                        onToggleQuickPen: {
+                                            selectTool(previousPenTool)
                                         },
                                         onExit: {
                                             withAnimation(.snappy) { isPPTMode = false }
@@ -1116,6 +1151,7 @@ struct CanvasWorkspaceView: View {
                                             slides: currentDraft.bookmarks,
                                             currentSlideIndex: $currentPPTSlideIndex,
                                             isLaserActive: activeTool == .laser,
+                                            disableBareShortcuts: isTextInputModalOpen || isAnyTextInputFirstResponder,
                                             onGoToSlide: { idx in
                                                 if idx >= 0 && idx < currentDraft.bookmarks.count {
                                                     canvasController.zoomTo(bookmark: currentDraft.bookmarks[idx])
@@ -1130,6 +1166,9 @@ struct CanvasWorkspaceView: View {
                                             },
                                             onToggleLaser: {
                                                 selectTool(activeTool == .laser ? previousPenTool : .laser)
+                                            },
+                                            onToggleQuickPen: {
+                                                selectTool(previousPenTool)
                                             },
                                             onExit: {
                                                 withAnimation(.snappy) { isPPTMode = false }
@@ -1339,6 +1378,15 @@ struct CanvasWorkspaceView: View {
                                     }
                                 ),
                                 favoritePresets: store.settings.favoritePenPresets,
+                                persistedRecentColors: store.settings.recentCustomPenColors,
+                                onAddRecentColor: { hex in
+                                    store.settings.recentCustomPenColors.removeAll { $0.caseInsensitiveCompare(hex) == .orderedSame }
+                                    store.settings.recentCustomPenColors.insert(hex, at: 0)
+                                    if store.settings.recentCustomPenColors.count > 6 {
+                                        store.settings.recentCustomPenColors.removeLast()
+                                    }
+                                    store.saveSettings()
+                                },
                                 onSaveFavoritePreset: { preset in
                                     if store.settings.favoritePenPresets.count < 4 {
                                         store.settings.favoritePenPresets.append(preset)
@@ -1902,6 +1950,8 @@ struct CanvasWorkspaceView: View {
                 raw = CGPoint(x: containerSize.width / 2, y: bottomSafeY - 64)
             } else if barsShareHorizontalEdge(.bottom) {
                 raw = CGPoint(x: 16 + size.width / 2, y: bottomSafeY)
+            } else if rightDockEdge == .bottom && !isDraggingRightBar {
+                raw = CGPoint(x: 16 + size.width / 2, y: bottomSafeY)
             } else {
                 raw = CGPoint(x: containerSize.width / 2, y: bottomSafeY)
             }
@@ -1937,6 +1987,8 @@ struct CanvasWorkspaceView: View {
             if barsShareHorizontalEdge(.bottom) && !horizontalBarsFitSideBySide(in: containerSize) {
                 raw = CGPoint(x: containerSize.width / 2, y: bottomSafeY)
             } else if barsShareHorizontalEdge(.bottom) {
+                raw = CGPoint(x: containerSize.width - 16 - size.width / 2, y: bottomSafeY)
+            } else if store.settings.showPenBox && leftDockEdge == .bottom && !isDraggingLeftBar {
                 raw = CGPoint(x: containerSize.width - 16 - size.width / 2, y: bottomSafeY)
             } else {
                 raw = CGPoint(x: containerSize.width / 2, y: bottomSafeY)
@@ -2350,14 +2402,24 @@ struct CanvasWorkspaceView: View {
         let spacing: CGFloat = btnSide >= 40 ? 4 : 2
         let layout = isVertical ? AnyLayout(VStackLayout(spacing: spacing)) : AnyLayout(HStackLayout(spacing: spacing))
 
-        return layout {
-            // Subtle Visual Drag Handle Indicator
-            Image(systemName: isVertical ? "ellipsis" : "circle.grid.2x3.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.secondary.opacity(0.75))
-                .frame(width: isVertical ? btnSide : 24, height: isVertical ? 22 : btnSide)
-                .background(Color.primary.opacity(0.05), in: Capsule())
-                .help("长按此处直接拖到屏幕四边或任意位置")
+        let content = layout {
+            // Subtle Visual Drag Handle Indicator (Tap to collapse into compact floating orb; long-press to dock!)
+            Button {
+                triggerLightHaptic()
+                withAnimation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion)) {
+                    closeAllTopPopovers()
+                    isLeftBarCollapsed = true
+                }
+            } label: {
+                Image(systemName: isVertical ? "ellipsis" : "circle.grid.2x3.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary.opacity(0.75))
+                    .frame(width: isVertical ? btnSide : 24, height: isVertical ? 22 : btnSide)
+                    .background(Color.primary.opacity(0.05), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("轻点收起为悬浮球；长按拖到屏幕四边或任意位置")
 
             ForEach(CanvasToolKind.allCases) { tool in
                 let isAdjustable = [.pen, .fountainPen, .pencil, .highlighter, .eraser].contains(tool)
@@ -2428,16 +2490,18 @@ struct CanvasWorkspaceView: View {
                 Divider().frame(height: 22).padding(.horizontal, 1)
             }
 
-            // Quick 1-Tap Favorite Ink Color Dots on Wide iPad Screens (saves 2 taps per color switch!)
-            if !isVertical && containerSize.width >= 1080 {
+            // Quick 1-Tap Favorite Ink Color Dots (wide horizontal OR tall vertical side-dock!)
+            if (!isVertical && containerSize.width >= 1080) || (isVertical && containerSize.height >= 640) {
                 let isHighlighterActive = (activeTool == .highlighter)
+                let quickLimit = isVertical ? 3 : 4
                 let quickColors: [String] = isHighlighterActive
-                    ? ["#FFCC00", "#FF9500", "#34C759", "#5AC8FA"]
-                    : (store.settings.favoriteInkColors.isEmpty
+                    ? Array(["#FFCC00", "#FF9500", "#34C759", "#5AC8FA"].prefix(quickLimit))
+                    : Array((store.settings.favoriteInkColors.isEmpty
                         ? ["#1C1C1E", "#007AFF", "#FF3B30", "#34C759"]
-                        : Array(store.settings.favoriteInkColors.prefix(4)))
+                        : store.settings.favoriteInkColors).prefix(quickLimit))
+                let colorLayout = isVertical ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
 
-                HStack(spacing: 4) {
+                colorLayout {
                     ForEach(quickColors, id: \.self) { hex in
                         let isSelectedColor = (selectedColorHex.uppercased() == hex.uppercased())
                         Button {
@@ -2454,14 +2518,15 @@ struct CanvasWorkspaceView: View {
                                 size: isSelectedColor ? 19 : 16,
                                 isSelected: isSelectedColor
                             )
-                            .frame(width: 26, height: btnSide)
+                            .frame(width: isVertical ? btnSide : 26, height: isVertical ? 26 : btnSide)
                             .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .help("一键切换常用笔色")
                     }
                 }
-                .padding(.horizontal, 2)
+                .padding(.horizontal, isVertical ? 0 : 2)
+                .padding(.vertical, isVertical ? 2 : 0)
             }
 
             // Active Color Swatch Button (Crystal Glass Ink Bead)
@@ -2506,6 +2571,17 @@ struct CanvasWorkspaceView: View {
         }
         .padding(.horizontal, isVertical ? 6 : (containerSize.width >= 1180 ? 12 : 8))
         .padding(.vertical, isVertical ? 10 : 6)
+
+        return Group {
+            if !isVertical && containerSize.width < 520 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    content
+                }
+                .frame(maxWidth: max(220, containerSize.width - 28))
+            } else {
+                content
+            }
+        }
         .background(
             GeometryReader { barGeo in
                 Color.clear
@@ -2525,14 +2601,24 @@ struct CanvasWorkspaceView: View {
         let spacing: CGFloat = isVertical ? 2 : (containerSize.width >= 1180 ? 3 : 1.5)
         let layout = isVertical ? AnyLayout(VStackLayout(spacing: spacing)) : AnyLayout(HStackLayout(spacing: spacing))
 
-        return layout {
-            // Subtle Visual Drag Handle Indicator
-            Image(systemName: isVertical ? "ellipsis" : "circle.grid.2x3.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.secondary.opacity(0.75))
-                .frame(width: isVertical ? btnSide : 24, height: isVertical ? 20 : btnSide)
-                .background(Color.primary.opacity(0.05), in: Capsule())
-                .help("长按导航栏直接拖到屏幕四边或任意位置")
+        let content = layout {
+            // Subtle Visual Drag Handle Indicator (Tap to collapse into floating orb; long-press to dock!)
+            Button {
+                triggerLightHaptic()
+                withAnimation(InkMotion.adaptive(InkMotion.drawer, reduceMotion: reduceMotion)) {
+                    closeAllTopPopovers()
+                    isRightBarCollapsed = true
+                }
+            } label: {
+                Image(systemName: isVertical ? "ellipsis" : "circle.grid.2x3.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary.opacity(0.75))
+                    .frame(width: isVertical ? btnSide : 24, height: isVertical ? 20 : btnSide)
+                    .background(Color.primary.opacity(0.05), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("轻点收起为悬浮球；长按拖到屏幕四边或任意位置")
 
             // Back to Home Gallery
             capsuleIconButton(icon: "chevron.left", isActive: false, size: btnSide, fontSize: iconFontSize, help: "返回草稿库") {
@@ -2842,7 +2928,7 @@ struct CanvasWorkspaceView: View {
                             Label("全部重新遮挡", systemImage: "eye.slash")
                         }
                         Button(role: .destructive) {
-                            store.mutateDraft(id: draftId) { copy in
+                            mutateDraftWithUndo(id: draftId) { copy in
                                 copy.tapeItems.removeAll()
                             }
                         } label: {
@@ -2860,6 +2946,12 @@ struct CanvasWorkspaceView: View {
                 }
 
                 Button {
+                    exportPNG()
+                } label: {
+                    Label("导出高清 PNG 长图", systemImage: "photo")
+                }
+
+                Button {
                     exportMarkdown()
                 } label: {
                     Label("导出 Markdown (.md)", systemImage: "doc.plaintext")
@@ -2870,6 +2962,11 @@ struct CanvasWorkspaceView: View {
                 Button {
                     store.settings.showRulerTool.toggle()
                     store.saveSettings()
+                    let active = store.settings.showRulerTool
+                    if active && [.select, .lasso, .laser].contains(activeTool) {
+                        selectTool(previousPenTool)
+                    }
+                    canvasController.setSystemRulerActive(active)
                 } label: {
                     Label(store.settings.showRulerTool ? "隐藏标尺" : "显示画布标尺", systemImage: "ruler")
                 }
@@ -2943,6 +3040,17 @@ struct CanvasWorkspaceView: View {
         }
         .padding(.horizontal, isVertical ? 6 : (containerSize.width >= 1180 ? 12 : 8))
         .padding(.vertical, isVertical ? 10 : 6)
+
+        return Group {
+            if !isVertical && containerSize.width < 560 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    content
+                }
+                .frame(maxWidth: max(220, containerSize.width - 28))
+            } else {
+                content
+            }
+        }
         .background(
             GeometryReader { barGeo in
                 Color.clear
@@ -3147,14 +3255,14 @@ struct CanvasWorkspaceView: View {
                 return
             }
             var didInsertRasterPages = false
-            store.mutateDraft(id: targetDraftId) { copy in
+            mutateDraftWithUndo(id: targetDraftId) { copy in
                 if copy.imageItems.contains(where: { !existingImageIds.contains($0.id) }) {
                     didInsertRasterPages = true
                     copy.fileCardItems.removeAll { $0.id == card.id }
                 }
             }
             if didInsertRasterPages {
-                store.cleanupFileCardIfUnreferenced(card.fileName)
+                deferredFileCardCleanups.insert(card.fileName)
             }
             isPastingFile = false
             showHandwritingToast(msg)
@@ -3192,6 +3300,7 @@ struct CanvasWorkspaceView: View {
     private func commitDrawingUpdate(_ updated: PKDrawing) {
         canvasController.replaceDrawing(updated) { committed in
             drawing = committed
+            hasDirtyDrawing = true
             store.saveDrawing(committed, for: draftId)
         }
     }
@@ -3269,7 +3378,7 @@ struct CanvasWorkspaceView: View {
                 showHandwritingToast("未识别到文字内容")
                 return
             }
-            store.mutateDraft(id: targetDraftId) { copy in
+            mutateDraftWithUndo(id: targetDraftId) { copy in
                 copy.textItems.append(
                     CanvasTextItem(
                         text: clean,
@@ -3653,17 +3762,54 @@ struct CanvasWorkspaceView: View {
             || showAIAssistant
     }
 
+    /// Detects whether any UIKit text input (`UITextField` / `UITextView`, excluding `PKCanvasView`) currently owns keyboard focus.
+    private var isAnyTextInputFirstResponder: Bool {
+        func findFirstResponder(in view: UIView) -> UIView? {
+            if view.isFirstResponder { return view }
+            for sub in view.subviews {
+                if let found = findFirstResponder(in: sub) { return found }
+            }
+            return nil
+        }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        for scene in scenes {
+            for window in scene.windows where window.isKeyWindow {
+                if let responder = findFirstResponder(in: window),
+                   !(responder is PKCanvasView),
+                   (responder is UITextField || responder is UITextView || responder is UITextInput) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func copyLassoSnapshotToClipboard(subDrawing: PKDrawing, bounds: CGRect) {
+        let img = canvasController.captureCanvasRegionImage(
+            bounds,
+            fallbackDrawing: subDrawing,
+            backgroundColor: currentDraft.canvasTheme.uiColor
+        )
+        guard let img else {
+            showHandwritingToast("无法截取选中区域")
+            return
+        }
+        UIPasteboard.general.image = img
+        triggerLightHaptic()
+        showHandwritingToast("已拷贝高清截图到剪贴板")
+    }
+
     /// Invisible native iPad hardware keyboard command layer (Magic Keyboard / Smart Keyboard Folio).
     private var iPadKeyboardShortcutsLayer: some View {
         ZStack {
             if !isTextInputModalOpen {
                 Button("") {
-                    guard canPerformUnifiedUndo else { return }
+                    guard !isAnyTextInputFirstResponder, canPerformUnifiedUndo else { return }
                     performUnifiedUndo()
                 }
                 .keyboardShortcut("z", modifiers: .command)
                 Button("") {
-                    guard canPerformUnifiedRedo else { return }
+                    guard !isAnyTextInputFirstResponder, canPerformUnifiedRedo else { return }
                     performUnifiedRedo()
                 }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
@@ -4444,7 +4590,7 @@ struct CanvasWorkspaceView: View {
         txn.disablesAnimations = true
         withTransaction(txn) {
             selectTool(.select)
-            store.mutateDraft(id: draftId) { copy in
+            mutateDraftWithUndo(id: draftId) { copy in
                 copy.textItems.append(
                     CanvasTextItem(
                         text: text,
@@ -4543,7 +4689,7 @@ struct CanvasWorkspaceView: View {
         txn.disablesAnimations = true
         withTransaction(txn) {
             selectTool(.select)
-            store.mutateDraft(id: draftId) { copy in
+            mutateDraftWithUndo(id: draftId) { copy in
                 copy.textItems.append(contentsOf: newItems)
             }
         }
@@ -4561,7 +4707,7 @@ struct CanvasWorkspaceView: View {
         txn.disablesAnimations = true
         withTransaction(txn) {
             selectTool(.select)
-            store.mutateDraft(id: draftId) { copy in
+            mutateDraftWithUndo(id: draftId) { copy in
                 copy.mindMaps.append(MindMapCanvasItem.defaultMap(at: Double(center.x - 220), y: Double(center.y - 120)))
             }
         }
@@ -4583,7 +4729,7 @@ struct CanvasWorkspaceView: View {
             txn.disablesAnimations = true
             withTransaction(txn) {
                 selectTool(.select)
-                store.mutateDraft(id: targetDraftId) { copy in
+                mutateDraftWithUndo(id: targetDraftId) { copy in
                     copy.mindMaps.append(builtMap)
                 }
             }
@@ -4600,7 +4746,7 @@ struct CanvasWorkspaceView: View {
     private func insertTapeItem(at point: CGPoint? = nil) {
         let center = point ?? canvasController.currentViewportCenter()
         let palette = ["#FFCC00", "#FF9500", "#5AC8FA", "#A7F3D0", "#FBCFE8"]
-        store.mutateDraft(id: draftId) { copy in
+        mutateDraftWithUndo(id: draftId) { copy in
             let color = palette[copy.tapeItems.count % palette.count]
             copy.tapeItems.append(
                 CanvasTapeItem(
@@ -4617,7 +4763,7 @@ struct CanvasWorkspaceView: View {
     }
 
     private func setAllTapes(revealed: Bool) {
-        store.mutateDraft(id: draftId, bumpDate: false) { copy in
+        mutateDraftWithUndo(id: draftId) { copy in
             for idx in copy.tapeItems.indices {
                 copy.tapeItems[idx].isRevealed = revealed
             }
@@ -4626,7 +4772,7 @@ struct CanvasWorkspaceView: View {
 
     private func insertShapeItem(kind: CanvasShapeKind, at point: CGPoint? = nil) {
         let center = point ?? canvasController.currentViewportCenter()
-        store.mutateDraft(id: draftId) { copy in
+        mutateDraftWithUndo(id: draftId) { copy in
             copy.shapeItems.append(
                 CanvasShapeItem(
                     kind: kind,
@@ -4658,7 +4804,7 @@ struct CanvasWorkspaceView: View {
         let colCount = max(2, resolvedRows.map(\.count).max() ?? 3)
         let smartColW: Double = colCount >= 5 ? 128 : (colCount == 4 ? 142 : 156)
         let totalW = Double(colCount) * smartColW
-        store.mutateDraft(id: draftId) { copy in
+        mutateDraftWithUndo(id: draftId) { copy in
             copy.tableItems.append(
                 CanvasTableItem(
                     x: Double(center.x) - totalW * 0.5,
@@ -4674,7 +4820,7 @@ struct CanvasWorkspaceView: View {
 
     private func insertStickerItem(text: String, symbol: String?, colorHex: String, isBadge: Bool, at point: CGPoint? = nil) {
         let center = point ?? canvasController.currentViewportCenter()
-        store.mutateDraft(id: draftId) { copy in
+        mutateDraftWithUndo(id: draftId) { copy in
             copy.stickerItems.append(
                 CanvasStickerItem(
                     text: text,
@@ -4693,7 +4839,7 @@ struct CanvasWorkspaceView: View {
         let center = point ?? canvasController.currentViewportCenter()
         let clean = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        store.mutateDraft(id: draftId) { copy in
+        mutateDraftWithUndo(id: draftId) { copy in
             copy.webCardItems.append(
                 CanvasWebCardItem(
                     title: clean.replacingOccurrences(of: "https://", with: ""),
@@ -4739,7 +4885,7 @@ struct CanvasWorkspaceView: View {
         txn.disablesAnimations = true
         withTransaction(txn) {
             selectTool(.select)
-            store.mutateDraft(id: draftId) { copy in
+            mutateDraftWithUndo(id: draftId) { copy in
                 copy.formulaItems.append(
                     CanvasFormulaItem(
                         formula: resolved,
@@ -4873,17 +5019,15 @@ struct CanvasWorkspaceView: View {
         showHandwritingToast("正在生成高清 PDF...")
         trackWorkspaceTask {
             do {
-                let url = try await Task.detached(priority: .userInitiated) {
-                    try ExportService.exportPDF(
-                        draft: snapshot,
-                        drawing: liveDrawing,
-                        loadImage: { fileName in
-                            guard let fileURL = frozenURLMap[fileName],
-                                  let data = try? Data(contentsOf: fileURL) else { return nil }
-                            return UIImage(data: data)
-                        }
-                    )
-                }.value
+                let url = try await ExportService.exportPDFAsync(
+                    draft: snapshot,
+                    drawing: liveDrawing,
+                    loadImage: { fileName in
+                        guard let fileURL = frozenURLMap[fileName],
+                              let data = try? Data(contentsOf: fileURL) else { return nil }
+                        return UIImage(data: data)
+                    }
+                )
                 guard !Task.isCancelled, draftId == targetDraftId else { return }
                 DiagnosticsService.log(.feature, level: .info, source: "CanvasExport", "导出 PDF 成功: \(url.lastPathComponent)")
                 shareFile = ShareableFile(url: url)
@@ -4891,6 +5035,38 @@ struct CanvasWorkspaceView: View {
                 guard !Task.isCancelled, draftId == targetDraftId else { return }
                 DiagnosticsService.log(.error, level: .error, source: "CanvasExport", "导出 PDF 失败: \(error.localizedDescription)")
                 alertMessage = "导出 PDF 失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func exportPNG() {
+        let snapshot = currentDraft
+        let liveDrawing = canvasController.canvasView?.drawing ?? drawing
+        let targetDraftId = draftId
+        var mediaURLMap: [String: URL] = [:]
+        for item in snapshot.imageItems {
+            mediaURLMap[item.fileName] = store.mediaURL(named: item.fileName)
+        }
+        let frozenURLMap = mediaURLMap
+        showHandwritingToast("正在生成高清 PNG 长图...")
+        trackWorkspaceTask {
+            do {
+                let url = try await ExportService.exportPNGAsync(
+                    draft: snapshot,
+                    drawing: liveDrawing,
+                    loadImage: { fileName in
+                        guard let fileURL = frozenURLMap[fileName],
+                              let data = try? Data(contentsOf: fileURL) else { return nil }
+                        return UIImage(data: data)
+                    }
+                )
+                guard !Task.isCancelled, draftId == targetDraftId else { return }
+                DiagnosticsService.log(.feature, level: .info, source: "CanvasExport", "导出 PNG 成功: \(url.lastPathComponent)")
+                shareFile = ShareableFile(url: url)
+            } catch {
+                guard !Task.isCancelled, draftId == targetDraftId else { return }
+                DiagnosticsService.log(.error, level: .error, source: "CanvasExport", "导出 PNG 失败: \(error.localizedDescription)")
+                alertMessage = "导出 PNG 失败：\(error.localizedDescription)"
             }
         }
     }

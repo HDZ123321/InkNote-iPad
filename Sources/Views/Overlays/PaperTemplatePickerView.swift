@@ -56,7 +56,7 @@ struct PaperTemplatePickerView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                HStack(spacing: 10) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 52), spacing: 8)], spacing: 8) {
                     ForEach(CanvasTheme.allCases) { theme in
                         let active = (currentTheme == theme)
                         Button {
@@ -144,7 +144,7 @@ struct PaperTemplatePickerView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
             } else {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 12) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 76, maximum: 98), spacing: 10)], spacing: 12) {
                     ForEach(displayedStyles) { style in
                         let isSelected = (currentStyle == style)
                         let isFav = store.settings.favoritePaperStyles.contains(style)

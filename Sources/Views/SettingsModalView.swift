@@ -25,8 +25,8 @@ struct SettingsModalView: View {
     @State private var navigationPath: [SettingsDestination] = []
 
     private var appVersionDisplayString: String {
-        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "42"
+        let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.3.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "43"
         return "\(marketing) (Build \(build))"
     }
 
@@ -474,24 +474,36 @@ struct SettingsModalView: View {
 
                     glassToggleRow(
                         "棱镜色散光边",
-                        subtitle: "在玻璃双层倒角边缘呈现细微的 RGB 棱镜色散与双高光反射",
+                        subtitle: glassConfig.powerSavingActive
+                            ? "节能保护生效中，已自动暂停棱镜色散"
+                            : "在玻璃双层倒角边缘呈现细微的 RGB 棱镜色散与双高光反射",
                         isOn: settingBinding(\.glassChromaticRim),
                         tint: .cyan
                     )
+                    .disabled(glassConfig.powerSavingActive)
+                    .opacity(glassConfig.powerSavingActive ? 0.55 : 1.0)
 
                     glassToggleRow(
                         "动态倾斜高光（陀螺仪光轴）",
-                        subtitle: "轻晃 iPad 时玻璃高光与彩虹色散随真实重力光轴丝滑流转（后台零耗电）",
+                        subtitle: glassConfig.powerSavingActive
+                            ? "节能保护生效中，已自动暂停陀螺仪光轴"
+                            : "轻晃 iPad 时玻璃高光与彩虹色散随真实重力光轴丝滑流转（后台零耗电）",
                         isOn: settingBinding(\.glassMotionTiltHighlight),
                         tint: .indigo
                     )
+                    .disabled(glassConfig.powerSavingActive)
+                    .opacity(glassConfig.powerSavingActive ? 0.55 : 1.0)
 
                     glassToggleRow(
                         "触控内发光与液态透镜物理",
-                        subtitle: "开启按钮按压内发光、滑块与开关光学膨胀透镜、浮窗果冻牵引弹性",
+                        subtitle: glassConfig.powerSavingActive
+                            ? "节能保护生效中，已自动降载物理透镜特效"
+                            : "开启按钮按压内发光、滑块与开关光学膨胀透镜、浮窗果冻牵引弹性",
                         isOn: settingBinding(\.glassInteractivePhysics),
                         tint: .blue
                     )
+                    .disabled(glassConfig.powerSavingActive)
+                    .opacity(glassConfig.powerSavingActive ? 0.55 : 1.0)
 
                     LiquidGlassLivePreviewStage()
                         .padding(.vertical, 4)
@@ -1122,6 +1134,14 @@ struct SettingsModalView: View {
 
         case .whatsNew:
             Form {
+                Section("InkNote 5.3.0 万倍体验精雕与全链路无死角升级") {
+                    Label("画布拖拽、缩放与笔迹大进化：全卡片/导图/胶带统一切换原生 UIKit 手势且支持双指捏合让权，无限画布低倍缩放直达 0.06x 且拖拽零漂移，新增智能邻居对齐吸附、套索一键拷贝截图、一键高清 PNG 长图导出与竖排停靠快捷色点", systemImage: "sparkles.rectangle.stack.fill")
+                    Label("豆包网页后端与矢量数学再突破：引入回合节点印记彻底杜绝虚拟列表回收漏抓回复，代码块与行内代码无损直通，表格竖线智能转义；原生公式引擎支持单字符简写 \\frac12/\\sqrt25、\\big/\\Bigg 定界符、\\dfrac/\\tfrac 尺寸与键盘避让", systemImage: "function")
+                    Label("首页、PDF 与 Markdown 编辑器深度升级：首页支持 iPad 外部拖拽导入、多选批量导入、秒出缩略图与非阻塞玻璃轻提示；分页 PDF 旋转同步旋转笔迹并记住上次阅读页码、新增双指轻点撤销与底部连续页码滑轨；Markdown 文稿新增横屏实时分栏预览与原生 ⌘Z 撤销栈", systemImage: "doc.richtext.fill")
+                    Label("学习工具箱与底层稳定性全面打磨：科学计算器修复一元负号并新增公式实时预览、公式模板卡片矢量直显、闪卡新增左右滑动练习与 FIFO 掌握度持久化、录音进度条拖拽防卡顿、未选中 Office/PDF 卡片零 WebView 内存占用且支持 Apple Pencil 穿透涂写", systemImage: "bolt.shield.fill")
+                }
+                .listRowBackground(glassRowFill)
+
                 Section("InkNote 5.2.0 全链路百倍流畅度与体验大升级") {
                     Label("120Hz 旗舰画布与全对象统一时间线撤销：新增画布对象+笔迹统一撤销/重做时间线（支持 ⌘Z / ⌘⇧Z 与 Pencil Pro 轻捏轮盘重做），视口独立持久化零重绘、离屏视口裁剪、卡片无卡顿实时滑块预览与非选中首帧拖拽零回弹", systemImage: "bolt.shield.fill")
                     Label("PDF 编辑器与 Markdown 文稿全面焕新：彻底修复深色模式白底 PDF 黑墨隐形、后台共享文档零卡顿秒开、放大 1.65x+ 动态超分重渲染、每页独立撤销栈与旋转页支持；文稿编辑器升级中文拼音 IME 零打断内核、大纲点击直达、光标处插入与交互式待办勾选", systemImage: "doc.richtext.fill")

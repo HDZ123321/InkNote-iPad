@@ -33,7 +33,7 @@ struct InkNoteApp: App {
                         return
                     }
                     DiagnosticsService.log(.feature, level: .info, source: "AppURL", "收到外部文件分享: \(url.lastPathComponent)")
-                    store.stageIncomingSharedFile(url)
+                    store.stageIncomingSharedFileAsync(url)
                 }
                 .onAppear {
                     DiagnosticsService.shared.start(settings: store.settings)

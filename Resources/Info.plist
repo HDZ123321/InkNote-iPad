@@ -222,6 +222,42 @@
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.data</string>
+				<string>public.presentation</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Microsoft PowerPoint 97-2003 Presentation</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.microsoft.powerpoint.ppt</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>ppt</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.spreadsheet</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Microsoft Excel 97-2003 Spreadsheet</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.microsoft.excel.xls</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>xls</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
 			</array>
 			<key>UTTypeDescription</key>
 			<string>WPS Writer Document</string>
@@ -232,6 +268,60 @@
 				<key>public.filename-extension</key>
 				<array>
 					<string>wps</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.spreadsheet</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>WPS Spreadsheets Workbook</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.kingsoft.wpsoffice.et</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>et</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.presentation</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>WPS Presentation Document</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.kingsoft.wpsoffice.dps</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>dps</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.composite-content</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Apple Pages Document</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.apple.iwork.pages.sffpages</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>pages</string>
 				</array>
 			</dict>
 		</dict>

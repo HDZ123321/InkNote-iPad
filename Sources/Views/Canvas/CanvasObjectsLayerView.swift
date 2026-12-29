@@ -42,6 +42,68 @@ struct CanvasObjectsLayerView: View {
         return (value / 12.0).rounded() * 12.0
     }
 
+    private func smartSnapPosition(
+        x: Double,
+        y: Double,
+        width: Double,
+        height: Double,
+        excludingId: UUID
+    ) -> (Double, Double) {
+        guard settings.autoAlignSnap else { return (x, y) }
+        let threshold = 10.0
+        var bestX: Double? = nil
+        var bestDX = threshold + 1.0
+        var bestY: Double? = nil
+        var bestDY = threshold + 1.0
+
+        func considerRect(_ rx: Double, _ ry: Double, _ rw: Double, _ rh: Double) {
+            let xPairs: [(Double, Double)] = [
+                (x, rx),
+                (x + width, rx + rw),
+                (x + width * 0.5, rx + rw * 0.5)
+            ]
+            for (cand, ref) in xPairs {
+                let d = abs(cand - ref)
+                if d <= threshold && d < bestDX {
+                    bestDX = d
+                    bestX = x + (ref - cand)
+                }
+            }
+            let yPairs: [(Double, Double)] = [
+                (y, ry),
+                (y + height, ry + rh),
+                (y + height * 0.5, ry + rh * 0.5)
+            ]
+            for (cand, ref) in yPairs {
+                let d = abs(cand - ref)
+                if d <= threshold && d < bestDY {
+                    bestDY = d
+                    bestY = y + (ref - cand)
+                }
+            }
+        }
+
+        for item in draft.imageItems where item.id != excludingId {
+            considerRect(item.x, item.y, item.width, item.height)
+        }
+        for item in draft.textItems where item.id != excludingId {
+            considerRect(item.x, item.y, item.width, item.height ?? (item.isSticky ? 120 : 64))
+        }
+        for item in draft.fileCardItems where item.id != excludingId {
+            considerRect(item.x, item.y, item.width, item.height)
+        }
+        for item in draft.shapeItems where item.id != excludingId {
+            considerRect(item.x, item.y, item.width, item.height)
+        }
+        for item in draft.tableItems where item.id != excludingId {
+            let cols = Double(max(1, item.rows.first?.count ?? 3))
+            let rows = Double(max(1, item.rows.count))
+            considerRect(item.x, item.y, cols * item.columnWidth, 32 + rows * (item.rowHeight ?? 44))
+        }
+
+        return (bestX ?? snap(x), bestY ?? snap(y))
+    }
+
     private func shouldRenderObject(id: UUID, rect: CGRect) -> Bool {
         if selectedObjectId == id { return true }
         guard let cull = visibleCanvasRect else { return true }
@@ -140,12 +202,16 @@ struct CanvasObjectsLayerView: View {
     private var primaryMediaAndDocsGroup: some View {
         // 1. Prodrafts-Style Interactive Images (Viewport-culled RAM cache fast path + background ImageIO downsample!)
         ForEach(draft.imageItems) { item in
-            let maxExtent = max(CGFloat(item.width), CGFloat(item.height))
+            let rad = item.rotationDegrees * .pi / 180.0
+            let rw = CGFloat(item.width) * CGFloat(abs(cos(rad))) + CGFloat(item.height) * CGFloat(abs(sin(rad)))
+            let rh = CGFloat(item.width) * CGFloat(abs(sin(rad))) + CGFloat(item.height) * CGFloat(abs(cos(rad)))
+            let cx = CGFloat(item.x) + CGFloat(item.width) * 0.5
+            let cy = CGFloat(item.y) + CGFloat(item.height) * 0.5
             let bounds = CGRect(
-                x: CGFloat(item.x) - maxExtent * 0.25,
-                y: CGFloat(item.y) - maxExtent * 0.25,
-                width: CGFloat(item.width) + maxExtent * 0.5,
-                height: CGFloat(item.height) + maxExtent * 0.5
+                x: cx - rw * 0.5 - 120,
+                y: cy - rh * 0.5 - 120,
+                width: rw + 240,
+                height: rh + 240
             )
             if shouldRenderObject(id: item.id, rect: bounds) {
                 let fastImage: UIImage? = cachedImage?(item.fileName) ?? (loadImageAsync == nil ? loadImage(item.fileName) : nil)
@@ -162,8 +228,9 @@ struct CanvasObjectsLayerView: View {
                         applyMutation { d in
                             if let idx = d.imageItems.firstIndex(where: { $0.id == item.id }) {
                                 var snapped = updated
-                                snapped.x = snap(snapped.x)
-                                snapped.y = snap(snapped.y)
+                                let (sx, sy) = smartSnapPosition(x: snapped.x, y: snapped.y, width: snapped.width, height: snapped.height, excludingId: item.id)
+                                snapped.x = sx
+                                snapped.y = sy
                                 d.imageItems[idx] = snapped
                             }
                         }
@@ -344,7 +411,20 @@ struct CanvasObjectsLayerView: View {
                 onUpdate: { updated in
                     applyMutation { d in
                         if let idx = d.textItems.firstIndex(where: { $0.id == item.id }) {
-                            d.textItems[idx] = updated
+                            var snapped = updated
+                            let didMove = abs(updated.x - item.x) > 0.5 || abs(updated.y - item.y) > 0.5
+                            if didMove {
+                                let (sx, sy) = smartSnapPosition(
+                                    x: snapped.x,
+                                    y: snapped.y,
+                                    width: snapped.width,
+                                    height: snapped.height ?? (snapped.isSticky ? 120 : 64),
+                                    excludingId: item.id
+                                )
+                                snapped.x = sx
+                                snapped.y = sy
+                            }
+                            d.textItems[idx] = snapped
                         }
                     }
                 },
@@ -575,7 +655,6 @@ private struct CanvasStickerCard: View {
     @State private var isDragging = false
     @State private var liveScaleDelta: Double = 0
     @State private var isScaling = false
-    @GestureState private var isDragGestureActive = false
 
     private let handlePad: CGFloat = 28
     private var effectiveScale: CGFloat {
@@ -586,36 +665,46 @@ private struct CanvasStickerCard: View {
     }
 
     var body: some View {
+        let registry = hitTestRegistry
         ZStack {
             stickerVisual
                 .rotationEffect(.degrees(item.rotationDegrees))
                 .padding(10)
                 .contentShape(Rectangle())
+                .overlay {
+                    if isInteractive && !isScaling {
+                        CanvasWorldDragOverlay(
+                            worldViewProvider: { registry?.canvasWorldView },
+                            slopThreshold: 6.5,
+                            onBegan: { _ in
+                                if !isSelected { onSelect() }
+                                isDragging = true
+                                dragOffset = .zero
+                            },
+                            onChanged: { startWorld, currentWorld in
+                                guard isInteractive else { return }
+                                isDragging = true
+                                dragOffset = CGSize(width: currentWorld.x - startWorld.x, height: currentWorld.y - startWorld.y)
+                            },
+                            onEnded: { startWorld, finalWorld in
+                                isDragging = false
+                                var copy = item
+                                copy.x += Double(finalWorld.x - startWorld.x)
+                                copy.y += Double(finalWorld.y - startWorld.y)
+                                onUpdate(copy)
+                                dragOffset = .zero
+                            },
+                            onCancelled: {
+                                isDragging = false
+                                dragOffset = .zero
+                            }
+                        )
+                    }
+                }
                 .onTapGesture {
                     guard isInteractive else { return }
                     withAnimation(InkMotion.popover) { onSelect() }
                 }
-                .gesture(
-                    DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                        .updating($isDragGestureActive) { _, state, _ in
-                            state = true
-                        }
-                        .onChanged { val in
-                            guard isInteractive else { return }
-                            if !isSelected { onSelect() }
-                            isDragging = true
-                            dragOffset = val.translation
-                        }
-                        .onEnded { val in
-                            guard isInteractive else { return }
-                            isDragging = false
-                            var copy = item
-                            copy.x += Double(val.translation.width)
-                            copy.y += Double(val.translation.height)
-                            onUpdate(copy)
-                            dragOffset = .zero
-                        }
-                )
                 .padding(handlePad)
                 .overlay {
                     if isInteractive && isSelected {
@@ -631,12 +720,6 @@ private struct CanvasStickerCard: View {
         .position(x: CGFloat(item.x) + dragOffset.width, y: CGFloat(item.y) + dragOffset.height)
         .transaction { txn in
             if isDragging || isScaling { txn.animation = nil }
-        }
-        .onChange(of: isDragGestureActive) { _, active in
-            if !active && (isDragging || dragOffset != .zero) {
-                isDragging = false
-                dragOffset = .zero
-            }
         }
         .zIndex(isSelected ? 51 : 4)
     }
@@ -840,7 +923,6 @@ private struct CanvasFormulaCard: View {
     @State private var liveFontRatio: CGFloat = 1.0
     @State private var isResizing = false
     @State private var showColorRow = false
-    @GestureState private var isDragGestureActive = false
 
     private let handlePad: CGFloat = 42
     private let accentPalette = ["#5856D6", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#1C1C1E"]
@@ -930,39 +1012,11 @@ private struct CanvasFormulaCard: View {
                 showColorRow = false
             }
         }
-        .onChange(of: isDragGestureActive) { _, active in
-            if !active && (isDragging || dragOffset != .zero) {
-                isDragging = false
-                dragOffset = .zero
-            }
-        }
         .onDisappear {
             if !isDeleted && (isEditingFormula || formulaText != item.formula) {
                 commitFormulaEdit()
             }
         }
-    }
-
-    private var formulaCardDragGesture: some Gesture {
-        DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-            .updating($isDragGestureActive) { _, state, _ in
-                state = true
-            }
-            .onChanged { val in
-                guard isInteractive && !isEditingFormula else { return }
-                if !isSelected { onSelect() }
-                isDragging = true
-                dragOffset = val.translation
-            }
-            .onEnded { val in
-                guard isInteractive && !isEditingFormula else { return }
-                isDragging = false
-                var copy = item
-                copy.x += Double(val.translation.width)
-                copy.y += Double(val.translation.height)
-                onUpdate(copy)
-                dragOffset = .zero
-            }
     }
 
     @ViewBuilder
@@ -1086,16 +1140,20 @@ private struct CanvasFormulaCard: View {
                         .foregroundStyle((isDarkCanvas ? Color.white : Color(hex: item.accentHex)).opacity(0.55))
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        NativeMathFormulaView(
-                            formula: item.formula,
-                            fontSize: effectiveFontSize,
-                            textColor: isDarkCanvas ? .white : Color(hex: item.accentHex),
-                            alignment: .leading
-                        )
-                        .padding(.vertical, 4)
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            NativeMathFormulaView(
+                                formula: item.formula,
+                                fontSize: effectiveFontSize,
+                                textColor: isDarkCanvas ? .white : Color(hex: item.accentHex),
+                                alignment: .leading
+                            )
+                            .padding(.vertical, 4)
+                        }
+                        .allowsHitTesting(isSelected)
+                        Spacer(minLength: 0)
                     }
-                    .allowsHitTesting(isSelected)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 }
             }
@@ -1123,10 +1181,41 @@ private struct CanvasFormulaCard: View {
         let stageH = displayH + handlePad * 2
         let showBlue = isInteractive && isSelected
         let editingActive = showBlue && isEditingFormula
+        let registry = hitTestRegistry
 
         return ZStack {
             formulaCardSurface
                 .contentShape(Rectangle())
+                .overlay {
+                    if isInteractive && !editingActive && !isResizing {
+                        CanvasWorldDragOverlay(
+                            worldViewProvider: { registry?.canvasWorldView },
+                            slopThreshold: 6.5,
+                            onBegan: { _ in
+                                if !isSelected { onSelect() }
+                                isDragging = true
+                                dragOffset = .zero
+                            },
+                            onChanged: { startWorld, currentWorld in
+                                guard isInteractive && !isEditingFormula else { return }
+                                isDragging = true
+                                dragOffset = CGSize(width: currentWorld.x - startWorld.x, height: currentWorld.y - startWorld.y)
+                            },
+                            onEnded: { startWorld, finalWorld in
+                                isDragging = false
+                                var copy = item
+                                copy.x += Double(finalWorld.x - startWorld.x)
+                                copy.y += Double(finalWorld.y - startWorld.y)
+                                onUpdate(copy)
+                                dragOffset = .zero
+                            },
+                            onCancelled: {
+                                isDragging = false
+                                dragOffset = .zero
+                            }
+                        )
+                    }
+                }
                 .onTapGesture(count: 2) {
                     guard isInteractive && !editingActive else { return }
                     onSelect()
@@ -1138,7 +1227,6 @@ private struct CanvasFormulaCard: View {
                     guard isInteractive && !editingActive else { return }
                     withAnimation(InkMotion.popover) { onSelect() }
                 }
-                .gesture(formulaCardDragGesture, including: editingActive ? .subviews : .all)
 
             // 4-Corner Resize Handles (Scales BOTH Card Size + Formula Font Together!)
             if showBlue && !isEditingFormula {
@@ -1432,12 +1520,6 @@ private struct CanvasShapeCard: View {
                 showColorRow = false
             }
         }
-        .onChange(of: isDragGestureActive) { _, active in
-            if !active && (isDragging || dragOffset != .zero) {
-                isDragging = false
-                dragOffset = .zero
-            }
-        }
         .onDisappear {
             if !isDeleted && (isEditingLabel || localLabel != item.label) {
                 commitLabelEdit()
@@ -1482,10 +1564,41 @@ private struct CanvasShapeCard: View {
         let stageH = effectiveH + handlePad * 2
         let showBlue = isInteractive && isSelected
         let editingActive = showBlue && isEditingLabel
+        let registry = hitTestRegistry
 
         return ZStack {
             shapeBodySurface
                 .contentShape(Rectangle())
+                .overlay {
+                    if isInteractive && !editingActive && !isResizing {
+                        CanvasWorldDragOverlay(
+                            worldViewProvider: { registry?.canvasWorldView },
+                            slopThreshold: 6.5,
+                            onBegan: { _ in
+                                if !isSelected { onSelect() }
+                                isDragging = true
+                                dragOffset = .zero
+                            },
+                            onChanged: { startWorld, currentWorld in
+                                guard isInteractive && !isEditingLabel else { return }
+                                isDragging = true
+                                dragOffset = CGSize(width: currentWorld.x - startWorld.x, height: currentWorld.y - startWorld.y)
+                            },
+                            onEnded: { startWorld, finalWorld in
+                                isDragging = false
+                                var copy = item
+                                copy.x += Double(finalWorld.x - startWorld.x)
+                                copy.y += Double(finalWorld.y - startWorld.y)
+                                onUpdate(copy)
+                                dragOffset = .zero
+                            },
+                            onCancelled: {
+                                isDragging = false
+                                dragOffset = .zero
+                            }
+                        )
+                    }
+                }
                 .onTapGesture(count: 2) {
                     guard isInteractive && !editingActive && item.kind != .arrowRight else { return }
                     onSelect()
@@ -1497,28 +1610,6 @@ private struct CanvasShapeCard: View {
                     guard isInteractive && !editingActive else { return }
                     withAnimation(InkMotion.popover) { onSelect() }
                 }
-                .gesture(
-                    DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                        .updating($isDragGestureActive) { _, state, _ in
-                            state = true
-                        }
-                        .onChanged { val in
-                            guard isInteractive && !isEditingLabel else { return }
-                            if !isSelected { onSelect() }
-                            isDragging = true
-                            dragOffset = val.translation
-                        }
-                        .onEnded { val in
-                            guard isInteractive && !isEditingLabel else { return }
-                            isDragging = false
-                            var copy = item
-                            copy.x += Double(val.translation.width)
-                            copy.y += Double(val.translation.height)
-                            onUpdate(copy)
-                            dragOffset = .zero
-                        },
-                    including: editingActive ? .subviews : .all
-                )
 
             if showBlue {
                 Rectangle()
@@ -1803,12 +1894,15 @@ private struct CanvasTableCard: View {
     @State private var isEditingCells = false
     @State private var isDeleted = false
     @State private var pendingCellEdits: [String: String] = [:]
-    @GestureState private var isDragGestureActive = false
+    @State private var localTitle: String = ""
 
     private let handlePad: CGFloat = 38
 
     private func itemWithPendingCellEdits() -> CanvasTableItem {
         var copy = item
+        if isEditingCells && !localTitle.isEmpty {
+            copy.title = localTitle
+        }
         for (key, val) in pendingCellEdits {
             let parts = key.split(separator: "_")
             if parts.count == 2,
@@ -1851,13 +1945,20 @@ private struct CanvasTableCard: View {
             if isTransforming { txn.animation = nil }
         }
         .zIndex(isSelected ? 54 : 3)
-        .onChange(of: isSelected) { _, sel in
-            if !sel { isEditingCells = false }
+        .onAppear {
+            localTitle = item.title
         }
-        .onChange(of: isDragGestureActive) { _, active in
-            if !active && (isDragging || dragOffset != .zero) {
-                isDragging = false
-                dragOffset = .zero
+        .onChange(of: item.title) { _, newTitle in
+            if !isEditingCells { localTitle = newTitle }
+        }
+        .onChange(of: isSelected) { _, sel in
+            if !sel {
+                if isEditingCells && (!pendingCellEdits.isEmpty || localTitle != item.title) {
+                    let copy = itemWithPendingCellEdits()
+                    pendingCellEdits.removeAll()
+                    onUpdate(copy)
+                }
+                isEditingCells = false
             }
         }
     }
@@ -1871,9 +1972,22 @@ private struct CanvasTableCard: View {
                 Image(systemName: "tablecells")
                     .font(.caption.bold())
                     .foregroundStyle(Color.accentColor)
-                Text(item.title)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
+                if showBlue && isEditingCells {
+                    TextField("表格标题", text: $localTitle)
+                        .font(.caption.weight(.semibold))
+                        .textFieldStyle(.plain)
+                        .onSubmit {
+                            let trimmed = localTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                            var copy = itemWithPendingCellEdits()
+                            copy.title = trimmed.isEmpty ? "对比表格" : trimmed
+                            pendingCellEdits.removeAll()
+                            onUpdate(copy)
+                        }
+                } else {
+                    Text(item.title)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 4)
                 Text("\(rowCount)行 × \(colCount)列")
                     .font(.caption2.monospacedDigit())
@@ -1934,41 +2048,51 @@ private struct CanvasTableCard: View {
         let stageH = totalTableHeight + handlePad * 2
         let showBlue = isInteractive && isSelected
         let editingActive = showBlue && isEditingCells
+        let registry = hitTestRegistry
 
         return ZStack {
             tableBodySurface
                 .contentShape(Rectangle())
+                .overlay {
+                    if isInteractive && !editingActive && !isResizing {
+                        CanvasWorldDragOverlay(
+                            worldViewProvider: { registry?.canvasWorldView },
+                            slopThreshold: 6.5,
+                            onBegan: { _ in
+                                if !isSelected { onSelect() }
+                                isDragging = true
+                                dragOffset = .zero
+                            },
+                            onChanged: { startWorld, currentWorld in
+                                guard isInteractive && !isEditingCells else { return }
+                                isDragging = true
+                                dragOffset = CGSize(width: currentWorld.x - startWorld.x, height: currentWorld.y - startWorld.y)
+                            },
+                            onEnded: { startWorld, finalWorld in
+                                isDragging = false
+                                var copy = item
+                                copy.x += Double(finalWorld.x - startWorld.x)
+                                copy.y += Double(finalWorld.y - startWorld.y)
+                                onUpdate(copy)
+                                dragOffset = .zero
+                            },
+                            onCancelled: {
+                                isDragging = false
+                                dragOffset = .zero
+                            }
+                        )
+                    }
+                }
                 .onTapGesture(count: 2) {
                     guard isInteractive && !editingActive else { return }
                     onSelect()
+                    localTitle = item.title
                     isEditingCells = true
                 }
                 .onTapGesture(count: 1) {
                     guard isInteractive && !editingActive else { return }
                     withAnimation(InkMotion.popover) { onSelect() }
                 }
-                .gesture(
-                    DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                        .updating($isDragGestureActive) { _, state, _ in
-                            state = true
-                        }
-                        .onChanged { val in
-                            guard isInteractive && !isEditingCells else { return }
-                            if !isSelected { onSelect() }
-                            isDragging = true
-                            dragOffset = val.translation
-                        }
-                        .onEnded { val in
-                            guard isInteractive && !isEditingCells else { return }
-                            isDragging = false
-                            var copy = item
-                            copy.x += Double(val.translation.width)
-                            copy.y += Double(val.translation.height)
-                            onUpdate(copy)
-                            dragOffset = .zero
-                        },
-                    including: editingActive ? .subviews : .all
-                )
 
             // Right-edge blue column-width handle + bottom-right green W+H handle (Native UIKit World Drag!)
             if showBlue && !isEditingCells {
@@ -2065,6 +2189,13 @@ private struct CanvasTableCard: View {
                 ProdraftsToolbarIconButton(icon: isEditingCells ? "checkmark.circle.fill" : "pencil", isActive: isEditingCells) {
                     if isEditingCells {
                         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        if !pendingCellEdits.isEmpty || localTitle != item.title {
+                            let copy = itemWithPendingCellEdits()
+                            pendingCellEdits.removeAll()
+                            onUpdate(copy)
+                        }
+                    } else {
+                        localTitle = item.title
                     }
                     isEditingCells.toggle()
                 }
@@ -2122,6 +2253,11 @@ private struct CanvasTableCard: View {
                 }
 
                 ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
+                    if !pendingCellEdits.isEmpty || localTitle != item.title {
+                        let copy = itemWithPendingCellEdits()
+                        pendingCellEdits.removeAll()
+                        onUpdate(copy)
+                    }
                     onDuplicate()
                 }
 
@@ -2154,10 +2290,11 @@ private struct CanvasTableCard: View {
     }
 
     private var markdownRepresentation: String {
-        guard !item.rows.isEmpty else { return "" }
-        let cols = max(1, item.rows.map(\.count).max() ?? 1)
+        let current = itemWithPendingCellEdits()
+        guard !current.rows.isEmpty else { return "" }
+        let cols = max(1, current.rows.map(\.count).max() ?? 1)
         var lines: [String] = []
-        for (i, row) in item.rows.enumerated() {
+        for (i, row) in current.rows.enumerated() {
             let escaped = (0..<cols).map { idx -> String in
                 let raw = idx < row.count ? row[idx] : ""
                 return raw

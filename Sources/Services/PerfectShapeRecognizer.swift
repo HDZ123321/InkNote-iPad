@@ -17,6 +17,7 @@ enum PerfectShapeRecognizer {
         let size: CGSize
         let opacity: CGFloat
         let force: CGFloat
+        let azimuth: CGFloat
         let altitude: CGFloat
     }
 
@@ -95,7 +96,7 @@ enum PerfectShapeRecognizer {
                 )
             }
 
-            if ellipseErr <= 0.22 {
+            if ellipseErr <= 0.20 && hasSingleLoopWinding(points: points, center: pca.center) {
                 let aspect = pca.rx / max(1, pca.ry)
                 let isCircle = aspect >= 0.82 && aspect <= 1.22
                 let finalRx = isCircle ? (pca.rx + pca.ry) * 0.5 : pca.rx
@@ -122,25 +123,43 @@ enum PerfectShapeRecognizer {
             }
         }
 
-        // 4. Open 2-segment crisp angle / polyline (e.g., L-shape or V-shape)
+        // 4. Open 2-segment crisp angle / polyline (e.g., L-shape or V-shape — verify each leg is genuinely straight)
         let openCorners = rdpSimplify(points: points, epsilon: max(9.0 * invScale, diag * 0.075))
-        if openCorners.count == 3 {
-            let dense = interpolatePolyline(openCorners, step: interpStep)
-            return SnapResult(
-                stroke: buildPKStroke(points: dense, ink: stroke.ink, metrics: metrics),
-                shapeName: "折线"
-            )
+        if openCorners.count == 3,
+           let apexIdx = nearestPointIndex(in: points, to: openCorners[1]),
+           apexIdx >= 6 && apexIdx <= points.count - 7 {
+            let leg1 = Array(points[0...apexIdx])
+            let leg2 = Array(points[apexIdx...])
+            let len1 = hypot(openCorners[1].x - openCorners[0].x, openCorners[1].y - openCorners[0].y)
+            let len2 = hypot(openCorners[2].x - openCorners[1].x, openCorners[2].y - openCorners[1].y)
+            let dev1 = maxPerpendicularDistance(points: leg1, a: openCorners[0], b: openCorners[1])
+            let dev2 = maxPerpendicularDistance(points: leg2, a: openCorners[1], b: openCorners[2])
+            if len1 >= 18.0 * invScale && len2 >= 18.0 * invScale
+                && dev1 <= max(8.0 * invScale, len1 * 0.09)
+                && dev2 <= max(8.0 * invScale, len2 * 0.09) {
+                let dense = interpolatePolyline(openCorners, step: interpStep)
+                return SnapResult(
+                    stroke: buildPKStroke(points: dense, ink: stroke.ink, metrics: metrics),
+                    shapeName: "折线"
+                )
+            }
         }
 
-        // 5. Smooth quadratic Bézier arc ONLY if the arc genuinely fits the stroke (arc-length midpoint!)
+        // 5. Smooth single-arch quadratic Bézier arc ONLY if free of S-curve inflections and tightly matched bidirectionally
+        guard !hasCurvatureInflection(points: points) else {
+            return nil
+        }
         let midPt = points[points.count / 2]
         let control = CGPoint(
             x: 2 * midPt.x - 0.5 * (startPt.x + endPt.x),
             y: 2 * midPt.y - 0.5 * (startPt.y + endPt.y)
         )
         let arcPts = buildQuadraticBezier(p0: startPt, p1: control, p2: endPt, steps: 64)
-        let maxArcErr = maxCurveDeviation(source: points, curve: arcPts)
-        guard maxArcErr <= max(16.0 * invScale, diag * 0.14) else {
+        let maxArcErr = max(
+            maxCurveDeviation(source: points, curve: arcPts),
+            maxCurveDeviation(source: arcPts, curve: points)
+        )
+        guard maxArcErr <= max(10.0 * invScale, diag * 0.08) else {
             return nil
         }
         return SnapResult(
@@ -173,12 +192,14 @@ enum PerfectShapeRecognizer {
     private static func averageMetrics(of stroke: PKStroke) -> StrokeMetrics {
         let path = stroke.path
         guard path.count > 0 else {
-            return StrokeMetrics(size: CGSize(width: 4, height: 4), opacity: 1.0, force: 1.0, altitude: .pi / 2)
+            return StrokeMetrics(size: CGSize(width: 4, height: 4), opacity: 1.0, force: 1.0, azimuth: 0, altitude: .pi / 2)
         }
         var sumW: CGFloat = 0
         var sumH: CGFloat = 0
         var sumOpacity: CGFloat = 0
         var sumForce: CGFloat = 0
+        var sumAzimuthCos: CGFloat = 0
+        var sumAzimuthSin: CGFloat = 0
         var sumAltitude: CGFloat = 0
         let step = max(1, path.count / 24)
         var n: CGFloat = 0
@@ -189,6 +210,8 @@ enum PerfectShapeRecognizer {
             sumH += pt.size.height
             sumOpacity += pt.opacity
             sumForce += pt.force
+            sumAzimuthCos += cos(pt.azimuth)
+            sumAzimuthSin += sin(pt.azimuth)
             sumAltitude += pt.altitude
             n += 1
             i += step
@@ -198,6 +221,7 @@ enum PerfectShapeRecognizer {
             size: CGSize(width: max(1.5, sumW / denom), height: max(1.5, sumH / denom)),
             opacity: max(0.08, min(1.0, sumOpacity / denom)),
             force: max(0.1, min(4.0, sumForce / denom)),
+            azimuth: atan2(sumAzimuthSin / denom, sumAzimuthCos / denom),
             altitude: max(0.15, min(.pi / 2, sumAltitude / denom))
         )
     }
@@ -604,6 +628,63 @@ enum PerfectShapeRecognizer {
         return (corners, isDiamond ? "菱形" : "四边形")
     }
 
+    private static func nearestPointIndex(in points: [CGPoint], to target: CGPoint) -> Int? {
+        guard !points.isEmpty else { return nil }
+        var bestIdx = 0
+        var bestSq = CGFloat.greatestFiniteMagnitude
+        for (i, p) in points.enumerated() {
+            let dSq = (p.x - target.x) * (p.x - target.x) + (p.y - target.y) * (p.y - target.y)
+            if dSq < bestSq {
+                bestSq = dSq
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
+    /// Rejects figure-8 loops or folded hairpins from being misclassified as ellipses.
+    private static func hasSingleLoopWinding(points: [CGPoint], center: CGPoint) -> Bool {
+        guard points.count >= 8 else { return false }
+        var totalAngle: CGFloat = 0
+        var prevAngle = atan2(points[0].y - center.y, points[0].x - center.x)
+        for p in points.dropFirst() {
+            let a = atan2(p.y - center.y, p.x - center.x)
+            var delta = a - prevAngle
+            while delta > .pi { delta -= 2.0 * .pi }
+            while delta < -.pi { delta += 2.0 * .pi }
+            totalAngle += delta
+            prevAngle = a
+        }
+        let winding = abs(totalAngle)
+        return winding >= 1.50 * .pi && winding <= 2.65 * .pi
+    }
+
+    /// Rejects S-curves and integral signs (`∫`) so they are never flattened into single-arch parabolas.
+    private static func hasCurvatureInflection(points: [CGPoint]) -> Bool {
+        guard points.count >= 24 else { return false }
+        let strideStep = max(4, points.count / 8)
+        var posTurns: CGFloat = 0
+        var negTurns: CGFloat = 0
+        var i = strideStep
+        while i + strideStep < points.count {
+            let p0 = points[i - strideStep]
+            let p1 = points[i]
+            let p2 = points[i + strideStep]
+            let v1x = p1.x - p0.x, v1y = p1.y - p0.y
+            let v2x = p2.x - p1.x, v2y = p2.y - p1.y
+            let l1 = hypot(v1x, v1y), l2 = hypot(v2x, v2y)
+            if l1 > 0.5 && l2 > 0.5 {
+                let cross = v1x * v2y - v1y * v2x
+                let dot = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+                let angle = atan2(cross / (l1 * l2), dot)
+                if angle > 0.08 { posTurns += angle }
+                else if angle < -0.08 { negTurns += -angle }
+            }
+            i += strideStep / 2
+        }
+        return posTurns >= 0.42 && negTurns >= 0.42
+    }
+
     private static func maxCurveDeviation(source: [CGPoint], curve: [CGPoint]) -> CGFloat {
         guard !source.isEmpty, !curve.isEmpty else { return .greatestFiniteMagnitude }
         var maxDistSq: CGFloat = 0
@@ -685,7 +766,7 @@ enum PerfectShapeRecognizer {
                     size: metrics.size,
                     opacity: metrics.opacity,
                     force: metrics.force,
-                    azimuth: 0,
+                    azimuth: metrics.azimuth,
                     altitude: metrics.altitude
                 )
             )

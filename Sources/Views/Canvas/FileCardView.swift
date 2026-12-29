@@ -1,7 +1,19 @@
 import PDFKit
 import QuickLook
+import QuickLookThumbnailing
 import SwiftUI
 import WebKit
+
+/// WKWebView subclass that lets Apple Pencil touches pass directly through to the outer PencilKit canvas
+/// so users can annotate freely over embedded file & web cards without accidentally scrolling the WebView.
+final class PencilPassthroughWKWebView: WKWebView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if let touches = event?.allTouches, touches.contains(where: { $0.type == .pencil }) {
+            return nil
+        }
+        return super.hitTest(point, with: event)
+    }
+}
 
 /// Interactive local document card (PDF, Word .docx/.doc, PowerPoint, Excel, RTF) pasted directly onto a canvas.
 /// Unified Prodrafts selection, 4-corner zoom-compensated drag resize, top Liquid Glass bar & QuickLook preview!
@@ -25,7 +37,7 @@ struct CanvasFileCard: View {
     @State private var isRasterizing = false
     @State private var quickLookURL: URL? = nil
     @State private var cachedFileExists: Bool? = nil
-    @State private var staticPDFCover: UIImage? = nil
+    @State private var staticCover: UIImage? = nil
     @State private var isWebLoading: Bool = false
     @State private var webErrorText: String? = nil
     @State private var webReloadToken: Int = 0
@@ -43,9 +55,9 @@ struct CanvasFileCard: View {
     private var badgeColor: Color {
         switch item.fileExtension.lowercased() {
         case "pdf": return .red
-        case "doc", "docx", "rtf": return .blue
-        case "ppt", "pptx": return .orange
-        case "xls", "xlsx": return .green
+        case "doc", "docx", "rtf", "wps": return .blue
+        case "ppt", "pptx", "dps": return .orange
+        case "xls", "xlsx", "et": return .green
         default: return .indigo
         }
     }
@@ -53,9 +65,9 @@ struct CanvasFileCard: View {
     private var badgeIcon: String {
         switch item.fileExtension.lowercased() {
         case "pdf": return "doc.richtext.fill"
-        case "doc", "docx", "rtf": return "doc.text.fill"
-        case "ppt", "pptx": return "rectangle.on.rectangle.angled"
-        case "xls", "xlsx": return "tablecells.fill"
+        case "doc", "docx", "rtf", "wps": return "doc.text.fill"
+        case "ppt", "pptx", "dps": return "rectangle.on.rectangle.angled"
+        case "xls", "xlsx", "et": return "tablecells.fill"
         default: return "doc.fill"
         }
     }
@@ -84,6 +96,7 @@ struct CanvasFileCard: View {
             let url = fileURL
             let isPDF = isPDFFile
             let thumbW = max(360, min(900, CGFloat(item.width) * 1.6))
+            let thumbH = max(360, min(1100, CGFloat(item.height) * 1.6))
             let result: (Bool, UIImage?) = await Task.detached(priority: .utility) {
                 let exists = FileManager.default.fileExists(atPath: path)
                 guard exists else { return (false, nil) }
@@ -98,15 +111,16 @@ struct CanvasFileCard: View {
                         return (true, img)
                     }
                 }
-                return (true, nil)
+                let qlImage = await Self.generateQuickLookCover(for: url, size: CGSize(width: thumbW, height: thumbH))
+                return (true, qlImage)
             }.value
             if !Task.isCancelled {
                 cachedFileExists = result.0
-                staticPDFCover = result.1
+                staticCover = result.1
             }
         }
         .onDisappear {
-            staticPDFCover = nil
+            staticCover = nil
         }
         .quickLookPreview($quickLookURL)
     }
@@ -129,6 +143,7 @@ struct CanvasFileCard: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(item.displayName)
                             .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
                             .lineLimit(1)
                         Text(item.fileExtension.uppercased() + " · 拖动标题移动 · 四角放大")
                             .font(.system(size: 10, weight: .medium))
@@ -186,14 +201,34 @@ struct CanvasFileCard: View {
                         .background(Color(uiColor: .secondarySystemBackground))
                 } else if fileExists {
                     ZStack {
-                        // Use lightweight offscreen PDF cover when unselected to avoid spinning up full WebContent processes!
-                        if isPDFFile && !isSelected, let cover = staticPDFCover {
-                            Image(uiImage: cover)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
+                        // Mount WKWebView ONLY when selected; unselected PDF/Office cards render lightweight static covers (zero idle WebContent RAM!)
+                        if !isSelected {
+                            if let cover = staticCover {
+                                Image(uiImage: cover)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .background(Color.white)
+                                    .allowsHitTesting(false)
+                            } else {
+                                VStack(spacing: 10) {
+                                    Image(systemName: badgeIcon)
+                                        .font(.system(size: 38, weight: .light))
+                                        .foregroundStyle(badgeColor)
+                                    Text(item.displayName)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 18)
+                                    Text("轻点选中以滚动浏览 \(item.fileExtension.uppercased()) 文档")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .background(Color.white)
+                                .background(Color(uiColor: .secondarySystemBackground))
                                 .allowsHitTesting(false)
+                            }
                         } else {
                             LocalFileWebPreview(
                                 fileURL: fileURL,
@@ -289,7 +324,7 @@ struct CanvasFileCard: View {
                 }
             }
             .frame(width: effectiveW, height: effectiveH)
-            .background(Color.white)
+            .background(Color(uiColor: .systemBackground))
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -448,6 +483,20 @@ struct CanvasFileCard: View {
                 )
             )
     }
+
+    nonisolated private static func generateQuickLookCover(for url: URL, size: CGSize) async -> UIImage? {
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url,
+            size: size,
+            scale: 2.0,
+            representationTypes: .thumbnail
+        )
+        return await withCheckedContinuation { cont in
+            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
+                cont.resume(returning: rep?.uiImage)
+            }
+        }
+    }
 }
 
 private struct LocalFileWebPreview: UIViewRepresentable {
@@ -461,7 +510,7 @@ private struct LocalFileWebPreview: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
-        let wv = WKWebView(frame: .zero, configuration: config)
+        let wv = PencilPassthroughWKWebView(frame: .zero, configuration: config)
         wv.backgroundColor = .white
         wv.isOpaque = true
         wv.scrollView.bounces = true

@@ -9,6 +9,7 @@ struct PPTPresentationOverlayView: View {
     let onGoToSlide: (Int) -> Void
     let onCaptureSlide: () -> Void
     let onToggleLaser: () -> Void
+    var onToggleQuickPen: (() -> Void)? = nil
     let onExit: () -> Void
 
     var body: some View {
@@ -111,6 +112,18 @@ struct PPTPresentationOverlayView: View {
             .buttonStyle(.liquidGlassPress)
             .help("激光笔开关")
 
+            if let onToggleQuickPen {
+                Button(action: onToggleQuickPen) {
+                    Image(systemName: "pencil.tip")
+                        .font(.subheadline)
+                        .foregroundStyle(!isLaserActive ? Color.accentColor : .primary)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.liquidGlassPress)
+                .help("切回标注笔书写")
+            }
+
             Button(action: onExit) {
                 Image(systemName: "xmark.circle.fill")
                     .font(.subheadline)
@@ -125,6 +138,21 @@ struct PPTPresentationOverlayView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .liquidGlassPill(interactive: false)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { value in
+                    guard !slides.isEmpty, abs(value.translation.width) > max(36, abs(value.translation.height) * 1.4) else { return }
+                    if value.translation.width < 0, safeIndex < slides.count - 1 {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        currentSlideIndex = safeIndex + 1
+                        onGoToSlide(safeIndex + 1)
+                    } else if value.translation.width > 0, safeIndex > 0 {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        currentSlideIndex = safeIndex - 1
+                        onGoToSlide(safeIndex - 1)
+                    }
+                }
+        )
         .background {
             if !disableBareShortcuts && !slides.isEmpty {
                 Group {

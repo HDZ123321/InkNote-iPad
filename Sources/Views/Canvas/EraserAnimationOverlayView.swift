@@ -197,7 +197,7 @@ final class EraserAnimationController: ObservableObject {
         guard !removedStrokes.isEmpty else { return }
         let now = Date.timeIntervalSinceReferenceDate
 
-        for stroke in removedStrokes.prefix(8) {
+        for stroke in removedStrokes.prefix(24) {
             var sampled: [CGPoint] = []
             let path = stroke.path
             let count = path.count
@@ -226,10 +226,31 @@ final class EraserAnimationController: ObservableObject {
                 )
             )
 
-            // Scatter ink-tinted dust particles along the erased stroke
-            let particleStep = max(1, sampled.count / 10)
-            for pIdx in stride(from: 0, to: sampled.count, by: particleStep) {
-                let pt = sampled[pIdx]
+            // Scatter ink-tinted dust particles evenly along the erased stroke (including long geometric segments >24pt!)
+            var particleAnchors: [CGPoint] = []
+            if sampled.count >= 2 {
+                for segIdx in 0..<(sampled.count - 1) {
+                    let a = sampled[segIdx]
+                    let b = sampled[segIdx + 1]
+                    let segLen = hypot(b.x - a.x, b.y - a.y)
+                    if segLen > 24.0 {
+                        let subCount = min(10, Int((segLen / 22.0).rounded(.up)))
+                        for s in 0..<subCount {
+                            let frac = CGFloat(s) / CGFloat(subCount)
+                            particleAnchors.append(CGPoint(x: a.x + (b.x - a.x) * frac, y: a.y + (b.y - a.y) * frac))
+                        }
+                    } else {
+                        particleAnchors.append(a)
+                    }
+                }
+                if let lastPt = sampled.last { particleAnchors.append(lastPt) }
+            } else {
+                particleAnchors = sampled
+            }
+
+            let particleStep = max(1, particleAnchors.count / 10)
+            for pIdx in stride(from: 0, to: particleAnchors.count, by: particleStep) {
+                let pt = particleAnchors[pIdx]
                 let angle = Double.random(in: 0...(2 * .pi))
                 let speed = Double.random(in: 20...75)
                 particles.append(
@@ -261,11 +282,11 @@ final class EraserAnimationController: ObservableObject {
         trailPoints.removeAll { now - $0.createdAt > 0.32 }
         particles.removeAll { now - $0.createdAt > $0.lifetime }
         ghosts.removeAll { now - $0.createdAt > $0.duration }
-        if particles.count > 160 {
-            particles.removeFirst(particles.count - 160)
+        if particles.count > 220 {
+            particles.removeFirst(particles.count - 220)
         }
-        if ghosts.count > 24 {
-            ghosts.removeFirst(ghosts.count - 24)
+        if ghosts.count > 36 {
+            ghosts.removeFirst(ghosts.count - 36)
         }
         if holdSnapPoint != nil && now - holdSnapTimestamp > 3.0 {
             holdSnapPoint = nil

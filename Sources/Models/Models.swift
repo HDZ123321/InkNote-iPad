@@ -459,7 +459,7 @@ struct IncomingSharedFile: Identifiable, Equatable {
     }
     var isPDF: Bool { fileExtension == "pdf" }
     var isOfficeOrRichDoc: Bool {
-        ["docx", "doc", "rtf", "rtfd", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm"].contains(fileExtension)
+        ["docx", "doc", "rtf", "rtfd", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm", "wps", "et", "dps"].contains(fileExtension)
     }
     var isPlainTextOrMarkdown: Bool {
         ["txt", "md", "markdown"].contains(fileExtension)
@@ -1396,6 +1396,7 @@ struct Draft: Identifiable, Codable, Hashable {
     // Paged / PDF fields
     var pdfFileName: String? = nil
     var pages: [DraftPage] = []
+    var lastPageIndex: Int = 0
 
     // Rich Text Document fields
     var documentMarkdown: String = ""
@@ -1420,15 +1421,20 @@ struct Draft: Identifiable, Codable, Hashable {
 
     var isTrashed: Bool { deletedAt != nil }
 
-    /// Lightweight searchable text excerpt showing why a draft matched a Home Gallery search query.
+    func matchesSearchQuery(_ rawQuery: String) -> Bool {
+        let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return true }
+        if title.localizedCaseInsensitiveContains(q) { return true }
+        return searchSnippet(matching: q) != nil
+    }
+
+    /// Lightweight searchable text excerpt showing why a draft matched a Home Gallery search query (covers all 13 canvas & doc object types).
     func searchSnippet(matching query: String) -> (source: String, excerpt: String)? {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return nil }
-        if title.localizedCaseInsensitiveContains(q) {
-            return nil // Title already visibly matches
-        }
         func makeExcerpt(from text: String, source: String) -> (String, String)? {
-            guard let range = text.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) else { return nil }
+            guard !text.isEmpty,
+                  let range = text.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) else { return nil }
             let start = text.index(range.lowerBound, offsetBy: -18, limitedBy: text.startIndex) ?? text.startIndex
             let end = text.index(range.upperBound, offsetBy: 34, limitedBy: text.endIndex) ?? text.endIndex
             let clean = String(text[start..<end])
@@ -1443,6 +1449,7 @@ struct Draft: Identifiable, Codable, Hashable {
         if let hit = makeExcerpt(from: recognizedText, source: "手写") { return hit }
         if let hit = makeExcerpt(from: pdfExtractedText, source: "PDF") { return hit }
         for item in textItems {
+            if let ct = item.cardTitle, let hit = makeExcerpt(from: ct, source: "卡片") { return hit }
             if let hit = makeExcerpt(from: item.text, source: "文本") { return hit }
         }
         func findMindMap(_ node: MindMapNode) -> String? {
@@ -1456,6 +1463,40 @@ struct Draft: Identifiable, Codable, Hashable {
             if let found = findMindMap(map.root) {
                 return ("导图", found)
             }
+        }
+        for tbl in tableItems {
+            if let hit = makeExcerpt(from: tbl.title, source: "表格") { return hit }
+            for row in tbl.rows {
+                for cell in row {
+                    if let hit = makeExcerpt(from: cell, source: "表格") { return hit }
+                }
+            }
+        }
+        for f in formulaItems {
+            if let hit = makeExcerpt(from: f.caption, source: "公式") { return hit }
+            if let hit = makeExcerpt(from: f.formula, source: "公式") { return hit }
+        }
+        for s in shapeItems {
+            if let hit = makeExcerpt(from: s.label, source: "图形") { return hit }
+        }
+        for t in tapeItems {
+            if let hit = makeExcerpt(from: t.label, source: "胶带") { return hit }
+        }
+        for fc in fileCardItems {
+            if let hit = makeExcerpt(from: fc.displayName, source: "附件") { return hit }
+        }
+        for wc in webCardItems {
+            if let hit = makeExcerpt(from: wc.title, source: "网页") { return hit }
+            if let hit = makeExcerpt(from: wc.urlString, source: "网页") { return hit }
+        }
+        for st in stickerItems {
+            if let hit = makeExcerpt(from: st.text, source: "贴纸") { return hit }
+        }
+        for bm in bookmarks {
+            if let hit = makeExcerpt(from: bm.title, source: "书签") { return hit }
+        }
+        for rec in recordings {
+            if let hit = makeExcerpt(from: rec.title, source: "录音") { return hit }
         }
         return nil
     }
@@ -1514,6 +1555,7 @@ struct Draft: Identifiable, Codable, Hashable {
         recordings: [AudioRecordingItem] = [],
         pdfFileName: String? = nil,
         pages: [DraftPage] = [],
+        lastPageIndex: Int = 0,
         documentMarkdown: String = "",
         lastViewportCenterX: Double? = nil,
         lastViewportCenterY: Double? = nil,
@@ -1550,6 +1592,7 @@ struct Draft: Identifiable, Codable, Hashable {
         self.recordings = recordings
         self.pdfFileName = pdfFileName
         self.pages = pages
+        self.lastPageIndex = max(0, lastPageIndex)
         self.documentMarkdown = documentMarkdown
         self.lastViewportCenterX = lastViewportCenterX
         self.lastViewportCenterY = lastViewportCenterY
@@ -1589,6 +1632,7 @@ struct Draft: Identifiable, Codable, Hashable {
         recordings = c.decodeLossyArray(forKey: .recordings)
         pdfFileName = try? c.decodeIfPresent(String.self, forKey: .pdfFileName)
         pages = c.decodeLossyArray(forKey: .pages)
+        lastPageIndex = max(0, (try? c.decodeIfPresent(Int.self, forKey: .lastPageIndex)) ?? 0)
         documentMarkdown = (try? c.decodeIfPresent(String.self, forKey: .documentMarkdown)) ?? ""
         lastViewportCenterX = try? c.decodeIfPresent(Double.self, forKey: .lastViewportCenterX)
         lastViewportCenterY = try? c.decodeIfPresent(Double.self, forKey: .lastViewportCenterY)
@@ -1922,7 +1966,9 @@ struct AppSettings: Codable, Equatable {
     var aiDefaultLayoutMode: AIPanelLayoutMode = .floating
     var aiSideDockWidth: Double = 420
     var favoriteInkColors: [String] = ["#1C1C1E", "#007AFF", "#FF3B30", "#34C759"]
+    var recentCustomPenColors: [String] = []
     var favoritePenPresets: [SavedPenPreset] = []
+    var lastSelectedCanvasPresetRaw: String = CanvasSizePreset.infinite.rawValue
     var doubaoCustomPrompt: String = AppSettings.defaultDoubaoAdaptationPrompt
     var doubaoUseDesktopUA: Bool = false
     var doubaoNativeUIMode: Bool = true
@@ -2048,7 +2094,9 @@ struct AppSettings: Codable, Equatable {
         aiDefaultLayoutMode = (try? c.decodeIfPresent(AIPanelLayoutMode.self, forKey: .aiDefaultLayoutMode)) ?? d.aiDefaultLayoutMode
         aiSideDockWidth = (try? c.decodeIfPresent(Double.self, forKey: .aiSideDockWidth)) ?? d.aiSideDockWidth
         favoriteInkColors = (try? c.decodeIfPresent([String].self, forKey: .favoriteInkColors)) ?? d.favoriteInkColors
+        recentCustomPenColors = (try? c.decodeIfPresent([String].self, forKey: .recentCustomPenColors)) ?? d.recentCustomPenColors
         favoritePenPresets = c.decodeLossyArray(forKey: .favoritePenPresets)
+        lastSelectedCanvasPresetRaw = (try? c.decodeIfPresent(String.self, forKey: .lastSelectedCanvasPresetRaw)) ?? d.lastSelectedCanvasPresetRaw
         let decodedDoubaoPrompt = (try? c.decodeIfPresent(String.self, forKey: .doubaoCustomPrompt)) ?? d.doubaoCustomPrompt
         if decodedDoubaoPrompt.hasPrefix("你现在作为 iPad 笔记软件 InkNote 的结构化学习引擎")
             && !decodedDoubaoPrompt.contains("\\frac{分子}{分母}") {

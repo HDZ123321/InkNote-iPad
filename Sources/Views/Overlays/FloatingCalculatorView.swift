@@ -199,13 +199,25 @@ struct FloatingCalculatorView: View {
                 }
 
                 // Display area
-                VStack(alignment: .trailing, spacing: 2) {
+                VStack(alignment: .trailing, spacing: 3) {
                     if !expression.isEmpty {
-                        Text(expression)
-                            .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.55))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.5)
+                        if !isErrorDisplay && shouldRenderMathPreview(for: expression) {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                NativeMathFormulaView(
+                                    formula: calculatorPreviewLaTeX(for: expression),
+                                    fontSize: 13.5,
+                                    textColor: .white.opacity(0.68)
+                                )
+                                .frame(minWidth: cardWidth - 40, alignment: .trailing)
+                            }
+                            .frame(height: 24)
+                        } else {
+                            Text(expression)
+                                .font(.subheadline)
+                                .foregroundStyle(.white.opacity(0.55))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.5)
+                        }
                     }
                     Text(displayText)
                         .font(.system(size: 40, weight: .semibold, design: .rounded).monospacedDigit())
@@ -291,7 +303,16 @@ struct FloatingCalculatorView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
             if let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
-                keyboardHeight = frame.height
+                keyboardHeight = min(max(0, frame.height), containerSize.height * 0.55)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            if let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
+                if frame.height <= 40 {
+                    keyboardHeight = 0
+                } else {
+                    keyboardHeight = min(frame.height, containerSize.height * 0.55)
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
@@ -417,6 +438,31 @@ struct FloatingCalculatorView: View {
             return Color(red: 1.0, green: 0.65, blue: 0.22)
         }
         return .white
+    }
+
+    private func shouldRenderMathPreview(for expr: String) -> Bool {
+        expr.contains("^") || expr.contains("√") || expr.contains("π")
+            || expr.contains("sin") || expr.contains("cos") || expr.contains("tan")
+    }
+
+    private func calculatorPreviewLaTeX(for expr: String) -> String {
+        var s = expr
+            .replacingOccurrences(of: "×", with: "\\times ")
+            .replacingOccurrences(of: "÷", with: "\\div ")
+            .replacingOccurrences(of: "π", with: "\\pi ")
+            .replacingOccurrences(of: "√(", with: "\\sqrt{")
+        // Balance open braces/parens for clean preview while user is mid-typing
+        var openBraces = 0
+        var openParens = 0
+        for ch in s {
+            if ch == "{" { openBraces += 1 }
+            else if ch == "}" { openBraces = max(0, openBraces - 1) }
+            else if ch == "(" { openParens += 1 }
+            else if ch == ")" { openParens = max(0, openParens - 1) }
+        }
+        if openParens > 0 { s += String(repeating: ")", count: openParens) }
+        if openBraces > 0 { s += String(repeating: "}", count: openBraces) }
+        return s
     }
 
     private func appendHistory(formula: String, result: String) {
@@ -636,6 +682,11 @@ struct FloatingCalculatorView: View {
                 }
             }
 
+            if key.count == 1, let ch = key.first, ch.isNumber,
+               let last = expression.last, last == ")" || last == "π" || last == "%" {
+                expression += "×"
+            }
+
             expression += key
             displayText = expression
         }
@@ -668,6 +719,19 @@ struct FloatingCalculatorView: View {
                 .dropFirst(2) // drop "(-"
                 .dropLast(1)  // drop ")"
             expression.replaceSubrange(negRange, with: inner)
+            displayText = expression
+            justEvaluated = false
+            lastEvaluatedFormula = nil
+            lastRepeatSuffix = nil
+            return
+        }
+
+        // 2.5. Ends with bare unary minus right after ^, ×, ÷, or ( (e.g. "2^-3", "5×-2") -> unwrap to positive
+        if let unaryRange = expression.range(of: #"([\^×÷(])-([0-9]*\.?[0-9]+(?:[eE][+-]?[0-9]+)?)$"#, options: .regularExpression) {
+            let matched = String(expression[unaryRange])
+            let opChar = String(matched.prefix(1))
+            let numPart = String(matched.dropFirst(2))
+            expression.replaceSubrange(unaryRange, with: opChar + numPart)
             displayText = expression
             justEvaluated = false
             lastEvaluatedFormula = nil

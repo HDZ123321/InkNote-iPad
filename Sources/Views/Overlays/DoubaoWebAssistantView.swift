@@ -31,6 +31,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     var activeBridgeDraftId: UUID? = nil
     var isStreamingBridgeTurn: Bool = false
     var isPanelActive: Bool = true
+    var processTerminationEpoch: UInt64 = 0
 
     private var hasLoadedInitialPage = false
     private var hasManualZoomOverride = false
@@ -530,7 +531,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         imageInjectGenerationID &+= 1
         let injectGen = imageInjectGenerationID
 
-        let js = """
+        let jsFileInput = """
         (function() {
             try {
                 var b64 = (\(b64Array))[0];
@@ -558,7 +559,6 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                 var composer = composers.length > 0 ? composers[composers.length - 1] : null;
                 var composerRect = composer ? composer.getBoundingClientRect() : null;
 
-                // Strategy 1: direct <input type="file"> preferring inputs closest to composer (avoids header/avatar uploaders)
                 var fileInputs = Array.from(document.querySelectorAll('input[type="file"]')).filter(function(inp) {
                     if (inp.disabled) return false;
                     if (inp.closest('nav, header, aside')) return false;
@@ -589,79 +589,146 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                         } catch (e1) {}
                     }
                 }
-
-                // Strategy 2: synthetic ClipboardEvent('paste') on active composer (with Event fallback)
-                if (composer) {
-                    composer.focus();
-                    var dt2 = makeDT();
-                    if (dt2) {
-                        try {
-                            var pasteEvt;
-                            if (typeof ClipboardEvent === 'function') {
-                                pasteEvt = new ClipboardEvent('paste', { clipboardData: dt2, bubbles: true, cancelable: true });
-                            } else {
-                                pasteEvt = new Event('paste', { bubbles: true, cancelable: true });
-                                Object.defineProperty(pasteEvt, 'clipboardData', { value: dt2, enumerable: true });
-                            }
-                            composer.dispatchEvent(pasteEvt);
-                            return 'paste_event';
-                        } catch (e2) {
-                            try {
-                                var fallbackEvt = new Event('paste', { bubbles: true, cancelable: true });
-                                Object.defineProperty(fallbackEvt, 'clipboardData', { value: dt2, enumerable: true });
-                                composer.dispatchEvent(fallbackEvt);
-                                return 'paste_event';
-                            } catch (e3) {}
-                        }
-                    }
-                }
-                return 'clipboard_only';
+                return 'none';
             } catch (err) {
                 return 'error:' + String(err);
             }
         })();
         """
 
-        webView.evaluateJavaScript(js) { [weak self] result, _ in
-            let mode = (result as? String) ?? "clipboard_only"
-            let attached = (mode == "file_input" || mode == "paste_event")
-            Task { @MainActor [weak self] in
-                if !attached {
-                    // Only touch user's clipboard as a fallback when direct web injection failed
-                    UIPasteboard.general.image = image
+        let jsPasteOrDrop = """
+        (function(strategy) {
+            try {
+                var b64 = (\(b64Array))[0];
+                var bin = atob(b64);
+                var len = bin.length;
+                var bytes = new Uint8Array(len);
+                for (var i = 0; i < len; i++) { bytes[i] = bin.charCodeAt(i); }
+                var file = new File([bytes], 'inknote-canvas.jpg', { type: 'image/jpeg', lastModified: Date.now() });
+                if (typeof DataTransfer === 'undefined') return 'none';
+                var dt = new DataTransfer();
+                dt.items.add(file);
+
+                function isVis(el) {
+                    if (!el) return false;
+                    var s = window.getComputedStyle(el);
+                    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.05) return false;
+                    var r = el.getBoundingClientRect();
+                    return r.width > 30 && r.height > 16;
                 }
-                guard let self, self.imageInjectGenerationID == injectGen else {
-                    completion(attached, false, false)
+                var composers = Array.from(document.querySelectorAll('textarea:not([disabled]), [contenteditable="true"][role="textbox"], div[contenteditable="true"]')).filter(isVis);
+                var composer = composers.length > 0 ? composers[composers.length - 1] : null;
+                if (!composer) return 'none';
+                composer.focus();
+
+                if (strategy === 'paste') {
+                    try {
+                        var pasteEvt = (typeof ClipboardEvent === 'function')
+                            ? new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })
+                            : new Event('paste', { bubbles: true, cancelable: true });
+                        if (!pasteEvt.clipboardData) {
+                            Object.defineProperty(pasteEvt, 'clipboardData', { value: dt, enumerable: true });
+                        }
+                        composer.dispatchEvent(pasteEvt);
+                        return 'paste_event';
+                    } catch (e2) { return 'none'; }
+                }
+                if (strategy === 'drop') {
+                    var target = composer.closest('[class*="input"], [class*="composer"], form') || composer;
+                    try {
+                        ['dragenter', 'dragover', 'drop'].forEach(function(type) {
+                            var evt = (typeof DragEvent === 'function')
+                                ? new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true })
+                                : new Event(type, { bubbles: true, cancelable: true });
+                            if (!evt.dataTransfer) {
+                                Object.defineProperty(evt, 'dataTransfer', { value: dt, enumerable: true });
+                            }
+                            target.dispatchEvent(evt);
+                        });
+                        return 'drop_event';
+                    } catch (e3) { return 'none'; }
+                }
+                return 'none';
+            } catch (err) {
+                return 'error:' + String(err);
+            }
+        })
+        """
+
+        imageInjectTask = Task { @MainActor [weak self] in
+            guard let self else {
+                completion(false, false, false)
+                return
+            }
+
+            func evalString(_ script: String) async -> String {
+                await withCheckedContinuation { cont in
+                    self.webView.evaluateJavaScript(script) { res, _ in
+                        let s = (res as? String) ?? "none"
+                        Task { @MainActor in cont.resume(returning: s) }
+                    }
+                }
+            }
+
+            // Tier 1: composer-scoped <input type="file"> + real preview verification
+            var verifiedAttached = false
+            let r1 = await evalString(jsFileInput)
+            guard !Task.isCancelled, self.imageInjectGenerationID == injectGen, self.webView.window != nil else {
+                completion(false, false, false)
+                return
+            }
+            if r1 == "file_input" {
+                verifiedAttached = await self.waitForComposerImagePreview(maxAttempts: 12)
+            }
+
+            // Tier 2: synthetic ClipboardEvent('paste') fallback if file_input didn't produce a preview
+            if !verifiedAttached {
+                guard !Task.isCancelled, self.imageInjectGenerationID == injectGen, self.webView.window != nil else {
+                    completion(false, false, false)
                     return
                 }
-                let cleanPrompt = promptText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                guard !cleanPrompt.isEmpty else {
-                    completion(attached, false, false)
+                let r2 = await evalString("(\(jsPasteOrDrop))('paste');")
+                if r2 == "paste_event" {
+                    verifiedAttached = await self.waitForComposerImagePreview(maxAttempts: 10)
+                }
+            }
+
+            // Tier 3: synthetic DragEvent('drop') fallback on composer box
+            if !verifiedAttached {
+                guard !Task.isCancelled, self.imageInjectGenerationID == injectGen, self.webView.window != nil else {
+                    completion(false, false, false)
                     return
                 }
-                self.imageInjectTask = Task { @MainActor [weak self] in
-                    guard let self else {
-                        completion(attached, false, false)
-                        return
-                    }
-                    if attached {
-                        // Poll until Doubao mounts the new blob/data preview AND finishes CDN upload (up to ~6s)
-                        await self.waitForComposerImagePreview(maxAttempts: 24)
-                    } else {
-                        try? await Task.sleep(nanoseconds: 200_000_000)
-                    }
-                    guard !Task.isCancelled, self.imageInjectGenerationID == injectGen, self.webView.window != nil else {
-                        completion(attached, false, false)
-                        return
-                    }
-                    self.injectPromptIntoInput(
-                        cleanPrompt,
-                        autoSend: autoSend,
-                        sendRetryAttempts: (autoSend && attached) ? 14 : 1
-                    ) { injected, sent in
-                        completion(attached, injected, sent)
-                    }
+                let r3 = await evalString("(\(jsPasteOrDrop))('drop');")
+                if r3 == "drop_event" {
+                    verifiedAttached = await self.waitForComposerImagePreview(maxAttempts: 8)
                 }
+            }
+
+            guard !Task.isCancelled, self.imageInjectGenerationID == injectGen, self.webView.window != nil else {
+                completion(false, false, false)
+                return
+            }
+
+            if !verifiedAttached {
+                // Never silently send bare text without the screenshot! Put image in clipboard so user can paste cleanly.
+                UIPasteboard.general.image = image
+                completion(false, false, false)
+                return
+            }
+
+            let cleanPrompt = promptText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !cleanPrompt.isEmpty else {
+                completion(true, false, false)
+                return
+            }
+
+            self.injectPromptIntoInput(
+                cleanPrompt,
+                autoSend: autoSend,
+                sendRetryAttempts: autoSend ? 14 : 1
+            ) { injected, sent in
+                completion(true, injected, sent)
             }
         }
     }
@@ -672,7 +739,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         imageInjectTask = nil
     }
 
-    private func waitForComposerImagePreview(maxAttempts: Int) async {
+    private func waitForComposerImagePreview(maxAttempts: Int) async -> Bool {
         // Strictly match real uploaded image previews (blob:/data:/upload-preview, NEVER avatars or tiny http icons)
         // AND verify no active upload spinner/loading indicator remains before returning true.
         let probeJS = """
@@ -682,8 +749,8 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                 const comp = comps.length > 0 ? comps[comps.length - 1] : null;
                 if (!comp) return false;
                 let box = comp.parentElement;
-                for (let d = 0; d < 6 && box && box !== document.body && box.tagName !== 'MAIN'; d++) {
-                    if (box.getBoundingClientRect().height > 340) break;
+                for (let d = 0; d < 7 && box && box !== document.body && box.tagName !== 'MAIN'; d++) {
+                    if (box.querySelector('[data-testid*="receive_message"], [class*="message-list"]')) break;
                     const previews = Array.from(box.querySelectorAll('img[src^="blob:"], img[src^="data:"], [class*="image-preview"], [class*="upload-preview"], [class*="file-preview"], [data-testid*="attachment"]'))
                         .filter(el => {
                             const r = el.getBoundingClientRect();
@@ -702,7 +769,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         """
         for _ in 0..<maxAttempts {
             try? await Task.sleep(nanoseconds: 250_000_000)
-            guard !Task.isCancelled, webView.window != nil else { return }
+            guard !Task.isCancelled, webView.window != nil else { return false }
             let ready: Bool = await withCheckedContinuation { cont in
                 webView.evaluateJavaScript(probeJS) { res, _ in
                     let ok = Self.parseJSBool(res)
@@ -712,9 +779,10 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
             if ready {
                 // Brief settle so Doubao enables its send button cleanly after preview upload completes
                 try? await Task.sleep(nanoseconds: 280_000_000)
-                return
+                return true
             }
         }
+        return false
     }
 
     private func clickDoubaoSendButton(completion: @escaping (SendButtonAttempt) -> Void) {
@@ -1486,6 +1554,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        processTerminationEpoch &+= 1
         stopWatchingReplyCompletion()
         imageInjectTask?.cancel()
         imageInjectTask = nil
@@ -2344,6 +2413,7 @@ struct DoubaoWebAssistantView: View {
     @Binding var useDesktopUA: Bool
     let isExpanded: Bool
     var isActive: Bool = true
+    var headlessBackendOnly: Bool = false
     let canvasContextProvider: @MainActor () async -> String
     var fullCanvasContextProvider: (@MainActor () async -> String)? = nil
     var canvasSnapshotProvider: (@MainActor () async -> UIImage?)? = nil
@@ -2435,6 +2505,31 @@ struct DoubaoWebAssistantView: View {
     @State private var completedReplyLength: Int? = nil
 
     var body: some View {
+        Group {
+            if headlessBackendOnly {
+                DoubaoWebViewContainer(webView: controller.webView)
+                    .onAppear {
+                        if isActive {
+                            controller.claimPanelActivity(ownerID: panelOwnerID, useDesktopUA: useDesktopUA, isExpanded: isExpanded)
+                        }
+                    }
+                    .onChange(of: isActive) { _, active in
+                        if active {
+                            controller.claimPanelActivity(ownerID: panelOwnerID, useDesktopUA: useDesktopUA, isExpanded: isExpanded)
+                        } else {
+                            controller.releasePanelActivity(ownerID: panelOwnerID)
+                        }
+                    }
+                    .onDisappear {
+                        controller.releasePanelActivity(ownerID: panelOwnerID)
+                    }
+            } else {
+                fullWebAssistantBody
+            }
+        }
+    }
+
+    private var fullWebAssistantBody: some View {
         VStack(spacing: 0) {
             // Compact Single-Row Browser & Control Bar (<= 34pt height, horizontally scrollable on narrow Split View)
             ScrollView(.horizontal, showsIndicators: false) {

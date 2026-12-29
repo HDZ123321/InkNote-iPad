@@ -11,7 +11,7 @@ indirect enum MathASTNode: Equatable {
     case text(String, italic: Bool, bold: Bool)
     case op(String)
     case space(CGFloat)
-    case fraction(numerator: MathASTNode, denominator: MathASTNode)
+    case fraction(numerator: MathASTNode, denominator: MathASTNode, style: FractionStyle = .normal)
     case sqrt(index: MathASTNode?, body: MathASTNode)
     case script(base: MathASTNode, sub: MathASTNode?, sup: MathASTNode?)
     case bigOp(symbol: String, sub: MathASTNode?, sup: MathASTNode?, limitsAboveBelow: Bool, explicitLimits: Bool? = nil)
@@ -22,9 +22,16 @@ indirect enum MathASTNode: Equatable {
     case colored(String, MathASTNode)
     case styled(italic: Bool?, bold: Bool?, body: MathASTNode)
     case delimited(left: String, right: String, body: MathASTNode)
+    case scaledDelimiter(String, scale: CGFloat)
     case matrix(left: String, right: String, rows: [[MathASTNode]], isLeftAligned: Bool = false)
     case alignedRows([[MathASTNode]], isCentered: Bool = false)
     case tallBar
+
+    enum FractionStyle: Equatable {
+        case normal
+        case display
+        case text
+    }
 
     enum AccentKind: Equatable {
         case vec
@@ -380,8 +387,21 @@ enum NativeMathParser {
 
     /// Safely converts balanced `(A) / (B)`, `(A)/x`, `1/(x)`, `∂ψ/∂t`, `dΦ/dt`, `Δc / Δt` style fractions into `\frac{...}{...}`.
     private static func convertTopLevelSlashFractions(_ s: String) -> String {
-        // Match `(expr1) / (expr2)` first
+        // Mask `\text{...}` / `\textrm{...}` / `\textbf{...}` / `\textit{...}` spans so prose units like `\text{元/件}` never become stacked fractions!
+        var maskedTexts: [String] = []
         var out = s
+        if let textRx = try? NSRegularExpression(pattern: #"\\(?:text|textrm|textbf|textit|mathrm)\{[^{}]*\}"#) {
+            let ns = out as NSString
+            let matches = textRx.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() {
+                if let r = Range(m.range, in: out) {
+                    let token = "__INKTEXTMASK\(maskedTexts.count)__"
+                    maskedTexts.append(String(out[r]))
+                    out.replaceSubrange(r, with: token)
+                }
+            }
+        }
+        // Match `(expr1) / (expr2)` first
         if let rx = try? NSRegularExpression(pattern: #"\(([^()]{1,60})\)\s*/\s*\(([^()]{1,40})\)"#) {
             var safety = 0
             while safety < 6 {
@@ -427,6 +447,9 @@ enum NativeMathParser {
                 }
             }
         }
+        for (idx, original) in maskedTexts.enumerated() {
+            out = out.replacingOccurrences(of: "__INKTEXTMASK\(idx)__", with: original)
+        }
         return out
     }
 
@@ -462,10 +485,21 @@ enum NativeMathParser {
             return true
         }
 
+        func matchStop(_ stop: String) -> Bool {
+            guard matchLiteral(stop) else { return false }
+            // Command-word stops like `\right` must NOT match prefix of `\rightarrow` or `\rightleftharpoons`!
+            if stop.hasPrefix("\\"), let last = stop.last, last.isLetter {
+                if let next = peek(stop.count), next.isLetter && next.isASCII {
+                    return false
+                }
+            }
+            return true
+        }
+
         func parseSequence(stopAt stops: [String]) -> MathASTNode {
             var nodes: [MathASTNode] = []
             while !isAtEnd {
-                if stops.contains(where: { matchLiteral($0) }) {
+                if stops.contains(where: { matchStop($0) }) {
                     break
                 }
                 if let ch = peek(), ch == "}" {
@@ -495,6 +529,33 @@ enum NativeMathParser {
                 return inner
             }
             return parseBaseAtom() ?? .text("", italic: false, bold: false)
+        }
+
+        /// True TeX single-token argument parser: `{...}` parses full group, `\cmd` parses command,
+        /// otherwise consumes strictly ONE character so `\frac12`, `x_12`, `2^10`, `\sqrt25` follow TeX spec!
+        func parseSingleTokenGroupOrAtom() -> MathASTNode {
+            skipWhitespace()
+            guard let ch = peek() else { return .text("", italic: false, bold: false) }
+            if ch == "{" {
+                pos += 1
+                let inner = parseSequence(stopAt: ["}"])
+                if peek() == "}" { pos += 1 }
+                return inner
+            }
+            if ch == "}" || ch == "&" {
+                return .text("", italic: false, bold: false)
+            }
+            if ch == "\\" {
+                if matchStop("\\right") {
+                    return .text("", italic: false, bold: false)
+                }
+                return parseCommand() ?? .text("", italic: false, bold: false)
+            }
+            pos += 1
+            if ch == "-" {
+                return .op("−")
+            }
+            return .text(String(ch), italic: ch.isLetter && ch.isASCII, bold: false)
         }
 
         func parseBracketGroup() -> MathASTNode? {
@@ -535,10 +596,10 @@ enum NativeMathParser {
                     limitsOverride = false
                 } else if peek() == "_" {
                     pos += 1
-                    subNode = mergeScriptNode(subNode, with: parseGroupOrAtom())
+                    subNode = mergeScriptNode(subNode, with: parseSingleTokenGroupOrAtom())
                 } else if peek() == "^" {
                     pos += 1
-                    supNode = mergeScriptNode(supNode, with: parseGroupOrAtom())
+                    supNode = mergeScriptNode(supNode, with: parseSingleTokenGroupOrAtom())
                 } else if peek() == "'" {
                     pos += 1
                     var primes = "′"
@@ -567,6 +628,10 @@ enum NativeMathParser {
         private func parseBaseAtom() -> MathASTNode? {
             skipWhitespace()
             guard let ch = peek() else { return nil }
+
+            // Never consume structural terminators as atoms
+            if ch == "}" || ch == "&" { return nil }
+            if ch == "\\" && matchStop("\\right") { return nil }
 
             // Explicit group {...}
             if ch == "{" {
@@ -654,14 +719,22 @@ enum NativeMathParser {
             }
 
             switch cmd {
-            case "frac", "dfrac", "tfrac", "cfrac":
-                let num = parseGroupOrAtom()
-                let den = parseGroupOrAtom()
-                return .fraction(numerator: num, denominator: den)
+            case "frac":
+                let num = parseSingleTokenGroupOrAtom()
+                let den = parseSingleTokenGroupOrAtom()
+                return .fraction(numerator: num, denominator: den, style: .normal)
+            case "dfrac", "cfrac":
+                let num = parseSingleTokenGroupOrAtom()
+                let den = parseSingleTokenGroupOrAtom()
+                return .fraction(numerator: num, denominator: den, style: .display)
+            case "tfrac":
+                let num = parseSingleTokenGroupOrAtom()
+                let den = parseSingleTokenGroupOrAtom()
+                return .fraction(numerator: num, denominator: den, style: .text)
 
             case "sqrt":
                 let index = parseBracketGroup()
-                let body = parseGroupOrAtom()
+                let body = parseSingleTokenGroupOrAtom()
                 return .sqrt(index: index, body: body)
 
             case "sum":
@@ -810,24 +883,38 @@ enum NativeMathParser {
                 return .space(12)
             case "qquad":
                 return .space(20)
-            case "limits", "nolimits", "displaystyle", "textstyle", "scriptstyle":
-                return parseBaseAtom()
+            case "limits", "nolimits", "displaystyle", "textstyle", "scriptstyle", "scriptscriptstyle":
+                return .space(0)
 
-            case "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr", "Biggl", "Biggr", "bigm", "Bigm", "middle":
+            case "big", "bigl", "bigr", "bigm":
                 let delim = readDelimiterToken()
-                if delim == "|" || delim == "∣" {
-                    return .tallBar
-                }
-                if delim.isEmpty || delim == "." {
-                    return parseBaseAtom()
-                }
-                return .text(delim, italic: false, bold: false)
+                if delim == "|" || delim == "∣" { return .tallBar }
+                if delim.isEmpty || delim == "." { return .space(0) }
+                return .scaledDelimiter(delim, scale: 1.18)
+
+            case "Big", "Bigl", "Bigr", "Bigm", "middle":
+                let delim = readDelimiterToken()
+                if delim == "|" || delim == "∣" { return .tallBar }
+                if delim.isEmpty || delim == "." { return .space(0) }
+                return .scaledDelimiter(delim, scale: 1.42)
+
+            case "bigg", "biggl", "biggr":
+                let delim = readDelimiterToken()
+                if delim == "|" || delim == "∣" { return .tallBar }
+                if delim.isEmpty || delim == "." { return .space(0) }
+                return .scaledDelimiter(delim, scale: 1.68)
+
+            case "Bigg", "Biggl", "Biggr":
+                let delim = readDelimiterToken()
+                if delim == "|" || delim == "∣" { return .tallBar }
+                if delim.isEmpty || delim == "." { return .space(0) }
+                return .scaledDelimiter(delim, scale: 1.95)
 
             case "left":
                 let leftDelim = readDelimiterToken()
                 let body = parseSequence(stopAt: ["\\right"])
                 var rightDelim = ""
-                if matchLiteral("\\right") {
+                if matchStop("\\right") {
                     pos += 6
                     rightDelim = readDelimiterToken()
                 }
@@ -1094,8 +1181,15 @@ private struct MathNodeRenderer: View {
         case .space(let width):
             return AnyView(Color.clear.frame(width: max(0, width * (size / 18.0)), height: 1))
 
-        case .fraction(let numerator, let denominator):
-            let childSize = max(9.5, size * (isInline ? 0.76 : 0.82))
+        case .fraction(let numerator, let denominator, let style):
+            let scaleRatio: CGFloat = {
+                switch style {
+                case .display: return 0.90
+                case .text: return 0.68
+                case .normal: return isInline ? 0.76 : 0.82
+                }
+            }()
+            let childSize = max(9.0, size * scaleRatio)
             let ruleThickness = max(1.0, size * 0.062)
             return AnyView(
                 VStack(spacing: isInline ? max(1.4, size * 0.08) : max(2.0, size * 0.11)) {
@@ -1373,6 +1467,15 @@ private struct MathNodeRenderer: View {
                     }
                 }
                 .padding(.vertical, 2)
+            )
+
+        case .scaledDelimiter(let sym, let scale):
+            return AnyView(
+                Text(sym)
+                    .font(.system(size: size * scale, weight: .light, design: .serif))
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 1)
+                    .fixedSize()
             )
 
         case .tallBar:
@@ -1720,11 +1823,18 @@ struct InlineMathRichTextView: View {
     private static func isLikelyCurrencySpan(_ inner: String) -> Bool {
         let trimmed = inner.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, let first = trimmed.first, first.isNumber else { return false }
-        // Currency pattern like `$50 to $100` or `$12.50 元` contains prose words/CJK and no LaTeX operators
-        let hasMathCue = trimmed.contains("\\") || trimmed.contains("^") || trimmed.contains("_")
-            || trimmed.contains("=") || trimmed.contains("+") || trimmed.contains("/")
-            || trimmed.contains("×") || trimmed.contains("÷")
-        if hasMathCue { return false }
+        // Currency pattern like `$50 to $100`, `$10/件`, `$12.50 元` contains CJK/prose currency cues without LaTeX commands
+        let hasLaTeXCommand = trimmed.contains("\\") || trimmed.contains("^") || trimmed.contains("_")
+            || trimmed.contains("=") || trimmed.contains("+") || trimmed.contains("×") || trimmed.contains("÷")
+        if hasLaTeXCommand { return false }
+        if trimmed.contains("/") {
+            // `$10/件`, `$5/月`, `$99/年` are price-per-unit spans, not fractions
+            let afterSlash = trimmed.split(separator: "/", maxSplits: 1).last.map(String.init) ?? ""
+            if afterSlash.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
+                return true
+            }
+            return false
+        }
         return trimmed.contains(" ") || trimmed.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
     }
 

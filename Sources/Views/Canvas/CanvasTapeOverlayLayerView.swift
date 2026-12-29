@@ -68,11 +68,14 @@ struct CanvasTapeOverlayLayerView: View {
         ZStack(alignment: .topLeading) {
             ForEach(draft.tapeItems) { tape in
                 if shouldRenderTape(tape) {
+                    let allRevealed = !draft.tapeItems.isEmpty && draft.tapeItems.allSatisfy(\.isRevealed)
                     OpaqueReviewTapeCard(
                         item: tape,
                         isSelectMode: isSelectMode,
                         isSelected: isSelectMode && selectedTapeId == tape.id,
                         canvasZoomScale: canvasZoomScale,
+                        allTapesRevealed: allRevealed,
+                        tapeCount: draft.tapeItems.count,
                         onSelect: { selectedTapeId = tape.id },
                         onToggleReveal: {
                             applyMutation { d in
@@ -80,6 +83,14 @@ struct CanvasTapeOverlayLayerView: View {
                                     d.tapeItems[idx].isRevealed.toggle()
                                 }
                             }
+                        },
+                        onToggleAllTapes: { revealAll in
+                            applyMutation { d in
+                                for idx in d.tapeItems.indices {
+                                    d.tapeItems[idx].isRevealed = revealAll
+                                }
+                            }
+                            onShowToast(revealAll ? "已揭示全部胶带" : "已重新遮挡全部胶带")
                         },
                         onUpdate: { updated, shouldSnap in
                             applyMutation { d in
@@ -153,8 +164,11 @@ private struct OpaqueReviewTapeCard: View {
     let isSelectMode: Bool
     let isSelected: Bool
     let canvasZoomScale: CGFloat
+    let allTapesRevealed: Bool
+    let tapeCount: Int
     let onSelect: () -> Void
     let onToggleReveal: () -> Void
+    let onToggleAllTapes: (Bool) -> Void
     let onUpdate: (CanvasTapeItem, Bool) -> Void
     let onDuplicate: () -> Void
     let onDelete: () -> Void
@@ -164,6 +178,8 @@ private struct OpaqueReviewTapeCard: View {
     @State private var isDragging = false
     @State private var liveRectDelta: CanvasResizeDelta = .zero
     @State private var isResizing = false
+    @State private var isEditingLabel = false
+    @State private var labelDraft: String = ""
 
     private let handlePad: CGFloat = 40
     private let tapePalette = ["#FFCC00", "#34C759", "#5AC8FA", "#FF9500", "#AF52DE", "#FF6B81"]
@@ -275,6 +291,7 @@ private struct OpaqueReviewTapeCard: View {
                     let registry = hitTestRegistry
                     CanvasWorldDragOverlay(
                         worldViewProvider: { registry?.tapeWorldView },
+                        slopThreshold: 6.5,
                         onBegan: { _ in
                             if !isSelected { onSelect() }
                             isDragging = true
@@ -384,6 +401,53 @@ private struct OpaqueReviewTapeCard: View {
 
                 Divider().frame(height: 18).padding(.horizontal, 2)
 
+                if tapeCount > 1 {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            onToggleAllTapes(!allTapesRevealed)
+                        }
+                    } label: {
+                        Text(allTapesRevealed ? "全部遮挡" : "全部揭示")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                    }
+                    .buttonStyle(.tactile(0.92))
+                    .help(allTapesRevealed ? "重新遮挡画布上所有胶带" : "一次性揭示画布上所有胶带")
+                }
+
+                if isEditingLabel {
+                    HStack(spacing: 4) {
+                        TextField("标签", text: $labelDraft)
+                            .font(.caption)
+                            .textFieldStyle(.plain)
+                            .frame(width: 84)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                            .onSubmit {
+                                commitLabelEdit()
+                            }
+                        Button {
+                            commitLabelEdit()
+                        } label: {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.callout)
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    ProdraftsToolbarIconButton(icon: "tag") {
+                        labelDraft = item.label
+                        isEditingLabel = true
+                    }
+                    .help("编辑胶带标签")
+                }
+
                 ProdraftsToolbarIconButton(icon: "plus.square.on.square") {
                     onDuplicate()
                 }
@@ -400,7 +464,20 @@ private struct OpaqueReviewTapeCard: View {
             .scaleEffect(barScale, anchor: .bottom)
             .offset(y: offsetY)
             .transition(.inkMaterialize(anchor: .bottom))
+            .onChange(of: isSelected) { _, sel in
+                if !sel && isEditingLabel {
+                    commitLabelEdit()
+                }
+            }
         }
+    }
+
+    private func commitLabelEdit() {
+        let trimmed = labelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        var copy = item
+        copy.label = trimmed.isEmpty ? "重点遮挡" : String(trimmed.prefix(16))
+        onUpdate(copy, false)
+        isEditingLabel = false
     }
 
     private func tapeHandle(signX: CGFloat, signY: CGFloat, color: Color) -> some View {

@@ -73,6 +73,7 @@ struct DoubaoBackendSnapshot {
     let webSearchEnabled: Bool
     let assistantCount: Int
     let userCount: Int
+    let hasUnseenAssistantNode: Bool
     let latestReplyText: String
     let latestReasoningText: String
     let latestStatusHint: String
@@ -169,7 +170,10 @@ extension DoubaoWebController {
                 const thinkPhraseRegex = /^(已深度思考|深度思考|正在深度思考|已完成深度思考|思考了\\s*\\d+|正在思考|思考中|思考过程|已完成思考|已思考|思考完成|正在分析图片|正在识别图片|正在理解图片|分析用户输入意图|分析用户意图|理解用户意图|理解用户需求|分析用户需求|分析问题|拆解问题|构思回复|规划回答|检索相关信息|正在联网搜索|联网搜索中|正在搜索|搜索中|已搜索|已查阅|参考了\\s*\\d+\\s*篇|已阅读\\s*\\d+\\s*篇|搜索到\\s*\\d+\\s*条|找到\\s*\\d+\\s*篇)/;
 
                 function isThinkPhaseTitleText(str) {
-                    const t = (str || '').replace(/\\s+/g, ' ').trim();
+                    const t = (str || '')
+                        .replace(/^[^\\u4e00-\\u9fffA-Za-z0-9]+/, '')
+                        .replace(/\\s+/g, ' ')
+                        .trim();
                     if (!t || t.length > 56) return false;
                     if (thinkPhraseRegex.test(t)) return true;
                     if (/^(分析|理解|梳理|拆解|判断|识别|思考|检索|查找|搜索).{1,18}(意图|需求|问题|题意|信息|资料|回复|答案|图片)[\\.。…]*$/.test(t)) {
@@ -381,6 +385,39 @@ extension DoubaoWebController {
 
                     tmp.querySelectorAll('button, [role="button"], [class*="action-bar"], [class*="message-action"], [class*="toolbar"], [class*="footer-action"], [class*="feedback"], [class*="suggest"], [class*="recommend"], [class*="follow-up"], [class*="follow_up"], [class*="related-question"], [data-testid*="follow_up"], [data-testid*="suggest"], [class*="citation"], [class*="footnote"], [class*="search-ref"], [class*="source-card"], [class*="search-card"], [data-testid*="citation"], sup:has(a), style, script:not([type*="math/tex"])').forEach(el => {
                         el.remove();
+                    });
+
+                    // Preserve code blocks and inline code spans verbatim before math/markdown passes touch them
+                    const preservedCodeBlocks = [];
+                    const preservedInlineCodes = [];
+                    tmp.querySelectorAll('pre').forEach(pre => {
+                        if (!tmp.contains(pre)) return;
+                        const codeEl = pre.querySelector('code');
+                        let lang = '';
+                        if (codeEl && typeof codeEl.className === 'string') {
+                            const m = codeEl.className.match(/language-([A-Za-z0-9_+#-]+)/);
+                            if (m && m[1]) lang = m[1];
+                        }
+                        const rawCode = (codeEl ? (codeEl.textContent || '') : (pre.textContent || ''))
+                            .replace(/\\r\\n?/g, '\\n')
+                            .replace(/^\\n+|\\n+$/g, '');
+                        if (rawCode) {
+                            const token = 'INKNOTECODEBLOCK' + preservedCodeBlocks.length + 'ENDTOKEN';
+                            preservedCodeBlocks.push('\\n\\n```' + lang + '\\n' + rawCode + '\\n```\\n\\n');
+                            pre.replaceWith(document.createTextNode('\\n\\n' + token + '\\n\\n'));
+                        } else {
+                            pre.remove();
+                        }
+                    });
+                    tmp.querySelectorAll('code').forEach(codeEl => {
+                        if (!tmp.contains(codeEl) || codeEl.closest('pre')) return;
+                        const rawInline = (codeEl.textContent || '').replace(/\\r?\\n/g, ' ').trim();
+                        if (!rawInline) return;
+                        const fence = rawInline.includes('`') ? '``' : '`';
+                        const pad = (fence === '``' && (rawInline.startsWith('`') || rawInline.endsWith('`'))) ? ' ' : '';
+                        const token = 'INKNOTEINLINECODE' + preservedInlineCodes.length + 'ENDTOKEN';
+                        preservedInlineCodes.push(fence + pad + rawInline + pad + fence);
+                        codeEl.replaceWith(document.createTextNode(token));
                     });
 
                     function normalizeMathGlyphs(str) {
@@ -950,31 +987,43 @@ extension DoubaoWebController {
                         }
                     });
 
-                    tmp.querySelectorAll('pre').forEach(pre => {
-                        const codeEl = pre.querySelector('code');
-                        let lang = '';
-                        if (codeEl && typeof codeEl.className === 'string') {
-                            const m = codeEl.className.match(/language-([A-Za-z0-9_+#-]+)/);
-                            if (m && m[1]) lang = m[1];
+                    function escapeTableCellPipes(cellText) {
+                        if (!cellText || cellText.indexOf('|') === -1) return cellText;
+                        let out = '';
+                        let inDollar = false;
+                        for (let i = 0; i < cellText.length; i++) {
+                            const ch = cellText[i];
+                            const prev = i > 0 ? cellText[i - 1] : '';
+                            if (ch === '$' && prev !== '\\\\') {
+                                inDollar = !inDollar;
+                                out += ch;
+                                continue;
+                            }
+                            if (ch === '|' && prev !== '\\\\') {
+                                out += inDollar ? '\\\\vert ' : '\\\\|';
+                                continue;
+                            }
+                            out += ch;
                         }
-                        const code = (codeEl ? (codeEl.textContent || '') : (pre.textContent || '')).trim();
-                        if (code) {
-                            pre.replaceWith(document.createTextNode('\\n\\n```' + lang + '\\n' + code + '\\n```\\n\\n'));
-                        }
-                    });
+                        return out;
+                    }
 
                     tmp.querySelectorAll('table').forEach(tbl => {
-                        const rows = Array.from(tbl.querySelectorAll('tr')).map(tr => {
-                            const cells = Array.from(tr.querySelectorAll('th, td')).map(c => (c.textContent || '').replace(/\\s+/g, ' ').trim());
-                            return cells.length ? ('| ' + cells.join(' | ') + ' |') : '';
-                        }).filter(Boolean);
-                        if (rows.length) {
-                            if (rows.length >= 2 && !/^\\|\\s*[-:]+/.test(rows[1])) {
-                                const colCount = rows[0].split('|').length - 2;
-                                if (colCount > 0) {
-                                    const sep = '| ' + Array(colCount).fill('---').join(' | ') + ' |';
-                                    rows.splice(1, 0, sep);
-                                }
+                        const rowCellArrays = Array.from(tbl.querySelectorAll('tr')).map(tr => {
+                            return Array.from(tr.querySelectorAll('th, td')).map(c =>
+                                escapeTableCellPipes((c.textContent || '').replace(/\\s+/g, ' ').trim())
+                            );
+                        }).filter(cells => cells.length > 0);
+                        if (rowCellArrays.length) {
+                            const colCount = Math.max(...rowCellArrays.map(r => r.length));
+                            const rows = rowCellArrays.map(cells => {
+                                const padded = cells.slice();
+                                while (padded.length < colCount) padded.push('');
+                                return '| ' + padded.join(' | ') + ' |';
+                            });
+                            if (rows.length >= 2 && !/^\\|\\s*[-:]+/.test(rows[1]) && colCount > 0) {
+                                const sep = '| ' + Array(colCount).fill('---').join(' | ') + ' |';
+                                rows.splice(1, 0, sep);
                             }
                             tbl.replaceWith(document.createTextNode('\\n\\n' + rows.join('\\n') + '\\n\\n'));
                         }
@@ -1043,10 +1092,19 @@ extension DoubaoWebController {
                     } finally {
                         tmp.remove();
                     }
-                    return text
+                    let cleaned = text
                         .replace(/\\r\\n?/g, '\\n')
                         .replace(/[ \\t]+\\n/g, '\\n')
                         .replace(/\\n[ \\t]+(?=\\n)/g, '\\n')
+                        .replace(/\\n{3,}/g, '\\n\\n')
+                        .trim();
+                    for (let i = 0; i < preservedInlineCodes.length; i++) {
+                        cleaned = cleaned.split('INKNOTEINLINECODE' + i + 'ENDTOKEN').join(preservedInlineCodes[i]);
+                    }
+                    for (let i = 0; i < preservedCodeBlocks.length; i++) {
+                        cleaned = cleaned.split('INKNOTECODEBLOCK' + i + 'ENDTOKEN').join(preservedCodeBlocks[i]);
+                    }
+                    return cleaned
                         .replace(/\\n{3,}/g, '\\n\\n')
                         .trim();
                 }
@@ -1174,15 +1232,60 @@ extension DoubaoWebController {
                 }
     """
 
+    /// Stamps all currently rendered assistant nodes with a turn token so virtualized DOM recycling
+    /// can never confuse a brand-new assistant bubble with a pre-send baseline bubble.
+    private func markExistingAssistantNodes(epochToken: String) async {
+        guard webView.window != nil else { return }
+        let safeToken = Self.jsStringLiteral(epochToken)
+        let js = """
+        (function() {
+            try {
+                const token = \(safeToken);
+                const selectors = [
+                    '[data-testid="receive_message"]',
+                    '[data-testid*="receive_message"]',
+                    '[data-testid*="message"][data-role="assistant"]',
+                    '[class*="bot-message"]',
+                    '[class*="ai-message"]',
+                    '.flow-markdown-body',
+                    '[class*="assistant"] [class*="markdown"]',
+                    '[class*="markdown-body"]',
+                    '[class*="message-block"]',
+                    'article'
+                ];
+                const seen = new Set();
+                for (const sel of selectors) {
+                    document.querySelectorAll(sel).forEach(el => {
+                        if (!seen.has(el)) {
+                            seen.add(el);
+                            el.setAttribute('data-inknote-seen-epoch', token);
+                        }
+                    });
+                }
+                return seen.size;
+            } catch (e) {
+                return 0;
+            }
+        })();
+        """
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            webView.evaluateJavaScript(js) { _, _ in
+                Task { @MainActor in cont.resume() }
+            }
+        }
+    }
+
     /// Lightweight + full-fidelity DOM snapshot probing login/captcha walls, composer readiness,
     /// streaming status, action-bar completion, reasoning blocks, and clean Markdown/LaTeX answer text.
-    func probeBackendSnapshot(includeFullText: Bool = true) async -> DoubaoBackendSnapshot? {
+    func probeBackendSnapshot(includeFullText: Bool = true, seenToken: String? = nil) async -> DoubaoBackendSnapshot? {
         guard webView.window != nil else { return nil }
         let wantFullFlag = includeFullText ? "true" : "false"
+        let seenTokenLiteral = seenToken.map { Self.jsStringLiteral($0) } ?? "''"
         let js = """
         (function() {
             try {
                 const wantFull = \(wantFullFlag);
+                const seenEpoch = \(seenTokenLiteral);
                 const href = String(window.location && window.location.href ? window.location.href : '');
                 const readyState = String(document.readyState || '');
 
@@ -1368,6 +1471,9 @@ extension DoubaoWebController {
                 let latestFingerprint = '';
                 let hasActionBar = false;
                 let isThinkingOnly = false;
+                const hasUnseenAssistantNode = !!seenEpoch && currentTurnNodes.some(n => {
+                    return n.getAttribute('data-inknote-seen-epoch') !== seenEpoch;
+                });
 
                 if (currentTurnNodes.length > 0) {
                     for (const node of currentTurnNodes) {
@@ -1505,6 +1611,7 @@ extension DoubaoWebController {
                     webSearchEnabled: !!webSearchEnabled,
                     assistantCount: assistantCount,
                     userCount: userCount,
+                    hasUnseenAssistantNode: !!hasUnseenAssistantNode,
                     latestReplyText: latestReplyText,
                     latestReasoningText: latestReasoningText,
                     latestStatusHint: latestStatusHint,
@@ -1536,6 +1643,7 @@ extension DoubaoWebController {
                     webSearchEnabled: (dict["webSearchEnabled"] as? Bool) ?? ((dict["webSearchEnabled"] as? NSNumber)?.boolValue ?? false),
                     assistantCount: (dict["assistantCount"] as? NSNumber)?.intValue ?? (dict["assistantCount"] as? Int) ?? 0,
                     userCount: (dict["userCount"] as? NSNumber)?.intValue ?? (dict["userCount"] as? Int) ?? 0,
+                    hasUnseenAssistantNode: (dict["hasUnseenAssistantNode"] as? Bool) ?? ((dict["hasUnseenAssistantNode"] as? NSNumber)?.boolValue ?? false),
                     latestReplyText: ((dict["latestReplyText"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
                     latestReasoningText: ((dict["latestReasoningText"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
                     latestStatusHint: ((dict["latestStatusHint"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2159,11 +2267,14 @@ extension DoubaoWebController {
         }
 
         // Capture full pre-send baseline so we never accidentally capture the previous turn's reply
+        let startTermEpoch = processTerminationEpoch
+        let turnSeenToken = UUID().uuidString
         let baselineSnap = await probeBackendSnapshot(includeFullText: true) ?? readySnap
         let baselineCount = baselineSnap.assistantCount
         let baselineUserCount = baselineSnap.userCount
         let baselineFingerprint = baselineSnap.latestFingerprint
         let baselineText = baselineSnap.latestReplyText
+        await markExistingAssistantNodes(epochToken: turnSeenToken)
 
         // Build clean outgoing payload sent to Doubao web (keep casual greetings lightweight!)
         let isCasual = (attachedImage == nil && !isMindMap && Self.isCasualShortPrompt(userPrompt))
@@ -2212,9 +2323,10 @@ extension DoubaoWebController {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 _ = await pressEnterInComposer()
                 try? await Task.sleep(nanoseconds: 300_000_000)
-                let postCheck = await probeBackendSnapshot(includeFullText: false)
+                let postCheck = await probeBackendSnapshot(includeFullText: false, seenToken: turnSeenToken)
                 didSend = (postCheck?.composerLength == 0)
                     || (postCheck?.isGenerating == true)
+                    || (postCheck?.hasUnseenAssistantNode == true)
                     || ((postCheck?.userCount ?? 0) > baselineUserCount)
                     || ((postCheck?.assistantCount ?? 0) > baselineCount)
             }
@@ -2231,9 +2343,10 @@ extension DoubaoWebController {
             } else {
                 _ = await pressEnterInComposer()
                 try? await Task.sleep(nanoseconds: 300_000_000)
-                let postCheck = await probeBackendSnapshot(includeFullText: false)
+                let postCheck = await probeBackendSnapshot(includeFullText: false, seenToken: turnSeenToken)
                 didSend = (postCheck?.composerLength == 0)
                     || (postCheck?.isGenerating == true)
+                    || (postCheck?.hasUnseenAssistantNode == true)
                     || ((postCheck?.userCount ?? 0) > baselineUserCount)
                     || ((postCheck?.assistantCount ?? 0) > baselineCount)
             }
@@ -2289,8 +2402,12 @@ extension DoubaoWebController {
             guard webView.window != nil else {
                 throw DoubaoBackendError.webViewDetached
             }
+            if processTerminationEpoch != startTermEpoch {
+                backendStatus = .error("豆包网页进程重启，请重试")
+                throw DoubaoBackendError.pageNotReady
+            }
 
-            guard let lightSnap = await probeBackendSnapshot(includeFullText: false) else {
+            guard let lightSnap = await probeBackendSnapshot(includeFullText: false, seenToken: turnSeenToken) else {
                 continue
             }
             if lightSnap.captchaRequired {
@@ -2302,7 +2419,8 @@ extension DoubaoWebController {
                 throw DoubaoBackendError.loginRequired
             }
 
-            let isNewTurn = (lightSnap.assistantCount > baselineCount)
+            let isNewTurn = lightSnap.hasUnseenAssistantNode
+                || (lightSnap.assistantCount > baselineCount)
                 || (!lightSnap.latestFingerprint.isEmpty && lightSnap.latestFingerprint != baselineFingerprint)
 
             if lightSnap.isGenerating || lightSnap.isThinkingOnly {
@@ -2328,7 +2446,7 @@ extension DoubaoWebController {
             }
 
             if shouldRunFullScrape {
-                if let fullSnap = await probeBackendSnapshot(includeFullText: true) {
+                if let fullSnap = await probeBackendSnapshot(includeFullText: true, seenToken: turnSeenToken) {
                     lastRawFingerprint = fullSnap.latestFingerprint
                     let rawAnswer = fullSnap.latestReplyText
                     let rawReasoning = fullSnap.latestReasoningText
@@ -2349,7 +2467,7 @@ extension DoubaoWebController {
                     if isPlaceholder {
                         effectiveAnswer = ""
                         onStatusHint("豆包深度思考：\(rawAnswer)")
-                    } else if rawAnswer == baselineText && fullSnap.assistantCount <= baselineCount && fullSnap.userCount <= baselineUserCount {
+                    } else if !fullSnap.hasUnseenAssistantNode && rawAnswer == baselineText && fullSnap.assistantCount <= baselineCount && fullSnap.userCount <= baselineUserCount {
                         effectiveAnswer = ""
                     } else {
                         effectiveAnswer = rawAnswer
@@ -2416,7 +2534,7 @@ extension DoubaoWebController {
                 stablePolls += 1
                 let needPolls = (finishedByActionBar || finishedByHardQuiet) ? 1 : 3
                 if stablePolls >= needPolls {
-                    if let finalSnap = await probeBackendSnapshot(includeFullText: true) {
+                    if let finalSnap = await probeBackendSnapshot(includeFullText: true, seenToken: turnSeenToken) {
                         let finalRaw = finalSnap.latestReplyText
                         if !finalRaw.isEmpty && !Self.isTransientThinkingOrPlaceholderReply(finalRaw) {
                             let repaired = Self.repairBrokenMathLines(finalRaw)

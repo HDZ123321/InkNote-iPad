@@ -81,7 +81,7 @@ struct FormulaInputSheetView: View {
         return "+-×÷=/^(·, \n\t±≈≤≥≠".contains(last)
     }
 
-    /// Auto-closes any unmatched `(` and `{` (e.g. `\frac{1}{2` -> `\frac{1}{2}`) on preview & insert
+    /// Auto-closes any unmatched `(`, `[` and `{` (e.g. `\frac{1}{2`, `\sqrt[3` -> `\frac{1}{2}`, `\sqrt[3]`) on preview & insert
     /// while leaving raw editing in the TextField completely free.
     private func balanceUnmatchedParentheses(_ text: String) -> String {
         var stack: [Character] = []
@@ -93,7 +93,9 @@ struct FormulaInputSheetView: View {
                 stack.append(")")
             } else if ch == "{" {
                 stack.append("}")
-            } else if ch == ")" || ch == "}" {
+            } else if ch == "[" {
+                stack.append("]")
+            } else if ch == ")" || ch == "}" || ch == "]" {
                 if let idx = stack.lastIndex(of: ch) {
                     stack.remove(at: idx)
                 }
@@ -409,16 +411,17 @@ struct FormulaInputSheetView: View {
                                 Button {
                                     formulaInput = preset.formula
                                 } label: {
-                                    VStack(alignment: .leading, spacing: 4) {
+                                    VStack(alignment: .leading, spacing: 5) {
                                         Text(preset.title)
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(.secondary)
-                                        Text(preset.formula)
-                                            .font(.system(size: 14, weight: .medium, design: .serif))
-                                            .italic()
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.75)
+                                        NativeMathFormulaView(
+                                            formula: preset.formula,
+                                            fontSize: 13.5,
+                                            textColor: .primary
+                                        )
+                                        .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+                                        .clipped()
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 12)

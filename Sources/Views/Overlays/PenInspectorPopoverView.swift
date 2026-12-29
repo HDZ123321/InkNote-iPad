@@ -10,6 +10,8 @@ struct PenInspectorPopoverView: View {
     @Binding var eraserWidth: CGFloat
     @Binding var eraserAnimationEnabled: Bool
     var favoritePresets: [SavedPenPreset] = []
+    var persistedRecentColors: [String] = []
+    var onAddRecentColor: ((String) -> Void)? = nil
     var onSaveFavoritePreset: ((SavedPenPreset) -> Void)? = nil
     var onDeleteFavoritePreset: ((UUID) -> Void)? = nil
     var onApplyFavoritePreset: ((SavedPenPreset) -> Void)? = nil
@@ -19,7 +21,11 @@ struct PenInspectorPopoverView: View {
     @State private var liveStrokeWidth: CGFloat = 3.5
     @State private var liveHighlighterOpacity: CGFloat = 0.35
     @State private var liveEraserWidth: CGFloat = 24.0
-    @State private var recentCustomColors: [String] = []
+    @State private var localRecentCustomColors: [String] = []
+
+    private var displayedRecentCustomColors: [String] {
+        onAddRecentColor != nil ? persistedRecentColors : localRecentCustomColors
+    }
 
     private let paletteHexes: [String] = [
         "#1C1C1E", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE",
@@ -95,19 +101,40 @@ struct PenInspectorPopoverView: View {
                 .buttonStyle(.liquidGlassPress)
             }
 
-            if tool == .eraser {
-                eraserInspectorContent
-            } else {
-                penInspectorContent
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if tool == .eraser {
+                        eraserInspectorContent
+                    } else {
+                        penInspectorContent
+                    }
+                }
+                .padding(.vertical, 2)
             }
+            .scrollBounceBehavior(.basedOnSize)
         }
         .padding(18)
         .frame(width: 320)
+        .frame(maxHeight: 540)
         .liquidGlassCard(cornerRadius: 26, interactive: false)
         .onAppear {
             liveStrokeWidth = strokeWidth
             liveHighlighterOpacity = CGFloat(highlighterOpacity)
             liveEraserWidth = eraserWidth
+        }
+        .onDisappear {
+            if tool == .eraser {
+                if abs(eraserWidth - liveEraserWidth) > 0.1 {
+                    eraserWidth = liveEraserWidth
+                }
+            } else {
+                if abs(strokeWidth - liveStrokeWidth) > 0.05 {
+                    strokeWidth = liveStrokeWidth
+                }
+                if tool == .highlighter && abs(highlighterOpacity - Double(liveHighlighterOpacity)) > 0.005 {
+                    highlighterOpacity = Double(liveHighlighterOpacity)
+                }
+            }
         }
         .onChange(of: strokeWidth) { _, v in
             if abs(liveStrokeWidth - v) > 0.05 { liveStrokeWidth = v }
@@ -286,9 +313,13 @@ struct PenInspectorPopoverView: View {
                             let hex = UIColor(newColor).toHexString()
                             colorHex = hex
                             if !paletteHexes.contains(where: { $0.caseInsensitiveCompare(hex) == .orderedSame }) {
-                                recentCustomColors.removeAll { $0.caseInsensitiveCompare(hex) == .orderedSame }
-                                recentCustomColors.insert(hex, at: 0)
-                                if recentCustomColors.count > 5 { recentCustomColors.removeLast() }
+                                if let onAddRecentColor {
+                                    onAddRecentColor(hex)
+                                } else {
+                                    localRecentCustomColors.removeAll { $0.caseInsensitiveCompare(hex) == .orderedSame }
+                                    localRecentCustomColors.insert(hex, at: 0)
+                                    if localRecentCustomColors.count > 5 { localRecentCustomColors.removeLast() }
+                                }
                             }
                         }
                     ),
@@ -315,12 +346,12 @@ struct PenInspectorPopoverView: View {
                 }
             }
 
-            if !recentCustomColors.isEmpty {
+            if !displayedRecentCustomColors.isEmpty {
                 HStack(spacing: 8) {
                     Text("最近")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    ForEach(recentCustomColors, id: \.self) { hex in
+                    ForEach(displayedRecentCustomColors, id: \.self) { hex in
                         Button {
                             withAnimation(.snappy) { colorHex = hex }
                         } label: {
@@ -352,7 +383,7 @@ struct PenInspectorPopoverView: View {
                                 toolRaw: tool.rawValue,
                                 colorHex: colorHex,
                                 width: Double(liveStrokeWidth),
-                                opacity: Double(liveHighlighterOpacity)
+                                opacity: tool == .highlighter ? Double(liveHighlighterOpacity) : 1.0
                             )
                             onSaveFavoritePreset?(preset)
                         } label: {

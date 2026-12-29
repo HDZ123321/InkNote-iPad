@@ -193,18 +193,74 @@ enum AIMarkdownTableExtractor {
     private static func parsePipeCells(_ line: String) -> [String] {
         var working = line.trimmingCharacters(in: .whitespaces)
         if working.hasPrefix("|") { working.removeFirst() }
-        if working.hasSuffix("|") { working.removeLast() }
-        return working
-            .components(separatedBy: "|")
-            .map { raw in
-                var clean = raw.trimmingCharacters(in: .whitespaces)
-                clean = clean.replacingOccurrences(of: "**", with: "")
-                clean = clean.replacingOccurrences(of: "__", with: "")
-                clean = clean.replacingOccurrences(of: "`", with: "")
-                clean = clean.replacingOccurrences(of: "<br>", with: "\n")
-                clean = clean.replacingOccurrences(of: "<br/>", with: "\n")
-                return clean
+        if working.hasSuffix("|") && !working.hasSuffix("\\|") { working.removeLast() }
+        var rawCells: [String] = []
+        var cur = ""
+        var inDollar = false
+        var inDoubleDollar = false
+        var inParen = false
+        let chars = Array(working)
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            if c == "\\" && i + 1 < chars.count {
+                let next = chars[i + 1]
+                if next == "|" {
+                    cur.append("|")
+                    i += 2
+                    continue
+                }
+                if next == "$" {
+                    cur.append("$")
+                    i += 2
+                    continue
+                }
+                if next == "(" && !inDollar && !inDoubleDollar {
+                    inParen = true
+                    cur.append("\\(")
+                    i += 2
+                    continue
+                }
+                if next == ")" && inParen {
+                    inParen = false
+                    cur.append("\\)")
+                    i += 2
+                    continue
+                }
             }
+            if c == "$" && !inParen {
+                if i + 1 < chars.count && chars[i + 1] == "$" && !inDollar {
+                    inDoubleDollar.toggle()
+                    cur.append("$$")
+                    i += 2
+                    continue
+                }
+                if !inDoubleDollar {
+                    inDollar.toggle()
+                    cur.append(c)
+                    i += 1
+                    continue
+                }
+            }
+            if c == "|" && !inDollar && !inDoubleDollar && !inParen {
+                rawCells.append(cur)
+                cur = ""
+                i += 1
+                continue
+            }
+            cur.append(c)
+            i += 1
+        }
+        rawCells.append(cur)
+        return rawCells.map { raw in
+            var clean = raw.trimmingCharacters(in: .whitespaces)
+            clean = clean.replacingOccurrences(of: "**", with: "")
+            clean = clean.replacingOccurrences(of: "__", with: "")
+            clean = clean.replacingOccurrences(of: "`", with: "")
+            clean = clean.replacingOccurrences(of: "<br>", with: "\n")
+            clean = clean.replacingOccurrences(of: "<br/>", with: "\n")
+            return clean
+        }
     }
 }
 

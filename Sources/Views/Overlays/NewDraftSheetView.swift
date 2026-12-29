@@ -289,6 +289,7 @@ struct NewDraftSheetView: View {
         }
         .background(
             ZStack {
+                LiquidGlassAmbientMeshBackdrop(intensity: 0.42)
                 Rectangle().fill(.ultraThinMaterial)
                 LinearGradient(
                     colors: colorScheme == .dark
@@ -303,6 +304,10 @@ struct NewDraftSheetView: View {
         .onAppear {
             selectedTheme = store.settings.defaultCanvasTheme
             selectedPaper = store.settings.defaultPaperStyle
+            if let raw = store.settings.lastSelectedCanvasPresetRaw,
+               let savedPreset = CanvasSizePreset(rawValue: raw) {
+                selectedPreset = savedPreset
+            }
         }
     }
 
@@ -410,6 +415,8 @@ struct NewDraftSheetView: View {
         let created: Draft
         switch category {
         case .canvas:
+            store.settings.lastSelectedCanvasPresetRaw = selectedPreset.rawValue
+            store.saveSettings()
             created = store.createDraft(
                 kind: selectedPreset.draftKind,
                 title: title,

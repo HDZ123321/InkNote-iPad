@@ -43,7 +43,7 @@ struct ProdraftsMindMapCard: View {
     @State private var liveNodeFontDelta: CGFloat = 0
     @State private var isScalingNodeFont = false
     @State private var activeNodePanel: NodeSubPanel? = nil
-    @GestureState private var isMoveGestureActive = false
+    @State private var pendingEditingTitle: (nodeId: UUID, text: String)? = nil
     @GestureState private var isScaleNodeFontGestureActive = false
 
     private enum NodeSubPanel { case color, fontSize, style }
@@ -112,12 +112,7 @@ struct ProdraftsMindMapCard: View {
                 selectedNodeId = nil
                 editingNodeId = nil
                 activeNodePanel = nil
-            }
-        }
-        .onChange(of: isMoveGestureActive) { _, active in
-            if !active && (isDraggingMap || moveOffset != .zero) {
-                isDraggingMap = false
-                moveOffset = .zero
+                pendingEditingTitle = nil
             }
         }
         .onChange(of: isScaleNodeFontGestureActive) { _, active in
@@ -153,8 +148,39 @@ struct ProdraftsMindMapCard: View {
                 }
             )
             .background {
+                let registry = hitTestRegistry
                 Color.clear
                     .contentShape(Rectangle())
+                    .overlay {
+                        if isCanvasSelectMode && editingNodeId == nil && !isScalingMap {
+                            CanvasWorldDragOverlay(
+                                worldViewProvider: { registry?.canvasWorldView },
+                                slopThreshold: 6.5,
+                                onBegan: { _ in
+                                    if !isMapSelected { onSelectMap() }
+                                    isDraggingMap = true
+                                    moveOffset = .zero
+                                },
+                                onChanged: { startWorld, currentWorld in
+                                    guard isCanvasSelectMode && editingNodeId == nil else { return }
+                                    isDraggingMap = true
+                                    moveOffset = CGSize(width: currentWorld.x - startWorld.x, height: currentWorld.y - startWorld.y)
+                                },
+                                onEnded: { startWorld, finalWorld in
+                                    isDraggingMap = false
+                                    var copy = map
+                                    copy.x += Double(finalWorld.x - startWorld.x)
+                                    copy.y += Double(finalWorld.y - startWorld.y)
+                                    onUpdateMap(copy)
+                                    moveOffset = .zero
+                                },
+                                onCancelled: {
+                                    isDraggingMap = false
+                                    moveOffset = .zero
+                                }
+                            )
+                        }
+                    }
                     .onTapGesture {
                         guard isCanvasSelectMode else { return }
                         withAnimation(InkMotion.popover) {
@@ -166,7 +192,6 @@ struct ProdraftsMindMapCard: View {
                     }
             }
             .padding(wholeBoxHandlePad)
-            .gesture(mapMoveDragGesture, including: editingNodeId != nil ? .subviews : .all)
             .overlay {
                 if isWholeMapBoxVisible {
                     wholeMapSelectionOverlay
@@ -183,28 +208,6 @@ struct ProdraftsMindMapCard: View {
                         .offset(y: -14)
                         .allowsHitTesting(false)
                 }
-            }
-    }
-
-    private var mapMoveDragGesture: some Gesture {
-        DragGesture(minimumDistance: 3, coordinateSpace: .named("CanvasObjectsSpace"))
-            .updating($isMoveGestureActive) { _, state, _ in
-                state = true
-            }
-            .onChanged { val in
-                guard isCanvasSelectMode && editingNodeId == nil else { return }
-                if !isMapSelected { onSelectMap() }
-                isDraggingMap = true
-                moveOffset = val.translation
-            }
-            .onEnded { val in
-                guard isCanvasSelectMode && editingNodeId == nil else { return }
-                isDraggingMap = false
-                var copy = map
-                copy.x += Double(val.translation.width)
-                copy.y += Double(val.translation.height)
-                onUpdateMap(copy)
-                moveOffset = .zero
             }
     }
 
@@ -516,6 +519,9 @@ struct ProdraftsMindMapCard: View {
         let scaledFontSize = adjustedBase * effectiveScale
         let isBold = node.isBold ?? isRoot
         let resolvedTextColor: Color = {
+            if map.themeStyle == "cards" && node.colorHex == "#1C1C1E" {
+                return isRoot ? Color.accentColor : (isDarkCanvas ? .white : Color(hex: "#1C1C1E"))
+            }
             if map.themeStyle == "minimal" && node.colorHex == "#1C1C1E" {
                 return isDarkCanvas ? .white : Color(hex: "#1C1C1E")
             }
@@ -525,7 +531,12 @@ struct ProdraftsMindMapCard: View {
             return Color(hex: node.colorHex)
         }()
 
-        let effectiveFill = node.fillStyle
+        let effectiveFill: String = {
+            if map.themeStyle == "cards" && node.fillStyle == "plain" {
+                return isRoot ? "pill" : "card"
+            }
+            return node.fillStyle
+        }()
 
         return HStack(spacing: 4 * effectiveScale) {
             if isLeftSide && node.isCollapsed && !node.children.isEmpty {
@@ -533,6 +544,7 @@ struct ProdraftsMindMapCard: View {
             }
             ProdraftsMindMapNodeCell(
                 node: node,
+                isCanvasSelectMode: isCanvasSelectMode,
                 isNodeSelected: isNodeSelected,
                 isEditingTitle: isNodeSelected && editingNodeId == node.id,
                 focusRestoreToken: focusRestoreToken,
@@ -542,6 +554,7 @@ struct ProdraftsMindMapCard: View {
                 textColor: resolvedTextColor,
                 fillStyle: effectiveFill,
                 isDarkCanvas: isDarkCanvas,
+                hitTestRegistry: hitTestRegistry,
                 onTapSelect: {
                     guard isCanvasSelectMode else { return }
                     withAnimation(InkMotion.popover) {
@@ -556,13 +569,41 @@ struct ProdraftsMindMapCard: View {
                     selectedNodeId = node.id
                     editingNodeId = node.id
                 },
+                onDraftTitleChange: { draftText in
+                    pendingEditingTitle = (nodeId: node.id, text: draftText)
+                },
                 onCommitTitle: { newTitle in
+                    if pendingEditingTitle?.nodeId == node.id {
+                        pendingEditingTitle = nil
+                    }
                     updateNode(id: node.id) { $0.title = newTitle }
                 },
                 onFinishEditing: {
                     if editingNodeId == node.id {
                         editingNodeId = nil
                     }
+                },
+                onMapDragBegan: {
+                    if !isMapSelected { onSelectMap() }
+                    isDraggingMap = true
+                    moveOffset = .zero
+                },
+                onMapDragChanged: { dx, dy in
+                    guard isCanvasSelectMode && editingNodeId == nil else { return }
+                    isDraggingMap = true
+                    moveOffset = CGSize(width: dx, height: dy)
+                },
+                onMapDragEnded: { dx, dy in
+                    isDraggingMap = false
+                    var copy = map
+                    copy.x += Double(dx)
+                    copy.y += Double(dy)
+                    onUpdateMap(copy)
+                    moveOffset = .zero
+                },
+                onMapDragCancelled: {
+                    isDraggingMap = false
+                    moveOffset = .zero
                 }
             )
             .anchorPreference(key: MindMapNodeBoundsKey.self, value: .bounds) { [node.id: $0] }
@@ -1074,6 +1115,9 @@ struct ProdraftsMindMapCard: View {
     private func updateNode(id: UUID, mutate: (inout MindMapNode) -> Void) {
         guard !deletingNodeIds.contains(id) else { return }
         var copy = map
+        if let pending = pendingEditingTitle, !deletingNodeIds.contains(pending.nodeId) {
+            mutateRecursive(id: pending.nodeId, in: &copy.root) { $0.title = pending.text }
+        }
         guard mutateRecursive(id: id, in: &copy.root, mutate: mutate) else { return }
         onUpdateMap(copy)
     }
@@ -1235,6 +1279,7 @@ struct ProdraftsMindMapCard: View {
 
 private struct ProdraftsMindMapNodeCell: View {
     let node: MindMapNode
+    let isCanvasSelectMode: Bool
     let isNodeSelected: Bool
     let isEditingTitle: Bool
     let focusRestoreToken: Int
@@ -1244,17 +1289,40 @@ private struct ProdraftsMindMapNodeCell: View {
     let textColor: Color
     let fillStyle: String
     let isDarkCanvas: Bool
+    let hitTestRegistry: CanvasHitTestRegistry?
     let onTapSelect: () -> Void
     let onDoubleTapEdit: () -> Void
+    let onDraftTitleChange: (String) -> Void
     let onCommitTitle: (String) -> Void
     let onFinishEditing: () -> Void
+    let onMapDragBegan: () -> Void
+    let onMapDragChanged: (CGFloat, CGFloat) -> Void
+    let onMapDragEnded: (CGFloat, CGFloat) -> Void
+    let onMapDragCancelled: () -> Void
 
     @State private var editingText: String = ""
     @FocusState private var isFocused: Bool
 
     var body: some View {
+        let registry = hitTestRegistry
         nodeSurface
             .contentShape(Rectangle())
+            .overlay {
+                if isCanvasSelectMode && !isEditingTitle {
+                    CanvasWorldDragOverlay(
+                        worldViewProvider: { registry?.canvasWorldView },
+                        slopThreshold: 6.5,
+                        onBegan: { _ in onMapDragBegan() },
+                        onChanged: { startWorld, currentWorld in
+                            onMapDragChanged(currentWorld.x - startWorld.x, currentWorld.y - startWorld.y)
+                        },
+                        onEnded: { startWorld, finalWorld in
+                            onMapDragEnded(finalWorld.x - startWorld.x, finalWorld.y - startWorld.y)
+                        },
+                        onCancelled: { onMapDragCancelled() }
+                    )
+                }
+            }
             .onTapGesture(count: 2) {
                 guard !isEditingTitle else { return }
                 onDoubleTapEdit()
@@ -1267,6 +1335,11 @@ private struct ProdraftsMindMapNodeCell: View {
                 editingText = node.title
                 if isEditingTitle {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isFocused = true }
+                }
+            }
+            .onChange(of: editingText) { _, val in
+                if isEditingTitle {
+                    onDraftTitleChange(val)
                 }
             }
             .onChange(of: node.title) { _, val in
@@ -1309,11 +1382,13 @@ private struct ProdraftsMindMapNodeCell: View {
     private var nodeSurface: some View {
         Group {
             if isEditingTitle {
-                TextField("输入想法...", text: $editingText)
+                TextField("输入想法...", text: $editingText, axis: .vertical)
                     .font(.system(size: scaledFontSize, weight: isBold ? .bold : .regular))
                     .underline(node.isUnderlined)
                     .foregroundStyle(textColor)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .lineLimit(1...4)
+                    .frame(minWidth: max(68, 84 * mapScale), maxWidth: max(220, 360 * mapScale), alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
                     .focused($isFocused)
                     .submitLabel(.done)
                     .onSubmit {

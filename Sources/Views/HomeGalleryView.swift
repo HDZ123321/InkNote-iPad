@@ -25,6 +25,10 @@ struct HomeGalleryView: View {
 
     @State private var backupShareFile: ShareableFile?
     @State private var toastMessage: String?
+    @State private var toastIsError: Bool = false
+    @State private var toastDismissTask: Task<Void, Never>? = nil
+    @State private var isDropTargeted: Bool = false
+    @State private var isExpandedCompactSearch: Bool = false
     @State private var trashActionDraft: Draft? = nil
     @State private var permanentDeleteDraft: Draft? = nil
     @State private var isConfirmingEmptyTrash = false
@@ -79,7 +83,7 @@ struct HomeGalleryView: View {
                     selectedIds.removeAll()
                     isSelectMode = false
                     if count > 0 {
-                        toastMessage = "已还原 \(count) 份草稿"
+                        showGalleryToast("已还原 \(count) 份草稿")
                     }
                 }
                 .disabled(selectedIds.isEmpty)
@@ -243,7 +247,7 @@ struct HomeGalleryView: View {
                 DraftGridCard(
                     draft: draft,
                     searchSnippet: hitSnippet,
-                    cachedThumbnail: store.cachedThumbnailImage(for: draft.id),
+                    cachedThumbnail: store.cachedThumbnailImage(for: draft.id, maxPixelSize: 480),
                     loadThumbnailAsync: { await store.loadThumbnailImageAsync(for: draft.id, maxPixelSize: 480) },
                     thumbVersion: store.thumbnailVersion[draft.id] ?? 0,
                     isSelectMode: isSelectMode,
@@ -300,7 +304,7 @@ struct HomeGalleryView: View {
 
                     DraftListThumbnailView(
                         draft: draft,
-                        cachedThumbnail: store.cachedThumbnailImage(for: draft.id),
+                        cachedThumbnail: store.cachedThumbnailImage(for: draft.id, maxPixelSize: 120),
                         loadThumbnailAsync: { await store.loadThumbnailImageAsync(for: draft.id, maxPixelSize: 120) },
                         thumbVersion: store.thumbnailVersion[draft.id] ?? 0
                     )
@@ -430,6 +434,71 @@ struct HomeGalleryView: View {
     }
 
     @ViewBuilder
+    private var galleryToastOverlay: some View {
+        if let msg = toastMessage, !isImportingDocument {
+            VStack {
+                Spacer()
+                LiquidGlassToastPill(
+                    icon: toastIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                    message: msg,
+                    tint: toastIsError ? .orange : .green
+                )
+                .onTapGesture {
+                    toastDismissTask?.cancel()
+                    withAnimation(InkMotion.toast) { toastMessage = nil }
+                }
+                .padding(.bottom, undoTrashToastMessage != nil ? 86 : 30)
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .zIndex(39)
+        }
+    }
+
+    private var dropImportOverlay: some View {
+        ZStack {
+            Color.accentColor.opacity(0.10).ignoresSafeArea()
+            VStack(spacing: 12) {
+                LiquidGlassIconBadge(
+                    systemName: "square.and.arrow.down.on.square.fill",
+                    tint: .accentColor,
+                    secondaryTint: .cyan,
+                    size: 56,
+                    iconScale: 0.48,
+                    cornerRadius: 16
+                )
+                Text("松开以导入到 InkNote")
+                    .font(.headline)
+                Text("支持 PDF、Word、PPT、Excel、WPS、Markdown 与图片")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 24)
+            .liquidGlassCard(cornerRadius: 28, interactive: false)
+        }
+        .allowsHitTesting(false)
+        .transition(.opacity)
+        .zIndex(45)
+    }
+
+    private func showGalleryToast(_ message: String, isError: Bool = false) {
+        toastDismissTask?.cancel()
+        toastIsError = isError
+        withAnimation(InkMotion.toast) {
+            toastMessage = message
+        }
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: isError ? 4_200_000_000 : 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            if toastMessage == message {
+                withAnimation(InkMotion.toast) {
+                    toastMessage = nil
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func importLayoutPickerOverlay(for importURL: URL) -> some View {
         Color.black.opacity(0.24)
             .ignoresSafeArea()
@@ -467,6 +536,7 @@ struct HomeGalleryView: View {
     private var mainGalleryContent: some View {
         GeometryReader { geo in
             let isNarrow = geo.size.width < 680 || horizontalSizeClass == .compact
+            let isUltraCompact = geo.size.width < 560
             let hPad: CGFloat = isNarrow ? 16 : 26
             ZStack(alignment: .top) {
             // Subtle iPadOS 26 luminous ambient backdrop so Liquid Glass refracts beautifully
@@ -522,21 +592,37 @@ struct HomeGalleryView: View {
                 .zIndex(9)
 
             // Floating iPadOS 26 Liquid Glass Navigation Bar (floats over scrolled content!)
-            topLiquidGlassNavBar(isCompactWidth: isNarrow)
+            topLiquidGlassNavBar(isCompactWidth: isNarrow, isUltraCompactWidth: isUltraCompact)
                 .padding(.horizontal, isNarrow ? 12 : 20)
                 .padding(.top, 12)
                 .zIndex(10)
 
             undoTrashToastOverlay
+            galleryToastOverlay
 
             if isImportingDocument {
                 importingDocumentOverlay
+            }
+
+            if isDropTargeted {
+                dropImportOverlay
             }
 
             if let importURL = pendingImportURL {
                 importLayoutPickerOverlay(for: importURL)
             }
         }
+        }
+        .onDrop(of: [.fileURL, .pdf, .image, .plainText], isTargeted: $isDropTargeted) { providers in
+            handleDroppedProviders(providers)
+        }
+        .onChange(of: store.pendingIncomingFile?.id) { _, newId in
+            if newId != nil {
+                isShowingSettings = false
+                isShowingNewDraftSheet = false
+                isShowingImporter = false
+                pendingImportURL = nil
+            }
         }
         .onAppear {
             if searchInput != store.searchText {
@@ -560,6 +646,7 @@ struct HomeGalleryView: View {
         .onDisappear {
             searchDebounceTask?.cancel()
             undoTrashToastTask?.cancel()
+            toastDismissTask?.cancel()
         }
         .onChange(of: store.homeTab) { _, _ in
             isSelectMode = false
@@ -751,7 +838,7 @@ struct HomeGalleryView: View {
             if let target = trashActionDraft {
                 Button("还原草稿") {
                     store.restoreFromTrash(draftId: target.id)
-                    toastMessage = "已还原「\(target.displayTitle)」"
+                    showGalleryToast("已还原「\(target.displayTitle)」")
                 }
                 Button("永久删除", role: .destructive) {
                     store.permanentlyDeleteDraft(draftId: target.id)
@@ -831,8 +918,7 @@ struct HomeGalleryView: View {
         let s1 = attachGallerySheets(content)
         let s2 = attachNewFolderAlert(s1)
         let s3 = attachRenameFolderAlert(s2)
-        let s4 = attachRenameDraftAlert(s3)
-        return attachToastAlert(s4)
+        return attachRenameDraftAlert(s3)
     }
 
     private func attachGallerySheets<Content: View>(_ content: Content) -> some View {
@@ -841,9 +927,14 @@ struct HomeGalleryView: View {
                 Color.clear
                     .sheet(isPresented: $isShowingImporter) {
                         NativeDocumentPickerSheet(
+                            allowsMultipleSelection: true,
                             onPicked: { url in
                                 isShowingImporter = false
                                 handlePickedImportFile(url)
+                            },
+                            onPickedMultiple: { urls in
+                                isShowingImporter = false
+                                handlePickedImportFiles(urls)
                             },
                             onCancelled: {
                                 isShowingImporter = false
@@ -934,7 +1025,7 @@ struct HomeGalleryView: View {
 
     // MARK: - Top Floating Liquid Glass Navigation Bar
 
-    private func topLiquidGlassNavBar(isCompactWidth: Bool) -> some View {
+    private func topLiquidGlassNavBar(isCompactWidth: Bool, isUltraCompactWidth: Bool = false) -> some View {
         LiquidGlassContainer(spacing: isCompactWidth ? 6 : 12) {
             HStack(spacing: isCompactWidth ? 6 : 12) {
                 // Left Menu Circle
@@ -947,7 +1038,7 @@ struct HomeGalleryView: View {
                             let url = try store.exportBackupJSON()
                             backupShareFile = ShareableFile(url: url)
                         } catch {
-                            toastMessage = "导出备份失败：\(error.localizedDescription)"
+                            showGalleryToast("导出备份失败：\(error.localizedDescription)", isError: true)
                         }
                     } label: {
                         Label("导出全量备份 (JSON)", systemImage: "square.and.arrow.up")
@@ -1090,42 +1181,156 @@ struct HomeGalleryView: View {
                     }
                     .tint(.accentColor)
 
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        TextField("搜索", text: $searchInput)
-                            .font(.subheadline)
-                        if !searchInput.isEmpty {
-                            Button {
-                                withAnimation(InkMotion.glassPress) {
-                                    searchInput = ""
-                                    store.searchText = ""
-                                }
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 24, height: 24)
-                                    .background(Color.primary.opacity(0.08), in: Circle())
+                    if isUltraCompactWidth && !isExpandedCompactSearch && searchInput.isEmpty {
+                        Button {
+                            withAnimation(InkMotion.popover) {
+                                isExpandedCompactSearch = true
                             }
-                            .buttonStyle(.liquidGlassPress)
-                            .transition(.scale(scale: 0.45).combined(with: .opacity))
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 40, height: 40)
+                                .contentShape(Circle())
+                                .liquidGlassCircle(interactive: false)
                         }
+                        .buttonStyle(.liquidGlassPress)
+                    } else {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            TextField("搜索", text: $searchInput)
+                                .font(.subheadline)
+                            if !searchInput.isEmpty || isExpandedCompactSearch {
+                                Button {
+                                    withAnimation(InkMotion.glassPress) {
+                                        searchInput = ""
+                                        store.searchText = ""
+                                        isExpandedCompactSearch = false
+                                    }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 24, height: 24)
+                                        .background(Color.primary.opacity(0.08), in: Circle())
+                                }
+                                .buttonStyle(.liquidGlassPress)
+                                .transition(.scale(scale: 0.45).combined(with: .opacity))
+                            }
+                        }
+                        .animation(InkMotion.glassPress, value: searchInput.isEmpty)
+                        .padding(.horizontal, isCompactWidth ? 11 : 16)
+                        .frame(minWidth: isCompactWidth ? 96 : 130, idealWidth: isCompactWidth ? 132 : 210, maxWidth: isCompactWidth ? 160 : 220)
+                        .frame(height: isCompactWidth ? 40 : 48)
+                        .liquidGlassPill(interactive: false)
                     }
-                    .animation(InkMotion.glassPress, value: searchInput.isEmpty)
-                    .padding(.horizontal, isCompactWidth ? 11 : 16)
-                    .frame(minWidth: isCompactWidth ? 96 : 130, idealWidth: isCompactWidth ? 132 : 210, maxWidth: isCompactWidth ? 160 : 220)
-                    .frame(height: isCompactWidth ? 40 : 48)
-                    .liquidGlassPill(interactive: false)
                 }
             }
         }
     }
 
+    private func handlePickedImportFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if urls.count == 1 {
+            handlePickedImportFile(urls[0])
+            return
+        }
+        isImportingDocument = true
+        let direction = store.settings.scanLayoutDirection
+        let pdfAsCanvas = store.settings.defaultPDFImportAsCanvas
+        Task {
+            var successCount = 0
+            var failCount = 0
+            var lastCreatedId: UUID? = nil
+            for url in urls {
+                let ext = url.pathExtension.lowercased()
+                do {
+                    let res = try await store.importFileAsync(
+                        from: url,
+                        layoutDirection: direction,
+                        importPDFAsCanvas: ext == "pdf" ? pdfAsCanvas : true
+                    )
+                    successCount += 1
+                    if let cid = res.createdDraftId { lastCreatedId = cid }
+                } catch {
+                    failCount += 1
+                }
+            }
+            await MainActor.run {
+                isImportingDocument = false
+                if failCount == 0 {
+                    showGalleryToast("已成功批量导入 \(successCount) 份文件")
+                    if urls.count == 1, let cid = lastCreatedId {
+                        onOpenDraft(cid)
+                    }
+                } else {
+                    showGalleryToast("已导入 \(successCount) 份，\(failCount) 份失败", isError: true)
+                }
+            }
+        }
+    }
+
+    private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
+        let supported = providers.filter {
+            $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+            || $0.hasItemConformingToTypeIdentifier(UTType.pdf.identifier)
+            || $0.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+            || $0.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+        }
+        guard !supported.isEmpty else { return false }
+        Task {
+            var collectedURLs: [URL] = []
+            for provider in supported {
+                if let url = await Self.extractDroppedFileURL(from: provider) {
+                    collectedURLs.append(url)
+                }
+            }
+            await MainActor.run {
+                if collectedURLs.isEmpty {
+                    showGalleryToast("无法读取拖入的文件内容", isError: true)
+                } else {
+                    handlePickedImportFiles(collectedURLs)
+                }
+            }
+        }
+        return true
+    }
+
+    nonisolated private static func extractDroppedFileURL(from provider: NSItemProvider) async -> URL? {
+        let candidateTypes: [UTType] = [.pdf, .fileURL, .image, .plainText]
+        for type in candidateTypes where provider.hasItemConformingToTypeIdentifier(type.identifier) {
+            if let copied: URL = await withCheckedContinuation({ cont in
+                provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, _ in
+                    guard let url else {
+                        cont.resume(returning: nil)
+                        return
+                    }
+                    let fm = FileManager.default
+                    let dir = fm.temporaryDirectory
+                        .appendingPathComponent("InkNoteDropped", isDirectory: true)
+                        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+                    let name = url.lastPathComponent.isEmpty ? "dropped.\(type.preferredFilenameExtension ?? "dat")" : url.lastPathComponent
+                    let dst = dir.appendingPathComponent(name)
+                    do {
+                        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                        try fm.copyItem(at: url, to: dst)
+                        cont.resume(returning: dst)
+                    } catch {
+                        cont.resume(returning: nil)
+                    }
+                }
+            }) {
+                return copied
+            }
+        }
+        return nil
+    }
+
     private func handlePickedImportFile(_ url: URL) {
         let ext = url.pathExtension.lowercased()
-        let multiPageExts = ["pdf", "docx", "doc", "rtf", "rtfd", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm"]
+        let multiPageExts = ["pdf", "docx", "doc", "rtf", "rtfd", "pptx", "ppt", "xlsx", "xls", "pages", "html", "htm", "wps", "et", "dps"]
         if multiPageExts.contains(ext) && store.settings.askImportLayoutDirection {
             withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
                 pendingImportURL = url
@@ -1153,13 +1358,13 @@ struct HomeGalleryView: View {
                     if let newId = imported.createdDraftId {
                         onOpenDraft(newId)
                     } else {
-                        toastMessage = imported.message
+                        showGalleryToast(imported.message)
                     }
                 }
             } catch {
                 await MainActor.run {
                     isImportingDocument = false
-                    toastMessage = "导入失败：\(error.localizedDescription)"
+                    showGalleryToast("导入失败：\(error.localizedDescription)", isError: true)
                 }
             }
         }
@@ -1313,8 +1518,10 @@ private struct DraftGridCard: View {
                                 Image(uiImage: activeThumbnail)
                                     .resizable()
                                     .scaledToFill()
-                            } else {
+                            } else if draft.kind == .document {
                                 draft.canvasTheme.color
+                            } else {
+                                PaperStyleMiniPreview(theme: draft.canvasTheme, style: draft.paperStyle)
                             }
                         }
                         .aspectRatio(1.0, contentMode: .fit)
@@ -1462,8 +1669,10 @@ private struct DraftListThumbnailView: View {
                 Image(uiImage: activeThumbnail)
                     .resizable()
                     .scaledToFill()
-            } else {
+            } else if draft.kind == .document {
                 draft.canvasTheme.color
+            } else {
+                PaperStyleMiniPreview(theme: draft.canvasTheme, style: draft.paperStyle)
             }
         }
         .frame(width: 50, height: 50)

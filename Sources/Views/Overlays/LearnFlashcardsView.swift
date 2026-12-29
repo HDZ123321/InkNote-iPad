@@ -7,7 +7,10 @@ struct LearnFlashcardsView: View {
     @State private var index: Int = 0
     @State private var isFlipped: Bool = false
     @State private var masteredKeys: Set<String> = []
+    @State private var masteredKeyOrder: [String] = []
     @State private var unmasteredOnly: Bool = false
+    @State private var cardDragOffset: CGFloat = 0
+    @GestureState private var isCardSwiping: Bool = false
 
     private static let persistenceKey = "inknote.flashcards.masteredKeys.v1"
 
@@ -19,12 +22,43 @@ struct LearnFlashcardsView: View {
 
     private func loadPersistedMastery() {
         let stored = UserDefaults.standard.stringArray(forKey: Self.persistenceKey) ?? []
-        masteredKeys = Set(stored)
+        var seen: Set<String> = []
+        var deduped: [String] = []
+        for k in stored where seen.insert(k).inserted {
+            deduped.append(k)
+        }
+        masteredKeyOrder = deduped
+        masteredKeys = seen
+    }
+
+    private func markMastered(_ key: String) {
+        masteredKeys.insert(key)
+        masteredKeyOrder.removeAll { $0 == key }
+        masteredKeyOrder.append(key)
+        if masteredKeyOrder.count > 800 {
+            let overflow = masteredKeyOrder.count - 800
+            let evicted = masteredKeyOrder.prefix(overflow)
+            masteredKeyOrder.removeFirst(overflow)
+            masteredKeys.subtract(evicted)
+        }
+        savePersistedMastery()
+    }
+
+    private func unmarkMastered(_ key: String) {
+        masteredKeys.remove(key)
+        masteredKeyOrder.removeAll { $0 == key }
+        savePersistedMastery()
+    }
+
+    private func clearMastered(keys: Set<String>) {
+        masteredKeys.subtract(keys)
+        masteredKeyOrder.removeAll { keys.contains($0) }
+        savePersistedMastery()
     }
 
     private func savePersistedMastery() {
-        // Keep up to 800 latest mastered keys in UserDefaults
-        let arr = Array(masteredKeys.prefix(800))
+        // Persist in chronological FIFO order (latest 800 mastered keys retained)
+        let arr = Array(masteredKeyOrder.suffix(800))
         UserDefaults.standard.set(arr, forKey: Self.persistenceKey)
     }
 
@@ -115,8 +149,7 @@ struct LearnFlashcardsView: View {
                                 .foregroundStyle(.secondary)
                             Button {
                                 withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
-                                    masteredKeys.subtract(currentKeys)
-                                    savePersistedMastery()
+                                    clearMastered(keys: currentKeys)
                                     unmasteredOnly = false
                                     index = 0
                                     isFlipped = false
@@ -166,11 +199,71 @@ struct LearnFlashcardsView: View {
                             axis: (x: 0, y: 1, z: 0),
                             perspective: 0.48
                         )
+                        .offset(x: cardDragOffset)
+                        .rotationEffect(.degrees(Double(cardDragOffset) / 30.0))
+                        .overlay(alignment: .topTrailing) {
+                            if cardDragOffset > 36 {
+                                Label("松手标记已掌握", systemImage: "checkmark.seal.fill")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(Color.green.gradient, in: Capsule())
+                                    .padding(16)
+                                    .transition(.opacity)
+                            } else if cardDragOffset < -36 && safeIndex < deck.count - 1 {
+                                Label("松手下一张", systemImage: "chevron.right")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(Color.accentColor.gradient, in: Capsule())
+                                    .padding(16)
+                                    .transition(.opacity)
+                            }
+                        }
                         .frame(maxWidth: 600, maxHeight: 360)
                         .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
                         .onTapGesture {
                             withAnimation(.spring(response: 0.42, dampingFraction: 0.80)) {
                                 isFlipped.toggle()
+                            }
+                        }
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 28)
+                                .updating($isCardSwiping) { _, state, _ in state = true }
+                                .onChanged { val in
+                                    guard abs(val.translation.width) > abs(val.translation.height) * 1.25 else { return }
+                                    cardDragOffset = max(-140, min(140, val.translation.width * 0.72))
+                                }
+                                .onEnded { val in
+                                    let dx = val.translation.width
+                                    let dy = val.translation.height
+                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                                        cardDragOffset = 0
+                                        guard abs(dx) > abs(dy) * 1.2 else { return }
+                                        if dx > 85 {
+                                            markMastered(currentKey)
+                                            if unmasteredOnly {
+                                                isFlipped = false
+                                                let remaining = cards.filter { !masteredKeys.contains(Self.cardKey(for: $0)) }.count
+                                                index = min(safeIndex, max(0, remaining - 1))
+                                            } else if safeIndex < deck.count - 1 {
+                                                index = safeIndex + 1
+                                                isFlipped = false
+                                            }
+                                        } else if dx < -85 && safeIndex < deck.count - 1 {
+                                            index = safeIndex + 1
+                                            isFlipped = false
+                                        }
+                                    }
+                                }
+                        )
+                        .onChange(of: isCardSwiping) { _, active in
+                            if !active && cardDragOffset != 0 {
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+                                    cardDragOffset = 0
+                                }
                             }
                         }
 
@@ -209,11 +302,9 @@ struct LearnFlashcardsView: View {
                             Button {
                                 withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
                                     if isMastered {
-                                        masteredKeys.remove(currentKey)
-                                        savePersistedMastery()
+                                        unmarkMastered(currentKey)
                                     } else {
-                                        masteredKeys.insert(currentKey)
-                                        savePersistedMastery()
+                                        markMastered(currentKey)
                                         if unmasteredOnly {
                                             isFlipped = false
                                             let remaining = cards.filter { !masteredKeys.contains(Self.cardKey(for: $0)) }.count
@@ -257,8 +348,7 @@ struct LearnFlashcardsView: View {
                         if masteredCount == cards.count && !unmasteredOnly {
                             Button {
                                 withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                                    masteredKeys.subtract(currentKeys)
-                                    savePersistedMastery()
+                                    clearMastered(keys: currentKeys)
                                     index = 0
                                     isFlipped = false
                                 }
@@ -345,7 +435,7 @@ struct LearnFlashcardsView: View {
                     }
                 }
 
-                Text("轻点卡片或按空格键翻转查看\(isAnswerFace ? "问题" : "答案")")
+                Text("轻点或空格翻转 · 右滑已掌握 · 左滑下一张")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }

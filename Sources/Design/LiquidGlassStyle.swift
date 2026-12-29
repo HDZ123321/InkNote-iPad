@@ -73,6 +73,7 @@ final class LiquidGlassMotionLight: ObservableObject {
     private var isRunning = false
     private var desiredEnabled = false
     private var isSuspendedForWriting = false
+    private var observerCount: Int = 0
     private var lastMovementTime: CFTimeInterval = 0
     private var isIdleThrottled = false
 
@@ -101,6 +102,16 @@ final class LiquidGlassMotionLight: ObservableObject {
         updateMotionState()
     }
 
+    func retainObserver() {
+        observerCount += 1
+        updateMotionState()
+    }
+
+    func releaseObserver() {
+        observerCount = max(0, observerCount - 1)
+        updateMotionState()
+    }
+
     /// Temporarily pauses motion-light updates while actively drawing on canvas to lock ProMotion power & latency.
     func setSuspendedForWriting(_ suspended: Bool) {
         guard isSuspendedForWriting != suspended else { return }
@@ -109,7 +120,7 @@ final class LiquidGlassMotionLight: ObservableObject {
     }
 
     private func updateMotionState() {
-        if desiredEnabled && !isSuspendedForWriting {
+        if desiredEnabled && observerCount > 0 && !isSuspendedForWriting {
             startIfAvailable()
         } else {
             stopAndReset(resetAngle: !desiredEnabled)
@@ -333,7 +344,7 @@ struct LiquidGlassMetalOpticsLayer<S: InsettableShape>: View {
 }
 
 /// Animated silk-smooth diagonal glass caustic shimmer powered by `inkLiquidGlassShimmer` Metal shader.
-/// Automatically pauses when offscreen or backgrounded so GPU never idles at 30Hz.
+/// Plays a graceful 2-cycle caustic entrance sweep when revealed, then detaches from the display link for 0Hz idle GPU power.
 struct LiquidGlassShimmerBand<S: Shape>: View {
     let shape: S
     var duration: Double = 3.6
@@ -344,16 +355,35 @@ struct LiquidGlassShimmerBand<S: Shape>: View {
     @Environment(\.liquidGlassConfig) private var glassConfig
     @Environment(\.scenePhase) private var scenePhase
     @State private var isScrollVisible: Bool = true
+    @State private var pulseActive: Bool = false
+    @State private var pulseOriginTime: TimeInterval = Date.timeIntervalSinceReferenceDate
+    @State private var pulseTask: Task<Void, Never>? = nil
 
-    private var shouldRun: Bool {
+    private var canAnimate: Bool {
         active && isScrollVisible && scenePhase == .active && !reduceMotion && !glassConfig.powerSavingActive
+    }
+
+    private func triggerCausticSweep() {
+        pulseTask?.cancel()
+        guard canAnimate else {
+            pulseActive = false
+            return
+        }
+        pulseOriginTime = Date.timeIntervalSinceReferenceDate
+        pulseActive = true
+        let sweepSeconds = max(1.6, duration * 2.0)
+        pulseTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(sweepSeconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            pulseActive = false
+        }
     }
 
     var body: some View {
         Group {
-            if active && scenePhase == .active && !reduceMotion && !glassConfig.powerSavingActive {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldRun)) { timeline in
-                    let elapsed = timeline.date.timeIntervalSinceReferenceDate
+            if pulseActive && canAnimate {
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                    let elapsed = max(0, timeline.date.timeIntervalSinceReferenceDate - pulseOriginTime)
                     let phase = (elapsed / max(0.8, duration)).truncatingRemainder(dividingBy: 1.0)
                     GeometryReader { proxy in
                         let w = max(proxy.size.width, 1)
@@ -373,6 +403,20 @@ struct LiquidGlassShimmerBand<S: Shape>: View {
             }
         }
         .modifier(ScrollVisibilityTrackerModifier(isVisible: $isScrollVisible))
+        .onAppear { triggerCausticSweep() }
+        .onDisappear {
+            pulseTask?.cancel()
+            pulseActive = false
+        }
+        .onChange(of: active) { _, nowActive in
+            if nowActive { triggerCausticSweep() } else { pulseTask?.cancel(); pulseActive = false }
+        }
+        .onChange(of: isScrollVisible) { _, visible in
+            if visible { triggerCausticSweep() } else { pulseTask?.cancel(); pulseActive = false }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { triggerCausticSweep() } else { pulseTask?.cancel(); pulseActive = false }
+        }
     }
 }
 
@@ -393,9 +437,10 @@ private struct ScrollVisibilityTrackerModifier: ViewModifier {
 }
 
 /// Isolated observer wrapper so glass rims ONLY subscribe to `LiquidGlassMotionLight.shared`
-/// when dynamic tilt lighting is actually enabled (zero observation cost in static/eco mode).
+/// when dynamic tilt lighting is actually enabled (zero CoreMotion polling when no subscriber is mounted).
 private struct LiquidGlassMotionLightSubscriber<Content: View>: View {
     @ObservedObject private var motionLight = LiquidGlassMotionLight.shared
+    @State private var isRetained = false
     let content: (Double, UnitPoint, UnitPoint) -> Content
 
     var body: some View {
@@ -404,6 +449,18 @@ private struct LiquidGlassMotionLightSubscriber<Content: View>: View {
             motionLight.specularStartPoint,
             motionLight.specularEndPoint
         )
+        .onAppear {
+            if !isRetained {
+                isRetained = true
+                LiquidGlassMotionLight.shared.retainObserver()
+            }
+        }
+        .onDisappear {
+            if isRetained {
+                isRetained = false
+                LiquidGlassMotionLight.shared.releaseObserver()
+            }
+        }
     }
 }
 
@@ -743,6 +800,12 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
                             cornerRadius: cornerRadiusHint,
                             trackMotionLight: trackMotionLight
                         )
+                    }
+                }
+                .overlay {
+                    if colorSchemeContrast == .increased {
+                        shape.strokeBorder(Color.primary.opacity(0.32), lineWidth: 1.0)
+                            .allowsHitTesting(false)
                     }
                 }
         }

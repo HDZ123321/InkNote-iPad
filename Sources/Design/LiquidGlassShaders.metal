@@ -113,11 +113,11 @@ static inline float2 inkSdRoundedBoxNormal(float2 p, float2 b, float r) {
     // 5. Subtle micro-crystal dither to eliminate gradient banding & add refined quartz texture.
     float grain = (inkHash12(floor(position)) - 0.5f) * mix(0.010f, 0.013f, darkFactor) * min(k, 1.0f);
 
-    // Preserve anti-aliased edge coverage so curved silhouettes stay silky smooth without jagged bright rims.
+    // Preserve anti-aliased edge coverage linearly (avoid squaring `coverage` which darkens curved rims).
     float coverage = clamp(alpha / max(baseAlpha, 0.01f), 0.0f, 1.0f);
     float3 outRGB = clamp(tintedRGB + grain, 0.0f, 1.0f);
-    float opticalAlphaBoost = (meniscusEnergy * 0.48f + rimSpecEnergy * 0.78f + causticEnergy * 0.52f + dispEnergy * 0.58f) * coverage;
-    float outAlpha = clamp(alpha + opticalAlphaBoost, 0.0f, 1.0f) * coverage;
+    float rawOpticalBoost = meniscusEnergy * 0.48f + rimSpecEnergy * 0.78f + causticEnergy * 0.52f + dispEnergy * 0.58f;
+    float outAlpha = clamp(baseAlpha + rawOpticalBoost, 0.0f, 1.0f) * coverage;
 
     return half4(half3(outRGB * outAlpha), half(outAlpha));
 }

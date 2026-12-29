@@ -14,8 +14,25 @@ enum PDFDocumentService {
         let id: UUID
         let pdfPageIndex: Int?
         let paperStyle: PaperStyle
+        let rotationDegrees: Int
         let drawingURL: URL?
         let pendingDrawingData: Data?
+
+        init(
+            id: UUID,
+            pdfPageIndex: Int?,
+            paperStyle: PaperStyle,
+            rotationDegrees: Int = 0,
+            drawingURL: URL?,
+            pendingDrawingData: Data?
+        ) {
+            self.id = id
+            self.pdfPageIndex = pdfPageIndex
+            self.paperStyle = paperStyle
+            self.rotationDegrees = rotationDegrees
+            self.drawingURL = drawingURL
+            self.pendingDrawingData = pendingDrawingData
+        }
     }
 
     /// Returns the upright display dimensions of a PDF page using its `.cropBox` and rotation.
@@ -151,15 +168,18 @@ enum PDFDocumentService {
             let pages = draft.pages.isEmpty ? [DraftPage(paperStyle: draft.paperStyle)] : draft.pages
             for pageItem in pages {
                 autoreleasepool {
-                    let pageSize: CGSize
+                    let basePageSize: CGSize
                     let pdfPage: PDFPage?
                     if let pdfIdx = pageItem.pdfPageIndex, let doc = sourceDocument, let p = doc.page(at: pdfIdx) {
                         pdfPage = p
-                        pageSize = displaySize(for: p)
+                        basePageSize = displaySize(for: p)
                     } else {
                         pdfPage = nil
-                        pageSize = defaultPageSize
+                        basePageSize = defaultPageSize
                     }
+                    let rot = ((pageItem.rotationDegrees % 360) + 360) % 360
+                    let isQuarter = (rot == 90 || rot == 270)
+                    let pageSize = isQuarter ? CGSize(width: basePageSize.height, height: basePageSize.width) : basePageSize
 
                     let pageRect = CGRect(origin: .zero, size: pageSize)
                     ctx.beginPage(withBounds: pageRect, pageInfo: [:])
@@ -171,7 +191,12 @@ enum PDFDocumentService {
 
                     if let pdfPage {
                         cg.saveGState()
-                        cg.translateBy(x: 0, y: pageSize.height)
+                        if rot != 0 {
+                            cg.translateBy(x: pageSize.width * 0.5, y: pageSize.height * 0.5)
+                            cg.rotate(by: CGFloat(rot) * .pi / 180.0)
+                            cg.translateBy(x: -basePageSize.width * 0.5, y: -basePageSize.height * 0.5)
+                        }
+                        cg.translateBy(x: 0, y: basePageSize.height)
                         cg.scaleBy(x: 1, y: -1)
                         cg.concatenate(pdfPage.transform(for: .cropBox))
                         pdfPage.draw(with: .cropBox, to: cg)
@@ -187,7 +212,9 @@ enum PDFDocumentService {
                     }
 
                     let drawing = loadPageDrawing(pageItem.id)
-                    let editorRect = CGRect(origin: .zero, size: editorCanvasSize(for: pdfPage))
+                    let baseEditorSize = editorCanvasSize(for: pdfPage)
+                    let rotatedEditorSize = isQuarter ? CGSize(width: baseEditorSize.height, height: baseEditorSize.width) : baseEditorSize
+                    let editorRect = CGRect(origin: .zero, size: rotatedEditorSize)
                     if !drawing.strokes.isEmpty
                         && editorRect.width.isFinite
                         && editorRect.height.isFinite
@@ -255,9 +282,14 @@ enum PDFDocumentService {
                         }
                         return nil
                     }()
-                    let pageSize = pdfPage.map { displaySize(for: $0) } ?? defaultPageSize
+                    let basePageSize = pdfPage.map { displaySize(for: $0) } ?? defaultPageSize
+                    let rot = ((pageSpec.rotationDegrees % 360) + 360) % 360
+                    let isQuarter = (rot == 90 || rot == 270)
+                    let pageSize = isQuarter ? CGSize(width: basePageSize.height, height: basePageSize.width) : basePageSize
                     let pageRect = CGRect(origin: .zero, size: pageSize)
-                    let editorRect = CGRect(origin: .zero, size: editorCanvasSize(for: pdfPage))
+                    let baseEditorSize = editorCanvasSize(for: pdfPage)
+                    let rotatedEditorSize = isQuarter ? CGSize(width: baseEditorSize.height, height: baseEditorSize.width) : baseEditorSize
+                    let editorRect = CGRect(origin: .zero, size: rotatedEditorSize)
 
                     let rawData = pageSpec.pendingDrawingData ?? pageSpec.drawingURL.flatMap { try? Data(contentsOf: $0) }
                     var inkCGImage: CGImage?
@@ -288,6 +320,12 @@ enum PDFDocumentService {
 
                         if let pdfPage {
                             pdfContext.saveGState()
+                            if rot != 0 {
+                                // CoreGraphics PDF context is bottom-left Y-up; clockwise screen rotation is -rot
+                                pdfContext.translateBy(x: pageSize.width * 0.5, y: pageSize.height * 0.5)
+                                pdfContext.rotate(by: -CGFloat(rot) * .pi / 180.0)
+                                pdfContext.translateBy(x: -basePageSize.width * 0.5, y: -basePageSize.height * 0.5)
+                            }
                             pdfContext.concatenate(pdfPage.transform(for: .cropBox))
                             pdfPage.draw(with: .cropBox, to: pdfContext)
                             pdfContext.restoreGState()

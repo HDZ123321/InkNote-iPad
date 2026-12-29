@@ -41,7 +41,10 @@ enum ExportService {
                 sections.append("## 文本内容")
                 for item in draft.textItems {
                     let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
+                    let title = item.cardTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if !title.isEmpty && !trimmed.isEmpty {
+                        sections.append("### \(title)\n\(trimmed)")
+                    } else if !trimmed.isEmpty {
                         sections.append(trimmed)
                     }
                 }
@@ -51,8 +54,9 @@ enum ExportService {
                 sections.append("## 数学公式")
                 for f in draft.formulaItems {
                     let body = f.formula.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cap = f.caption.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !body.isEmpty {
-                        sections.append("$$\n\(body)\n$$")
+                        sections.append(cap.isEmpty ? "$$\n\(body)\n$$" : "**\(cap)**\n$$\n\(body)\n$$")
                     }
                 }
             }
@@ -887,7 +891,8 @@ enum ExportService {
                 rect: logicalRect,
                 style: draft.paperStyle,
                 color: draft.canvasTheme.patternStrokeColor,
-                isDark: draft.canvasTheme.isDark
+                isDark: draft.canvasTheme.isDark,
+                worldOrigin: contentRect.origin
             )
 
             // Images (downsampled inside autoreleasepool with rotation, opacity & cornerRadius)
@@ -910,15 +915,31 @@ enum ExportService {
                         cg.translateBy(x: r.midX, y: r.midY)
                         cg.rotate(by: CGFloat(imgItem.rotationDegrees) * .pi / 180.0)
                         let localRect = CGRect(x: -r.width * 0.5, y: -r.height * 0.5, width: r.width, height: r.height)
+                        cg.saveGState()
                         if imgItem.cornerRadius > 0.5 {
                             UIBezierPath(roundedRect: localRect, cornerRadius: CGFloat(imgItem.cornerRadius)).addClip()
                         }
                         drawImg.draw(in: localRect)
+                        cg.restoreGState()
+                        if imgItem.hasBorder {
+                            let borderPath = UIBezierPath(roundedRect: localRect, cornerRadius: CGFloat(max(0, imgItem.cornerRadius)))
+                            (draft.canvasTheme.isDark ? UIColor.white.withAlphaComponent(0.28) : UIColor.black.withAlphaComponent(0.18)).setStroke()
+                            borderPath.lineWidth = 1.5
+                            borderPath.stroke()
+                        }
                     } else {
+                        cg.saveGState()
                         if imgItem.cornerRadius > 0.5 {
                             UIBezierPath(roundedRect: r, cornerRadius: CGFloat(imgItem.cornerRadius)).addClip()
                         }
                         drawImg.draw(in: r)
+                        cg.restoreGState()
+                        if imgItem.hasBorder {
+                            let borderPath = UIBezierPath(roundedRect: r, cornerRadius: CGFloat(max(0, imgItem.cornerRadius)))
+                            (draft.canvasTheme.isDark ? UIColor.white.withAlphaComponent(0.28) : UIColor.black.withAlphaComponent(0.18)).setStroke()
+                            borderPath.lineWidth = 1.5
+                            borderPath.stroke()
+                        }
                     }
                     cg.restoreGState()
                 }
@@ -1071,42 +1092,61 @@ enum ExportService {
                 cg.restoreGState()
             }
 
-            // Tables (with title header & dynamic rowHeight)
+            // Tables (with title header, dark-mode contrast & dynamic per-row text height)
             for tbl in draft.tableItems {
+                let isDark = draft.canvasTheme.isDark
                 let startX = tbl.x + originOffset.x
                 var y = tbl.y + originOffset.y
-                let cellH = max(28, CGFloat(tbl.rowHeight ?? 44.0))
+                let baseCellH = max(28, CGFloat(tbl.rowHeight ?? 44.0))
                 let cellW = CGFloat(tbl.columnWidth)
                 let colCount = max(1, tbl.rows.map(\.count).max() ?? 1)
+                let gridStroke = isDark ? UIColor.white.withAlphaComponent(0.22) : UIColor.gray.withAlphaComponent(0.40)
+                let textCol = isDark ? UIColor.white : UIColor(white: 0.10, alpha: 1.0)
                 let trimmedTitle = tbl.title.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmedTitle.isEmpty {
-                    let titleRect = CGRect(x: startX, y: y, width: cellW * CGFloat(colCount), height: 30)
-                    UIColor.systemBlue.withAlphaComponent(0.16).setFill()
+                    let titleRect = CGRect(x: startX, y: y, width: cellW * CGFloat(colCount), height: 32)
+                    (isDark ? UIColor.systemBlue.withAlphaComponent(0.28) : UIColor.systemBlue.withAlphaComponent(0.16)).setFill()
                     UIBezierPath(rect: titleRect).fill()
-                    UIColor.gray.withAlphaComponent(0.4).setStroke()
+                    gridStroke.setStroke()
                     UIBezierPath(rect: titleRect).stroke()
                     let titleAttrs: [NSAttributedString.Key: Any] = [
                         .font: UIFont.systemFont(ofSize: 13.5, weight: .bold),
-                        .foregroundColor: UIColor.black
+                        .foregroundColor: textCol
                     ]
                     trimmedTitle.draw(in: titleRect.insetBy(dx: 8, dy: 6), withAttributes: titleAttrs)
-                    y += 30
+                    y += 32
                 }
                 for (rIdx, row) in tbl.rows.enumerated() {
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.systemFont(ofSize: 13, weight: rIdx == 0 ? .semibold : .regular),
+                        .foregroundColor: textCol
+                    ]
+                    var rowH = baseCellH
                     for cIdx in 0..<colCount {
                         let cell = cIdx < row.count ? row[cIdx] : ""
-                        let cellRect = CGRect(x: startX + CGFloat(cIdx) * cellW, y: y, width: cellW, height: cellH)
-                        (rIdx == 0 ? UIColor.systemBlue.withAlphaComponent(0.12) : UIColor.white.withAlphaComponent(0.85)).setFill()
+                        if !cell.isEmpty {
+                            let measured = (cell as NSString).boundingRect(
+                                with: CGSize(width: max(24, cellW - 12), height: 480),
+                                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                                attributes: attrs,
+                                context: nil
+                            )
+                            rowH = max(rowH, ceil(measured.height) + 14)
+                        }
+                    }
+                    for cIdx in 0..<colCount {
+                        let cell = cIdx < row.count ? row[cIdx] : ""
+                        let cellRect = CGRect(x: startX + CGFloat(cIdx) * cellW, y: y, width: cellW, height: rowH)
+                        let cellFill: UIColor = rIdx == 0
+                            ? (isDark ? UIColor.systemBlue.withAlphaComponent(0.20) : UIColor.systemBlue.withAlphaComponent(0.12))
+                            : (isDark ? UIColor(white: 0.16, alpha: 0.90) : UIColor.white.withAlphaComponent(0.88))
+                        cellFill.setFill()
                         UIBezierPath(rect: cellRect).fill()
-                        UIColor.gray.withAlphaComponent(0.4).setStroke()
+                        gridStroke.setStroke()
                         UIBezierPath(rect: cellRect).stroke()
-                        let attrs: [NSAttributedString.Key: Any] = [
-                            .font: UIFont.systemFont(ofSize: 13, weight: rIdx == 0 ? .semibold : .regular),
-                            .foregroundColor: UIColor.black
-                        ]
                         cell.draw(in: cellRect.insetBy(dx: 6, dy: 7), withAttributes: attrs)
                     }
-                    y += cellH
+                    y += rowH
                 }
             }
 
@@ -1171,6 +1211,15 @@ enum ExportService {
                 let displayTitle = webCard.title.isEmpty ? "网页卡片" : webCard.title
                 displayTitle.draw(in: CGRect(x: r.minX + 16, y: r.minY + 14, width: max(40, r.width - 32), height: 24), withAttributes: titleAttrs)
                 webCard.urlString.draw(in: CGRect(x: r.minX + 16, y: r.minY + 42, width: max(40, r.width - 32), height: max(20, r.height - 56)), withAttributes: urlAttrs)
+                if let validURL = URL(string: webCard.urlString) {
+                    let linkRect = CGRect(
+                        x: r.minX * exportScale,
+                        y: pageSize.height - (r.maxY * exportScale),
+                        width: r.width * exportScale,
+                        height: r.height * exportScale
+                    )
+                    cg.setURL(validURL as CFURL, for: linkRect)
+                }
             }
 
             // Formula cards (CanvasFormulaItem stores x/y as card CENTER)
@@ -1330,18 +1379,23 @@ enum ExportService {
                 }
             }
 
-            // Unrevealed Tape items stay opaque over ink
+            // Unrevealed Tape items stay opaque over ink (with automatic dark/light text contrast on bright yellow tape)
             for tape in draft.tapeItems where !tape.isRevealed {
                 let r = CGRect(x: tape.x + originOffset.x, y: tape.y + originOffset.y, width: tape.width, height: tape.height)
-                UIColor(hex: tape.colorHex).setFill()
+                let tapeColor = UIColor(hex: tape.colorHex)
+                tapeColor.setFill()
                 UIBezierPath(roundedRect: r, cornerRadius: 8).fill()
                 let label = tape.label.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !label.isEmpty {
+                    var cr: CGFloat = 0, cgVal: CGFloat = 0, cb: CGFloat = 0, ca: CGFloat = 1
+                    tapeColor.getRed(&cr, green: &cgVal, blue: &cb, alpha: &ca)
+                    let lum = 0.299 * cr + 0.587 * cgVal + 0.114 * cb
+                    let labelFg: UIColor = lum > 0.62 ? UIColor(white: 0.12, alpha: 0.92) : UIColor.white
                     let para = NSMutableParagraphStyle()
                     para.alignment = .center
                     let attrs: [NSAttributedString.Key: Any] = [
                         .font: UIFont.systemFont(ofSize: 13, weight: .semibold),
-                        .foregroundColor: UIColor.white,
+                        .foregroundColor: labelFg,
                         .paragraphStyle: para
                     ]
                     let labelBox = (label as NSString).boundingRect(
@@ -1363,12 +1417,67 @@ enum ExportService {
         return url
     }
 
+    /// MainActor-safe async PDF export: executes `PKDrawing.image` strictly on `@MainActor` (preventing UIKit background trait/PencilKit crashes).
+    @MainActor
+    static func exportPDFAsync(
+        draft: Draft,
+        drawing: PKDrawing,
+        loadImage: @escaping (String) -> UIImage?
+    ) async throws -> URL {
+        try exportPDF(draft: draft, drawing: drawing, loadImage: loadImage)
+    }
+
+    /// High-DPI PNG canvas snapshot exporter (renders the exported PDF vector page cleanly at 2x resolution, capped at 4096px).
+    @MainActor
+    static func exportPNGAsync(
+        draft: Draft,
+        drawing: PKDrawing,
+        loadImage: @escaping (String) -> UIImage?
+    ) async throws -> URL {
+        let tempPDF = try exportPDF(draft: draft, drawing: drawing, loadImage: loadImage)
+        defer {
+            try? FileManager.default.removeItem(at: tempPDF)
+            let parent = tempPDF.deletingLastPathComponent()
+            if parent.lastPathComponent != "InkNoteExports" {
+                try? FileManager.default.removeItem(at: parent)
+            }
+        }
+        let pngURL = try makeUniqueExportURL(title: draft.displayTitle, ext: "png")
+        try await Task.detached(priority: .userInitiated) {
+            guard let doc = PDFDocument(url: tempPDF), let page = doc.page(at: 0) else {
+                throw NSError(domain: "InkNote.Export", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法生成 PNG 画布图像"])
+            }
+            let box = page.bounds(for: .mediaBox)
+            let maxPixel: CGFloat = 4096
+            let scale = min(2.0, max(0.5, maxPixel / max(box.width, box.height, 1)))
+            let outSize = CGSize(width: max(1, (box.width * scale).rounded()), height: max(1, (box.height * scale).rounded()))
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = 1.0
+            fmt.opaque = true
+            let img = UIGraphicsImageRenderer(size: outSize, format: fmt).image { ctx in
+                UIColor.white.setFill()
+                ctx.fill(CGRect(origin: .zero, size: outSize))
+                ctx.cgContext.saveGState()
+                ctx.cgContext.translateBy(x: 0, y: outSize.height)
+                ctx.cgContext.scaleBy(x: scale, y: -scale)
+                page.draw(with: .mediaBox, to: ctx.cgContext)
+                ctx.cgContext.restoreGState()
+            }
+            guard let pngData = img.pngData() else {
+                throw NSError(domain: "InkNote.Export", code: 3, userInfo: [NSLocalizedDescriptionKey: "PNG 编码失败"])
+            }
+            try pngData.write(to: pngURL, options: .atomic)
+        }.value
+        return pngURL
+    }
+
     static func drawPaperPatternPublic(
         in cg: CGContext,
         rect: CGRect,
         style: PaperStyle,
         color: UIColor,
-        isDark: Bool = false
+        isDark: Bool = false,
+        worldOrigin: CGPoint = .zero
     ) {
         cg.saveGState()
         defer { cg.restoreGState() }
@@ -1376,12 +1485,19 @@ enum ExportService {
         cg.setFillColor(color.cgColor)
         cg.setLineWidth(0.8)
 
+        func phaseStart(origin: CGFloat, step: CGFloat) -> CGFloat {
+            let rem = origin.truncatingRemainder(dividingBy: step)
+            let mod = rem < 0 ? (rem + step) : rem
+            let first = step - mod
+            return first <= 0.01 ? step : first
+        }
+
         switch style {
         case .blank:
             break
         case .lined:
             let step: CGFloat = 34
-            var y: CGFloat = step
+            var y: CGFloat = phaseStart(origin: worldOrigin.y, step: step)
             while y < rect.height {
                 cg.move(to: CGPoint(x: 0, y: y))
                 cg.addLine(to: CGPoint(x: rect.width, y: y))
@@ -1390,13 +1506,13 @@ enum ExportService {
             cg.strokePath()
         case .grid:
             let step: CGFloat = 32
-            var x: CGFloat = step
+            var x: CGFloat = phaseStart(origin: worldOrigin.x, step: step)
             while x < rect.width {
                 cg.move(to: CGPoint(x: x, y: 0))
                 cg.addLine(to: CGPoint(x: x, y: rect.height))
                 x += step
             }
-            var y: CGFloat = step
+            var y: CGFloat = phaseStart(origin: worldOrigin.y, step: step)
             while y < rect.height {
                 cg.move(to: CGPoint(x: 0, y: y))
                 cg.addLine(to: CGPoint(x: rect.width, y: y))
@@ -1405,9 +1521,10 @@ enum ExportService {
             cg.strokePath()
         case .dotted:
             let step: CGFloat = 30
-            var y: CGFloat = step
+            var y: CGFloat = phaseStart(origin: worldOrigin.y, step: step)
+            let x0: CGFloat = phaseStart(origin: worldOrigin.x, step: step)
             while y < rect.height {
-                var x: CGFloat = step
+                var x: CGFloat = x0
                 while x < rect.width {
                     cg.fillEllipse(in: CGRect(x: x - 1.2, y: y - 1.2, width: 2.4, height: 2.4))
                     x += step

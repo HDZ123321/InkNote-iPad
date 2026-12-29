@@ -16,6 +16,7 @@ struct DiagnosticsLogView: View {
     @State private var toastMessage: String? = nil
     @State private var toastTask: Task<Void, Never>? = nil
     @State private var isConfirmingClear: Bool = false
+    @State private var didRetainDashboard: Bool = false
 
     private static let rowTimeFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -83,7 +84,17 @@ struct DiagnosticsLogView: View {
         .navigationTitle("性能与诊断日志")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            if !didRetainDashboard {
+                didRetainDashboard = true
+                diagnostics.retainDashboardObserver()
+            }
             diagnostics.refreshLiveTelemetry(writeSessionSnapshot: false)
+        }
+        .onDisappear {
+            if didRetainDashboard {
+                didRetainDashboard = false
+                diagnostics.releaseDashboardObserver()
+            }
         }
         .task(id: searchText) {
             let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)

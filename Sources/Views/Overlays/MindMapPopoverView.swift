@@ -89,10 +89,21 @@ struct MindMapPopoverView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
-                    TextEditor(text: $markdownInput)
-                        .font(.system(.body, design: .monospaced))
-                        .padding(8)
-                        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $markdownInput)
+                            .font(.system(.body, design: .monospaced))
+                            .scrollContentBackground(.hidden)
+                            .padding(8)
+                        if markdownInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("# 核心主题\n- 分支一\n  - 关键点")
+                                .font(.system(.body, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 16)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
 
                     if let importErrorText {
                         Text(importErrorText)
@@ -141,9 +152,9 @@ struct MindMapPopoverView: View {
                     Task {
                         let decodedResult: (text: String?, error: String?) = await Task.detached(priority: .userInitiated) {
                             defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-                               let size = attrs[.size] as? NSNumber,
-                               size.int64Value > 2 * 1024 * 1024 {
+                            let resourceSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+                            let fallbackSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue
+                            if let fileSize = resourceSize ?? fallbackSize, fileSize > 2 * 1024 * 1024 {
                                 return (nil, "所选文本文件超过 2MB，请精简后再导入为思维导图。")
                             }
                             if let content = Self.decodeText(from: url) {

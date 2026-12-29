@@ -18,6 +18,7 @@ struct SmartLassoOverlayView: View {
     let onAskAI: (PKDrawing, CGRect) -> Void
     let onDuplicateStrokes: (Set<Int>) -> Void
     let onRasterizeToImage: (PKDrawing, CGRect) -> Void
+    var onCopySnapshot: ((PKDrawing, CGRect) -> Void)? = nil
     let onDeleteStrokes: (Set<Int>) -> Void
 
     @State private var lassoScreenPoints: [CGPoint] = []
@@ -138,6 +139,40 @@ struct SmartLassoOverlayView: View {
                         }
                         .allowsHitTesting(false)
                     }
+                }
+
+                // Live translucent stroke ghost preview while dragging strokes so movement is 100% WYSIWYG
+                if isDraggingSelection && !isRegionOnlySelection && (abs(moveDeltaScreen.width) > 1 || abs(moveDeltaScreen.height) > 1) {
+                    Canvas { ctx, _ in
+                        let strokes = drawing.strokes
+                        let zoom = max(0.05, canvasController.currentLiveZoomScale)
+                        for idx in selectedIndices where idx < strokes.count {
+                            let stroke = strokes[idx]
+                            let path = stroke.path
+                            guard path.count >= 2 else { continue }
+                            var p = Path()
+                            let step = max(1, path.count / 40)
+                            let p0 = canvasController.canvasToScreen(path[0].location.applying(stroke.transform))
+                            p.move(to: CGPoint(x: p0.x + moveDeltaScreen.width, y: p0.y + moveDeltaScreen.height))
+                            var i = step
+                            while i < path.count {
+                                let sp = canvasController.canvasToScreen(path[i].location.applying(stroke.transform))
+                                p.addLine(to: CGPoint(x: sp.x + moveDeltaScreen.width, y: sp.y + moveDeltaScreen.height))
+                                i += step
+                            }
+                            if let last = path.last {
+                                let sp = canvasController.canvasToScreen(last.location.applying(stroke.transform))
+                                p.addLine(to: CGPoint(x: sp.x + moveDeltaScreen.width, y: sp.y + moveDeltaScreen.height))
+                            }
+                            let w = max(1.5, min(20, (path.first?.size.width ?? 3.0) * zoom))
+                            ctx.stroke(
+                                p,
+                                with: .color(Color(uiColor: stroke.ink.color).opacity(0.65)),
+                                style: StrokeStyle(lineWidth: w, lineCap: .round, lineJoin: .round)
+                            )
+                        }
+                    }
+                    .allowsHitTesting(false)
                 }
 
                 // Selected Strokes / Region Bounding Box + Handles + Floating Liquid Glass Menu
@@ -348,6 +383,14 @@ struct SmartLassoOverlayView: View {
                     clearSelection()
                     onRasterizeToImage(PKDrawing(), bounds)
                 }
+
+                if let onCopySnapshot {
+                    lassoButton(icon: "doc.on.clipboard", title: "拷贝截图", tint: .teal) {
+                        guard let bounds = captureBoundsForAI else { return }
+                        clearSelection()
+                        onCopySnapshot(PKDrawing(), bounds)
+                    }
+                }
             } else {
                 lassoButton(icon: "camera.viewfinder", title: "图问 AI", tint: .indigo, active: true) {
                     guard let bounds = captureBoundsForAI else { return }
@@ -377,6 +420,15 @@ struct SmartLassoOverlayView: View {
                     guard let sub = selectedSubDrawing(), let bounds = captureBoundsForAI else { return }
                     clearSelection()
                     onRasterizeToImage(sub, bounds)
+                }
+
+                if let onCopySnapshot {
+                    lassoButton(icon: "doc.on.clipboard", title: "拷贝图", tint: .cyan) {
+                        guard let bounds = captureBoundsForAI else { return }
+                        let sub = selectedSubDrawing() ?? PKDrawing()
+                        clearSelection()
+                        onCopySnapshot(sub, bounds)
+                    }
                 }
 
                 Divider()

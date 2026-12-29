@@ -17,6 +17,7 @@ struct PencilQuickWheelOverlayView: View {
     let onDismiss: () -> Void
 
     @State private var flickHighlightedTool: CanvasToolKind? = nil
+    private let selectionHaptic = UISelectionFeedbackGenerator()
 
     private let wheelTools: [CanvasToolKind] = [
         .pen, .fountainPen, .pencil, .highlighter, .eraser, .lasso
@@ -36,8 +37,9 @@ struct PencilQuickWheelOverlayView: View {
         guard let pt = anchorPoint, size.width > 200, size.height > 240 else { return nil }
         let sc = wheelScale(for: size)
         let halfW: CGFloat = 148 * sc
-        let topPad: CGFloat = max(safeAreaInsets.top + 12, 20) + 126 * sc
-        let bottomPad: CGFloat = max(safeAreaInsets.bottom + 12, 20) + 168 * sc
+        // `anchorPoint` and `containerSize` are already in safe-area-local coordinates (no double safe-area offset!)
+        let topPad: CGFloat = 20 + 126 * sc
+        let bottomPad: CGFloat = 20 + 168 * sc
         let minX = min(halfW, size.width * 0.5)
         let maxX = max(minX, size.width - halfW)
         let minY = min(topPad, size.height * 0.5)
@@ -120,20 +122,6 @@ struct PencilQuickWheelOverlayView: View {
                         )
                         .overlay(Circle().strokeBorder(Color.white.opacity(0.42), lineWidth: 0.9))
                         .shadow(color: Color.black.opacity(0.12), radius: 5, y: 2)
-                        .highPriorityGesture(
-                            DragGesture(minimumDistance: 16)
-                                .onChanged { val in
-                                    flickHighlightedTool = toolForFlickVector(val.translation)
-                                }
-                                .onEnded { val in
-                                    let chosen = toolForFlickVector(val.translation)
-                                    flickHighlightedTool = nil
-                                    if let chosen {
-                                        onSelectTool(chosen)
-                                        onDismiss()
-                                    }
-                                }
-                        )
 
                         // 6 Radial Tool Buttons (with 3D miniature RealisticPenGraphicView!)
                         ForEach(Array(wheelTools.enumerated()), id: \.element.id) { idx, tool in
@@ -168,34 +156,58 @@ struct PencilQuickWheelOverlayView: View {
                                     Text(shortLabel(for: tool))
                                         .font(.system(size: 9, weight: .semibold))
                                 }
-                                .foregroundStyle((isSelected || isFlickHovered) ? .white : .primary)
+                                .foregroundStyle((isSelected || isFlickHovered) ? Color.accentColor : .primary)
                                 .frame(width: 58, height: 58)
                                 .contentShape(Circle())
                                 .background(
                                     Circle()
                                         .fill(
                                             (isSelected || isFlickHovered)
-                                                ? AnyShapeStyle(Color.accentColor.gradient)
-                                                : AnyShapeStyle(Color.primary.opacity(0.065))
+                                                ? Color.accentColor.opacity(isFlickHovered ? 0.24 : 0.16)
+                                                : Color.primary.opacity(0.065)
                                         )
                                 )
                                 .overlay(
                                     Circle().strokeBorder(
-                                        LinearGradient(
-                                            colors: [Color.white.opacity((isSelected || isFlickHovered) ? 0.72 : 0.42), Color.white.opacity(0.08)],
-                                            startPoint: .topLeading,
-                                            endPoint: .bottomTrailing
-                                        ),
-                                        lineWidth: isFlickHovered ? 1.8 : 1.0
+                                        (isSelected || isFlickHovered)
+                                            ? AnyShapeStyle(Color.accentColor.opacity(isFlickHovered ? 0.92 : 0.72))
+                                            : AnyShapeStyle(
+                                                LinearGradient(
+                                                    colors: [Color.white.opacity(0.42), Color.white.opacity(0.08)],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                )
+                                            ),
+                                        lineWidth: (isSelected || isFlickHovered) ? 1.8 : 1.0
                                     )
                                 )
                                 .scaleEffect(isFlickHovered ? 1.12 : 1.0)
-                                .shadow(color: (isSelected || isFlickHovered) ? Color.accentColor.opacity(0.32) : .clear, radius: 6, y: 2)
+                                .shadow(color: (isSelected || isFlickHovered) ? Color.accentColor.opacity(0.28) : .clear, radius: 6, y: 2)
                             }
                             .buttonStyle(.liquidGlassPress)
                             .offset(x: x, y: y)
                         }
                     }
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 16)
+                            .onChanged { val in
+                                let next = toolForFlickVector(val.translation)
+                                if next != flickHighlightedTool {
+                                    flickHighlightedTool = next
+                                    if next != nil {
+                                        selectionHaptic.selectionChanged()
+                                    }
+                                }
+                            }
+                            .onEnded { val in
+                                let chosen = toolForFlickVector(val.translation)
+                                flickHighlightedTool = nil
+                                if let chosen {
+                                    onSelectTool(chosen)
+                                    onDismiss()
+                                }
+                            }
+                    )
 
                     // Quick Color Pill directly below the radial wheel (Crystal Glass Ink Beads)
                     HStack(spacing: 10) {

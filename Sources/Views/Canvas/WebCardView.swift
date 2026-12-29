@@ -32,7 +32,7 @@ private struct EmbeddedWKWebView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
-        let web = WKWebView(frame: .zero, configuration: config)
+        let web = PencilPassthroughWKWebView(frame: .zero, configuration: config)
         web.isOpaque = true
         // Prevent embedded pinch zoom from fighting the outer infinite canvas zoom
         web.scrollView.pinchGestureRecognizer?.isEnabled = false
@@ -337,6 +337,7 @@ struct CanvasWebCardView: View {
             } else {
                 Text(item.title.isEmpty ? item.urlString : item.title)
                     .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
             }
@@ -492,6 +493,7 @@ struct CanvasWebCardView: View {
                 }
             }
             .frame(width: effectiveW, height: effectiveH)
+            .background(Color(uiColor: .systemBackground))
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)

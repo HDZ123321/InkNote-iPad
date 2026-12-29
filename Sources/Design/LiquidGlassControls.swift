@@ -91,8 +91,8 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
                     }
                     .foregroundStyle(
                         isSelected
-                            ? (darkSurface ? Color.white : Color.accentColor)
-                            : (darkSurface ? Color.white.opacity(0.72) : Color.primary.opacity(0.80))
+                            ? (darkLook ? Color.white : Color.accentColor)
+                            : (darkLook ? Color.white.opacity(0.76) : Color.primary.opacity(0.80))
                     )
                     .padding(.horizontal, hPad)
                     .padding(.vertical, vPad)
@@ -1634,6 +1634,7 @@ struct LiquidGlassCheckbox: View {
                         .foregroundStyle(.primary)
                 }
             }
+            .frame(minWidth: label == nil ? 38 : nil, minHeight: 38)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -69,8 +69,8 @@ struct StickerLibraryPopoverView: View {
     ]
 
     private let customPalette = [
-        "#007AFF", "#FF3B30", "#FF9500", "#34C759",
-        "#AF52DE", "#FF2D55", "#00C7BE", "#5856D6"
+        "#007AFF", "#FF3B30", "#FF9500", "#FFCC00",
+        "#34C759", "#AF52DE", "#FF2D55", "#00C7BE", "#5856D6"
     ]
 
     private let customSymbolChoices = [
@@ -400,6 +400,7 @@ struct StickerLibraryPopoverView: View {
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 10)], spacing: 10) {
                     ForEach(store.settings.customStickers) { preset in
+                        let isLight = isLightColorHex(preset.colorHex)
                         HStack(spacing: 4) {
                             Button {
                                 onSelectSticker(preset.text, preset.symbolName, preset.colorHex, preset.isBadge)
@@ -414,7 +415,7 @@ struct StickerLibraryPopoverView: View {
                                         .font(.caption.bold())
                                         .lineLimit(1)
                                 }
-                                .foregroundStyle(.white)
+                                .foregroundStyle(isLight ? Color(white: 0.14) : .white)
                             }
                             .buttonStyle(.plain)
 
@@ -424,9 +425,9 @@ struct StickerLibraryPopoverView: View {
                             } label: {
                                 Image(systemName: "xmark")
                                     .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(.white.opacity(0.92))
+                                    .foregroundStyle(isLight ? Color(white: 0.14).opacity(0.85) : .white.opacity(0.92))
                                     .frame(width: 22, height: 22)
-                                    .background(Color.black.opacity(0.18), in: Circle())
+                                    .background(Color.black.opacity(isLight ? 0.10 : 0.18), in: Circle())
                                     .contentShape(Circle())
                             }
                             .buttonStyle(.plain)

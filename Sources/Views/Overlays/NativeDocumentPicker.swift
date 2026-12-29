@@ -7,16 +7,22 @@ import UniformTypeIdentifiers
 /// and automatically copies iCloud / WPS / Files Provider documents into the app sandbox so reading never fails.
 struct NativeDocumentPickerSheet: UIViewControllerRepresentable {
     let contentTypes: [UTType]
+    let allowsMultipleSelection: Bool
     let onPicked: (URL) -> Void
+    let onPickedMultiple: (([URL]) -> Void)?
     let onCancelled: () -> Void
 
     init(
         contentTypes: [UTType] = NativeDocumentPickerSheet.allSupportedTypes,
+        allowsMultipleSelection: Bool = false,
         onPicked: @escaping (URL) -> Void,
+        onPickedMultiple: (([URL]) -> Void)? = nil,
         onCancelled: @escaping () -> Void = {}
     ) {
         self.contentTypes = contentTypes
+        self.allowsMultipleSelection = allowsMultipleSelection
         self.onPicked = onPicked
+        self.onPickedMultiple = onPickedMultiple
         self.onCancelled = onCancelled
     }
 
@@ -31,12 +37,12 @@ struct NativeDocumentPickerSheet: UIViewControllerRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onPicked: onPicked, onCancelled: onCancelled)
+        Coordinator(onPicked: onPicked, onPickedMultiple: onPickedMultiple, onCancelled: onCancelled)
     }
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: true)
-        picker.allowsMultipleSelection = false
+        picker.allowsMultipleSelection = allowsMultipleSelection
         picker.shouldShowFileExtensions = true
         picker.delegate = context.coordinator
         picker.presentationController?.delegate = context.coordinator
@@ -45,6 +51,7 @@ struct NativeDocumentPickerSheet: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {
         context.coordinator.onPicked = onPicked
+        context.coordinator.onPickedMultiple = onPickedMultiple
         context.coordinator.onCancelled = onCancelled
         if uiViewController.presentationController?.delegate !== context.coordinator {
             uiViewController.presentationController?.delegate = context.coordinator
@@ -53,11 +60,13 @@ struct NativeDocumentPickerSheet: UIViewControllerRepresentable {
 
     final class Coordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
         var onPicked: (URL) -> Void
+        var onPickedMultiple: (([URL]) -> Void)?
         var onCancelled: () -> Void
         private var hasDeliveredOutcome = false
 
-        init(onPicked: @escaping (URL) -> Void, onCancelled: @escaping () -> Void) {
+        init(onPicked: @escaping (URL) -> Void, onPickedMultiple: (([URL]) -> Void)?, onCancelled: @escaping () -> Void) {
             self.onPicked = onPicked
+            self.onPickedMultiple = onPickedMultiple
             self.onCancelled = onCancelled
         }
 
@@ -142,23 +151,30 @@ struct NativeDocumentPickerSheet: UIViewControllerRepresentable {
             guard !hasDeliveredOutcome else { return }
             hasDeliveredOutcome = true
             let deliverPicked = self.onPicked
+            let deliverMultiple = self.onPickedMultiple
             let deliverCancelled = self.onCancelled
-            guard let first = urls.first else {
+            guard !urls.isEmpty else {
                 DispatchQueue.main.async { deliverCancelled() }
                 return
             }
             // Capture callbacks strongly before picker dismissal so Coordinator deallocation never silently drops large iCloud copies!
-            let accessing = first.startAccessingSecurityScopedResource()
+            let scopedPairs: [(URL, Bool)] = urls.map { ($0, $0.startAccessingSecurityScopedResource()) }
             Task { @MainActor in
-                let stableURL = await Task.detached(priority: .userInitiated) {
+                let stableURLs: [URL] = await Task.detached(priority: .userInitiated) {
                     defer {
-                        if accessing {
-                            first.stopAccessingSecurityScopedResource()
+                        for (url, accessing) in scopedPairs where accessing {
+                            url.stopAccessingSecurityScopedResource()
                         }
                     }
-                    return Coordinator.copyIntoSandboxOffMain(from: first)
+                    return scopedPairs.map { Coordinator.copyIntoSandboxOffMain(from: $0.0) }
                 }.value
-                deliverPicked(stableURL)
+                if let deliverMultiple {
+                    deliverMultiple(stableURLs)
+                } else if let first = stableURLs.first {
+                    deliverPicked(first)
+                } else {
+                    deliverCancelled()
+                }
             }
         }
 

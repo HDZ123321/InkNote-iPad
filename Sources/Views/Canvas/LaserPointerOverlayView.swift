@@ -88,6 +88,8 @@ struct LaserPointerOverlayView: View {
                 if pts.count >= 2 {
                     var buckets = Array(repeating: Path(), count: bucketCount)
                     var hasAnyInBucket = Array(repeating: false, count: bucketCount)
+                    var lastPointInBucket = Array<CGPoint?>(repeating: nil, count: bucketCount)
+                    var lastStrokeInBucket = Array<UUID?>(repeating: nil, count: bucketCount)
                     for i in 1..<pts.count {
                         let p0 = pts[i - 1]
                         let p1 = pts[i]
@@ -96,8 +98,15 @@ struct LaserPointerOverlayView: View {
                         guard age >= 0 && age < fadeDuration else { continue }
                         let progress = max(0, min(0.999, 1.0 - age / fadeDuration))
                         let b = Int(progress * Double(bucketCount))
-                        buckets[b].move(to: p0.point)
-                        buckets[b].addLine(to: p1.point)
+                        if lastStrokeInBucket[b] == p0.strokeId, let prevPt = lastPointInBucket[b],
+                           abs(prevPt.x - p0.point.x) < 0.1 && abs(prevPt.y - p0.point.y) < 0.1 {
+                            buckets[b].addLine(to: p1.point)
+                        } else {
+                            buckets[b].move(to: p0.point)
+                            buckets[b].addLine(to: p1.point)
+                        }
+                        lastPointInBucket[b] = p1.point
+                        lastStrokeInBucket[b] = p0.strokeId
                         hasAnyInBucket[b] = true
                     }
                     for b in 0..<bucketCount where hasAnyInBucket[b] {

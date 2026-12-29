@@ -263,6 +263,11 @@ struct AIVisualResponseView: View {
             }
         }
         .textSelection(.enabled)
+        .onChange(of: rawText) { _, _ in
+            if !revealedFlashcardIndices.isEmpty {
+                revealedFlashcardIndices.removeAll()
+            }
+        }
     }
 
     // MARK: - Section Card Container
@@ -804,26 +809,56 @@ struct AIVisualResponseView: View {
             var body = t
             if body.hasPrefix("|") { body.removeFirst() }
             if body.hasSuffix("|") && !body.hasSuffix("\\|") { body.removeLast() }
-            // Split on unescaped pipes OUTSIDE `$...$` math spans so $|x|$ and \| stay intact
+            // Split on unescaped pipes OUTSIDE `$...$`, `$$...$$`, and `\(...\)` math spans so $|x|$ and \(a|b\) stay intact
             var cells: [String] = []
             var cur = ""
-            var inMath = false
+            var inDollarMath = false
+            var inDoubleDollarMath = false
+            var inParenMath = false
             let chars = Array(body)
             var idx = 0
             while idx < chars.count {
                 let c = chars[idx]
-                if c == "\\" && idx + 1 < chars.count && chars[idx + 1] == "|" {
-                    cur.append("|")
-                    idx += 2
-                    continue
+                if c == "\\" && idx + 1 < chars.count {
+                    let next = chars[idx + 1]
+                    if next == "|" {
+                        cur.append("|")
+                        idx += 2
+                        continue
+                    }
+                    if next == "$" {
+                        cur.append("\\$")
+                        idx += 2
+                        continue
+                    }
+                    if next == "(" && !inDollarMath && !inDoubleDollarMath {
+                        inParenMath = true
+                        cur.append("\\(")
+                        idx += 2
+                        continue
+                    }
+                    if next == ")" && inParenMath {
+                        inParenMath = false
+                        cur.append("\\)")
+                        idx += 2
+                        continue
+                    }
                 }
-                if c == "$" {
-                    inMath.toggle()
-                    cur.append(c)
-                    idx += 1
-                    continue
+                if c == "$" && !inParenMath {
+                    if idx + 1 < chars.count && chars[idx + 1] == "$" && !inDollarMath {
+                        inDoubleDollarMath.toggle()
+                        cur.append("$$")
+                        idx += 2
+                        continue
+                    }
+                    if !inDoubleDollarMath {
+                        inDollarMath.toggle()
+                        cur.append(c)
+                        idx += 1
+                        continue
+                    }
                 }
-                if c == "|" && !inMath {
+                if c == "|" && !inDollarMath && !inDoubleDollarMath && !inParenMath {
                     cells.append(cur.trimmingCharacters(in: .whitespaces))
                     cur = ""
                     idx += 1
@@ -936,6 +971,32 @@ struct AIVisualResponseView: View {
                 continue
             }
 
+            // Support bare `\begin{aligned|cases|pmatrix|...}...\end{...}` blocks even without outer `$$`
+            let bareMathEnvs = ["aligned", "align", "align*", "cases", "dcases", "rcases", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix", "gather", "gathered", "split", "array"]
+            if trimmed.hasPrefix("\\begin{"),
+               let matchedEnv = bareMathEnvs.first(where: { trimmed.hasPrefix("\\begin{\($0)}") }) {
+                let endTag = "\\end{\(matchedEnv)}"
+                flushPara()
+                if trimmed.contains(endTag) {
+                    currentBlocks.append(.formula(trimmed))
+                    i += 1
+                    continue
+                }
+                var envLines = [rawLine]
+                var j = i + 1
+                while j < lines.count {
+                    envLines.append(lines[j])
+                    if lines[j].contains(endTag) {
+                        j += 1
+                        break
+                    }
+                    j += 1
+                }
+                currentBlocks.append(.formula(envLines.joined(separator: "\n")))
+                i = j
+                continue
+            }
+
             if trimmed.isEmpty {
                 flushPara()
                 i += 1
@@ -1000,17 +1061,43 @@ struct AIVisualResponseView: View {
                 }
             }
 
-            // Inline Q:/A: OR 正面:/背面: Flashcard pair (supports multi-line questions and multi-line answers)
-            let isQuestionLine = trimmed.hasPrefix("Q:") || trimmed.hasPrefix("Q：") || trimmed.hasPrefix("正面:") || trimmed.hasPrefix("正面：")
-            if isQuestionLine && i + 1 < lines.count {
-                let qDrop = (trimmed.hasPrefix("正面:") || trimmed.hasPrefix("正面：")) ? 3 : 2
-                var qLines = [String(trimmed.dropFirst(qDrop)).trimmingCharacters(in: .whitespaces)]
+            // Inline Q:/A: OR 正面:/背面: OR 问:/答: Flashcard pair (tolerates `- **Q:**`, `1. **问：**`, etc.)
+            func stripFlashcardDecoration(_ s: String) -> String {
+                var clean = s.trimmingCharacters(in: .whitespaces)
+                if clean.hasPrefix("- ") || clean.hasPrefix("* ") || clean.hasPrefix("• ") {
+                    clean = String(clean.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                } else if let m = Self.numberedStepRegex?.firstMatch(in: clean, range: NSRange(location: 0, length: (clean as NSString).length)),
+                          m.numberOfRanges >= 3 {
+                    clean = (clean as NSString).substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)
+                }
+                if clean.hasPrefix("**") {
+                    clean = String(clean.dropFirst(2))
+                    if let closeRange = clean.range(of: "**") {
+                        clean.removeSubrange(closeRange)
+                    }
+                    clean = clean.trimmingCharacters(in: .whitespaces)
+                }
+                return clean
+            }
+            func extractPrefixBody(_ s: String, prefixes: [String]) -> String? {
+                let norm = stripFlashcardDecoration(s)
+                for p in prefixes {
+                    if norm.hasPrefix(p) {
+                        return String(norm.dropFirst(p.count)).trimmingCharacters(in: .whitespaces)
+                    }
+                }
+                return nil
+            }
+            let qPrefixes = ["Q:", "Q：", "正面:", "正面：", "问:", "问：", "问题:", "问题："]
+            let aPrefixes = ["A:", "A：", "背面:", "背面：", "答:", "答：", "答案:", "答案："]
+            if let qFirst = extractPrefixBody(trimmed, prefixes: qPrefixes), i + 1 < lines.count {
+                var qLines = [qFirst]
                 var nextIdx = i + 1
                 while nextIdx < lines.count {
                     let probe = lines[nextIdx].trimmingCharacters(in: .whitespaces)
-                    if probe.hasPrefix("A:") || probe.hasPrefix("A：") || probe.hasPrefix("背面:") || probe.hasPrefix("背面：")
-                        || probe.hasPrefix("#") || probe.hasPrefix("Q:") || probe.hasPrefix("Q：")
-                        || probe.hasPrefix("正面:") || probe.hasPrefix("正面：") {
+                    if extractPrefixBody(probe, prefixes: aPrefixes) != nil
+                        || extractPrefixBody(probe, prefixes: qPrefixes) != nil
+                        || probe.hasPrefix("#") {
                         break
                     }
                     if !probe.isEmpty {
@@ -1018,31 +1105,30 @@ struct AIVisualResponseView: View {
                     }
                     nextIdx += 1
                 }
-                if nextIdx < lines.count {
-                    let aTrim = lines[nextIdx].trimmingCharacters(in: .whitespaces)
-                    let isAnswerLine = aTrim.hasPrefix("A:") || aTrim.hasPrefix("A：") || aTrim.hasPrefix("背面:") || aTrim.hasPrefix("背面：")
-                    if isAnswerLine {
-                        flushPara()
-                        let aDrop = (aTrim.hasPrefix("背面:") || aTrim.hasPrefix("背面：")) ? 3 : 2
-                        var aLines = [String(aTrim.dropFirst(aDrop)).trimmingCharacters(in: .whitespaces)]
-                        var endIdx = nextIdx + 1
-                        while endIdx < lines.count {
-                            let cont = lines[endIdx].trimmingCharacters(in: .whitespaces)
-                            if cont.isEmpty || cont.hasPrefix("Q:") || cont.hasPrefix("Q：") || cont.hasPrefix("正面:") || cont.hasPrefix("正面：") || cont.hasPrefix("#") || cont.hasPrefix("```") {
-                                break
-                            }
-                            aLines.append(cont)
-                            endIdx += 1
+                if nextIdx < lines.count,
+                   let aFirst = extractPrefixBody(lines[nextIdx], prefixes: aPrefixes) {
+                    flushPara()
+                    var aLines = [aFirst]
+                    var endIdx = nextIdx + 1
+                    while endIdx < lines.count {
+                        let cont = lines[endIdx].trimmingCharacters(in: .whitespaces)
+                        if cont.isEmpty
+                            || extractPrefixBody(cont, prefixes: qPrefixes) != nil
+                            || cont.hasPrefix("#")
+                            || cont.hasPrefix("```") {
+                            break
                         }
-                        currentBlocks.append(.flashcard(
-                            index: flashcardCounter,
-                            question: qLines.joined(separator: "\n"),
-                            answer: aLines.joined(separator: "\n")
-                        ))
-                        flashcardCounter += 1
-                        i = endIdx
-                        continue
+                        aLines.append(cont)
+                        endIdx += 1
                     }
+                    currentBlocks.append(.flashcard(
+                        index: flashcardCounter,
+                        question: qLines.joined(separator: "\n"),
+                        answer: aLines.joined(separator: "\n")
+                    ))
+                    flashcardCounter += 1
+                    i = endIdx
+                    continue
                 }
             }
 

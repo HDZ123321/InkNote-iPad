@@ -317,13 +317,12 @@ private final class DiagnosticsSharedCore: @unchecked Sendable {
         set { lock.withLock { _isPowerSavingActive = newValue } }
     }
 
-    func formatLine(_ entry: DiagnosticLogEntry) -> String {
+    func formatLine(_ entry: DiagnosticLogEntry, alreadyRedacted: Bool = false) -> String {
         let ts = lock.withLock { lineTimestampFormatter.string(from: entry.timestamp) }
-        let singleLineMsg = DiagnosticsService.redactSensitiveData(
-            entry.message
-                .replacingOccurrences(of: "\r\n", with: " ")
-                .replacingOccurrences(of: "\n", with: " | ")
-        )
+        let flattened = entry.message
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " | ")
+        let singleLineMsg = alreadyRedacted ? flattened : DiagnosticsService.redactSensitiveData(flattened)
         let batStr = entry.batteryPercent >= 0 ? "\(entry.batteryPercent)%" : "--%"
         return "[\(ts)] [\(entry.level.upperTag)] [\(entry.category.rawValue.uppercased())] [\(entry.source)] [MEM:\(entry.memoryMB)MB|THM:\(entry.thermalState)|BAT:\(batStr)] \(singleLineMsg)"
     }
@@ -569,6 +568,20 @@ final class DiagnosticsService: ObservableObject {
     private var observerTokens: [NSObjectProtocol] = []
 
     private var lastSnapshotSignature: String = ""
+    private var lastSessionSnapshotWriteTime: TimeInterval = 0
+    private var dashboardVisibleCount: Int = 0
+    private var pendingInMemoryEntries: [DiagnosticLogEntry] = []
+    private var inMemoryFlushScheduled: Bool = false
+
+    func retainDashboardObserver() {
+        dashboardVisibleCount += 1
+        updateHitchMonitorState()
+    }
+
+    func releaseDashboardObserver() {
+        dashboardVisibleCount = max(0, dashboardVisibleCount - 1)
+        updateHitchMonitorState()
+    }
 
     private init() {
         self.hardware = DeviceHardwareProfile.detect()
@@ -748,7 +761,7 @@ final class DiagnosticsService: ObservableObject {
             batteryPercent: bat
         )
 
-        let line = core.formatLine(entry)
+        let line = core.formatLine(entry, alreadyRedacted: true)
         core.appendLineToDisk(line)
 
         switch level {
@@ -980,7 +993,8 @@ final class DiagnosticsService: ObservableObject {
     // MARK: - Main-Thread Hitch / Jank Monitor
 
     private func updateHitchMonitorState() {
-        if isForegroundActive && hitchMonitorEnabled {
+        let shouldRun = isForegroundActive && hitchMonitorEnabled && (!isPowerSavingActive || dashboardVisibleCount > 0)
+        if shouldRun {
             startHitchMonitor()
         } else {
             stopHitchMonitor()
@@ -1025,18 +1039,20 @@ final class DiagnosticsService: ObservableObject {
             worstDeltaInWindow = delta
         }
 
-        // Update estimatedFPS at most once every 2 seconds without waking SwiftUI every frame
+        // Update estimatedFPS ONLY while diagnostics dashboard is open so idle views never wake SwiftUI every 2s
         let windowElapsed = now - fpsWindowStart
         if windowElapsed >= 2.0 {
-            let nominalTick: CFTimeInterval = 0.085
-            let effectiveFPS: Int
-            if worstDeltaInWindow <= nominalTick {
-                effectiveFPS = hardware.maxFPS
-            } else {
-                effectiveFPS = max(1, min(hardware.maxFPS, Int((1.0 / worstDeltaInWindow).rounded())))
-            }
-            if abs(effectiveFPS - estimatedFPS) >= 2 {
-                estimatedFPS = effectiveFPS
+            if dashboardVisibleCount > 0 {
+                let nominalTick: CFTimeInterval = 0.085
+                let effectiveFPS: Int
+                if worstDeltaInWindow <= nominalTick {
+                    effectiveFPS = hardware.maxFPS
+                } else {
+                    effectiveFPS = max(1, min(hardware.maxFPS, Int((1.0 / worstDeltaInWindow).rounded())))
+                }
+                if abs(effectiveFPS - estimatedFPS) >= 2 {
+                    estimatedFPS = effectiveFPS
+                }
             }
             fpsWindowStart = now
             worstDeltaInWindow = 0
@@ -1165,9 +1181,13 @@ final class DiagnosticsService: ObservableObject {
         refreshBatterySnapshot(captureBaselineIfNeeded: true)
         recomputePowerSavingState(logTransition: hasStarted)
         if writeSessionSnapshot && isForegroundActive {
-            let sig = "\(activeContext)|\(newMem / 8)|\(newThermal.rawValue)|\(batteryPercent)|\(isPowerSavingActive)"
-            if sig != lastSnapshotSignature {
-                lastSnapshotSignature = sig
+            let nowRef = Date.timeIntervalSinceReferenceDate
+            let criticalSig = "\(activeContext)|\(newThermal.rawValue)|\(isPowerSavingActive)"
+            let fullSig = "\(criticalSig)|\(newMem / 16)|\(batteryPercent)"
+            let criticalChanged = !lastSnapshotSignature.hasPrefix(criticalSig)
+            if criticalChanged || (fullSig != lastSnapshotSignature && (nowRef - lastSessionSnapshotWriteTime) >= 60.0) {
+                lastSnapshotSignature = fullSig
+                lastSessionSnapshotWriteTime = nowRef
                 writeActiveSessionSnapshot()
             }
         }
@@ -1238,6 +1258,7 @@ final class DiagnosticsService: ObservableObject {
         PowerSavingState.shared.update(shouldSave)
         if isPowerSavingActive != shouldSave {
             isPowerSavingActive = shouldSave
+            updateHitchMonitorState()
             if logTransition {
                 Self.log(
                     .power,
@@ -1252,9 +1273,18 @@ final class DiagnosticsService: ObservableObject {
     }
 
     private func appendInMemory(_ entry: DiagnosticLogEntry) {
-        entries.append(entry)
-        if entries.count > maxInMemoryEntries {
-            entries.removeFirst(entries.count - maxInMemoryEntries)
+        pendingInMemoryEntries.append(entry)
+        guard !inMemoryFlushScheduled else { return }
+        inMemoryFlushScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self else { return }
+            self.inMemoryFlushScheduled = false
+            guard !self.pendingInMemoryEntries.isEmpty else { return }
+            self.entries.append(contentsOf: self.pendingInMemoryEntries)
+            self.pendingInMemoryEntries.removeAll(keepingCapacity: true)
+            if self.entries.count > self.maxInMemoryEntries {
+                self.entries.removeFirst(self.entries.count - self.maxInMemoryEntries)
+            }
         }
     }
 
@@ -1305,8 +1335,8 @@ final class DiagnosticsService: ObservableObject {
 
     private func makeReportSnapshot(settings: AppSettings, draftCount: Int) -> ReportExportSnapshot {
         refreshLiveTelemetry(writeSessionSnapshot: false)
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "42"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.3.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "43"
         return ReportExportSnapshot(
             version: version,
             build: build,

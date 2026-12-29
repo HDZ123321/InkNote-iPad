@@ -69,7 +69,6 @@ struct ProdraftsImageCard: View {
     @State private var isRotating = false
     @State private var isResizing = false
     @State private var showStyleBar = false
-    @GestureState private var isMoveGestureActive = false
 
     private let handlePad: CGFloat = 46
 
@@ -115,12 +114,6 @@ struct ProdraftsImageCard: View {
         .transaction { txn in
             if isActivelyTransforming { txn.animation = nil }
         }
-        .onChange(of: isMoveGestureActive) { _, active in
-            if !active && (isDraggingMove || moveOffset != .zero) {
-                isDraggingMove = false
-                moveOffset = .zero
-            }
-        }
         .task(id: "\(item.fileName)#\(targetPxBucket)") {
             guard let loader = loadImageAsync else { return }
             let loaded = await loader(item.fileName, CGFloat(targetPxBucket))
@@ -136,41 +129,53 @@ struct ProdraftsImageCard: View {
     }
 
     private func rotatableImageStage(centerX: CGFloat, centerY: CGFloat) -> some View {
-        let stageW = effectiveW + handlePad * 2
+        let rotHandleDist = max(24, cornerHitSide * 0.5 + 14)
+        let stagePadX = max(handlePad, rotHandleDist + rotateHitSide * 0.5 + 10)
+        let stageW = effectiveW + stagePadX * 2
         let stageH = effectiveH + handlePad * 2
+        let registry = hitTestRegistry
 
         return ZStack {
-            // Core image + tap/move gesture ONLY on image body (never steals handle drags!)
+            // Core image + native UIKit world-drag (yields cleanly to 2-finger pinch/pan!)
             imageBodyView
                 .frame(width: effectiveW, height: effectiveH)
                 .contentShape(Rectangle())
+                .overlay {
+                    if isCanvasSelectMode && !isResizing && !isRotating {
+                        CanvasWorldDragOverlay(
+                            worldViewProvider: { registry?.canvasWorldView },
+                            slopThreshold: 6.5,
+                            onBegan: { _ in
+                                if !isSelected { onSelect() }
+                                isDraggingMove = true
+                                moveOffset = .zero
+                            },
+                            onChanged: { startWorld, currentWorld in
+                                guard isCanvasSelectMode && !isResizing && !isRotating else { return }
+                                isDraggingMove = true
+                                moveOffset = CGSize(width: currentWorld.x - startWorld.x, height: currentWorld.y - startWorld.y)
+                            },
+                            onEnded: { startWorld, finalWorld in
+                                isDraggingMove = false
+                                var copy = item
+                                copy.x += Double(finalWorld.x - startWorld.x)
+                                copy.y += Double(finalWorld.y - startWorld.y)
+                                onUpdate(copy)
+                                moveOffset = .zero
+                            },
+                            onCancelled: {
+                                isDraggingMove = false
+                                moveOffset = .zero
+                            }
+                        )
+                    }
+                }
                 .onTapGesture {
                     guard isCanvasSelectMode else { return }
                     withAnimation(InkMotion.popover) {
                         onSelect()
                     }
                 }
-                .gesture(
-                    DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                        .updating($isMoveGestureActive) { _, state, _ in
-                            state = true
-                        }
-                        .onChanged { value in
-                            guard isCanvasSelectMode && !isResizing && !isRotating else { return }
-                            if !isSelected { onSelect() }
-                            isDraggingMove = true
-                            moveOffset = value.translation
-                        }
-                        .onEnded { value in
-                            guard isCanvasSelectMode && !isResizing && !isRotating else { return }
-                            isDraggingMove = false
-                            var copy = item
-                            copy.x += Double(value.translation.width)
-                            copy.y += Double(value.translation.height)
-                            onUpdate(copy)
-                            moveOffset = .zero
-                        }
-                )
 
             // Alignment guides during drag
             if showGuides && isDraggingMove {
@@ -190,16 +195,16 @@ struct ProdraftsImageCard: View {
                     .allowsHitTesting(false)
 
                 cornerHandle(corner: .topLeading)
-                    .position(x: handlePad, y: handlePad)
+                    .position(x: stagePadX, y: handlePad)
                 cornerHandle(corner: .topTrailing)
-                    .position(x: handlePad + effectiveW, y: handlePad)
+                    .position(x: stagePadX + effectiveW, y: handlePad)
                 cornerHandle(corner: .bottomLeading)
-                    .position(x: handlePad, y: handlePad + effectiveH)
+                    .position(x: stagePadX, y: handlePad + effectiveH)
                 cornerHandle(corner: .bottomTrailing)
-                    .position(x: handlePad + effectiveW, y: handlePad + effectiveH)
+                    .position(x: stagePadX + effectiveW, y: handlePad + effectiveH)
 
                 rotationHandleView
-                    .position(x: handlePad + effectiveW + max(24, cornerHitSide * 0.5 + 14), y: handlePad + effectiveH * 0.5)
+                    .position(x: stagePadX + effectiveW + rotHandleDist, y: handlePad + effectiveH * 0.5)
             }
         }
         .frame(width: stageW, height: stageH)
@@ -728,9 +733,40 @@ struct ProdraftsTextStickyCard: View {
     // Double-tap OR tap "编辑" (pencil) in top bar activates TextField; while editing, outer drag yields to subviews without destroying view identity!
     private var cardWithHandlesView: some View {
         let editingActive = isCanvasSelectMode && isSelected && isEditingText
+        let registry = hitTestRegistry
 
         return textContentBox
             .contentShape(Rectangle())
+            .overlay {
+                if isCanvasSelectMode && !editingActive && !isResizing {
+                    CanvasWorldDragOverlay(
+                        worldViewProvider: { registry?.canvasWorldView },
+                        slopThreshold: 6.5,
+                        onBegan: { _ in
+                            if !isSelected { onSelect() }
+                            isDraggingMove = true
+                            moveOffset = .zero
+                        },
+                        onChanged: { startWorld, currentWorld in
+                            guard isCanvasSelectMode && !isEditingText else { return }
+                            isDraggingMove = true
+                            moveOffset = CGSize(width: currentWorld.x - startWorld.x, height: currentWorld.y - startWorld.y)
+                        },
+                        onEnded: { startWorld, finalWorld in
+                            isDraggingMove = false
+                            var copy = item
+                            copy.x += Double(finalWorld.x - startWorld.x)
+                            copy.y += Double(finalWorld.y - startWorld.y)
+                            onUpdate(copy)
+                            moveOffset = .zero
+                        },
+                        onCancelled: {
+                            isDraggingMove = false
+                            moveOffset = .zero
+                        }
+                    )
+                }
+            }
             .onTapGesture(count: 2) {
                 guard isCanvasSelectMode && !editingActive else { return }
                 onSelect()
@@ -746,28 +782,6 @@ struct ProdraftsTextStickyCard: View {
                     onSelect()
                 }
             }
-            .gesture(
-                DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                    .updating($isMoveGestureActive) { _, state, _ in
-                        state = true
-                    }
-                    .onChanged { val in
-                        guard isCanvasSelectMode && !isEditingText else { return }
-                        if !isSelected { onSelect() }
-                        isDraggingMove = true
-                        moveOffset = val.translation
-                    }
-                    .onEnded { val in
-                        guard isCanvasSelectMode && !isEditingText else { return }
-                        isDraggingMove = false
-                        var copy = item
-                        copy.x += Double(val.translation.width)
-                        copy.y += Double(val.translation.height)
-                        onUpdate(copy)
-                        moveOffset = .zero
-                    },
-                including: editingActive ? .subviews : .all
-            )
             .padding(handlePad)
             .overlay {
                 if isCanvasSelectMode && isSelected && !isEditingText {
@@ -1494,7 +1508,10 @@ struct ProdraftsTextStickyCard: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.white.opacity(0.78), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(
+                        (isDarkCanvas && !item.isSticky) ? Color.white.opacity(0.08) : Color.white.opacity(0.78),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(accent.opacity(0.24), lineWidth: 0.8)
