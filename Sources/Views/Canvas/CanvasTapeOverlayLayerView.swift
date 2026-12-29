@@ -1,6 +1,22 @@
 import SwiftUI
 import UIKit
 
+/// Reactive cross-layer selection bridge so selecting a top-layer tape instantly deselects any bottom-layer object and vice versa.
+struct CrossLayerSelectionObserver: ViewModifier {
+    let relay: CanvasHitTestRegistry.SelectionRelay?
+    let onChanged: (UUID?) -> Void
+
+    func body(content: Content) -> some View {
+        if let relay {
+            content.onReceive(relay.$activeSelectedId) { activeId in
+                onChanged(activeId)
+            }
+        } else {
+            content
+        }
+    }
+}
+
 /// Dedicated TOP-LAYER Occlusion Tape (背题复习遮挡胶带) rendered ABOVE PKCanvasView!
 /// Guarantees 100% solid opaque coverage of BOTH Apple Pencil handwriting strokes AND text/images/PDFs underneath.
 struct CanvasTapeOverlayLayerView: View {
@@ -9,6 +25,7 @@ struct CanvasTapeOverlayLayerView: View {
     let isSelectMode: Bool
     let renderZoomScale: CGFloat
     let canvasZoomScale: CGFloat
+    var visibleCanvasRect: CGRect? = nil
     let onUpdateDraft: (Draft) -> Void
     let onShowToast: (String) -> Void
     var hitTestRegistry: CanvasHitTestRegistry? = nil
@@ -21,8 +38,15 @@ struct CanvasTapeOverlayLayerView: View {
         let clampedZoom: CGFloat = max(1.0, renderZoomScale)
         let baseScale: CGFloat = max(2.0, hostDisplayScale)
         let scaled: CGFloat = baseScale * clampedZoom
-        let maxScale: CGFloat = DiagnosticsService.isPowerSavingActiveSnapshot ? 2.5 : 4.0
+        let maxScale: CGFloat = DiagnosticsService.isPowerSavingActiveSnapshot ? 2.5 : 3.5
         return min(maxScale, scaled)
+    }
+
+    private func shouldRenderTape(_ tape: CanvasTapeItem) -> Bool {
+        if selectedTapeId == tape.id { return true }
+        guard let cull = visibleCanvasRect else { return true }
+        let rect = CGRect(x: CGFloat(tape.x), y: CGFloat(tape.y), width: CGFloat(tape.width), height: CGFloat(tape.height))
+        return cull.intersects(rect)
     }
 
     private func applyMutation(_ mutate: (inout Draft) -> Void) {
@@ -43,50 +67,52 @@ struct CanvasTapeOverlayLayerView: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             ForEach(draft.tapeItems) { tape in
-                OpaqueReviewTapeCard(
-                    item: tape,
-                    isSelectMode: isSelectMode,
-                    isSelected: isSelectMode && selectedTapeId == tape.id,
-                    canvasZoomScale: canvasZoomScale,
-                    onSelect: { selectedTapeId = tape.id },
-                    onToggleReveal: {
-                        applyMutation { d in
-                            if let idx = d.tapeItems.firstIndex(where: { $0.id == tape.id }) {
-                                d.tapeItems[idx].isRevealed.toggle()
-                            }
-                        }
-                    },
-                    onUpdate: { updated, shouldSnap in
-                        applyMutation { d in
-                            if let idx = d.tapeItems.firstIndex(where: { $0.id == tape.id }) {
-                                var next = updated
-                                if shouldSnap {
-                                    next.x = snap(next.x)
-                                    next.y = snap(next.y)
+                if shouldRenderTape(tape) {
+                    OpaqueReviewTapeCard(
+                        item: tape,
+                        isSelectMode: isSelectMode,
+                        isSelected: isSelectMode && selectedTapeId == tape.id,
+                        canvasZoomScale: canvasZoomScale,
+                        onSelect: { selectedTapeId = tape.id },
+                        onToggleReveal: {
+                            applyMutation { d in
+                                if let idx = d.tapeItems.firstIndex(where: { $0.id == tape.id }) {
+                                    d.tapeItems[idx].isRevealed.toggle()
                                 }
-                                d.tapeItems[idx] = next
                             }
-                        }
-                    },
-                    onDuplicate: {
-                        var dup = tape
-                        dup.id = UUID()
-                        dup.x += 28
-                        dup.y += 28
-                        applyMutation { d in
-                            d.tapeItems.append(dup)
-                        }
-                        selectedTapeId = dup.id
-                        onShowToast("已复制遮挡胶带")
-                    },
-                    onDelete: {
-                        if selectedTapeId == tape.id { selectedTapeId = nil }
-                        applyMutation { d in
-                            d.tapeItems.removeAll { $0.id == tape.id }
-                        }
-                    },
-                    hitTestRegistry: hitTestRegistry
-                )
+                        },
+                        onUpdate: { updated, shouldSnap in
+                            applyMutation { d in
+                                if let idx = d.tapeItems.firstIndex(where: { $0.id == tape.id }) {
+                                    var next = updated
+                                    if shouldSnap {
+                                        next.x = snap(next.x)
+                                        next.y = snap(next.y)
+                                    }
+                                    d.tapeItems[idx] = next
+                                }
+                            }
+                        },
+                        onDuplicate: {
+                            var dup = tape
+                            dup.id = UUID()
+                            dup.x += 28
+                            dup.y += 28
+                            applyMutation { d in
+                                d.tapeItems.append(dup)
+                            }
+                            selectedTapeId = dup.id
+                            onShowToast("已复制遮挡胶带")
+                        },
+                        onDelete: {
+                            if selectedTapeId == tape.id { selectedTapeId = nil }
+                            applyMutation { d in
+                                d.tapeItems.removeAll { $0.id == tape.id }
+                            }
+                        },
+                        hitTestRegistry: hitTestRegistry
+                    )
+                }
             }
         }
         .frame(width: CGFloat(draft.canvasWidth), height: CGFloat(draft.canvasHeight), alignment: .topLeading)
@@ -112,11 +138,11 @@ struct CanvasTapeOverlayLayerView: View {
                 selectedTapeId = nil
             }
         }
-        .onChange(of: hitTestRegistry?.activeSelectedId) { _, activeId in
+        .modifier(CrossLayerSelectionObserver(relay: hitTestRegistry?.selectionRelay) { activeId in
             if let sel = selectedTapeId, activeId != sel {
                 selectedTapeId = nil
             }
-        }
+        })
     }
 }
 
@@ -207,6 +233,7 @@ private struct OpaqueReviewTapeCard: View {
                                 }
                                 ctx.stroke(fine, with: .color(Color.black.opacity(0.05)), lineWidth: 1.0)
                             }
+                            .environment(\.displayScale, min(2.0, 2048.0 / max(1, max(effectiveW, effectiveH))))
                             .clipShape(WashiTapeShape())
                             .allowsHitTesting(false)
                         )

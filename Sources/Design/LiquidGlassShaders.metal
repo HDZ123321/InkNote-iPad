@@ -34,6 +34,8 @@ static inline float2 inkSdRoundedBoxNormal(float2 p, float2 b, float r) {
     float2 position,
     half4 color,
     float2 size,
+    float cornerRadius,
+    float baseAlpha,
     float lightAngle,
     float intensity,
     float chromaticStrength,
@@ -48,13 +50,12 @@ static inline float2 inkSdRoundedBoxNormal(float2 p, float2 b, float r) {
     float2 uv = clamp(position / safeSize, float2(0.0f), float2(1.0f));
     float2 centered = (uv - 0.5f) * 2.0f;
 
-    // True rounded-box SDF distance & analytical perimeter normal so Circles, Capsules,
-    // and rounded cards get continuous Fresnel bevel highlights even across 45-degree arcs.
+    // True rounded-box SDF distance & analytical perimeter normal using actual cornerRadius
+    // (< 0 means full Capsule/Circle radius == minHalf; >= 0 uses the exact rounded-rect radius).
     float2 halfExt = safeSize * 0.5f;
     float2 localP = position - halfExt;
     float minHalf = min(halfExt.x, halfExt.y);
-    // Pill / Circle shapes have radius == minHalf; larger cards clamp smoothly around 24pt.
-    float approxRadius = (minHalf <= 34.0f) ? minHalf : min(minHalf, 24.0f);
+    float approxRadius = (cornerRadius < 0.0f) ? minHalf : clamp(cornerRadius, 0.0f, minHalf);
     float sd = inkSdRoundedBox(localP, halfExt, approxRadius);
     float minEdgePt = max(-sd, 0.0f);
 
@@ -112,10 +113,11 @@ static inline float2 inkSdRoundedBoxNormal(float2 p, float2 b, float r) {
     // 5. Subtle micro-crystal dither to eliminate gradient banding & add refined quartz texture.
     float grain = (inkHash12(floor(position)) - 0.5f) * mix(0.010f, 0.013f, darkFactor) * min(k, 1.0f);
 
+    // Preserve anti-aliased edge coverage so curved silhouettes stay silky smooth without jagged bright rims.
+    float coverage = clamp(alpha / max(baseAlpha, 0.01f), 0.0f, 1.0f);
     float3 outRGB = clamp(tintedRGB + grain, 0.0f, 1.0f);
-    // Modulate alpha physically by Fresnel rim, meniscus glaze, caustic bounce, and prism dispersion.
-    float opticalAlphaBoost = meniscusEnergy * 0.48f + rimSpecEnergy * 0.78f + causticEnergy * 0.52f + dispEnergy * 0.58f;
-    float outAlpha = clamp(alpha + opticalAlphaBoost, 0.0f, 1.0f);
+    float opticalAlphaBoost = (meniscusEnergy * 0.48f + rimSpecEnergy * 0.78f + causticEnergy * 0.52f + dispEnergy * 0.58f) * coverage;
+    float outAlpha = clamp(alpha + opticalAlphaBoost, 0.0f, 1.0f) * coverage;
 
     return half4(half3(outRGB * outAlpha), half(outAlpha));
 }
@@ -149,8 +151,9 @@ static inline float2 inkSdRoundedBoxNormal(float2 p, float2 b, float r) {
     float3 shoulderTint = mix(float3(0.68f, 0.92f, 1.0f), float3(1.0f, 0.92f, 0.78f), shoulder * 0.5f + 0.5f);
     float3 shimmerRGB = mix(shoulderTint, float3(1.0f), clamp(coreBand * 1.15f, 0.0f, 1.0f));
 
+    float edgeCoverage = clamp(float(color.a) / 0.04f, 0.0f, 1.0f);
     float s = clamp(strength, 0.0f, 1.0f);
-    float bandAlpha = (coreBand * 0.62f + haloBand * 0.20f) * s;
+    float bandAlpha = (coreBand * 0.62f + haloBand * 0.20f) * s * edgeCoverage;
     float outAlpha = clamp(bandAlpha, 0.0f, 1.0f);
 
     return half4(half3(shimmerRGB * outAlpha), half(outAlpha));

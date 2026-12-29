@@ -61,6 +61,7 @@ struct ProdraftsImageCard: View {
     var hitTestRegistry: CanvasHitTestRegistry? = nil
 
     @State private var asyncLoadedImage: UIImage? = nil
+    @State private var liveOpacityOverride: Double? = nil
     @State private var moveOffset: CGSize = .zero
     @State private var isDraggingMove = false
     @State private var liveRectDelta: CanvasResizeDelta = .zero
@@ -102,7 +103,10 @@ struct ProdraftsImageCard: View {
         let centerX = CGFloat(item.x) + CGFloat(item.width) * 0.5 + moveOffset.width + liveRectDelta.centerShiftX
         let centerY = CGFloat(item.y) + CGFloat(item.height) * 0.5 + moveOffset.height + liveRectDelta.centerShiftY
 
-        ZStack {
+        let targetPxBucket = DraftStore.mediaDimensionBucket(
+            for: max(800, min(2600, max(CGFloat(item.width), CGFloat(item.height)) * max(1.6, min(3.0, canvasZoomScale * 2.0))))
+        )
+        return ZStack {
             rotatableImageStage(centerX: centerX, centerY: centerY)
             transformReadoutPill
             floatingToolbarOverlay
@@ -117,17 +121,16 @@ struct ProdraftsImageCard: View {
                 moveOffset = .zero
             }
         }
-        .task(id: item.fileName) {
-            if image != nil {
-                asyncLoadedImage = nil
-                return
-            }
+        .task(id: "\(item.fileName)#\(targetPxBucket)") {
             guard let loader = loadImageAsync else { return }
-            let targetPx = max(800, min(2600, max(CGFloat(item.width), CGFloat(item.height)) * 2.5))
-            let loaded = await loader(item.fileName, targetPx)
-            if !Task.isCancelled {
+            let loaded = await loader(item.fileName, CGFloat(targetPxBucket))
+            if !Task.isCancelled, let loaded {
                 asyncLoadedImage = loaded
             }
+        }
+        .onDisappear {
+            asyncLoadedImage = nil
+            liveOpacityOverride = nil
         }
         .zIndex(isSelected ? 50 : 1)
     }
@@ -226,7 +229,7 @@ struct ProdraftsImageCard: View {
             }
         }
         .frame(width: effectiveW, height: effectiveH)
-        .opacity(item.opacity)
+        .opacity(liveOpacityOverride ?? item.opacity)
         .clipShape(RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous)
@@ -382,24 +385,31 @@ struct ProdraftsImageCard: View {
     }
 
     private var imageStyleInlineBar: some View {
-        HStack(spacing: 12) {
+        let shownOpacity = liveOpacityOverride ?? item.opacity
+        return HStack(spacing: 12) {
             HStack(spacing: 6) {
                 Text("透明度")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
                 Slider(
                     value: Binding(
-                        get: { item.opacity },
+                        get: { liveOpacityOverride ?? item.opacity },
                         set: { val in
-                            var copy = item
-                            copy.opacity = val
-                            onUpdate(copy)
+                            liveOpacityOverride = val
                         }
                     ),
-                    in: 0.2...1.0
+                    in: 0.2...1.0,
+                    onEditingChanged: { editing in
+                        if !editing, let committed = liveOpacityOverride {
+                            var copy = item
+                            copy.opacity = committed
+                            onUpdate(copy)
+                            liveOpacityOverride = nil
+                        }
+                    }
                 )
                 .frame(width: 100)
-                Text("\(Int((item.opacity * 100).rounded()))%")
+                Text("\(Int((shownOpacity * 100).rounded()))%")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .frame(width: 34, alignment: .trailing)
@@ -608,6 +618,7 @@ struct ProdraftsTextStickyCard: View {
     @State private var liveCenterShiftX: CGFloat = 0
     @State private var liveCenterShiftY: CGFloat = 0
     @State private var isResizing = false
+    @State private var liveFontSizeOverride: Double? = nil
     @State private var activeSubPanel: TextSubPanel? = nil
     @GestureState private var isMoveGestureActive = false
 
@@ -619,6 +630,10 @@ struct ProdraftsTextStickyCard: View {
 
     private var handleScale: CGFloat {
         max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale)))
+    }
+
+    private var displayedFontSize: Double {
+        liveFontSizeOverride ?? item.fontSize
     }
 
     private var baseHeight: CGFloat {
@@ -701,6 +716,8 @@ struct ProdraftsTextStickyCard: View {
             }
         }
         .onDisappear {
+            hitTestRegistry?.measuredRects.removeValue(forKey: item.id)
+            liveFontSizeOverride = nil
             if !isDeleted && (isEditingText || localText != item.text) {
                 commitTextEdit()
             }
@@ -771,7 +788,7 @@ struct ProdraftsTextStickyCard: View {
             ? (isEditingText ? Color(hex: "#34C759") : Color(hex: "#007AFF"))
             : (isStudyCard ? accentColor.opacity(0.28) : (item.isSticky ? Color.black.opacity(0.06) : .clear))
         let borderWidth: CGFloat = showBlueBorder ? 1.8 : (isStudyCard ? 1.2 : 1.0)
-        let textFont = Font.system(size: CGFloat(item.fontSize), weight: item.isBold ? .bold : .regular, design: fontDesign)
+        let textFont = Font.system(size: CGFloat(displayedFontSize), weight: item.isBold ? .bold : .regular, design: fontDesign)
         let placeholder = item.isSticky ? "输入便签内容..." : "输入文字..."
 
         return Group {
@@ -790,7 +807,7 @@ struct ProdraftsTextStickyCard: View {
             } else if let title = item.cardTitle, !title.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     studyCardHeaderStrip(title: title, accent: accentColor, iconName: item.cardIconName ?? "bookmark.fill")
-                    studyCardFormattedBody(bodyText: item.text, fontSize: CGFloat(item.fontSize), inkColor: Color(hex: item.colorHex), accent: accentColor)
+                    studyCardFormattedBody(bodyText: item.text, fontSize: CGFloat(displayedFontSize), inkColor: Color(hex: item.colorHex), accent: accentColor)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
@@ -829,10 +846,26 @@ struct ProdraftsTextStickyCard: View {
                         if h.isFinite && h > 10 && abs(measuredBoxHeight - h) > 1 {
                             measuredBoxHeight = h
                         }
+                        let frame = geo.frame(in: .named("CanvasObjectsSpace"))
+                        if frame.width > 10 && frame.height > 10 && frame.origin.x.isFinite && frame.origin.y.isFinite {
+                            hitTestRegistry?.measuredRects[item.id] = frame
+                        }
                     }
                     .onChange(of: geo.size.height) { _, h in
                         if h.isFinite && h > 10 && abs(measuredBoxHeight - h) > 1 {
                             measuredBoxHeight = h
+                        }
+                    }
+                    .onChange(of: geo.frame(in: .named("CanvasObjectsSpace"))) { _, frame in
+                        if frame.width > 10 && frame.height > 10 && frame.origin.x.isFinite && frame.origin.y.isFinite {
+                            if let existing = hitTestRegistry?.measuredRects[item.id],
+                               abs(existing.minX - frame.minX) < 1,
+                               abs(existing.minY - frame.minY) < 1,
+                               abs(existing.width - frame.width) < 1,
+                               abs(existing.height - frame.height) < 1 {
+                                return
+                            }
+                            hitTestRegistry?.measuredRects[item.id] = frame
                         }
                     }
             }
@@ -1071,21 +1104,28 @@ struct ProdraftsTextStickyCard: View {
 
                 Slider(
                     value: Binding(
-                        get: { item.fontSize },
+                        get: { liveFontSizeOverride ?? item.fontSize },
                         set: { val in
-                            var copy = itemWithPendingText()
-                            copy.fontSize = val.rounded()
-                            onUpdate(copy)
+                            liveFontSizeOverride = val.rounded()
                         }
                     ),
                     in: 12...56,
-                    step: 1
+                    step: 1,
+                    onEditingChanged: { editing in
+                        if !editing, let committed = liveFontSizeOverride {
+                            var copy = itemWithPendingText()
+                            copy.fontSize = committed
+                            onUpdate(copy)
+                            liveFontSizeOverride = nil
+                        }
+                    }
                 )
                 .frame(width: 130)
 
                 Button {
                     var copy = itemWithPendingText()
-                    copy.fontSize = min(56, copy.fontSize + 2)
+                    copy.fontSize = min(56, (liveFontSizeOverride ?? copy.fontSize) + 2)
+                    liveFontSizeOverride = nil
                     onUpdate(copy)
                 } label: {
                     Image(systemName: "plus")
@@ -1095,7 +1135,7 @@ struct ProdraftsTextStickyCard: View {
                 }
                 .buttonStyle(.tactile(0.90))
 
-                Text("\(Int(item.fontSize.rounded()))pt")
+                Text("\(Int(displayedFontSize.rounded()))pt")
                     .font(.caption.bold().monospacedDigit())
                     .frame(width: 36)
             }
@@ -1255,6 +1295,8 @@ struct ProdraftsTextStickyCard: View {
                     onChanged: { startWorld, currentWorld in
                         let lockedH = frozenResizeOrigH ?? renderedBoxHeight
                         let lockedCY = CGFloat(item.y) + lockedH * 0.5
+                        // Floor height to measured content height when shrinking vertically so the card never drifts away from anchored edge!
+                        let safeMinH = max(48, min(lockedH, measuredBoxHeight))
                         isEditingText = false
                         isTextFieldFocused = false
                         isResizing = true
@@ -1270,7 +1312,7 @@ struct ProdraftsTextStickyCard: View {
                             currentWorld: currentWorld,
                             minWidth: 120,
                             maxWidth: 1100,
-                            minHeight: 48,
+                            minHeight: safeMinH,
                             maxHeight: 1600,
                             aspectLocked: false
                         )
@@ -1282,6 +1324,7 @@ struct ProdraftsTextStickyCard: View {
                     onEnded: { startWorld, finalWorld in
                         let lockedH = frozenResizeOrigH ?? renderedBoxHeight
                         let lockedCY = CGFloat(item.y) + lockedH * 0.5
+                        let safeMinH = max(48, min(lockedH, measuredBoxHeight))
                         let delta = CanvasResizeMath.monotonicCornerDelta(
                             centerX: origCX,
                             centerY: lockedCY,
@@ -1294,13 +1337,13 @@ struct ProdraftsTextStickyCard: View {
                             currentWorld: finalWorld,
                             minWidth: 120,
                             maxWidth: 1100,
-                            minHeight: 48,
+                            minHeight: safeMinH,
                             maxHeight: 1600,
                             aspectLocked: false
                         )
                         var copy = item
                         let newW = max(120, min(1100, item.width + Double(delta.widthDelta)))
-                        let newH = max(48, min(1600, Double(lockedH) + Double(delta.heightDelta)))
+                        let newH = max(Double(safeMinH), min(1600, Double(lockedH) + Double(delta.heightDelta)))
                         let newCenterX = item.x + item.width * 0.5 + Double(delta.centerShiftX)
                         let newCenterY = item.y + Double(lockedH) * 0.5 + Double(delta.centerShiftY)
                         copy.width = newW

@@ -38,12 +38,16 @@ enum KeychainHelper {
             addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             status = SecItemAdd(addQuery as CFDictionary, nil)
         } else if status != errSecSuccess {
-            // Recreate item if update failed due to attribute/ACL mismatch
-            SecItemDelete(baseQuery as CFDictionary)
-            var addQuery = baseQuery
-            addQuery[kSecValueData as String] = data
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            status = SecItemAdd(addQuery as CFDictionary, nil)
+            // Never delete existing credentials on transient lockscreen/auth errors
+            let isTransientAuthError = (status == errSecInteractionNotAllowed || status == errSecAuthFailed || status == errSecUserCanceled)
+            if !isTransientAuthError {
+                // Recreate item only if update failed due to attribute/ACL mismatch
+                SecItemDelete(baseQuery as CFDictionary)
+                var addQuery = baseQuery
+                addQuery[kSecValueData as String] = data
+                addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                status = SecItemAdd(addQuery as CFDictionary, nil)
+            }
         }
 
         if status != errSecSuccess {

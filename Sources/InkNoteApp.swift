@@ -28,7 +28,7 @@ struct InkNoteApp: App {
                 .preferredColorScheme(store.settings.appearanceMode.colorScheme)
                 .onOpenURL { url in
                     if url.scheme?.lowercased() == "inknote" {
-                        DiagnosticsService.log(.feature, level: .info, source: "AppURL", "收到应用深度链接: \(url.absoluteString)")
+                        DiagnosticsService.log(.feature, level: .info, source: "AppURL", "收到应用深度链接: \(DiagnosticsService.redactSensitiveData(url.absoluteString))")
                         store.handleDeepLink(url)
                         return
                     }

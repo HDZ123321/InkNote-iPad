@@ -6,11 +6,24 @@ import UIKit.UIGestureRecognizerSubclass
 // MARK: - Zero-Overhead Canvas Object Hit-Test Registry (No @Published -> Zero Re-renders)
 
 final class CanvasHitTestRegistry {
-    /// Measured bounding rects of dynamic canvas objects (e.g. Mind Maps & active toolbars) in unzoomed canvas coordinates.
+    /// Lightweight reactive relay ONLY for cross-layer selection mutual exclusion (objects <-> top tapes).
+    @MainActor
+    final class SelectionRelay: ObservableObject {
+        @Published var activeSelectedId: UUID? = nil
+    }
+
+    let selectionRelay = SelectionRelay()
+    /// Measured bounding rects of dynamic canvas objects (e.g. Mind Maps, long text boxes & active toolbars) in unzoomed canvas coordinates.
     var measuredRects: [UUID: CGRect] = [:]
     var activeSelectedId: UUID? = nil {
         didSet {
             if oldValue != activeSelectedId {
+                let next = activeSelectedId
+                Task { @MainActor [weak self] in
+                    if self?.selectionRelay.activeSelectedId != next {
+                        self?.selectionRelay.activeSelectedId = next
+                    }
+                }
                 onActiveSelectedIdChanged?(activeSelectedId)
             }
         }
@@ -994,6 +1007,12 @@ final class InfiniteCanvasController: ObservableObject {
         // Direct world-coordinate render (container objects/PDFs + PKDrawing vector strokes) works at ANY zoom and even off-screen!
         if let container = containerView, container.bounds.width > 40, container.bounds.height > 40 {
             let drawing = canvasView?.drawing ?? fallbackDrawing
+            // Temporarily hide CATiledLayer background during layer.render(in:) to avoid main-thread stalls or blank tiles
+            let bgTiledView = container.subviews.first(where: { $0 is CanvasBackgroundUIView })
+            let prevBgHidden = bgTiledView?.isHidden ?? false
+            bgTiledView?.isHidden = true
+            defer { bgTiledView?.isHidden = prevBgHidden }
+
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1.0
             format.opaque = true
@@ -1634,13 +1653,14 @@ struct InfiniteCanvasView: UIViewRepresentable {
             hostView.tapeOverlay.isHidden = shouldHideTapeOverlay
         }
 
-        if !coord.isActivelyDrawing {
+        let isLiveGestureActive = isLiveZooming || scrollView.isDragging || scrollView.isDecelerating || pkCanvas.isDragging || pkCanvas.isDecelerating
+        if !coord.isActivelyDrawing && !isLiveGestureActive {
             let objectsSig = CanvasObjectsRenderSignature(draft: draft)
             let shouldRebuildObjects =
                 coord.lastObjectsSignature != objectsSig ||
                 coord.lastObjectsInteractive != desiredInteractive ||
                 coord.lastObjectsRenderScale != coord.settledRenderZoomScale ||
-                abs(coord.lastObjectsCanvasZoom - coord.liveCanvasZoomScale) > 0.05 ||
+                abs(coord.lastObjectsCanvasZoom - coord.liveCanvasZoomScale) > 0.08 ||
                 coord.lastObjectsFontRaw != settings.handwritingFont.rawValue ||
                 coord.lastObjectsRounded != settings.mediaRoundedCorners ||
                 coord.lastObjectsMindMapConnector != settings.mindMapConnectorStyle ||
@@ -1658,6 +1678,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 coord.lastObjectsMindMapDensity = settings.mindMapDensity
                 coord.lastObjectsPerformanceProfile = settings.performanceProfile
                 coord.lastObjectsPowerSaving = currentPowerSaving
+                coord.updateVisibleCullingRect(from: scrollView, forceRefreshHosts: false)
                 coord.objectsHost?.rootView = coord.makeObjectsLayerView(renderZoomScale: coord.settledRenderZoomScale)
             }
 
@@ -1666,7 +1687,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 coord.lastTapeSignature != tapeSig ||
                 coord.lastTapeInteractive != desiredInteractive ||
                 coord.lastTapeRenderScale != coord.settledRenderZoomScale ||
-                abs(coord.lastTapeCanvasZoom - coord.liveCanvasZoomScale) > 0.05 ||
+                abs(coord.lastTapeCanvasZoom - coord.liveCanvasZoomScale) > 0.08 ||
                 coord.lastTapeAutoAlignSnap != settings.autoAlignSnap ||
                 coord.lastTapePowerSaving != currentPowerSaving
             if shouldRebuildTape {
@@ -1908,6 +1929,9 @@ struct InfiniteCanvasView: UIViewRepresentable {
         var lastTapeRenderScale: CGFloat = -1
         var lastTapeAutoAlignSnap: Bool? = nil
         var lastTapePowerSaving: Bool? = nil
+        /// Buffered viewport culling rect in unzoomed canvas coordinates so 50-100 page PDFs only mount visible cards.
+        var visibleCullingRect: CGRect? = nil
+        var lastCullingAnchorViewport: CGRect = .null
 
         // Cached Apple Pencil Pro hover cursor geometry/style (avoids per-frame UIBezierPath alloc at 60Hz)
         var lastHoverTool: CanvasToolKind? = nil
@@ -1946,6 +1970,50 @@ struct InfiniteCanvasView: UIViewRepresentable {
             parent.draft.sizePreset == .verticalInfinite || parent.draft.kind == .vertical
         }
 
+        func updateVisibleCullingRect(from sv: UIScrollView, forceRefreshHosts: Bool) {
+            guard sv.bounds.width > 80, sv.bounds.height > 80 else { return }
+            let scale = max(0.15, sv.zoomScale)
+            let rawViewport = CGRect(
+                x: sv.contentOffset.x / scale,
+                y: sv.contentOffset.y / scale,
+                width: sv.bounds.width / scale,
+                height: sv.bounds.height / scale
+            )
+            // Keep generous 1.45x buffer around the viewport so fast panning stays 100% seamless with zero pop-in
+            let marginX = max(420, rawViewport.width * 1.1)
+            let marginY = max(420, rawViewport.height * 1.1)
+            let buffered = rawViewport.insetBy(dx: -marginX, dy: -marginY)
+
+            let movedSignificantly: Bool = {
+                if lastCullingAnchorViewport.isNull || visibleCullingRect == nil { return true }
+                let dx = abs(rawViewport.midX - lastCullingAnchorViewport.midX)
+                let dy = abs(rawViewport.midY - lastCullingAnchorViewport.midY)
+                let dw = abs(rawViewport.width - lastCullingAnchorViewport.width)
+                let dh = abs(rawViewport.height - lastCullingAnchorViewport.height)
+                return dx > max(260, rawViewport.width * 0.45)
+                    || dy > max(260, rawViewport.height * 0.45)
+                    || dw > rawViewport.width * 0.35
+                    || dh > rawViewport.height * 0.35
+            }()
+            guard movedSignificantly else { return }
+            lastCullingAnchorViewport = rawViewport
+            visibleCullingRect = buffered
+
+            if forceRefreshHosts && !isActivelyDrawing {
+                let totalObjects = parent.draft.imageItems.count + parent.draft.textItems.count
+                    + parent.draft.fileCardItems.count + parent.draft.webCardItems.count
+                    + parent.draft.mindMaps.count + parent.draft.shapeItems.count
+                    + parent.draft.tableItems.count + parent.draft.formulaItems.count
+                    + parent.draft.stickerItems.count
+                if totalObjects > 12 {
+                    objectsHost?.rootView = makeObjectsLayerView(renderZoomScale: settledRenderZoomScale)
+                }
+                if parent.draft.tapeItems.count > 12 {
+                    tapeHost?.rootView = makeTapeOverlayLayerView(renderZoomScale: settledRenderZoomScale)
+                }
+            }
+        }
+
         func makeObjectsLayerView(renderZoomScale: CGFloat) -> CanvasObjectsLayerView {
             CanvasObjectsLayerView(
                 draft: parent.draft,
@@ -1953,6 +2021,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 isInteractive: parent.activeTool == .select,
                 renderZoomScale: renderZoomScale,
                 canvasZoomScale: liveCanvasZoomScale,
+                visibleCanvasRect: visibleCullingRect,
                 hitTestRegistry: hitTestRegistry,
                 loadImage: parent.loadImage,
                 resolveFileURL: parent.resolveFileURL,
@@ -1978,6 +2047,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 isSelectMode: parent.activeTool == .select,
                 renderZoomScale: renderZoomScale,
                 canvasZoomScale: liveCanvasZoomScale,
+                visibleCanvasRect: visibleCullingRect,
                 onUpdateDraft: parent.onUpdateDraft,
                 onShowToast: parent.onHandwritingFeedback,
                 hitTestRegistry: hitTestRegistry,
@@ -2138,8 +2208,15 @@ struct InfiniteCanvasView: UIViewRepresentable {
 
             for txt in d.textItems {
                 let isSel = (hitTestRegistry.activeSelectedId == txt.id)
-                let h = txt.height ?? (txt.isSticky ? 120 : 64)
-                let base = CGRect(x: txt.x, y: txt.y, width: txt.width, height: max(h, 64))
+                let h = max(txt.height ?? (txt.isSticky ? 120 : 64), 64)
+                let rad = txt.rotationDegrees * .pi / 180.0
+                let c = abs(cos(rad))
+                let s = abs(sin(rad))
+                let rotW = txt.width * c + h * s
+                let rotH = txt.width * s + h * c
+                let cx = txt.x + txt.width * 0.5
+                let cy = txt.y + h * 0.5
+                let base = CGRect(x: cx - rotW * 0.5, y: cy - rotH * 0.5, width: rotW, height: rotH)
                 let expanded = CGRect(
                     x: base.minX - handlePad,
                     y: base.minY - (isSel ? toolbarTopPad : handlePad),
@@ -2178,11 +2255,19 @@ struct InfiniteCanvasView: UIViewRepresentable {
 
             for shape in d.shapeItems {
                 let isSel = (hitTestRegistry.activeSelectedId == shape.id)
+                let rad = shape.rotationDegrees * .pi / 180.0
+                let c = abs(cos(rad))
+                let s = abs(sin(rad))
+                let rotW = shape.width * c + shape.height * s
+                let rotH = shape.width * s + shape.height * c
+                let cx = shape.x + shape.width * 0.5
+                let cy = shape.y + shape.height * 0.5
+                let base = CGRect(x: cx - rotW * 0.5, y: cy - rotH * 0.5, width: rotW, height: rotH)
                 let expanded = CGRect(
-                    x: CGFloat(shape.x) - handlePad,
-                    y: CGFloat(shape.y) - (isSel ? toolbarTopPad : handlePad),
-                    width: CGFloat(shape.width) + handlePad * 2,
-                    height: CGFloat(shape.height) + handlePad + (isSel ? toolbarTopPad : handlePad)
+                    x: base.minX - handlePad,
+                    y: base.minY - (isSel ? toolbarTopPad : handlePad),
+                    width: base.width + handlePad * 2,
+                    height: base.height + handlePad + (isSel ? toolbarTopPad : handlePad)
                 )
                 if expanded.contains(pt) {
                     return true
@@ -2534,6 +2619,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             syncPKCanvasFromScrollView()
             isSyncingScroll = false
             publishThrottledZoomHUD(scale, force: true)
+            updateVisibleCullingRect(from: sv, forceRefreshHosts: true)
             refreshObjectsLayerSharpness(zoomScale: scale)
             notifyViewportStateChanged()
         }
@@ -2552,12 +2638,14 @@ struct InfiniteCanvasView: UIViewRepresentable {
         func handleScrollViewDidEndDragging(_ sv: UIScrollView, willDecelerate decelerate: Bool) {
             if !decelerate {
                 expandInfiniteCanvasIfNeeded(in: sv, allowOriginShift: true)
+                updateVisibleCullingRect(from: sv, forceRefreshHosts: true)
                 notifyViewportStateChanged()
             }
         }
 
         func handleScrollViewDidEndDecelerating(_ sv: UIScrollView) {
             expandInfiniteCanvasIfNeeded(in: sv, allowOriginShift: true)
+            updateVisibleCullingRect(from: sv, forceRefreshHosts: true)
             notifyViewportStateChanged()
         }
 
@@ -2582,6 +2670,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 applyCanvasInsetsIfNeeded(in: sv, keepHorizontalCentered: true)
                 syncPKCanvasFromScrollView()
                 isSyncingScroll = false
+                updateVisibleCullingRect(from: sv, forceRefreshHosts: true)
             }
             publishThrottledZoomHUD(scale, force: true)
             refreshObjectsLayerSharpness(zoomScale: scale)
@@ -2606,6 +2695,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             if !decelerate {
                 if let sv = self.scrollView {
                     expandInfiniteCanvasIfNeeded(in: sv, allowOriginShift: true)
+                    updateVisibleCullingRect(from: sv, forceRefreshHosts: true)
                 }
                 notifyViewportStateChanged()
             }
@@ -2615,6 +2705,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
             guard scrollView === pkCanvas else { return }
             if let sv = self.scrollView {
                 expandInfiniteCanvasIfNeeded(in: sv, allowOriginShift: true)
+                updateVisibleCullingRect(from: sv, forceRefreshHosts: true)
             }
             notifyViewportStateChanged()
         }
@@ -2784,9 +2875,17 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 isUpdatingFromModel = true
                 pkCanvas.drawing = moved
                 previousDrawing = moved
+                // Clear pre-shift PencilKit undo frames whose unshifted coordinates would fly 2380pt off PDFs/objects on Undo!
+                pkCanvas.undoManager?.removeAllActions()
                 isUpdatingFromModel = false
                 shiftedDrawing = moved
                 hitTestRegistry.shiftMeasuredRects(dx: addLeft, dy: addTop)
+                if let oldCull = visibleCullingRect {
+                    visibleCullingRect = oldCull.offsetBy(dx: addLeft, dy: addTop)
+                }
+                if !lastCullingAnchorViewport.isNull {
+                    lastCullingAnchorViewport = lastCullingAnchorViewport.offsetBy(dx: addLeft, dy: addTop)
+                }
                 let dxVal = addLeft
                 let dyVal = addTop
                 DispatchQueue.main.async { [weak self] in
@@ -2851,6 +2950,13 @@ struct InfiniteCanvasView: UIViewRepresentable {
         }
 
         @objc func handleCanvasLongPress(_ gesture: UILongPressGestureRecognizer) {
+            if gesture.state == .ended || gesture.state == .cancelled {
+                // Extend accidental dot suppression window upon finger/pencil lift even if user held >0.8s
+                if lastLongPressCanvasPoint != nil {
+                    suppressAccidentalLongPressDotUntil = Date().addingTimeInterval(0.28)
+                }
+                return
+            }
             guard gesture.state == .began, let host = hostView, let sv = scrollView, let container = containerView else { return }
             guard !parent.isCanvasLocked, parent.activeTool != .eraser, parent.activeTool != .laser, parent.activeTool != .lasso else { return }
             // If Apple Pencil actually drew a stroke (>16pt), do NOT open canvas menu (reserve for Hold-to-Snap Perfect Shape!)
@@ -2862,14 +2968,13 @@ struct InfiniteCanvasView: UIViewRepresentable {
             if parent.activeTool == .select && hitTestsAnyInteractiveObject(atCanvasPoint: canvasPt, zoomScale: max(0.15, sv.zoomScale)) {
                 return
             }
-            // Mark tight spatial+temporal window so ONLY an accidental dot left at this exact long-press spot gets removed
-            suppressAccidentalLongPressDotUntil = Date().addingTimeInterval(0.32)
+            // Suppress any accidental tiny dot left at this exact long-press spot while held OR on lift
+            suppressAccidentalLongPressDotUntil = Date().addingTimeInterval(3.0)
             lastLongPressCanvasPoint = canvasPt
             cancelHoldTimer()
             holdSnapArmed = false
-            let rawPt = gesture.location(in: host)
-            let insets = host.safeAreaInsets
-            let screenPt = CGPoint(x: rawPt.x - insets.left, y: rawPt.y - insets.top)
+            // Return raw host point; CanvasWorkspaceView converts cleanly into its safe-area GeometryReader space once
+            let screenPt = gesture.location(in: host)
             let gen = UIImpactFeedbackGenerator(style: .medium)
             gen.impactOccurred()
             DispatchQueue.main.async {
@@ -2899,7 +3004,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 return
             }
 
-            // 1 & 2. Hold-to-Snap Perfect Shape and Scribble-to-Erase (mutually exclusive, isolated Undo groups)
+            // 1 & 2. Hold-to-Snap Perfect Shape and Scribble-to-Erase (single-step atomic Undo!)
             let activeScale = max(0.15, scrollView?.zoomScale ?? 1.0)
             var didSnapShape = false
             if holdSnapArmed && didAddStroke && isPenToolActive && parent.settings.perfectShapeEnabled,
@@ -2907,7 +3012,7 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 holdSnapArmed = false
                 if let snapped = PerfectShapeRecognizer.recognizeAndSnap(stroke: lastStroke, zoomScale: activeScale) {
                     didSnapShape = true
-                    let beforeSnap = updated
+                    let beforeRawStroke = prev
                     var strokes = updated.strokes
                     strokes[strokes.count - 1] = snapped.stroke
                     let snappedDrawing = PKDrawing(strokes: strokes)
@@ -2915,12 +3020,19 @@ struct InfiniteCanvasView: UIViewRepresentable {
                     canvasView.drawing = snappedDrawing
                     isUpdatingFromModel = false
                     updated = snappedDrawing
-                    // Register snap undo in an isolated undo group after PencilKit closes its stroke group
+                    // Replace PencilKit's raw-stroke undo step so 1 Undo cleanly removes the snapped shape!
                     DispatchQueue.main.async { [weak self, weak canvasView] in
-                        guard let self, let um = canvasView?.undoManager else { return }
+                        guard let self, let pk = canvasView, let um = pk.undoManager else { return }
+                        if um.canUndo {
+                            self.isUpdatingFromModel = true
+                            um.undo()
+                            pk.drawing = snappedDrawing
+                            self.previousDrawing = snappedDrawing
+                            self.isUpdatingFromModel = false
+                        }
                         um.beginUndoGrouping()
                         um.registerUndo(withTarget: self) { coord in
-                            coord.applyProgrammaticUndoDrawing(beforeSnap)
+                            coord.applyProgrammaticUndoDrawing(beforeRawStroke)
                         }
                         um.endUndoGrouping()
                         self.parent.controller.refreshUndoState()
@@ -2946,8 +3058,16 @@ struct InfiniteCanvasView: UIViewRepresentable {
                 canvasView.drawing = cleanedDrawing
                 isUpdatingFromModel = false
                 updated = cleanedDrawing
+                // Collapse raw scribble stroke undo step so 1 Undo immediately restores the erased strokes!
                 DispatchQueue.main.async { [weak self, weak canvasView] in
-                    guard let self, let um = canvasView?.undoManager else { return }
+                    guard let self, let pk = canvasView, let um = pk.undoManager else { return }
+                    if um.canUndo {
+                        self.isUpdatingFromModel = true
+                        um.undo()
+                        pk.drawing = cleanedDrawing
+                        self.previousDrawing = cleanedDrawing
+                        self.isUpdatingFromModel = false
+                    }
                     um.beginUndoGrouping()
                     um.registerUndo(withTarget: self) { coord in
                         coord.applyProgrammaticUndoDrawing(beforeScribble)
@@ -3046,10 +3166,12 @@ struct InfiniteCanvasView: UIViewRepresentable {
 
         func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
             isActivelyDrawing = true
+            LiquidGlassMotionLight.shared.setSuspendedForWriting(true)
         }
 
         func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
             isActivelyDrawing = false
+            LiquidGlassMotionLight.shared.setSuspendedForWriting(false)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.parent.onDidEndStroke()

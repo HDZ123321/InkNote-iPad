@@ -285,8 +285,15 @@ enum AIService {
             || lower.hasPrefix("o4")
             || lower.hasPrefix("gpt-5")
             || lower.contains("deepseek-reasoner")
+            || lower.contains("deepseek-r1")
+            || lower.hasSuffix("-r1")
+            || lower.contains("-r1-")
+            || lower.contains("/r1")
             || lower.contains("qwq")
-            || lower.contains("r1")
+            || lower.contains("gemini-2.5-pro")
+            || lower.contains("claude-3-7")
+            || lower.contains("claude-sonnet-4")
+            || lower.contains("claude-opus-4")
     }
 
     /// Encodes a UIImage onto an opaque white backing at exact pixel dimensions (1x scale)
@@ -447,12 +454,24 @@ enum AIService {
             ]
         ]
 
-        // Filter empty placeholders and avoid sending consecutive trailing `user` turns
-        var recentHistory = Array(history.filter { !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.suffix(8))
+        // Sanitize history: drop empty turns, ensure alternating roles (no leading assistant, merge consecutive same-role turns)
+        let nonEmpty = history.filter { !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        var recentHistory = Array(nonEmpty.suffix(8))
+        while let first = recentHistory.first, !first.isUser {
+            recentHistory.removeFirst()
+        }
         while let last = recentHistory.last, last.isUser {
             recentHistory.removeLast()
         }
+        var mergedHistory: [(isUser: Bool, content: String)] = []
         for msg in recentHistory {
+            if let last = mergedHistory.last, last.isUser == msg.isUser {
+                mergedHistory[mergedHistory.count - 1].content += "\n\n" + msg.content
+            } else {
+                mergedHistory.append((msg.isUser, msg.content))
+            }
+        }
+        for msg in mergedHistory {
             payloadMessages.append([
                 "role": msg.isUser ? "user" : "assistant",
                 "content": msg.content
@@ -513,7 +532,7 @@ enum AIService {
     }
 
     private static func isVisionUnsupportedError(statusCode: Int, body: String) -> Bool {
-        guard statusCode == 400 || statusCode == 415 || statusCode == 422 else { return false }
+        guard statusCode == 200 || statusCode == 400 || statusCode == 415 || statusCode == 422 else { return false }
         let lower = body.lowercased()
         return lower.contains("image")
             || lower.contains("vision")
@@ -598,8 +617,9 @@ enum AIService {
             }
             if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                let parsed = try extractAssistantContentAndReasoning(from: json) {
-                await onPartial(parsed.answer, parsed.reasoning)
-                return parsed
+                let split = splitInlineThinkTags(parsed.answer, existingReasoning: parsed.reasoning)
+                await onPartial(split.answer, split.reasoning)
+                return split
             }
             throw AIServiceError.emptyResponse
         }
@@ -612,6 +632,7 @@ enum AIService {
         if !(200...299).contains(http.statusCode) {
             var errData = Data()
             for try await b in bytes {
+                try Task.checkCancellation()
                 errData.append(b)
                 if errData.count >= 4096 { break }
             }
@@ -622,14 +643,17 @@ enum AIService {
         let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         if contentType.contains("application/json") && !contentType.contains("event-stream") {
             var jsonData = Data()
+            let maxJSONBytes = 4 * 1024 * 1024
             for try await b in bytes {
                 try Task.checkCancellation()
                 jsonData.append(b)
+                if jsonData.count >= maxJSONBytes { break }
             }
             if let json = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
                let parsed = try extractAssistantContentAndReasoning(from: json) {
-                await onPartial(parsed.answer, parsed.reasoning)
-                return parsed
+                let split = splitInlineThinkTags(parsed.answer, existingReasoning: parsed.reasoning)
+                await onPartial(split.answer, split.reasoning)
+                return split
             }
             throw AIServiceError.emptyResponse
         }
@@ -638,6 +662,43 @@ enum AIService {
         var accumulatedReasoning = ""
         var rawFallbackLines: [String] = []
         var lastEmitTime = CFAbsoluteTimeGetCurrent()
+        var inInlineThinkTag = false
+        var inlineTagBuffer = ""
+        var truncatedByLength = false
+
+        func feedAnswerChunk(_ chunk: String) {
+            inlineTagBuffer += chunk
+            while !inlineTagBuffer.isEmpty {
+                if inInlineThinkTag {
+                    if let closeRange = inlineTagBuffer.range(of: "</think>", options: .caseInsensitive) {
+                        accumulatedReasoning += String(inlineTagBuffer[..<closeRange.lowerBound])
+                        inlineTagBuffer = String(inlineTagBuffer[closeRange.upperBound...])
+                        inInlineThinkTag = false
+                    } else {
+                        // Keep trailing 8 chars in case `</think>` is split across SSE chunks
+                        if inlineTagBuffer.count > 8 {
+                            let cut = inlineTagBuffer.index(inlineTagBuffer.endIndex, offsetBy: -8)
+                            accumulatedReasoning += String(inlineTagBuffer[..<cut])
+                            inlineTagBuffer = String(inlineTagBuffer[cut...])
+                        }
+                        break
+                    }
+                } else {
+                    if let openRange = inlineTagBuffer.range(of: "<think>", options: .caseInsensitive) {
+                        accumulatedAnswer += String(inlineTagBuffer[..<openRange.lowerBound])
+                        inlineTagBuffer = String(inlineTagBuffer[openRange.upperBound...])
+                        inInlineThinkTag = true
+                    } else {
+                        if inlineTagBuffer.count > 7 {
+                            let cut = inlineTagBuffer.index(inlineTagBuffer.endIndex, offsetBy: -7)
+                            accumulatedAnswer += String(inlineTagBuffer[..<cut])
+                            inlineTagBuffer = String(inlineTagBuffer[cut...])
+                        }
+                        break
+                    }
+                }
+            }
+        }
 
         for try await rawLine in bytes.lines {
             try Task.checkCancellation()
@@ -672,19 +733,22 @@ enum AIService {
             }
 
             guard let choices = obj["choices"] as? [[String: Any]], let first = choices.first else { continue }
+            if let finishReason = first["finish_reason"] as? String, finishReason.lowercased() == "length" {
+                truncatedByLength = true
+            }
             var didAppend = false
 
             if let delta = first["delta"] as? [String: Any] {
                 if let piece = delta["content"] as? String, !piece.isEmpty {
-                    accumulatedAnswer += piece
+                    feedAnswerChunk(piece)
                     didAppend = true
                 } else if let parts = delta["content"] as? [[String: Any]] {
                     for part in parts {
                         if let t = part["text"] as? String, !t.isEmpty {
-                            accumulatedAnswer += t
+                            feedAnswerChunk(t)
                             didAppend = true
                         } else if let textObj = part["text"] as? [String: Any], let val = textObj["value"] as? String, !val.isEmpty {
-                            accumulatedAnswer += val
+                            feedAnswerChunk(val)
                             didAppend = true
                         }
                     }
@@ -695,10 +759,11 @@ enum AIService {
                 }
             } else if let msg = first["message"] as? [String: Any] {
                 if let full = msg["content"] as? String, !full.isEmpty {
-                    accumulatedAnswer = full
+                    let split = splitInlineThinkTags(full, existingReasoning: extractReasoningString(from: msg))
+                    accumulatedAnswer = split.answer
+                    if let r = split.reasoning { accumulatedReasoning = r }
                     didAppend = true
-                }
-                if let rFull = extractReasoningString(from: msg), !rFull.isEmpty {
+                } else if let rFull = extractReasoningString(from: msg), !rFull.isEmpty {
                     accumulatedReasoning = rFull
                     didAppend = true
                 }
@@ -706,7 +771,8 @@ enum AIService {
 
             if didAppend {
                 let now = CFAbsoluteTimeGetCurrent()
-                if now - lastEmitTime >= 0.035 {
+                // 70ms (~14fps) keeps streaming smooth to the eye while cutting SwiftUI Markdown/Math relayout cost in half!
+                if now - lastEmitTime >= 0.070 {
                     lastEmitTime = now
                     let rOpt = accumulatedReasoning.isEmpty ? nil : accumulatedReasoning
                     await onPartial(accumulatedAnswer, rOpt)
@@ -714,7 +780,20 @@ enum AIService {
             }
         }
 
-        let finalAnswer = accumulatedAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Flush remaining buffered characters from `<think>` splitter
+        if !inlineTagBuffer.isEmpty {
+            if inInlineThinkTag {
+                accumulatedReasoning += inlineTagBuffer
+            } else {
+                accumulatedAnswer += inlineTagBuffer
+            }
+            inlineTagBuffer = ""
+        }
+
+        var finalAnswer = accumulatedAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if truncatedByLength && !finalAnswer.isEmpty {
+            finalAnswer += "\n\n> 提示：模型本次输出已达到最大长度限制，回复末尾可能不完整，可继续发送「继续」。"
+        }
         let finalReasoning = accumulatedReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if !finalAnswer.isEmpty {
@@ -732,11 +811,44 @@ enum AIService {
            let joinedData = rawFallbackLines.joined(separator: "\n").data(using: .utf8),
            let json = try? JSONSerialization.jsonObject(with: joinedData) as? [String: Any],
            let parsed = try extractAssistantContentAndReasoning(from: json) {
-            await onPartial(parsed.answer, parsed.reasoning)
-            return parsed
+            let split = splitInlineThinkTags(parsed.answer, existingReasoning: parsed.reasoning)
+            await onPartial(split.answer, split.reasoning)
+            return split
         }
 
         throw AIServiceError.emptyResponse
+    }
+
+    private static func splitInlineThinkTags(_ text: String, existingReasoning: String?) -> (answer: String, reasoning: String?) {
+        guard text.range(of: "<think>", options: .caseInsensitive) != nil else {
+            return (text, existingReasoning)
+        }
+        var reasoningParts: [String] = []
+        if let existing = existingReasoning, !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            reasoningParts.append(existing)
+        }
+        var answer = ""
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            if let open = text.range(of: "<think>", options: .caseInsensitive, range: cursor..<text.endIndex) {
+                answer += String(text[cursor..<open.lowerBound])
+                if let close = text.range(of: "</think>", options: .caseInsensitive, range: open.upperBound..<text.endIndex) {
+                    let thinkChunk = String(text[open.upperBound..<close.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !thinkChunk.isEmpty { reasoningParts.append(thinkChunk) }
+                    cursor = close.upperBound
+                } else {
+                    let thinkChunk = String(text[open.upperBound..<text.endIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !thinkChunk.isEmpty { reasoningParts.append(thinkChunk) }
+                    cursor = text.endIndex
+                }
+            } else {
+                answer += String(text[cursor..<text.endIndex])
+                break
+            }
+        }
+        let cleanAnswer = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanReasoning = reasoningParts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleanAnswer.isEmpty ? text : cleanAnswer, cleanReasoning.isEmpty ? nil : cleanReasoning)
     }
 
     static func sendChat(

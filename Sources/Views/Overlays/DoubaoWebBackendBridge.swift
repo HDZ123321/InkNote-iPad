@@ -166,16 +166,16 @@ extension DoubaoWebController {
                     return false;
                 }
 
-                const thinkPhraseRegex = /^(已深度思考|深度思考|正在深度思考|正在思考|思考中|思考过程|已完成思考|已思考|思考完成|分析用户输入意图|分析用户意图|理解用户意图|理解用户需求|分析用户需求|分析问题|拆解问题|构思回复|规划回答|检索相关信息|正在联网搜索|联网搜索中|正在搜索|搜索中|已搜索|参考了\\s*\\d+\\s*篇|已阅读\\s*\\d+\\s*篇|搜索到\\s*\\d+\\s*条|找到\\s*\\d+\\s*篇)/;
+                const thinkPhraseRegex = /^(已深度思考|深度思考|正在深度思考|已完成深度思考|思考了\\s*\\d+|正在思考|思考中|思考过程|已完成思考|已思考|思考完成|正在分析图片|正在识别图片|正在理解图片|分析用户输入意图|分析用户意图|理解用户意图|理解用户需求|分析用户需求|分析问题|拆解问题|构思回复|规划回答|检索相关信息|正在联网搜索|联网搜索中|正在搜索|搜索中|已搜索|已查阅|参考了\\s*\\d+\\s*篇|已阅读\\s*\\d+\\s*篇|搜索到\\s*\\d+\\s*条|找到\\s*\\d+\\s*篇)/;
 
                 function isThinkPhaseTitleText(str) {
                     const t = (str || '').replace(/\\s+/g, ' ').trim();
                     if (!t || t.length > 56) return false;
                     if (thinkPhraseRegex.test(t)) return true;
-                    if (/^(分析|理解|梳理|拆解|判断|识别|思考|检索|查找|搜索).{1,18}(意图|需求|问题|题意|信息|资料|回复|答案)[\\.。…]*$/.test(t)) {
+                    if (/^(分析|理解|梳理|拆解|判断|识别|思考|检索|查找|搜索).{1,18}(意图|需求|问题|题意|信息|资料|回复|答案|图片)[\\.。…]*$/.test(t)) {
                         return true;
                     }
-                    if (/^(已)?深度思考\\s*[\\(（]?\\s*用时\\s*\\d+/.test(t)) {
+                    if (/^(已)?深度思考\\s*[·•\\(（]?\\s*(用时)?\\s*\\d+/.test(t)) {
                         return true;
                     }
                     return false;
@@ -238,11 +238,10 @@ extension DoubaoWebController {
                             return true;
                         }
                     }
-                    // Also check immediate sibling footer right after node if Doubao places action bar outside message_text_content
-                    const parent = node.parentElement;
-                    if (parent && parent !== document.body && parent.tagName !== 'MAIN') {
-                        const btns = Array.from(parent.querySelectorAll('button, [role="button"]')).filter(el => {
-                            if (node.contains(el) && isInsideCodeBlock(el)) return false;
+                    // Also check ONLY immediate non-message sibling footer right after node (NEVER scan parent across previous turns!)
+                    const nextSib = node.nextElementSibling;
+                    if (nextSib && !isUserMessageNode(nextSib) && !nextSib.matches('[data-testid*="receive_message"], [data-testid*="send_message"], [class*="bot-message"], [class*="ai-message"]')) {
+                        const btns = Array.from(nextSib.querySelectorAll('button, [role="button"]')).filter(el => {
                             if (isInsideCodeBlock(el)) return false;
                             if (!isVisibleBox(el, 12, 12)) return false;
                             const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || '')).toLowerCase();
@@ -380,7 +379,7 @@ extension DoubaoWebController {
                     tmp.style.cssText = 'position:fixed; left:-99999px; top:0; white-space:pre-wrap;';
                     tmp.appendChild(rootNode);
 
-                    tmp.querySelectorAll('button, [role="button"], [class*="action-bar"], [class*="message-action"], [class*="toolbar"], [class*="footer-action"], [class*="feedback"], [class*="suggest"], [class*="recommend"], [class*="follow-up"], style, script:not([type*="math/tex"])').forEach(el => {
+                    tmp.querySelectorAll('button, [role="button"], [class*="action-bar"], [class*="message-action"], [class*="toolbar"], [class*="footer-action"], [class*="feedback"], [class*="suggest"], [class*="recommend"], [class*="follow-up"], [class*="follow_up"], [class*="related-question"], [data-testid*="follow_up"], [data-testid*="suggest"], [class*="citation"], [class*="footnote"], [class*="search-ref"], [class*="source-card"], [class*="search-card"], [data-testid*="citation"], sup:has(a), style, script:not([type*="math/tex"])').forEach(el => {
                         el.remove();
                     });
 
@@ -467,8 +466,10 @@ extension DoubaoWebController {
                             return open + joinChildren() + close;
                         }
                         if (tag === 'mtable') {
-                            const mrows = Array.from(node.querySelectorAll('mtr')).map(tr => {
-                                return Array.from(tr.querySelectorAll('mtd')).map(td => mathmlNodeToLatex(td)).join(' & ');
+                            const directRows = Array.from(node.querySelectorAll('mtr')).filter(tr => tr.closest('mtable') === node);
+                            const mrows = directRows.map(tr => {
+                                const directCells = Array.from(tr.querySelectorAll('mtd')).filter(td => td.closest('mtr') === tr);
+                                return directCells.map(td => mathmlNodeToLatex(td)).join(' & ');
                             }).filter(Boolean);
                             return mrows.length > 0 ? ('\\\\begin{aligned} ' + mrows.join(' \\\\\\\\ ') + ' \\\\end{aligned}') : joinChildren();
                         }
@@ -596,21 +597,25 @@ extension DoubaoWebController {
                             }
                         }
 
-                        // 4b. Radicals (.sqrt): optional .root index + radical body
+                        // 4b. Radicals (.sqrt): find direct descendant .root index (even nested inside .vlist) + radical body
                         if (cl && cl.contains('sqrt')) {
-                            let idxTex = '';
-                            let bodyParts = [];
-                            for (const ch of Array.from(node.children || [])) {
-                                if (ch.classList && ch.classList.contains('root')) {
-                                    idxTex = childrenToLatex(ch).trim();
-                                } else if (ch.classList && ch.classList.contains('sqrt-sign')) {
-                                    continue;
-                                } else {
-                                    const part = katexHtmlNodeToLatex(ch).trim();
-                                    if (part && part !== '√') bodyParts.push(part);
+                            const directRoot = Array.from(node.querySelectorAll('.root')).find(r => r.closest('.sqrt') === node);
+                            const idxTex = directRoot ? childrenToLatex(directRoot).trim() : '';
+                            function collectSqrtBody(el) {
+                                if (!el) return '';
+                                if (el === directRoot) return '';
+                                if (el.nodeType === 3) return normalizeMathGlyphs(el.textContent || '');
+                                if (el.nodeType !== 1) return '';
+                                const ecl = el.classList;
+                                if (ecl && (ecl.contains('root') || ecl.contains('sqrt-sign') || ecl.contains('sqrt-line') || ecl.contains('hide-tail') || ecl.contains('pstrut') || ecl.contains('strut') || ecl.contains('vlist-s'))) {
+                                    return '';
                                 }
+                                if (el !== node && ecl && (ecl.contains('mfrac') || ecl.contains('sqrt') || ecl.contains('msupsub') || ecl.contains('accent') || ecl.contains('overline') || ecl.contains('mtable') || (ecl.contains('mop') && ecl.contains('op-limits')))) {
+                                    return katexHtmlNodeToLatex(el);
+                                }
+                                return Array.from(el.childNodes || []).map(collectSqrtBody).join('');
                             }
-                            const body = bodyParts.join('').replace(/^√/, '').trim();
+                            const body = collectSqrtBody(node).replace(/^√/, '').trim();
                             if (body) {
                                 return idxTex ? ('\\\\sqrt[' + idxTex + ']{' + body + '}') : ('\\\\sqrt{' + body + '}');
                             }
@@ -624,7 +629,7 @@ extension DoubaoWebController {
                                 const entries = rows.map(sp => {
                                     const rawTxt = (sp.textContent || '').trim();
                                     const isOp = !!sp.querySelector('.op-symbol') || /^(∫|∬|∭|∮|∑|∏|lim|max|min|sup|inf)$/.test(rawTxt);
-                                    return { top: parseTopEm(sp), isOp, tex: childrenToLatex(sp).trim() };
+                                    return { top: parseEffectiveTopEm(sp), isOp, tex: childrenToLatex(sp).trim() };
                                 }).filter(e => e.tex);
                                 const opEntry = entries.find(e => e.isOp);
                                 if (opEntry) {
@@ -681,7 +686,7 @@ extension DoubaoWebController {
                             if (vlist) {
                                 const hasArrowSvg = !!node.querySelector('.accent-body svg, svg');
                                 const entries = Array.from(vlist.children || []).map(sp => ({
-                                    top: parseTopEm(sp),
+                                    top: parseEffectiveTopEm(sp),
                                     isAcc: !!sp.querySelector('.accent-body'),
                                     raw: (sp.textContent || '').trim(),
                                     tex: childrenToLatex(sp).trim()
@@ -700,7 +705,7 @@ extension DoubaoWebController {
                             }
                         }
 
-                        // 4f. Matrices & aligned equation arrays (.mtable)
+                        // 4f. Matrices, cases & aligned equation arrays (.mtable) with effectiveTopEm row clustering & delimiter detection
                         if (cl && cl.contains('mtable')) {
                             const cols = Array.from(node.children || []).filter(ch => {
                                 const c = typeof ch.className === 'string' ? ch.className : '';
@@ -711,31 +716,92 @@ extension DoubaoWebController {
                                     const vl = col.querySelector('.vlist');
                                     if (!vl) return [];
                                     return Array.from(vl.children || []).map(sp => ({
-                                        top: parseTopEm(sp),
+                                        top: parseEffectiveTopEm(sp),
                                         tex: childrenToLatex(sp).trim()
-                                    })).filter(e => e.tex || !isNaN(e.top));
+                                    })).filter(e => e.tex);
                                 });
-                                colRows.forEach(arr => {
-                                    if (arr.every(e => !isNaN(e.top))) arr.sort((a, b) => a.top - b.top);
-                                });
-                                const maxRows = colRows.reduce((m, a) => Math.max(m, a.length), 0);
+                                // Cluster rows across columns by effectiveTopEm (within 0.35em) so sparse columns align cleanly
+                                const allTops = [];
+                                colRows.forEach(arr => arr.forEach(e => {
+                                    if (!isNaN(e.top)) allTops.push(e.top);
+                                }));
                                 const outRows = [];
-                                for (let r = 0; r < maxRows; r++) {
-                                    const cells = colRows.map(col => (col[r] && col[r].tex) ? col[r].tex : '');
-                                    if (cells.some(Boolean)) outRows.push(cells.join(' & '));
+                                if (allTops.length > 0) {
+                                    allTops.sort((a, b) => a - b);
+                                    const rowCenters = [];
+                                    for (const t of allTops) {
+                                        if (rowCenters.length === 0 || Math.abs(t - rowCenters[rowCenters.length - 1]) > 0.35) {
+                                            rowCenters.push(t);
+                                        }
+                                    }
+                                    for (const rc of rowCenters) {
+                                        const cells = colRows.map(col => {
+                                            const hit = col.find(e => !isNaN(e.top) && Math.abs(e.top - rc) <= 0.40);
+                                            return hit ? hit.tex : '';
+                                        });
+                                        if (cells.some(Boolean)) outRows.push(cells.join(' & '));
+                                    }
+                                } else {
+                                    const maxRows = colRows.reduce((m, a) => Math.max(m, a.length), 0);
+                                    for (let r = 0; r < maxRows; r++) {
+                                        const cells = colRows.map(col => (col[r] && col[r].tex) ? col[r].tex : '');
+                                        if (cells.some(Boolean)) outRows.push(cells.join(' & '));
+                                    }
                                 }
                                 if (outRows.length > 0) {
+                                    const prevTxt = (node.previousElementSibling && node.previousElementSibling.textContent || '').trim();
+                                    const nextTxt = (node.nextElementSibling && node.nextElementSibling.textContent || '').trim();
+                                    if (prevTxt.includes('{') && !nextTxt.includes('}')) {
+                                        return '\\\\begin{cases} ' + outRows.join(' \\\\\\\\ ') + ' \\\\end{cases}';
+                                    }
+                                    if (prevTxt.includes('(') && nextTxt.includes(')')) {
+                                        return '\\\\begin{pmatrix} ' + outRows.join(' \\\\\\\\ ') + ' \\\\end{pmatrix}';
+                                    }
+                                    if (prevTxt.includes('[') && nextTxt.includes(']')) {
+                                        return '\\\\begin{bmatrix} ' + outRows.join(' \\\\\\\\ ') + ' \\\\end{bmatrix}';
+                                    }
+                                    if (prevTxt.includes('|') && nextTxt.includes('|')) {
+                                        return '\\\\begin{vmatrix} ' + outRows.join(' \\\\\\\\ ') + ' \\\\end{vmatrix}';
+                                    }
                                     return '\\\\begin{aligned} ' + outRows.join(' \\\\\\\\ ') + ' \\\\end{aligned}';
                                 }
                             }
                         }
 
-                        // 4g. Relational / binary operators spacing
+                        // 4f2. Suppress outer .mopen/.mclose delimiters already absorbed by sibling .mtable (\begin{pmatrix/bmatrix/vmatrix/cases})
+                        if (cl && cl.contains('mopen')) {
+                            const nextEl = node.nextElementSibling;
+                            if (nextEl && nextEl.classList && nextEl.classList.contains('mtable')) {
+                                const openTxt = (node.textContent || '').trim();
+                                const closeTxt = (nextEl.nextElementSibling && nextEl.nextElementSibling.textContent || '').trim();
+                                if ((openTxt.includes('{') && !closeTxt.includes('}'))
+                                    || (openTxt.includes('(') && closeTxt.includes(')'))
+                                    || (openTxt.includes('[') && closeTxt.includes(']'))
+                                    || (openTxt.includes('|') && closeTxt.includes('|'))) {
+                                    return '';
+                                }
+                            }
+                        }
+                        if (cl && cl.contains('mclose')) {
+                            const prevEl = node.previousElementSibling;
+                            if (prevEl && prevEl.classList && prevEl.classList.contains('mtable')) {
+                                const openTxt = (prevEl.previousElementSibling && prevEl.previousElementSibling.textContent || '').trim();
+                                const closeTxt = (node.textContent || '').trim();
+                                if ((openTxt.includes('(') && closeTxt.includes(')'))
+                                    || (openTxt.includes('[') && closeTxt.includes(']'))
+                                    || (openTxt.includes('|') && closeTxt.includes('|'))) {
+                                    return '';
+                                }
+                            }
+                        }
+
+                        // 4g. Relational / binary operators & explicit KaTeX line breaks
                         if (cl && (cl.contains('mrel') || cl.contains('mbin'))) {
                             const op = childrenToLatex(node).trim();
                             return op ? (' ' + op + ' ') : '';
                         }
                         if (cl && cl.contains('mspace')) {
+                            if (cl.contains('newline')) return ' \\\\\\\\ ';
                             return ' ';
                         }
 
@@ -837,16 +903,29 @@ extension DoubaoWebController {
                         }
                     });
 
-                    // Preserve HTML <sup> and <sub> inline outside code blocks (prevents x² or x₁ breaking into x + 2!)
+                    // Smart HTML <sup>/<sub>: strip web-search citation badges ([1], 2), convert math scripts to Unicode
+                    const supMap = { '0':'⁰','1':'¹','2':'²','3':'³','4':'⁴','5':'⁵','6':'⁶','7':'⁷','8':'⁸','9':'⁹','+':'⁺','-':'⁻','n':'ⁿ' };
+                    const subMap = { '0':'₀','1':'₁','2':'₂','3':'₃','4':'₄','5':'₅','6':'₆','7':'₇','8':'₈','9':'₉','+':'₊','-':'₋' };
                     tmp.querySelectorAll('sup').forEach(sup => {
                         if (!tmp.contains(sup) || sup.closest('pre, code')) return;
                         const c = (sup.textContent || '').trim();
-                        if (c) sup.replaceWith(document.createTextNode('^{' + c + '}'));
+                        if (!c) { sup.remove(); return; }
+                        const isCitationBadge = !!sup.closest('a, cite') || /^\\[?\\d{1,3}\\]?$/.test(c);
+                        const prevChar = (sup.previousSibling && sup.previousSibling.textContent || '').slice(-1);
+                        const afterProseOrPunct = /[\\u4e00-\\u9fff。，；！？、.,;!?）)】》”’\\s]/.test(prevChar);
+                        if (isCitationBadge && (!!sup.closest('a, cite') || afterProseOrPunct || /^\\[\\d{1,3}\\]$/.test(c))) {
+                            sup.remove();
+                            return;
+                        }
+                        const unicodeSup = Array.from(c).every(ch => supMap[ch]) ? Array.from(c).map(ch => supMap[ch]).join('') : '';
+                        sup.replaceWith(document.createTextNode(unicodeSup || ('^' + c)));
                     });
                     tmp.querySelectorAll('sub').forEach(sub => {
                         if (!tmp.contains(sub) || sub.closest('pre, code')) return;
                         const c = (sub.textContent || '').trim();
-                        if (c) sub.replaceWith(document.createTextNode('_{' + c + '}'));
+                        if (!c) { sub.remove(); return; }
+                        const unicodeSub = Array.from(c).every(ch => subMap[ch]) ? Array.from(c).map(ch => subMap[ch]).join('') : '';
+                        sub.replaceWith(document.createTextNode(unicodeSub || ('_' + c)));
                     });
 
                     tmp.querySelectorAll('svg').forEach(el => el.remove());
@@ -1026,14 +1105,17 @@ extension DoubaoWebController {
                         tn.remove();
                     }
 
-                    // Pass 2: CSS-obfuscation-proof semantic detection of Doubao's collapsible thinking card
-                    // (e.g. a sibling card whose first line is "分析用户输入意图" / "已深度思考(用时3秒)" / "思考中..." followed by answer siblings)
-                    const candidateCards = Array.from(cloned.querySelectorAll('div, section, details, aside'));
+                    // Pass 2: Bottom-up CSS-obfuscation-proof semantic detection of Doubao's collapsible thinking card
+                    // (bottom-up prevents an outer wrapper containing both thinking + the sole .flow-markdown-body from wiping the answer!)
+                    const candidateCards = Array.from(cloned.querySelectorAll('div, section, details, aside')).reverse();
                     for (const el of candidateCards) {
                         if (!cloned.contains(el) || el === cloned) continue;
-                        // Never eat a container that holds multiple separate content blocks
-                        const mdCount = el.querySelectorAll('[data-testid="message_text_content"], .flow-markdown-body').length;
+                        const mdNodes = el.querySelectorAll('[data-testid="message_text_content"], .flow-markdown-body');
+                        const mdCount = mdNodes.length;
                         if (mdCount >= 2) continue;
+                        // Guard: if this container holds the ONLY markdown answer block in `cloned`, NEVER delete the whole container!
+                        const totalMdInCloned = cloned.querySelectorAll('[data-testid="message_text_content"], .flow-markdown-body').length;
+                        if (mdCount === 1 && totalMdInCloned === 1) continue;
                         const raw = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
                         if (!raw) continue;
                         if (isThinkPhaseTitleText(raw)) {
@@ -1045,8 +1127,7 @@ extension DoubaoWebController {
                         if (firstLine && isThinkPhaseTitleText(firstLine)) {
                             const hasSiblingAfter = !!(el.nextElementSibling && (el.nextElementSibling.innerText || el.nextElementSibling.textContent || '').trim().length > 0);
                             const hasHeaderChrome = !!(el.querySelector('svg, button, [role="button"]'));
-                            const isDirectThinkWrapper = (mdCount <= 1);
-                            if (hasSiblingAfter || hasHeaderChrome || isDirectThinkWrapper) {
+                            if (hasSiblingAfter || hasHeaderChrome || mdCount === 0) {
                                 if (!statusHint) statusHint = firstLine;
                                 pushReasoning(convertDomToCleanMarkdown(el.cloneNode(true)));
                                 el.remove();
@@ -1314,10 +1395,22 @@ extension DoubaoWebController {
                         latestFingerprint = assistantCount + ':' + combinedCompact.length + ':' + combinedCompact.slice(0, 28) + '|' + combinedCompact.slice(-28) + (hasActionBar ? ':A1' : ':A0');
                     }
 
-                    // Always check whether the current turn currently contains ONLY a think-phase title (even in light probe!)
+                    // Always check whether the current turn currently contains ONLY thinking/reasoning content (unbounded length!)
+                    const firstLineOfTurn = combinedCompact.split(/\\r?\\n/)[0].slice(0, 64);
                     if (isThinkPhaseTitleText(combinedCompact)) {
                         isThinkingOnly = true;
                         latestStatusHint = combinedCompact;
+                    } else if (!wantFull && currentTurnNodes.some(n => hasReasoningMarker(n) || !!n.querySelector('[data-testid*="think"], [data-testid*="reason"], [class*="think"], [class*="reason"]'))) {
+                        const nonThinkMd = currentTurnNodes.some(n => {
+                            const bodies = Array.from(n.querySelectorAll('[data-testid="message_text_content"], .flow-markdown-body'));
+                            return bodies.some(b => !b.closest('[data-testid*="think"], [data-testid*="reason"], [class*="think"], [class*="reason"]') && (b.innerText || '').trim().length > 0);
+                        });
+                        if (!nonThinkMd) {
+                            isThinkingOnly = true;
+                            if (!latestStatusHint && isThinkPhaseTitleText(firstLineOfTurn)) {
+                                latestStatusHint = firstLineOfTurn;
+                            }
+                        }
                     }
 
                     if (wantFull) {
@@ -1844,7 +1937,7 @@ extension DoubaoWebController {
         var inCodeBlock = false
         var inMathBlock = false
 
-        // Match only flattened DEFINITE integrals (e.g. `∫12x2dx`, `∫0∞e-xdx`, `∫abf(x)dx`), NEVER indefinite integrals like `∫sin x dx`!
+        // Match only flattened DEFINITE integrals with plausible bounds (rejects `∫10x dx` where lo=1, hi=0!)
         let flattenedIntegralRegex = try? NSRegularExpression(pattern: #"^(?:\*\*)?\$?∫([0-9∞π]|a(?=[bB])|0)([0-9∞π]|b(?=[fFgGx(\[])|a)(.+?d[xytuvsθφ](?:.*)?)\$?(?:\*\*)?$"#)
         let bareEqualRegex = try? NSRegularExpression(pattern: #"(?<![=<>!≈≠≤≥])=(?!=)"#)
 
@@ -1895,6 +1988,16 @@ extension DoubaoWebController {
                    m.numberOfRanges >= 4 {
                     let lo = nsLine.substring(with: m.range(at: 1))
                     let hi = nsLine.substring(with: m.range(at: 2))
+                    // Guard against mis-splitting two-digit integrand coefficients like `∫10x dx` or `∫20x dx`!
+                    let isSuspiciousTwoDigitCoeff: Bool = {
+                        if let loN = Int(lo), let hiN = Int(hi), loN >= 1 && hiN == 0 { return true }
+                        return false
+                    }()
+                    if isSuspiciousTwoDigitCoeff {
+                        output.append(raw)
+                        idx += 1
+                        continue
+                    }
                     var body = nsLine.substring(with: m.range(at: 3)).trimmingCharacters(in: .whitespaces)
                     if let powRx = try? NSRegularExpression(pattern: #"([a-zA-Z])([2-9])(?=\s*(?:d[xytuv]|[\+\-\=\)]|$))"#) {
                         let nsBody = body as NSString
@@ -1985,9 +2088,15 @@ extension DoubaoWebController {
         promptText: String,
         autoSend: Bool
     ) async -> (attached: Bool, injected: Bool, sent: Bool) {
-        await withCheckedContinuation { cont in
-            injectImageIntoInput(image, promptText: promptText, autoSend: autoSend) { attached, injected, sent in
-                cont.resume(returning: (attached, injected, sent))
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                injectImageIntoInput(image, promptText: promptText, autoSend: autoSend) { attached, injected, sent in
+                    cont.resume(returning: (attached, injected, sent))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelPendingImageInjection()
             }
         }
     }
@@ -2297,15 +2406,15 @@ extension DoubaoWebController {
             let answerQuietSeconds = now.timeIntervalSince(lastAnswerGrowthTime)
             let anyQuietSeconds = now.timeIntervalSince(lastAnyGrowthTime)
 
-            let finishedByActionBar = lightSnap.hasActionBar && answerQuietSeconds >= 0.65
-            let finishedByIdle = !lightSnap.isGenerating && answerQuietSeconds >= 1.5
-            // Respect active streaming indicator: allow 18s pause during mid-answer tool/reasoning stalls, 4.5s when idle
-            let hardQuietThreshold: TimeInterval = lightSnap.isGenerating ? 18.0 : 4.5
+            let finishedByActionBar = lightSnap.hasActionBar && answerQuietSeconds >= 0.75
+            let finishedByIdle = !lightSnap.isGenerating && answerQuietSeconds >= 3.5
+            // Respect active streaming indicator: allow 18s pause during mid-answer tool/reasoning stalls, 5.0s when idle
+            let hardQuietThreshold: TimeInterval = lightSnap.isGenerating ? 18.0 : 5.0
             let finishedByHardQuiet = answerQuietSeconds >= hardQuietThreshold && anyQuietSeconds >= hardQuietThreshold
 
             if finishedByActionBar || finishedByIdle || finishedByHardQuiet {
                 stablePolls += 1
-                let needPolls = (finishedByActionBar || finishedByHardQuiet) ? 1 : 2
+                let needPolls = (finishedByActionBar || finishedByHardQuiet) ? 1 : 3
                 if stablePolls >= needPolls {
                     if let finalSnap = await probeBackendSnapshot(includeFullText: true) {
                         let finalRaw = finalSnap.latestReplyText

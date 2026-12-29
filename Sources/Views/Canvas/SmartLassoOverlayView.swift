@@ -22,6 +22,7 @@ struct SmartLassoOverlayView: View {
 
     @State private var lassoScreenPoints: [CGPoint] = []
     @State private var selectedIndices: Set<Int> = []
+    @State private var selectionHadStrokes: Bool = false
     /// Canvas bounding box of the user's drawn lasso polygon so PDF/image/text regions can ALSO be lassoed and sent to AI as images!
     @State private var regionSelectionCanvasBounds: CGRect? = nil
     @State private var showColorRow: Bool = false
@@ -116,9 +117,9 @@ struct SmartLassoOverlayView: View {
                             }
                     )
 
-                // Active animated dashed freeform lasso loop while drawing
+                // Active animated dashed freeform lasso loop while drawing (native ProMotion 120Hz)
                 if lassoScreenPoints.count >= 2 {
-                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+                    TimelineView(.animation) { timeline in
                         let phase = CGFloat(timeline.date.timeIntervalSinceReferenceDate * 36)
                         Canvas { ctx, _ in
                             var path = Path()
@@ -275,8 +276,10 @@ struct SmartLassoOverlayView: View {
         }
         .onChange(of: drawing.strokes.count) { _, newCount in
             selectedIndices = selectedIndices.filter { $0 < newCount }
-            if selectedIndices.isEmpty && !isRegionOnlySelection {
+            // If this selection originally targeted strokes and external Undo/Delete cleared them all, dismiss ghost box!
+            if selectedIndices.isEmpty && selectionHadStrokes {
                 regionSelectionCanvasBounds = nil
+                selectionHadStrokes = false
             }
         }
         .onChange(of: isLassoDragActive) { _, active in
@@ -522,6 +525,7 @@ struct SmartLassoOverlayView: View {
         }
         withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
             selectedIndices = matched
+            selectionHadStrokes = !matched.isEmpty
             regionSelectionCanvasBounds = drawnPolyBox
         }
     }

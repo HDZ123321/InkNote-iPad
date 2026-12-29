@@ -6,12 +6,31 @@ struct LearnFlashcardsView: View {
 
     @State private var index: Int = 0
     @State private var isFlipped: Bool = false
-    @State private var masteredIds: Set<UUID> = []
+    @State private var masteredKeys: Set<String> = []
     @State private var unmasteredOnly: Bool = false
+
+    private static let persistenceKey = "inknote.flashcards.masteredKeys.v1"
+
+    private static func cardKey(for card: LearnFlashcard) -> String {
+        let f = card.front.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = card.back.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(f.prefix(80))::\(b.prefix(80))::\(f.count):\(b.count)"
+    }
+
+    private func loadPersistedMastery() {
+        let stored = UserDefaults.standard.stringArray(forKey: Self.persistenceKey) ?? []
+        masteredKeys = Set(stored)
+    }
+
+    private func savePersistedMastery() {
+        // Keep up to 800 latest mastered keys in UserDefaults
+        let arr = Array(masteredKeys.prefix(800))
+        UserDefaults.standard.set(arr, forKey: Self.persistenceKey)
+    }
 
     private var activeDeck: [LearnFlashcard] {
         if unmasteredOnly {
-            return cards.filter { !masteredIds.contains($0.id) }
+            return cards.filter { !masteredKeys.contains(Self.cardKey(for: $0)) }
         }
         return cards
     }
@@ -26,8 +45,8 @@ struct LearnFlashcardsView: View {
                         description: Text("请使用 AI 助手的「制作闪卡」指令，让 AI 以「正面：... / 背面：...」或「Q: ... / A: ...」格式输出即可开启互动翻转练习。")
                     )
                 } else {
-                    let currentIds = Set(cards.map(\.id))
-                    let masteredCount = masteredIds.intersection(currentIds).count
+                    let currentKeys = Set(cards.map { Self.cardKey(for: $0) })
+                    let masteredCount = masteredKeys.intersection(currentKeys).count
                     let masteryProgress = Double(masteredCount) / Double(max(1, cards.count))
                     let deck = activeDeck
 
@@ -96,7 +115,8 @@ struct LearnFlashcardsView: View {
                                 .foregroundStyle(.secondary)
                             Button {
                                 withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
-                                    masteredIds.removeAll()
+                                    masteredKeys.subtract(currentKeys)
+                                    savePersistedMastery()
                                     unmasteredOnly = false
                                     index = 0
                                     isFlipped = false
@@ -117,7 +137,8 @@ struct LearnFlashcardsView: View {
                     } else {
                         let safeIndex = min(max(0, index), deck.count - 1)
                         let current = deck[safeIndex]
-                        let isMastered = masteredIds.contains(current.id)
+                        let currentKey = Self.cardKey(for: current)
+                        let isMastered = masteredKeys.contains(currentKey)
 
                         // True 3D Flip Card with Vector Math Rendering
                         ZStack {
@@ -163,21 +184,39 @@ struct LearnFlashcardsView: View {
                                 Label("上一张", systemImage: "chevron.left")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(safeIndex == 0 ? Color.secondary.opacity(0.5) : Color.primary)
-                                    .frame(width: 116, height: 42)
+                                    .frame(width: 106, height: 42)
                                     .liquidGlassPill(interactive: false)
                             }
                             .buttonStyle(.liquidGlassPress)
                             .disabled(safeIndex == 0)
+                            .keyboardShortcut(.leftArrow, modifiers: [])
+
+                            Button {
+                                withAnimation(.spring(response: 0.42, dampingFraction: 0.80)) {
+                                    isFlipped.toggle()
+                                }
+                            } label: {
+                                Label("翻转", systemImage: "arrow.triangle.2.circlepath")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 14)
+                                    .frame(height: 42)
+                                    .liquidGlassPill(interactive: false)
+                            }
+                            .buttonStyle(.liquidGlassPress)
+                            .keyboardShortcut(.space, modifiers: [])
 
                             Button {
                                 withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
                                     if isMastered {
-                                        masteredIds.remove(current.id)
+                                        masteredKeys.remove(currentKey)
+                                        savePersistedMastery()
                                     } else {
-                                        masteredIds.insert(current.id)
+                                        masteredKeys.insert(currentKey)
+                                        savePersistedMastery()
                                         if unmasteredOnly {
                                             isFlipped = false
-                                            let remaining = cards.filter { !masteredIds.contains($0.id) }.count
+                                            let remaining = cards.filter { !masteredKeys.contains(Self.cardKey(for: $0)) }.count
                                             index = min(safeIndex, max(0, remaining - 1))
                                         } else if safeIndex < deck.count - 1 {
                                             index = safeIndex + 1
@@ -192,7 +231,7 @@ struct LearnFlashcardsView: View {
                                 )
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 20)
+                                .padding(.horizontal, 18)
                                 .frame(height: 42)
                                 .background((isMastered ? Color.green : Color.accentColor).gradient, in: Capsule())
                             }
@@ -207,17 +246,19 @@ struct LearnFlashcardsView: View {
                                 Label("下一张", systemImage: "chevron.right")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(safeIndex >= deck.count - 1 ? Color.secondary.opacity(0.5) : Color.primary)
-                                    .frame(width: 116, height: 42)
+                                    .frame(width: 106, height: 42)
                                     .liquidGlassPill(interactive: false)
                             }
                             .buttonStyle(.liquidGlassPress)
                             .disabled(safeIndex >= deck.count - 1)
+                            .keyboardShortcut(.rightArrow, modifiers: [])
                         }
 
                         if masteredCount == cards.count && !unmasteredOnly {
                             Button {
                                 withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                                    masteredIds.removeAll()
+                                    masteredKeys.subtract(currentKeys)
+                                    savePersistedMastery()
                                     index = 0
                                     isFlipped = false
                                 }
@@ -232,11 +273,14 @@ struct LearnFlashcardsView: View {
                 }
             }
             .padding()
+            .onAppear {
+                loadPersistedMastery()
+            }
             .onChange(of: cards.map(\.id)) { _, _ in
                 index = 0
                 isFlipped = false
                 unmasteredOnly = false
-                masteredIds.removeAll()
+                loadPersistedMastery()
             }
             .navigationTitle("Learn 闪卡练习")
             .navigationBarTitleDisplayMode(.inline)
@@ -284,17 +328,24 @@ struct LearnFlashcardsView: View {
                 }
 
                 ScrollView {
-                    InlineMathRichTextView(
-                        text: text,
-                        fontSize: 19,
-                        textColor: .primary
-                    )
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 12)
+                    if text.contains("$$") || text.contains("\\[") || text.contains("\\begin{") {
+                        AIVisualResponseView(rawText: text, isStreaming: false)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                    } else {
+                        InlineMathRichTextView(
+                            text: text,
+                            fontSize: 19,
+                            textColor: .primary
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 12)
+                    }
                 }
 
-                Text("轻点卡片翻转查看\(isAnswerFace ? "问题" : "答案")")
+                Text("轻点卡片或按空格键翻转查看\(isAnswerFace ? "问题" : "答案")")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }

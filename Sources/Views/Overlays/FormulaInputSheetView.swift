@@ -48,18 +48,24 @@ struct FormulaInputSheetView: View {
             case integral
             case summation
             case limit
+            case matrix
+            case piecewise
+            case chemistry
         }
     }
 
     private let quickStructureHelpers: [FormulaSnippetHelper] = [
+        FormulaSnippetHelper(label: "分数 \\frac", kind: .fraction),
         FormulaSnippetHelper(label: "√(...)", kind: .wrapSqrt),
-        FormulaSnippetHelper(label: "1/x", kind: .reciprocal),
         FormulaSnippetHelper(label: "x²", kind: .square),
         FormulaSnippetHelper(label: "x³", kind: .cube),
-        FormulaSnippetHelper(label: "a/b", kind: .fraction),
+        FormulaSnippetHelper(label: "1/x", kind: .reciprocal),
         FormulaSnippetHelper(label: "∫", kind: .integral),
         FormulaSnippetHelper(label: "∑", kind: .summation),
-        FormulaSnippetHelper(label: "lim", kind: .limit)
+        FormulaSnippetHelper(label: "lim", kind: .limit),
+        FormulaSnippetHelper(label: "矩阵", kind: .matrix),
+        FormulaSnippetHelper(label: "分段函数", kind: .piecewise),
+        FormulaSnippetHelper(label: "化学 \\ce", kind: .chemistry)
     ]
 
     private let quickMathSymbols = [
@@ -75,28 +81,30 @@ struct FormulaInputSheetView: View {
         return "+-×÷=/^(·, \n\t±≈≤≥≠".contains(last)
     }
 
-    /// Auto-closes any unmatched `(` (e.g. `"√(20"` -> `"√(20)"`) on preview & insert
+    /// Auto-closes any unmatched `(` and `{` (e.g. `\frac{1}{2` -> `\frac{1}{2}`) on preview & insert
     /// while leaving raw editing in the TextField completely free.
     private func balanceUnmatchedParentheses(_ text: String) -> String {
-        var openCount = 0
+        var stack: [Character] = []
+        var escaped = false
         for ch in text {
+            if escaped { escaped = false; continue }
+            if ch == "\\" { escaped = true; continue }
             if ch == "(" {
-                openCount += 1
-            } else if ch == ")" && openCount > 0 {
-                openCount -= 1
+                stack.append(")")
+            } else if ch == "{" {
+                stack.append("}")
+            } else if ch == ")" || ch == "}" {
+                if let idx = stack.lastIndex(of: ch) {
+                    stack.remove(at: idx)
+                }
             }
         }
-        guard openCount > 0 else { return text }
-        return text + String(repeating: ")", count: openCount)
+        guard !stack.isEmpty else { return text }
+        return text + String(stack.reversed())
     }
 
     private var hasUnmatchedOpenParenthesis: Bool {
-        var openCount = 0
-        for ch in formulaInput {
-            if ch == "(" { openCount += 1 }
-            else if ch == ")" && openCount > 0 { openCount -= 1 }
-        }
-        return openCount > 0
+        balanceUnmatchedParentheses(formulaInput) != formulaInput
     }
 
     private func applyStructureHelper(_ kind: FormulaSnippetHelper.Kind) {
@@ -104,32 +112,38 @@ struct FormulaInputSheetView: View {
         switch kind {
         case .wrapSqrt:
             if shouldInsertOpenRadicalPrefix(for: formulaInput) {
-                formulaInput += "√("
-            } else if !trimmed.contains("=") && !trimmed.hasPrefix("√(") && !trimmed.contains("\n") && trimmed.count <= 24 {
-                formulaInput = "√(\(trimmed))"
+                formulaInput += "\\sqrt{"
+            } else if !trimmed.contains("=") && !trimmed.hasPrefix("\\sqrt") && !trimmed.contains("\n") && trimmed.count <= 24 {
+                formulaInput = "\\sqrt{\(trimmed)}"
             } else {
-                formulaInput += "√("
+                formulaInput += "\\sqrt{"
             }
         case .reciprocal:
             if shouldInsertOpenRadicalPrefix(for: formulaInput) {
-                formulaInput += "1/("
+                formulaInput += "\\frac{1}{"
             } else if !trimmed.contains("=") && !trimmed.contains("\n") && trimmed.count <= 18 {
-                formulaInput = "1/(\(trimmed))"
+                formulaInput = "\\frac{1}{\(trimmed)}"
             } else {
-                formulaInput += "1/("
+                formulaInput += "\\frac{1}{"
             }
         case .square:
-            formulaInput = trimmed.isEmpty ? "x²" : (formulaInput + "²")
+            formulaInput = trimmed.isEmpty ? "x^{2}" : (formulaInput + "^{2}")
         case .cube:
-            formulaInput = trimmed.isEmpty ? "x³" : (formulaInput + "³")
+            formulaInput = trimmed.isEmpty ? "x^{3}" : (formulaInput + "^{3}")
         case .fraction:
-            formulaInput += trimmed.isEmpty ? "(a)/(b)" : " / ("
+            formulaInput += trimmed.isEmpty ? "\\frac{a}{b}" : "\\frac{}{}"
         case .integral:
-            formulaInput += trimmed.isEmpty ? "∫₀^∞ f(x) dx" : "∫ f(x) dx"
+            formulaInput += trimmed.isEmpty ? "\\int_{0}^{\\infty} f(x)\\,dx" : "\\int_{a}^{b} f(x)\\,dx"
         case .summation:
-            formulaInput += "∑(k=1..n) "
+            formulaInput += "\\sum_{k=1}^{n} "
         case .limit:
-            formulaInput += "lim(x→0) "
+            formulaInput += "\\lim_{x \\to 0} "
+        case .matrix:
+            formulaInput += "\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}"
+        case .piecewise:
+            formulaInput += "f(x) = \\begin{cases} x, & x \\ge 0 \\\\ -x, & x < 0 \\end{cases}"
+        case .chemistry:
+            formulaInput += "\\ce{2H2 + O2 -> 2H2O}"
         }
         isInputFocused = true
     }
@@ -155,34 +169,34 @@ struct FormulaInputSheetView: View {
         switch selectedCategory {
         case .math:
             return [
-                FormulaPreset(title: "二次求根", formula: "x = (-b ± √(b² - 4ac)) / (2a)"),
-                FormulaPreset(title: "高斯积分", formula: "∫₀^∞ e^(-x²) dx = √π / 2"),
-                FormulaPreset(title: "勾股定理", formula: "a² + b² = c²"),
-                FormulaPreset(title: "欧拉恒等式", formula: "e^(iπ) + 1 = 0"),
-                FormulaPreset(title: "重要极限", formula: "lim(x→0) (sin x)/x = 1"),
-                FormulaPreset(title: "等差求和", formula: "∑(k=1..n) k = n(n+1)/2"),
-                FormulaPreset(title: "导数定义", formula: "f'(x) = lim(Δx→0) (f(x+Δx) - f(x)) / Δx"),
-                FormulaPreset(title: "向量模长", formula: "|v⃗| = √(x² + y² + z²)")
+                FormulaPreset(title: "二次求根", formula: "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}"),
+                FormulaPreset(title: "高斯积分", formula: "\\int_{0}^{\\infty} e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}"),
+                FormulaPreset(title: "勾股定理", formula: "a^2 + b^2 = c^2"),
+                FormulaPreset(title: "欧拉恒等式", formula: "e^{i\\pi} + 1 = 0"),
+                FormulaPreset(title: "重要极限", formula: "\\lim_{x \\to 0} \\frac{\\sin x}{x} = 1"),
+                FormulaPreset(title: "等差求和", formula: "\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}"),
+                FormulaPreset(title: "分段函数", formula: "f(x) = \\begin{cases} x^2, & x \\ge 0 \\\\ -x, & x < 0 \\end{cases}"),
+                FormulaPreset(title: "向量模长", formula: "|\\vec{v}| = \\sqrt{x^2 + y^2 + z^2}")
             ]
         case .physics:
             return [
-                FormulaPreset(title: "质能方程", formula: "E = mc²"),
-                FormulaPreset(title: "牛顿第二定律", formula: "F = ma"),
-                FormulaPreset(title: "万有引力", formula: "F = G(m₁m₂)/r²"),
-                FormulaPreset(title: "动能公式", formula: "E_k = (1/2)mv²"),
-                FormulaPreset(title: "电功率", formula: "P = UI = I²R = U²/R"),
+                FormulaPreset(title: "质能方程", formula: "E = mc^2"),
+                FormulaPreset(title: "牛顿第二定律", formula: "\\vec{F} = m\\vec{a}"),
+                FormulaPreset(title: "万有引力", formula: "F = G\\frac{m_1 m_2}{r^2}"),
+                FormulaPreset(title: "动能公式", formula: "E_k = \\frac{1}{2}mv^2"),
+                FormulaPreset(title: "电功率", formula: "P = UI = I^2 R = \\frac{U^2}{R}"),
                 FormulaPreset(title: "理想气体", formula: "PV = nRT"),
-                FormulaPreset(title: "电磁感应", formula: "ε = -N · dΦ/dt"),
-                FormulaPreset(title: "薛定谔方程", formula: "iℏ ∂ψ/∂t = Ĥψ")
+                FormulaPreset(title: "电磁感应", formula: "\\varepsilon = -N\\frac{d\\Phi}{dt}"),
+                FormulaPreset(title: "薛定谔方程", formula: "i\\hbar \\frac{\\partial \\psi}{\\partial t} = \\hat{H}\\psi")
             ]
         case .chemistry:
             return [
-                FormulaPreset(title: "平衡常数", formula: "K = ([C]^c · [D]^d) / ([A]^a · [B]^b)"),
-                FormulaPreset(title: "pH 定义", formula: "pH = -lg[H⁺]"),
-                FormulaPreset(title: "吉布斯自由能", formula: "ΔG = ΔH - TΔS"),
-                FormulaPreset(title: "能斯特方程", formula: "E = E° - (RT/nF) ln Q"),
-                FormulaPreset(title: "阿伦尼乌斯", formula: "k = A · e^(-E_a / RT)"),
-                FormulaPreset(title: "反应速率", formula: "v = Δc / Δt")
+                FormulaPreset(title: "平衡常数", formula: "K = \\frac{[C]^c [D]^d}{[A]^a [B]^b}"),
+                FormulaPreset(title: "pH 定义", formula: "\\text{pH} = -\\lg[\\ce{H+}]"),
+                FormulaPreset(title: "吉布斯自由能", formula: "\\Delta G = \\Delta H - T\\Delta S"),
+                FormulaPreset(title: "能斯特方程", formula: "E = E^{\\circ} - \\frac{RT}{nF}\\ln Q"),
+                FormulaPreset(title: "阿伦尼乌斯", formula: "k = A e^{-\\frac{E_a}{RT}}"),
+                FormulaPreset(title: "燃烧反应", formula: "\\ce{2H2 + O2 -> 2H2O}")
             ]
         }
     }
@@ -239,7 +253,7 @@ struct FormulaInputSheetView: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                             if hasUnmatchedOpenParenthesis {
-                                Text("插入自动补全 )")
+                                Text("插入自动补全括号")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(Color(hex: selectedAccentHex))
                                     .padding(.horizontal, 6)

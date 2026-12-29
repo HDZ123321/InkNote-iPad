@@ -14,21 +14,25 @@ indirect enum MathASTNode: Equatable {
     case fraction(numerator: MathASTNode, denominator: MathASTNode)
     case sqrt(index: MathASTNode?, body: MathASTNode)
     case script(base: MathASTNode, sub: MathASTNode?, sup: MathASTNode?)
-    case bigOp(symbol: String, sub: MathASTNode?, sup: MathASTNode?, limitsAboveBelow: Bool)
+    case bigOp(symbol: String, sub: MathASTNode?, sup: MathASTNode?, limitsAboveBelow: Bool, explicitLimits: Bool? = nil)
     case accent(kind: AccentKind, body: MathASTNode)
     case boxed(MathASTNode)
+    case cancel(MathASTNode)
     case stack(base: MathASTNode, above: MathASTNode?, below: MathASTNode?)
     case colored(String, MathASTNode)
     case styled(italic: Bool?, bold: Bool?, body: MathASTNode)
     case delimited(left: String, right: String, body: MathASTNode)
     case matrix(left: String, right: String, rows: [[MathASTNode]], isLeftAligned: Bool = false)
-    case alignedRows([[MathASTNode]])
+    case alignedRows([[MathASTNode]], isCentered: Bool = false)
     case tallBar
 
     enum AccentKind: Equatable {
         case vec
         case overarrow
         case overline
+        case underline
+        case overbrace
+        case underbrace
         case hat
         case tilde
         case dot
@@ -77,8 +81,14 @@ enum NativeMathParser {
     ]
 
     private static let blackboardMap: [Character: String] = [
-        "R": "ℝ", "C": "ℂ", "Z": "ℤ", "N": "ℕ", "Q": "ℚ", "P": "ℙ", "E": "𝔼", "F": "𝔽"
+        "R": "ℝ", "C": "ℂ", "Z": "ℤ", "N": "ℕ", "Q": "ℚ", "P": "ℙ", "E": "𝔼", "F": "𝔽",
+        "H": "ℍ", "K": "𝕂", "A": "𝔸", "I": "𝕀"
     ]
+
+    private static let parseCacheLock = NSLock()
+    private static var parseCache: [String: [MathASTNode]] = [:]
+    private static var parseCacheOrder: [String] = []
+    private static let maxParseCacheEntries = 320
 
     private static let unicodeSupMap: [Character: String] = [
         "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
@@ -104,47 +114,83 @@ enum NativeMathParser {
         }
         guard !cleaned.isEmpty else { return [] }
 
-        // Keep \begin{...}...\end{...} intact as a single line block; otherwise split on explicit newlines or top-level `\\`
-        if cleaned.contains("\\begin{") {
-            let parser = ScannerState(normalizeLegacySyntax(cleaned))
-            return [parser.parseSequence(stopAt: [])]
+        parseCacheLock.lock()
+        if let hit = parseCache[cleaned] {
+            parseCacheLock.unlock()
+            return hit
         }
+        parseCacheLock.unlock()
 
+        // Split on explicit newlines or top-level `\\` ONLY when outside `{...}` AND outside `\begin{...}...\end{...}`!
         let splitLines = splitTopLevelLineBreaks(cleaned.replacingOccurrences(of: "\r\n", with: "\n"))
-        return splitLines.map { line in
+        let parsed: [MathASTNode] = splitLines.map { line in
             let normalized = normalizeLegacySyntax(line)
             let parser = ScannerState(normalized)
             return parser.parseSequence(stopAt: [])
         }
+
+        parseCacheLock.lock()
+        if parseCache[cleaned] == nil {
+            parseCacheOrder.append(cleaned)
+            if parseCacheOrder.count > maxParseCacheEntries {
+                let oldest = parseCacheOrder.removeFirst()
+                parseCache.removeValue(forKey: oldest)
+            }
+        }
+        parseCache[cleaned] = parsed
+        parseCacheLock.unlock()
+        return parsed
     }
 
     private static func splitTopLevelLineBreaks(_ source: String) -> [String] {
         var lines: [String] = []
         let chars = Array(source)
-        var depth = 0
+        var braceDepth = 0
+        var envDepth = 0
         var buf = ""
         var i = 0
+
+        func matches(_ lit: String, at idx: Int) -> Bool {
+            let lChars = Array(lit)
+            guard idx + lChars.count <= chars.count else { return false }
+            for k in 0..<lChars.count where chars[idx + k] != lChars[k] { return false }
+            return true
+        }
+
         while i < chars.count {
             let c = chars[i]
+            if c == "\\" && matches("\\begin{", at: i) {
+                envDepth += 1
+                buf.append(contentsOf: "\\begin{")
+                i += 7
+                continue
+            }
+            if c == "\\" && matches("\\end{", at: i) {
+                envDepth = max(0, envDepth - 1)
+                buf.append(contentsOf: "\\end{")
+                i += 5
+                continue
+            }
             if c == "{" {
-                depth += 1
+                braceDepth += 1
                 buf.append(c)
                 i += 1
             } else if c == "}" {
-                depth = max(0, depth - 1)
+                braceDepth = max(0, braceDepth - 1)
                 buf.append(c)
                 i += 1
-            } else if depth == 0 && c == "\n" {
+            } else if braceDepth == 0 && envDepth == 0 && c == "\n" {
                 let t = buf.trimmingCharacters(in: .whitespaces)
                 if !t.isEmpty { lines.append(t) }
                 buf = ""
                 i += 1
-            } else if depth == 0 && c == "\\" && i + 1 < chars.count && chars[i + 1] == "\\" {
+            } else if braceDepth == 0 && envDepth == 0 && c == "\\" && i + 1 < chars.count && chars[i + 1] == "\\" {
                 let t = buf.trimmingCharacters(in: .whitespaces)
                 if !t.isEmpty { lines.append(t) }
                 buf = ""
                 i += 2
-                // Consume optional spacing spec like \\[4pt]
+                // Consume optional star (`\\*`) and spacing spec (`\\[4pt]`)
+                if i < chars.count && chars[i] == "*" { i += 1 }
                 if i < chars.count && chars[i] == "[" {
                     var j = i + 1
                     while j < chars.count && chars[j] != "]" { j += 1 }
@@ -511,9 +557,9 @@ enum NativeMathParser {
                 return base
             }
 
-            // Upgrade big operators (\sum, \int, \prod, \lim) to native stacked limits
-            if case .bigOp(let sym, _, _, let aboveBelow) = base {
-                return .bigOp(symbol: sym, sub: subNode, sup: supNode, limitsAboveBelow: limitsOverride ?? aboveBelow)
+            // Upgrade big operators (\sum, \int, \prod, \lim) to native stacked limits, honoring explicit \limits/\nolimits
+            if case .bigOp(let sym, _, _, let aboveBelow, _) = base {
+                return .bigOp(symbol: sym, sub: subNode, sup: supNode, limitsAboveBelow: limitsOverride ?? aboveBelow, explicitLimits: limitsOverride)
             }
             return .script(base: base, sub: subNode, sup: supNode)
         }
@@ -639,6 +685,12 @@ enum NativeMathParser {
                 return .accent(kind: .overarrow, body: parseGroupOrAtom())
             case "overline", "bar":
                 return .accent(kind: .overline, body: parseGroupOrAtom())
+            case "underline":
+                return .accent(kind: .underline, body: parseGroupOrAtom())
+            case "overbrace":
+                return .accent(kind: .overbrace, body: parseGroupOrAtom())
+            case "underbrace":
+                return .accent(kind: .underbrace, body: parseGroupOrAtom())
             case "hat", "widehat":
                 return .accent(kind: .hat, body: parseGroupOrAtom())
             case "tilde", "widetilde":
@@ -651,12 +703,15 @@ enum NativeMathParser {
             case "boxed":
                 return .boxed(parseGroupOrAtom())
 
+            case "cancel", "bcancel", "xcancel":
+                return .cancel(parseGroupOrAtom())
+
             case "binom", "dbinom", "tbinom":
                 let n = parseGroupOrAtom()
                 let k = parseGroupOrAtom()
                 return .delimited(left: "(", right: ")", body: .matrix(left: "", right: "", rows: [[n], [k]], isLeftAligned: false))
 
-            case "overset":
+            case "overset", "stackrel":
                 let top = parseGroupOrAtom()
                 let base = parseGroupOrAtom()
                 return .stack(base: base, above: top, below: nil)
@@ -664,6 +719,14 @@ enum NativeMathParser {
                 let bot = parseGroupOrAtom()
                 let base = parseGroupOrAtom()
                 return .stack(base: base, above: nil, below: bot)
+            case "substack":
+                let raw = extractRawBraceText()
+                let subLines = raw.components(separatedBy: "\\\\").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                let rows = subLines.map { [ScannerState($0).parseSequence(stopAt: [])] }
+                return .alignedRows(rows, isCentered: true)
+            case "pmod":
+                let arg = parseGroupOrAtom()
+                return .row([.space(5), .text("(mod ", italic: false, bold: false), arg, .text(")", italic: false, bold: false)])
             case "xrightarrow", "xleftarrow":
                 let below = parseBracketGroup()
                 let above = parseGroupOrAtom()
@@ -703,7 +766,22 @@ enum NativeMathParser {
 
             case "text", "textrm":
                 let raw = extractRawBraceText()
+                    .replacingOccurrences(of: "\\%", with: "%")
+                    .replacingOccurrences(of: "\\_", with: "_")
+                    .replacingOccurrences(of: "\\&", with: "&")
+                    .replacingOccurrences(of: "\\$", with: "$")
                 return .text(raw, italic: false, bold: false)
+
+            case "textbf":
+                let raw = extractRawBraceText().replacingOccurrences(of: "\\%", with: "%")
+                return .text(raw, italic: false, bold: true)
+
+            case "textit", "emph":
+                let raw = extractRawBraceText().replacingOccurrences(of: "\\%", with: "%")
+                return .text(raw, italic: true, bold: false)
+
+            case "mathcal", "mathscr", "mathfrak":
+                return .styled(italic: true, bold: false, body: parseGroupOrAtom())
 
             case "mathrm", "operatorname", "rm":
                 let saved = pos
@@ -819,6 +897,23 @@ enum NativeMathParser {
                 .replacingOccurrences(of: "<->", with: " \\leftrightarrow ")
                 .replacingOccurrences(of: "->", with: " \\rightarrow ")
                 .replacingOccurrences(of: "<-", with: " \\leftarrow ")
+            // Format ion charges like Fe^3+ / SO4^2- / H+ cleanly without wide binary operator gaps
+            if let chargeRx = try? NSRegularExpression(pattern: #"\^(\d*[+-])"#) {
+                let ns = transformed as NSString
+                transformed = chargeRx.stringByReplacingMatches(
+                    in: transformed,
+                    range: NSRange(location: 0, length: ns.length),
+                    withTemplate: "^{\\text{$1}}"
+                )
+            }
+            if let bareChargeRx = try? NSRegularExpression(pattern: #"([A-Za-z\)])([+-])(?=\s|$|,|\))"#) {
+                let ns = transformed as NSString
+                transformed = bareChargeRx.stringByReplacingMatches(
+                    in: transformed,
+                    range: NSRange(location: 0, length: ns.length),
+                    withTemplate: "$1^{\\text{$2}}"
+                )
+            }
             // Turn stoichiometric trailing digits after elements/closing parens into subscripts (e.g. H2O -> H_{2}O)
             if let rx = try? NSRegularExpression(pattern: #"([A-Za-z\)])(\d+)"#) {
                 let ns = transformed as NSString
@@ -851,7 +946,8 @@ enum NativeMathParser {
                     pos += 1
                 } else if matchLiteral("\\\\") {
                     pos += 2
-                    // Consume optional row spacing like \\[4pt]
+                    // Consume optional `\\*` and spacing like \\[4pt]
+                    if peek() == "*" { pos += 1 }
                     skipWhitespace()
                     if peek() == "[" {
                         _ = parseBracketGroup()
@@ -862,7 +958,13 @@ enum NativeMathParser {
                     break
                 }
             }
-            if !currentRow.isEmpty {
+            // Drop trailing empty row caused by a trailing `\\` right before `\end{...}`
+            let hasVisibleContent = currentRow.contains { node in
+                if case .row(let items) = node { return !items.isEmpty }
+                if case .space(0) = node { return false }
+                return true
+            }
+            if hasVisibleContent {
                 rows.append(currentRow)
             }
             if matchLiteral(endTag) {
@@ -870,14 +972,17 @@ enum NativeMathParser {
             }
 
             switch env {
-            case "pmatrix": return .matrix(left: "(", right: ")", rows: rows, isLeftAligned: false)
+            case "pmatrix", "smallmatrix": return .matrix(left: "(", right: ")", rows: rows, isLeftAligned: false)
             case "bmatrix": return .matrix(left: "[", right: "]", rows: rows, isLeftAligned: false)
             case "Bmatrix": return .matrix(left: "{", right: "}", rows: rows, isLeftAligned: false)
             case "vmatrix": return .matrix(left: "|", right: "|", rows: rows, isLeftAligned: false)
             case "Vmatrix": return .matrix(left: "‖", right: "‖", rows: rows, isLeftAligned: false)
-            case "cases": return .matrix(left: "{", right: "", rows: rows, isLeftAligned: true)
-            case "aligned", "align", "align*", "split", "gather", "gathered":
-                return .alignedRows(rows)
+            case "cases", "dcases": return .matrix(left: "{", right: "", rows: rows, isLeftAligned: true)
+            case "rcases": return .matrix(left: "", right: "}", rows: rows, isLeftAligned: true)
+            case "gather", "gathered":
+                return .alignedRows(rows, isCentered: true)
+            case "aligned", "align", "align*", "split":
+                return .alignedRows(rows, isCentered: false)
             default: return .matrix(left: "", right: "", rows: rows, isLeftAligned: false)
             }
         }
@@ -1041,30 +1146,31 @@ private struct MathNodeRenderer: View {
         case .script(let base, let sub, let sup):
             let scriptSize = max(9.0, size * (isInline ? 0.62 : 0.64))
             let tallBase = isTallScriptBase(base)
+            // Use real layout padding instead of overflowing `.offset(y:)` so superscripts/subscripts NEVER pierce radical roofs or fraction bars!
             return AnyView(
                 HStack(alignment: .center, spacing: tallBase ? 1.5 : 0.5) {
                     render(base, size: size, color: color, italicOverride: italicOverride, boldOverride: boldOverride)
                     if let sub, let sup {
-                        VStack(alignment: .leading, spacing: tallBase ? max(7, size * 0.52) : max(1, size * 0.06)) {
+                        VStack(alignment: .leading, spacing: tallBase ? max(6, size * 0.44) : max(1, size * 0.06)) {
                             render(sup, size: scriptSize, color: color, italicOverride: italicOverride, boldOverride: boldOverride)
                             render(sub, size: scriptSize, color: color, italicOverride: italicOverride, boldOverride: boldOverride)
                         }
-                        .offset(y: tallBase ? 0 : -size * 0.04)
                     } else if let sup {
                         render(sup, size: scriptSize, color: color, italicOverride: italicOverride, boldOverride: boldOverride)
-                            .offset(y: tallBase ? -size * 0.52 : -size * 0.34)
+                            .padding(.bottom, tallBase ? size * 0.72 : size * 0.44)
                     } else if let sub {
                         render(sub, size: scriptSize, color: color, italicOverride: italicOverride, boldOverride: boldOverride)
-                            .offset(y: tallBase ? size * 0.44 : size * 0.26)
+                            .padding(.top, tallBase ? size * 0.66 : size * 0.36)
                     }
                 }
                 .fixedSize()
             )
 
-        case .bigOp(let symbol, let sub, let sup, let aboveBelow):
+        case .bigOp(let symbol, let sub, let sup, let aboveBelow, let explicitLimits):
             let opFontSize = symbol == "lim" ? size : size * (isInline ? 1.22 : 1.42)
             let limitSize = max(9.0, size * (isInline ? 0.56 : 0.60))
-            if aboveBelow && !isInline {
+            let useStacked = (explicitLimits == true) || (aboveBelow && !isInline)
+            if useStacked {
                 return AnyView(
                     VStack(spacing: 0.5) {
                         if let sup {
@@ -1107,6 +1213,23 @@ private struct MathNodeRenderer: View {
             }
 
         case .accent(let kind, let body):
+            if kind == .underline || kind == .underbrace {
+                return AnyView(
+                    VStack(spacing: 1) {
+                        render(body, size: size, color: color, italicOverride: italicOverride, boldOverride: boldOverride)
+                        if kind == .underline {
+                            Rectangle()
+                                .fill(color)
+                                .frame(height: max(1.0, size * 0.055))
+                        } else {
+                            Text("⏟")
+                                .font(.system(size: max(10, size * 0.72), weight: .regular))
+                                .foregroundStyle(color.opacity(0.85))
+                        }
+                    }
+                    .fixedSize()
+                )
+            }
             return AnyView(
                 VStack(spacing: 0.5) {
                     switch kind {
@@ -1130,6 +1253,12 @@ private struct MathNodeRenderer: View {
                         Rectangle()
                             .fill(color)
                             .frame(height: max(1.0, size * 0.055))
+                    case .overbrace:
+                        Text("⏞")
+                            .font(.system(size: max(10, size * 0.72), weight: .regular))
+                            .foregroundStyle(color.opacity(0.85))
+                    case .underline, .underbrace:
+                        EmptyView()
                     case .hat:
                         Text("ˆ")
                             .font(.system(size: max(10, size * 0.7), weight: .semibold, design: .serif))
@@ -1165,6 +1294,21 @@ private struct MathNodeRenderer: View {
                             .strokeBorder(color.opacity(0.85), lineWidth: max(1.1, size * 0.065))
                     )
                     .padding(.horizontal, 2)
+            )
+
+        case .cancel(let body):
+            return AnyView(
+                render(body, size: size, color: color, italicOverride: italicOverride, boldOverride: boldOverride)
+                    .overlay {
+                        GeometryReader { g in
+                            Path { p in
+                                p.move(to: CGPoint(x: 0, y: g.size.height))
+                                p.addLine(to: CGPoint(x: g.size.width, y: 0))
+                            }
+                            .stroke(color.opacity(0.85), lineWidth: max(1.1, size * 0.065))
+                        }
+                        .allowsHitTesting(false)
+                    }
             )
 
         case .stack(let base, let above, let below):
@@ -1210,16 +1354,17 @@ private struct MathNodeRenderer: View {
                     }
             )
 
-        case .alignedRows(let rows):
+        case .alignedRows(let rows, let isCentered):
             let colCount = rows.map(\.count).max() ?? 0
             return AnyView(
-                Grid(alignment: .leading, horizontalSpacing: 2, verticalSpacing: max(6, size * 0.36)) {
+                Grid(alignment: isCentered ? .center : .leading, horizontalSpacing: 2, verticalSpacing: max(6, size * 0.36)) {
                     ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                         GridRow {
                             ForEach(0..<colCount, id: \.self) { cIdx in
+                                let colAlign: HorizontalAlignment = isCentered ? .center : (colCount <= 1 ? .leading : (cIdx.isMultiple(of: 2) ? .trailing : .leading))
                                 if cIdx < row.count {
                                     render(row[cIdx], size: size, color: color, italicOverride: italicOverride, boldOverride: boldOverride)
-                                        .gridColumnAlignment(cIdx.isMultiple(of: 2) ? .trailing : .leading)
+                                        .gridColumnAlignment(colAlign)
                                 } else {
                                     Color.clear.frame(width: 2, height: 2)
                                 }
@@ -1339,11 +1484,55 @@ private struct StretchyDelimiterView: View {
                 .stroke(color.opacity(0.9), style: StrokeStyle(lineWidth: max(1.2, fontSize * 0.07), lineCap: .round, lineJoin: .round))
                 .frame(width: max(9, fontSize * 0.46))
                 .padding(.vertical, 1)
+        case "⟨", "⟩":
+            AngleDelimiterShape(isLeft: symbol == "⟨")
+                .stroke(color.opacity(0.9), style: StrokeStyle(lineWidth: max(1.2, fontSize * 0.07), lineCap: .round, lineJoin: .round))
+                .frame(width: max(7, fontSize * 0.38))
+                .padding(.vertical, 1)
+        case "⌈", "⌉", "⌊", "⌋":
+            FloorCeilShape(symbol: symbol)
+                .stroke(color.opacity(0.9), style: StrokeStyle(lineWidth: max(1.2, fontSize * 0.07), lineCap: .square, lineJoin: .miter))
+                .frame(width: max(6, fontSize * 0.34))
+                .padding(.vertical, 1)
         default:
             Text(symbol)
                 .font(.system(size: fontSize * 1.1, weight: .light, design: .serif))
                 .foregroundStyle(color)
         }
+    }
+}
+
+private struct AngleDelimiterShape: Shape {
+    let isLeft: Bool
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        if isLeft {
+            p.move(to: CGPoint(x: rect.maxX - 1, y: rect.minY))
+            p.addLine(to: CGPoint(x: rect.minX + 1, y: rect.midY))
+            p.addLine(to: CGPoint(x: rect.maxX - 1, y: rect.maxY))
+        } else {
+            p.move(to: CGPoint(x: rect.minX + 1, y: rect.minY))
+            p.addLine(to: CGPoint(x: rect.maxX - 1, y: rect.midY))
+            p.addLine(to: CGPoint(x: rect.minX + 1, y: rect.maxY))
+        }
+        return p
+    }
+}
+
+private struct FloorCeilShape: Shape {
+    let symbol: String
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        let isLeft = (symbol == "⌈" || symbol == "⌊")
+        let isCeil = (symbol == "⌈" || symbol == "⌉")
+        let stemX = isLeft ? (rect.minX + 1) : (rect.maxX - 1)
+        let tipX = isLeft ? rect.maxX : rect.minX
+        let capY = isCeil ? rect.minY : rect.maxY
+        let endY = isCeil ? rect.maxY : rect.minY
+        p.move(to: CGPoint(x: tipX, y: capY))
+        p.addLine(to: CGPoint(x: stemX, y: capY))
+        p.addLine(to: CGPoint(x: stemX, y: endY))
+        return p
     }
 }
 
@@ -1370,12 +1559,13 @@ private struct ParenPathShape: Shape {
     let isLeft: Bool
     func path(in rect: CGRect) -> Path {
         var p = Path()
+        let inset = max(0.8, rect.width * 0.14)
         if isLeft {
-            p.move(to: CGPoint(x: rect.maxX - 0.5, y: rect.minY))
-            p.addQuadCurve(to: CGPoint(x: rect.maxX - 0.5, y: rect.maxY), control: CGPoint(x: rect.minX - 1, y: rect.midY))
+            p.move(to: CGPoint(x: rect.maxX - inset, y: rect.minY))
+            p.addQuadCurve(to: CGPoint(x: rect.maxX - inset, y: rect.maxY), control: CGPoint(x: rect.minX + inset * 0.4, y: rect.midY))
         } else {
-            p.move(to: CGPoint(x: rect.minX + 0.5, y: rect.minY))
-            p.addQuadCurve(to: CGPoint(x: rect.minX + 0.5, y: rect.maxY), control: CGPoint(x: rect.maxX + 1, y: rect.midY))
+            p.move(to: CGPoint(x: rect.minX + inset, y: rect.minY))
+            p.addQuadCurve(to: CGPoint(x: rect.minX + inset, y: rect.maxY), control: CGPoint(x: rect.maxX - inset * 0.4, y: rect.midY))
         }
         return p
     }
@@ -1613,12 +1803,11 @@ struct InlineMathRichTextView: View {
                 var j = i + 2
                 var foundEnd = -1
                 while j + 1 < chars.count {
-                    if chars[j] == "\n" { break }
                     if chars[j] == "$" && chars[j + 1] == "$" { foundEnd = j; break }
                     j += 1
                 }
-                if foundEnd > i + 2 {
-                    let inner = String(chars[(i + 2)..<foundEnd]).trimmingCharacters(in: .whitespaces)
+                if foundEnd > i + 2 && (foundEnd - i) <= 1200 {
+                    let inner = String(chars[(i + 2)..<foundEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
                     if !inner.isEmpty {
                         flushBuf()
                         tokens.append(.math(inner))
@@ -1641,7 +1830,7 @@ struct InlineMathRichTextView: View {
                     if chars[j] == "$" { foundEnd = j; break }
                     j += 1
                 }
-                if foundEnd > i + 1 && (foundEnd - i) <= 260 {
+                if foundEnd > i + 1 && (foundEnd - i) <= 1200 {
                     let inner = String(chars[(i + 1)..<foundEnd]).trimmingCharacters(in: .whitespaces)
                     if !inner.isEmpty && !isLikelyCurrencySpan(inner) {
                         flushBuf()
@@ -1661,7 +1850,7 @@ struct InlineMathRichTextView: View {
                     if chars[j] == "\\" && chars[j + 1] == ")" { foundEnd = j; break }
                     j += 1
                 }
-                if foundEnd > i + 2 && (foundEnd - i) <= 260 {
+                if foundEnd > i + 2 && (foundEnd - i) <= 1200 {
                     let inner = String(chars[(i + 2)..<foundEnd]).trimmingCharacters(in: .whitespaces)
                     if !inner.isEmpty {
                         flushBuf()
@@ -1803,10 +1992,12 @@ struct InlineMathRichTextView: View {
                     if isCJK(ch) {
                         var chunk = String(ch)
                         idx += 1
-                        // Group up to 2 contiguous non-punctuation CJK characters to halve subview layout cost
-                        if idx < chars.count && isCJK(chars[idx]) && !noBreakBefore.contains(chars[idx]) && !noBreakBefore.contains(ch) {
+                        // Group up to 4 contiguous non-punctuation CJK characters to cut subview layout count during streaming!
+                        var grouped = 1
+                        while grouped < 4 && idx < chars.count && isCJK(chars[idx]) && !noBreakBefore.contains(chars[idx]) && !noBreakBefore.contains(ch) {
                             chunk.append(chars[idx])
                             idx += 1
+                            grouped += 1
                         }
                         // Glue trailing punctuation so a line never starts with `，` or `。`
                         while idx < chars.count && noBreakBefore.contains(chars[idx]) {

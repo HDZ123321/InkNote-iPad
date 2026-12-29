@@ -590,17 +590,29 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                     }
                 }
 
-                // Strategy 2: synthetic ClipboardEvent('paste') on active composer
+                // Strategy 2: synthetic ClipboardEvent('paste') on active composer (with Event fallback)
                 if (composer) {
                     composer.focus();
                     var dt2 = makeDT();
                     if (dt2) {
                         try {
-                            var pasteEvt = new Event('paste', { bubbles: true, cancelable: true });
-                            Object.defineProperty(pasteEvt, 'clipboardData', { value: dt2, enumerable: true });
+                            var pasteEvt;
+                            if (typeof ClipboardEvent === 'function') {
+                                pasteEvt = new ClipboardEvent('paste', { clipboardData: dt2, bubbles: true, cancelable: true });
+                            } else {
+                                pasteEvt = new Event('paste', { bubbles: true, cancelable: true });
+                                Object.defineProperty(pasteEvt, 'clipboardData', { value: dt2, enumerable: true });
+                            }
                             composer.dispatchEvent(pasteEvt);
                             return 'paste_event';
-                        } catch (e2) {}
+                        } catch (e2) {
+                            try {
+                                var fallbackEvt = new Event('paste', { bubbles: true, cancelable: true });
+                                Object.defineProperty(fallbackEvt, 'clipboardData', { value: dt2, enumerable: true });
+                                composer.dispatchEvent(fallbackEvt);
+                                return 'paste_event';
+                            } catch (e3) {}
+                        }
                     }
                 }
                 return 'clipboard_only';
@@ -633,8 +645,8 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                         return
                     }
                     if attached {
-                        // Poll briefly until Doubao's composer mounts the uploaded thumbnail preview (up to ~1.6s)
-                        await self.waitForComposerImagePreview(maxAttempts: 8)
+                        // Poll until Doubao mounts the new blob/data preview AND finishes CDN upload (up to ~6s)
+                        await self.waitForComposerImagePreview(maxAttempts: 24)
                     } else {
                         try? await Task.sleep(nanoseconds: 200_000_000)
                     }
@@ -654,7 +666,15 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         }
     }
 
+    func cancelPendingImageInjection() {
+        imageInjectGenerationID &+= 1
+        imageInjectTask?.cancel()
+        imageInjectTask = nil
+    }
+
     private func waitForComposerImagePreview(maxAttempts: Int) async {
+        // Strictly match real uploaded image previews (blob:/data:/upload-preview, NEVER avatars or tiny http icons)
+        // AND verify no active upload spinner/loading indicator remains before returning true.
         let probeJS = """
         (function() {
             try {
@@ -662,10 +682,17 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                 const comp = comps.length > 0 ? comps[comps.length - 1] : null;
                 if (!comp) return false;
                 let box = comp.parentElement;
-                for (let d = 0; d < 5 && box && box !== document.body && box.tagName !== 'MAIN'; d++) {
-                    if (box.getBoundingClientRect().height > 320) break;
-                    if (box.querySelector('img[src^="blob:"], img[src^="data:"], img[src^="http"], [class*="image-preview"], [class*="upload-preview"], [class*="attachment"]')) {
-                        return true;
+                for (let d = 0; d < 6 && box && box !== document.body && box.tagName !== 'MAIN'; d++) {
+                    if (box.getBoundingClientRect().height > 340) break;
+                    const previews = Array.from(box.querySelectorAll('img[src^="blob:"], img[src^="data:"], [class*="image-preview"], [class*="upload-preview"], [class*="file-preview"], [data-testid*="attachment"]'))
+                        .filter(el => {
+                            const r = el.getBoundingClientRect();
+                            return r.width >= 24 && r.height >= 24;
+                        });
+                    if (previews.length > 0) {
+                        const uploading = box.querySelector('[class*="uploading"], [class*="loading-spinner"], [class*="progress-bar"], [aria-busy="true"]');
+                        if (!uploading) return true;
+                        return false;
                     }
                     box = box.parentElement;
                 }
@@ -674,7 +701,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
         })();
         """
         for _ in 0..<maxAttempts {
-            try? await Task.sleep(nanoseconds: 200_000_000)
+            try? await Task.sleep(nanoseconds: 250_000_000)
             guard !Task.isCancelled, webView.window != nil else { return }
             let ready: Bool = await withCheckedContinuation { cont in
                 webView.evaluateJavaScript(probeJS) { res, _ in
@@ -682,7 +709,11 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                     Task { @MainActor in cont.resume(returning: ok) }
                 }
             }
-            if ready { return }
+            if ready {
+                // Brief settle so Doubao enables its send button cleanly after preview upload completes
+                try? await Task.sleep(nanoseconds: 280_000_000)
+                return
+            }
         }
     }
 
@@ -1134,7 +1165,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                     if isGrowing {
                         stableNonGeneratingPolls = 0
                         deadline = min(maxDeadline, max(deadline, Date().addingTimeInterval(20.0)))
-                    } else if status.textLength >= 4 && (hasChangedFromBaseline || baseFP.isEmpty) {
+                    } else if status.textLength >= 1 && (hasChangedFromBaseline || baseFP.isEmpty) {
                         stableNonGeneratingPolls += 1
                         if stableNonGeneratingPolls >= 2 {
                             self.isGeneratingReply = false
@@ -1156,7 +1187,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                 }
 
                 // Transition 2: Reply text grew from baseline and stabilized across 2 consecutive non-generating polls
-                if sawNewContent && status.textLength >= 4 {
+                if sawNewContent && status.textLength >= 1 {
                     if isGrowing {
                         stableNonGeneratingPolls = 0
                         deadline = min(maxDeadline, max(deadline, Date().addingTimeInterval(20.0)))
@@ -1232,25 +1263,26 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                     };
                 }
 
-                // Priority 1: Multi-strategy modern Doubao assistant message selectors
+                // Priority 1: Multi-strategy modern Doubao assistant message selectors (merge ALL blocks after last user message!)
+                const userNodes = Array.from(document.querySelectorAll('[data-testid="send_message"], [data-testid*="send_message"], [data-testid*="user_message"], [data-role="user"], [class*="user-message"]'))
+                    .filter(el => isVisible(el) && !isComposerOrChrome(el))
+                    .filter((el, i, a) => !a.some((o, j) => j !== i && o.contains(el)));
+                userNodes.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+                const lastUserNode = userNodes.length > 0 ? userNodes[userNodes.length - 1] : null;
+
                 const selectors = [
-                    '[data-testid="receive_message"] [data-testid="message_text_content"]',
-                    '[data-testid*="receive_message"] .flow-markdown-body',
+                    '[data-testid="receive_message"]',
                     '[data-testid*="receive_message"]',
                     '[data-testid*="message"][data-role="assistant"]',
                     '[class*="bot-message"]',
                     '[class*="ai-message"]',
                     '[class*="assistant"] [class*="markdown"]',
-                    '[class*="message-block"]',
-                    '[data-testid*="message"]',
                     '.flow-markdown-body',
                     '[class*="markdown-body"]',
-                    '[class*="markdown"]',
-                    'main [class*="content"]',
                     'article'
                 ];
 
-                let bestNode = null;
+                let turnNodes = [];
                 let matchedSelector = '';
 
                 for (const query of selectors) {
@@ -1260,20 +1292,30 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                         if (isComposerOrChrome(el)) return false;
                         if (isUserMessageNode(el)) return false;
                         const txt = (el.innerText || el.textContent || '').trim();
-                        return txt.length >= 2;
-                    });
+                        return txt.length >= 1;
+                    }).filter((el, idx, arr) => !arr.some((o, j) => j !== idx && o.contains(el)));
                     if (valid.length > 0) {
                         valid.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
-                        bestNode = valid[valid.length - 1];
+                        if (lastUserNode) {
+                            const after = valid.filter(el => !!(lastUserNode.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
+                            turnNodes = after.length > 0 ? after : [valid[valid.length - 1]];
+                        } else {
+                            turnNodes = [valid[valid.length - 1]];
+                        }
                         matchedSelector = query;
                         break;
                     }
                 }
 
-                if (bestNode) {
-                    const split = splitReasoningAndAnswer(bestNode);
-                    const cleaned = (split.answer || '').trim();
-                    if (cleaned.length >= 2) {
+                if (turnNodes.length > 0) {
+                    const mergedParts = [];
+                    for (const node of turnNodes) {
+                        const split = splitReasoningAndAnswer(node);
+                        const part = (split.answer || '').trim();
+                        if (part) mergedParts.push(part);
+                    }
+                    const cleaned = mergedParts.join('\\n\\n').trim();
+                    if (cleaned.length >= 1) {
                         return {
                             text: cleaned,
                             fromSelection: false,
@@ -1533,12 +1575,29 @@ enum AIFormulaExtractor {
                 .trimmingCharacters(in: CharacterSet(charactersIn: "$"))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmed.count >= 2 && trimmed.count <= 800 else { return }
-            let pretty = prettifyLaTeX(trimmed)
-            guard !pretty.isEmpty else { return }
-            let key = normalizedFormulaKey(pretty)
+            // Preserve genuine structured LaTeX intact for NativeMathFormulaView instead of degrading `\frac`/`\sqrt`/`\int` to ASCII!
+            let hasStructuredLatex = trimmed.contains("\\frac")
+                || trimmed.contains("\\dfrac")
+                || trimmed.contains("\\tfrac")
+                || trimmed.contains("\\sqrt")
+                || trimmed.contains("\\int")
+                || trimmed.contains("\\sum")
+                || trimmed.contains("\\prod")
+                || trimmed.contains("\\lim")
+                || trimmed.contains("\\begin{")
+                || trimmed.contains("\\left")
+                || trimmed.contains("\\vec")
+                || trimmed.contains("\\overset")
+                || trimmed.contains("\\underset")
+                || trimmed.contains("\\ce{")
+                || trimmed.contains("^{")
+                || trimmed.contains("_{")
+            let outputFormula = hasStructuredLatex ? trimmed : prettifyLaTeX(trimmed)
+            guard !outputFormula.isEmpty else { return }
+            let key = normalizedFormulaKey(outputFormula)
             guard !key.isEmpty && !seenNormalized.contains(key) else { return }
             seenNormalized.insert(key)
-            results.append(pretty)
+            results.append(outputFormula)
         }
 
         func appendDisplayBlock(_ rawBlock: String) {
@@ -3463,7 +3522,7 @@ struct DoubaoWebAssistantView: View {
                 if attached && sent {
                     showStatus(isLasso ? "已将套索高清原图与提问发送给豆包" : "已将画布截图与提问发送给豆包")
                 } else if attached {
-                    showStatus("已将选区原图与提问填入豆包（同时已复制图片），点发送即可")
+                    showStatus("已将选区原图与提问填入豆包，点发送即可")
                 } else {
                     showStatus("已将选区原图复制到剪贴板！在豆包输入框点击「粘贴」即可发图")
                 }

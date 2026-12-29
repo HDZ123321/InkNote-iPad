@@ -1,6 +1,7 @@
 import AudioToolbox
 import SwiftUI
 import UIKit
+import UserNotifications
 
 /// Persistent wall-clock accurate controller for both Countdown (Pomodoro) and Stopwatch modes.
 /// Owned as `@StateObject` by `CanvasWorkspaceView` so hiding/reopening `FloatingTimerView`
@@ -31,10 +32,44 @@ final class FocusTimerController: ObservableObject {
 
     // Single lightweight wall-clock sync timer (only active while running)
     nonisolated(unsafe) private var tickTimer: Timer? = nil
+    nonisolated(unsafe) private var lifecycleObservers: [NSObjectProtocol] = []
+    private static let countdownNotificationID = "InkNote.FocusCountdown"
+
+    init() {
+        let nc = NotificationCenter.default
+        let o1 = nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.invalidateTickTimer()
+            }
+        }
+        let o2 = nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncWallClock()
+            }
+        }
+        let o3 = nc.addObserver(forName: NSNotification.Name.NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // Re-anchor active countdown/stopwatch safely if system wall clock was adjusted manually
+                if self.isCountdownRunning {
+                    self.countdownEndDate = Date().addingTimeInterval(max(1, self.remainingInterval))
+                }
+                if self.isStopwatchRunning {
+                    self.stopwatchAccumulated = TimeInterval(self.elapsedSeconds)
+                    self.stopwatchStartDate = Date()
+                }
+                self.syncWallClock()
+            }
+        }
+        lifecycleObservers = [o1, o2, o3]
+    }
 
     deinit {
         tickTimer?.invalidate()
         tickTimer = nil
+        for token in lifecycleObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
     }
 
     var isCurrentModeRunning: Bool {
@@ -83,21 +118,18 @@ final class FocusTimerController: ObservableObject {
         didFinishCountdown = false
         remainingInterval = TimeInterval(clamped * 60)
         remainingSeconds = clamped * 60
+        cancelCountdownNotification()
         updateTickTimerState()
     }
 
     func adjustCountdown(deltaMinutes: Int) {
         guard !isCountdownRunning else { return }
-        let baseMinutes: Int
-        if remainingSeconds <= 0 {
-            baseMinutes = presetMinutes
-        } else {
-            baseMinutes = max(1, Int((Double(remainingSeconds) / 60.0).rounded()))
-        }
-        let nextMinutes = max(1, min(180, baseMinutes + deltaMinutes))
-        presetMinutes = nextMinutes
-        remainingInterval = TimeInterval(nextMinutes * 60)
-        remainingSeconds = nextMinutes * 60
+        // Preserve any sub-minute seconds when paused mid-session (e.g. 04:32 + 1m -> 05:32)
+        let currentSec = remainingSeconds <= 0 ? (presetMinutes * 60) : remainingSeconds
+        let nextSec = max(60, min(180 * 60, currentSec + deltaMinutes * 60))
+        remainingInterval = TimeInterval(nextSec)
+        remainingSeconds = nextSec
+        presetMinutes = max(1, min(180, Int((Double(nextSec) / 60.0).rounded())))
         didFinishCountdown = false
     }
 
@@ -127,6 +159,7 @@ final class FocusTimerController: ObservableObject {
             didFinishCountdown = false
             remainingInterval = TimeInterval(presetMinutes * 60)
             remainingSeconds = presetMinutes * 60
+            cancelCountdownNotification()
         case .stopwatch:
             isStopwatchRunning = false
             stopwatchStartDate = nil
@@ -190,9 +223,11 @@ final class FocusTimerController: ObservableObject {
         didFinishCountdown = false
         countdownEndDate = Date().addingTimeInterval(remainingInterval)
         isCountdownRunning = true
+        scheduleCountdownNotification(after: remainingInterval)
     }
 
     private func pauseCountdown() {
+        cancelCountdownNotification()
         if let end = countdownEndDate {
             let exactLeft = max(0, end.timeIntervalSinceNow)
             if exactLeft <= 0.05 {
@@ -207,6 +242,7 @@ final class FocusTimerController: ObservableObject {
     }
 
     private func completeCountdown() {
+        cancelCountdownNotification()
         remainingInterval = 0
         remainingSeconds = 0
         isCountdownRunning = false
@@ -219,6 +255,36 @@ final class FocusTimerController: ObservableObject {
         AudioServicesPlaySystemSound(1005)
 
         DiagnosticsService.log(.feature, level: .info, source: "FocusTimer", "倒计时结束 (\(presetMinutes) 分钟)")
+    }
+
+    private func scheduleCountdownNotification(after seconds: TimeInterval) {
+        guard seconds >= 2 else { return }
+        let center = UNUserNotificationCenter.current()
+        let notifId = Self.countdownNotificationID
+        let mins = presetMinutes
+        center.getNotificationSettings { settings in
+            let enqueue = {
+                let content = UNMutableNotificationContent()
+                content.title = "InkNote 专注倒计时结束"
+                content.body = "\(mins) 分钟专注学习已完成，记得适当休息。"
+                content.sound = .default
+                let trigger = UNTimeIntervalNotificationTrigger(timeInterval: seconds, repeats: false)
+                let req = UNNotificationRequest(identifier: notifId, content: content, trigger: trigger)
+                center.removePendingNotificationRequests(withIdentifiers: [notifId])
+                center.add(req, withCompletionHandler: nil)
+            }
+            if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
+                enqueue()
+            } else if settings.authorizationStatus == .notDetermined {
+                center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                    if granted { enqueue() }
+                }
+            }
+        }
+    }
+
+    private func cancelCountdownNotification() {
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [Self.countdownNotificationID])
     }
 
     private func startStopwatch() {
@@ -272,16 +338,17 @@ struct FloatingTimerView: View {
     @State private var offset: CGSize = .zero
     @State private var dragStartOffset: CGSize? = nil
     @State private var isDragging: Bool = false
+    @State private var measuredCardHeight: CGFloat = 280
     @GestureState private var isWindowGestureActive: Bool = false
 
     private var dragBounds: (minX: CGFloat, maxX: CGFloat, minY: CGFloat, maxY: CGFloat) {
-        let safeW = max(containerSize.width, 360)
-        let safeH = max(containerSize.height, 420)
-        let estimatedCardH: CGFloat = (controller.mode == .countdown && !controller.isCountdownRunning) ? 310 : 220
+        let safeW = max(containerSize.width, cardWidth + 16)
+        let safeH = max(containerSize.height, 320)
+        let clampedH = min(max(190, measuredCardHeight), safeH - 24)
         let minX: CGFloat = 8 - originInset.width
-        let maxX: CGFloat = max(minX, safeW - cardWidth - 14 - originInset.width)
-        let minY: CGFloat = 16 - originInset.height
-        let maxY: CGFloat = max(minY, safeH - estimatedCardH - 16 - originInset.height)
+        let maxX: CGFloat = max(minX, safeW - cardWidth - 8 - originInset.width)
+        let minY: CGFloat = 12 - originInset.height
+        let maxY: CGFloat = max(minY, safeH - clampedH - 12 - originInset.height)
         return (minX, maxX, minY, maxY)
     }
 
@@ -467,6 +534,23 @@ struct FloatingTimerView: View {
         .padding(16)
         .frame(width: cardWidth)
         .darkLiquidGlassCard(cornerRadius: 28)
+        .background(
+            GeometryReader { cardGeo in
+                Color.clear
+                    .onAppear {
+                        if abs(cardGeo.size.height - measuredCardHeight) > 2 {
+                            measuredCardHeight = cardGeo.size.height
+                            clampOffsetToBounds(animated: false)
+                        }
+                    }
+                    .onChange(of: cardGeo.size.height) { _, newH in
+                        if abs(newH - measuredCardHeight) > 2 {
+                            measuredCardHeight = newH
+                            clampOffsetToBounds(animated: true)
+                        }
+                    }
+            }
+        )
         .offset(x: offset.width, y: offset.height)
         .transaction { txn in
             if isDragging { txn.animation = nil }
@@ -476,6 +560,9 @@ struct FloatingTimerView: View {
             clampOffsetToBounds(animated: false)
         }
         .onChange(of: containerSize) { _, _ in
+            clampOffsetToBounds(animated: false)
+        }
+        .onChange(of: originInset) { _, _ in
             clampOffsetToBounds(animated: false)
         }
         .onChange(of: controller.mode) { _, _ in

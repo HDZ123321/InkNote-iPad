@@ -73,10 +73,9 @@ enum PerfectShapeRecognizer {
                 minDist: max(18.0 * invScale, diag * 0.14)
             )
 
-            // 3a. Check Circle / Ellipse radial fit on uniformly resampled perimeter
-            let rx = max(8.0 * invScale, bbox.width * 0.5)
-            let ry = max(8.0 * invScale, bbox.height * 0.5)
-            let ellipseErr = normalizedEllipseError(points: points, center: center, rx: rx, ry: ry)
+            // 3a. Check Circle / Ellipse radial fit using PCA rotation normalization (handles tilted ellipses too!)
+            let pca = fitRotatedEllipse(points: points, minRadius: 8.0 * invScale)
+            let ellipseErr = pca.error
 
             // 3b. Polygon corner count
             if corners.count == 3 && ellipseErr > 0.11 {
@@ -97,11 +96,15 @@ enum PerfectShapeRecognizer {
             }
 
             if ellipseErr <= 0.22 {
-                let aspect = rx / max(1, ry)
+                let aspect = pca.rx / max(1, pca.ry)
                 let isCircle = aspect >= 0.82 && aspect <= 1.22
-                let finalRx = isCircle ? (rx + ry) * 0.5 : rx
-                let finalRy = isCircle ? (rx + ry) * 0.5 : ry
-                let pts = buildEllipsePoints(center: center, rx: finalRx, ry: finalRy, segments: 96)
+                let finalRx = isCircle ? (pca.rx + pca.ry) * 0.5 : pca.rx
+                let finalRy = isCircle ? (pca.rx + pca.ry) * 0.5 : pca.ry
+                // Snap nearly axis-aligned ellipses cleanly to 0 / 90 degrees
+                let quarter = CGFloat.pi * 0.5
+                let nearestAxis = (pca.angle / quarter).rounded() * quarter
+                let finalAngle = isCircle ? 0 : (abs(pca.angle - nearestAxis) <= (12.0 * .pi / 180.0) ? nearestAxis : pca.angle)
+                let pts = buildEllipsePoints(center: pca.center, rx: finalRx, ry: finalRy, angle: finalAngle, segments: 96)
                 return SnapResult(
                     stroke: buildPKStroke(points: pts, ink: stroke.ink, metrics: metrics),
                     shapeName: isCircle ? "正圆" : "椭圆"
@@ -275,6 +278,27 @@ enum PerfectShapeRecognizer {
         let shaftDev = maxPerpendicularDistance(points: shaft, a: start, b: tip)
         guard shaftDev <= max(12.0 * invScale, maxDist * 0.09) else { return nil }
 
+        // Verify the return barb forms an acute arrowhead angle (12°..62°) against the reversed shaft
+        // so digits like "7" or checkmarks don't falsely snap into arrows.
+        let tail = Array(points[tipIdx...])
+        var barbTarget = tail.last ?? tip
+        var barbBestDist: CGFloat = 0
+        for pt in tail.dropFirst() {
+            let d = hypot(pt.x - tip.x, pt.y - tip.y)
+            if d > barbBestDist {
+                barbBestDist = d
+                barbTarget = pt
+            }
+        }
+        guard barbBestDist >= 10.0 * invScale else { return nil }
+        let revShaftX = (start.x - tip.x) / maxDist
+        let revShaftY = (start.y - tip.y) / maxDist
+        let barbDirX = (barbTarget.x - tip.x) / barbBestDist
+        let barbDirY = (barbTarget.y - tip.y) / barbBestDist
+        let cosBarb = max(-1.0, min(1.0, revShaftX * barbDirX + revShaftY * barbDirY))
+        let barbAngleDeg = acos(cosBarb) * 180.0 / .pi
+        guard barbAngleDeg >= 12.0 && barbAngleDeg <= 62.0 else { return nil }
+
         let snappedTip = snapLineAngle(from: start, to: tip)
         let angle = atan2(snappedTip.y - start.y, snappedTip.x - start.x)
         let headLen = max(16.0 * invScale, min(34.0 * invScale, maxDist * 0.16))
@@ -292,15 +316,76 @@ enum PerfectShapeRecognizer {
         return interpolatePolyline([start, snappedTip, leftWing, snappedTip, rightWing], step: max(1.0, step * 0.9))
     }
 
-    private static func normalizedEllipseError(points: [CGPoint], center: CGPoint, rx: CGFloat, ry: CGFloat) -> CGFloat {
+    private static func fitRotatedEllipse(
+        points: [CGPoint],
+        minRadius: CGFloat
+    ) -> (center: CGPoint, rx: CGFloat, ry: CGFloat, angle: CGFloat, error: CGFloat) {
+        let count = CGFloat(max(1, points.count))
+        var meanX: CGFloat = 0
+        var meanY: CGFloat = 0
+        for p in points {
+            meanX += p.x
+            meanY += p.y
+        }
+        meanX /= count
+        meanY /= count
+
+        var covXX: CGFloat = 0
+        var covYY: CGFloat = 0
+        var covXY: CGFloat = 0
+        for p in points {
+            let dx = p.x - meanX
+            let dy = p.y - meanY
+            covXX += dx * dx
+            covYY += dy * dy
+            covXY += dx * dy
+        }
+        covXX /= count
+        covYY /= count
+        covXY /= count
+
+        let theta = 0.5 * atan2(2.0 * covXY, covXX - covYY)
+        let cosT = cos(-theta)
+        let sinT = sin(-theta)
+
+        var minU = CGFloat.greatestFiniteMagnitude
+        var maxU = -CGFloat.greatestFiniteMagnitude
+        var minV = CGFloat.greatestFiniteMagnitude
+        var maxV = -CGFloat.greatestFiniteMagnitude
+        for p in points {
+            let dx = p.x - meanX
+            let dy = p.y - meanY
+            let u = dx * cosT - dy * sinT
+            let v = dx * sinT + dy * cosT
+            if u < minU { minU = u }
+            if u > maxU { maxU = u }
+            if v < minV { minV = v }
+            if v > maxV { maxV = v }
+        }
+
+        let centerU = (minU + maxU) * 0.5
+        let centerV = (minV + maxV) * 0.5
+        let rx = max(minRadius, (maxU - minU) * 0.5)
+        let ry = max(minRadius, (maxV - minV) * 0.5)
+
+        // Transform local center back into world coordinates
+        let cosFwd = cos(theta)
+        let sinFwd = sin(theta)
+        let worldCenter = CGPoint(
+            x: meanX + centerU * cosFwd - centerV * sinFwd,
+            y: meanY + centerU * sinFwd + centerV * cosFwd
+        )
+
         var totalErr: CGFloat = 0
         for p in points {
-            let nx = (p.x - center.x) / rx
-            let ny = (p.y - center.y) / ry
-            let r = hypot(nx, ny)
+            let dx = p.x - worldCenter.x
+            let dy = p.y - worldCenter.y
+            let u = dx * cosT - dy * sinT
+            let v = dx * sinT + dy * cosT
+            let r = hypot(u / rx, v / ry)
             totalErr += abs(r - 1.0)
         }
-        return totalErr / CGFloat(max(1, points.count))
+        return (worldCenter, rx, ry, theta, totalErr / count)
     }
 
     private static func rdpSimplify(points: [CGPoint], epsilon: CGFloat) -> [CGPoint] {
@@ -447,10 +532,21 @@ enum PerfectShapeRecognizer {
         }
 
         if axisAlignedEdges >= 3 {
-            let isSquare = abs(bbox.width - bbox.height) / max(1, max(bbox.width, bbox.height)) < 0.14
-            let w = isSquare ? (bbox.width + bbox.height) * 0.5 : bbox.width
-            let h = isSquare ? w : bbox.height
-            let rect = CGRect(x: bbox.midX - w * 0.5, y: bbox.midY - h * 0.5, width: w, height: h)
+            // Derive clean axis-aligned rectangle from the 4 detected corners (less vulnerable to hand tremor tails than raw bbox)
+            let xs = corners.map(\.x).sorted()
+            let ys = corners.map(\.y).sorted()
+            let leftX = (xs[0] + xs[1]) * 0.5
+            let rightX = (xs[2] + xs[3]) * 0.5
+            let topY = (ys[0] + ys[1]) * 0.5
+            let bottomY = (ys[2] + ys[3]) * 0.5
+            let baseW = max(12, rightX - leftX)
+            let baseH = max(12, bottomY - topY)
+            let midX = (leftX + rightX) * 0.5
+            let midY = (topY + bottomY) * 0.5
+            let isSquare = abs(baseW - baseH) / max(1, max(baseW, baseH)) < 0.14
+            let w = isSquare ? (baseW + baseH) * 0.5 : baseW
+            let h = isSquare ? w : baseH
+            let rect = CGRect(x: midX - w * 0.5, y: midY - h * 0.5, width: w, height: h)
             let snapped = [
                 CGPoint(x: rect.minX, y: rect.minY),
                 CGPoint(x: rect.maxX, y: rect.minY),
@@ -460,11 +556,49 @@ enum PerfectShapeRecognizer {
             return (snapped, isSquare ? "正方形" : "矩形")
         }
 
-        // Preserve rotated rectangles, diamonds, and parallelograms cleanly using their detected corners
+        // Check whether a rotated quad has 4 nearly right angles (72°..108°) and orthogonalize it into a crisp rotated rectangle
+        var rightAngleCount = 0
+        for i in 0..<4 {
+            let prev = corners[(i + 3) % 4]
+            let curr = corners[i]
+            let next = corners[(i + 1) % 4]
+            let v1x = prev.x - curr.x, v1y = prev.y - curr.y
+            let v2x = next.x - curr.x, v2y = next.y - curr.y
+            let l1 = hypot(v1x, v1y), l2 = hypot(v2x, v2y)
+            if l1 > 1, l2 > 1 {
+                let cosA = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+                let deg = acos(cosA) * 180.0 / .pi
+                if abs(deg - 90.0) <= 18.0 { rightAngleCount += 1 }
+            }
+        }
+
         let e0 = hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y)
         let e1 = hypot(corners[2].x - corners[1].x, corners[2].y - corners[1].y)
         let e2 = hypot(corners[3].x - corners[2].x, corners[3].y - corners[2].y)
         let e3 = hypot(corners[0].x - corners[3].x, corners[0].y - corners[3].y)
+
+        if rightAngleCount >= 3 {
+            let center = CGPoint(
+                x: corners.map(\.x).reduce(0, +) * 0.25,
+                y: corners.map(\.y).reduce(0, +) * 0.25
+            )
+            let axisAngle = atan2(corners[1].y - corners[0].y, corners[1].x - corners[0].x)
+            let avgW = (e0 + e2) * 0.5
+            let avgH = (e1 + e3) * 0.5
+            let isSquare = abs(avgW - avgH) / max(1, max(avgW, avgH)) < 0.14
+            let halfW = (isSquare ? (avgW + avgH) * 0.5 : avgW) * 0.5
+            let halfH = (isSquare ? (avgW + avgH) * 0.5 : avgH) * 0.5
+            let ux = cos(axisAngle), uy = sin(axisAngle)
+            let vx = -uy, vy = ux
+            let snapped = [
+                CGPoint(x: center.x - ux * halfW - vx * halfH, y: center.y - uy * halfW - vy * halfH),
+                CGPoint(x: center.x + ux * halfW - vx * halfH, y: center.y + uy * halfW - vy * halfH),
+                CGPoint(x: center.x + ux * halfW + vx * halfH, y: center.y + uy * halfW + vy * halfH),
+                CGPoint(x: center.x - ux * halfW + vx * halfH, y: center.y - uy * halfW + vy * halfH)
+            ]
+            return (snapped, isSquare ? "正方形" : "矩形")
+        }
+
         let avgEdge = (e0 + e1 + e2 + e3) * 0.25
         let isDiamond = avgEdge > 1 && [e0, e1, e2, e3].allSatisfy { abs($0 - avgEdge) / avgEdge < 0.20 }
         return (corners, isDiamond ? "菱形" : "四边形")
@@ -486,12 +620,25 @@ enum PerfectShapeRecognizer {
         return sqrt(maxDistSq)
     }
 
-    private static func buildEllipsePoints(center: CGPoint, rx: CGFloat, ry: CGFloat, segments: Int) -> [CGPoint] {
+    private static func buildEllipsePoints(
+        center: CGPoint,
+        rx: CGFloat,
+        ry: CGFloat,
+        angle: CGFloat = 0,
+        segments: Int
+    ) -> [CGPoint] {
         var pts: [CGPoint] = []
         pts.reserveCapacity(segments + 1)
+        let cosA = cos(angle)
+        let sinA = sin(angle)
         for i in 0...segments {
             let theta = (CGFloat(i) / CGFloat(segments)) * 2.0 * .pi
-            pts.append(CGPoint(x: center.x + cos(theta) * rx, y: center.y + sin(theta) * ry))
+            let lx = cos(theta) * rx
+            let ly = sin(theta) * ry
+            pts.append(CGPoint(
+                x: center.x + lx * cosA - ly * sinA,
+                y: center.y + lx * sinA + ly * cosA
+            ))
         }
         return pts
     }

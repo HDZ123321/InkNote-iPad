@@ -241,9 +241,18 @@ struct StickerLibraryPopoverView: View {
         }
     }
 
+    private func isLightColorHex(_ hex: String) -> Bool {
+        let ui = UIColor(hex: hex)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        if ui.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return (0.299 * r + 0.587 * g + 0.114 * b) > 0.72
+        }
+        return hex.uppercased() == "#FFCC00"
+    }
+
     private func crystalBadgePill(text: String, symbol: String?, colorHex: String) -> some View {
         let baseColor = Color(hex: colorHex)
-        let isLightBadge = colorHex.uppercased() == "#FFCC00"
+        let isLightBadge = isLightColorHex(colorHex)
         return HStack(spacing: 5) {
             if let symbol, !symbol.isEmpty {
                 Image(systemName: symbol)
@@ -321,11 +330,6 @@ struct StickerLibraryPopoverView: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.caption)
                         .submitLabel(.done)
-                        .onChange(of: newLabel) { _, val in
-                            if val.count > 14 {
-                                newLabel = String(val.prefix(14))
-                            }
-                        }
                         .onSubmit {
                             saveCustomSticker()
                         }
@@ -338,8 +342,14 @@ struct StickerLibraryPopoverView: View {
                     .disabled(newLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
 
-                // Symbol picker row
-                HStack(spacing: 6) {
+                if newLabel.count > 14 {
+                    Text("保存时将自动保留前 14 个字符（当前 \(newLabel.count) 字）")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+
+                // Symbol picker grid (wraps cleanly on narrow split-view widths)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 30), spacing: 6)], spacing: 6) {
                     ForEach(customSymbolChoices, id: \.self) { sym in
                         let selected = (newSymbolName == sym)
                         Button {
@@ -347,7 +357,7 @@ struct StickerLibraryPopoverView: View {
                         } label: {
                             Image(systemName: sym)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(selected ? .white : .primary)
+                                .foregroundStyle(selected ? (isLightColorHex(newColorHex) ? Color(white: 0.14) : .white) : .primary)
                                 .frame(width: 28, height: 28)
                                 .background(
                                     selected ? Color(hex: newColorHex) : Color.primary.opacity(0.07),
@@ -359,7 +369,7 @@ struct StickerLibraryPopoverView: View {
                 }
 
                 // Crystal ink bead color palette
-                HStack(spacing: 8) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 30), spacing: 6)], spacing: 6) {
                     ForEach(customPalette, id: \.self) { hex in
                         Button {
                             withAnimation(.snappy) { newColorHex = hex }
@@ -441,8 +451,9 @@ struct StickerLibraryPopoverView: View {
     }
 
     private func saveCustomSticker() {
-        let clean = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
+        let trimmed = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let clean = String(trimmed.prefix(14))
         store.settings.customStickers.insert(
             CustomStickerPreset(text: clean, symbolName: newSymbolName, colorHex: newColorHex, isBadge: true),
             at: 0

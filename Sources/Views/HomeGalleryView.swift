@@ -31,18 +31,26 @@ struct HomeGalleryView: View {
     @State private var isConfirmingBatchPermanentDelete = false
     @State private var isImportingDocument = false
     @State private var pendingImportURL: URL? = nil
+    @State private var searchInput: String = ""
+    @State private var searchDebounceTask: Task<Void, Never>? = nil
+    @State private var undoTrashedDraftIds: [UUID] = []
+    @State private var undoTrashToastMessage: String? = nil
+    @State private var undoTrashToastTask: Task<Void, Never>? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private let columns = [
-        GridItem(.adaptive(minimum: 175, maximum: 220), spacing: 22)
-    ]
 
     var body: some View {
         attachSheetsAndAlerts(attachTrashDialogs(mainGalleryContent))
     }
 
+    private func gridColumns(isNarrow: Bool) -> [GridItem] {
+        [GridItem(.adaptive(minimum: isNarrow ? 142 : 175, maximum: 220), spacing: isNarrow ? 16 : 22)]
+    }
+
     private var mainGalleryContent: some View {
-        ZStack(alignment: .top) {
+        GeometryReader { geo in
+            let isNarrow = geo.size.width < 680 || horizontalSizeClass == .compact
+            let hPad: CGFloat = isNarrow ? 16 : 26
+            ZStack(alignment: .top) {
             // Subtle iPadOS 26 luminous ambient backdrop so Liquid Glass refracts beautifully
             ambientBackdrop
                 .ignoresSafeArea()
@@ -52,140 +60,26 @@ struct HomeGalleryView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     // Spacer for floating top glass bar
-                    Color.clear.frame(height: 68)
+                    Color.clear.frame(height: isNarrow ? 64 : 68)
 
                     // Bold Brand Emblem + Title + Filter/Sort Liquid Glass Pills
-                    HStack(alignment: .center) {
-                        HStack(spacing: 13) {
-                            LiquidGlassBrandIconView(size: 44, showShimmer: false)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("InkNote")
-                                    .font(.system(size: 34, weight: .bold, design: .rounded))
-                                    .tracking(-0.8)
-                                Text(store.homeTab == .trash ? "最近删除的文稿" : (store.homeTab == .favorites ? "精选收藏笔记本" : "液态玻璃无限手写工作室"))
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-
-                        Spacer()
-
-                        LiquidGlassContainer(spacing: 10) {
-                            HStack(spacing: 10) {
-                                if store.homeTab == .trash {
-                                    if store.trashCount > 0 {
-                                        Button(role: .destructive) {
-                                            isConfirmingEmptyTrash = true
-                                        } label: {
-                                            Label("清空废纸篓", systemImage: "trash")
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(.red)
-                                                .padding(.horizontal, 16)
-                                                .frame(height: 40)
-                                                .liquidGlassPill(interactive: false, tint: .red)
-                                        }
-                                        .buttonStyle(.liquidGlassPress)
-                                    }
-                                } else {
-                                    // Kind filter pill
-                                    Menu {
-                                        Button {
-                                            store.selectedKindFilter = nil
-                                        } label: {
-                                            Label("全部类型", systemImage: store.selectedKindFilter == nil ? "checkmark" : "square.stack")
-                                        }
-                                        Divider()
-                                        ForEach(DraftKind.allCases) { kind in
-                                            Button {
-                                                store.selectedKindFilter = kind
-                                            } label: {
-                                                Label(kind.displayName, systemImage: store.selectedKindFilter == kind ? "checkmark" : kind.systemImage)
-                                            }
-                                        }
-                                    } label: {
-                                        glassFilterLabel(store.selectedKindFilter?.shortName ?? "类型")
-                                    }
-                                    .tint(.primary)
-
-                                    // Folder filter pill
-                                    Menu {
-                                        Button {
-                                            store.selectedFolderId = nil
-                                        } label: {
-                                            Label("全部", systemImage: store.selectedFolderId == nil ? "checkmark" : "tray.full")
-                                        }
-                                        if !store.folders.isEmpty {
-                                            Divider()
-                                            ForEach(store.folders) { folder in
-                                                Menu {
-                                                    Button {
-                                                        store.selectedFolderId = folder.id
-                                                    } label: {
-                                                        Label("筛选此分类", systemImage: store.selectedFolderId == folder.id ? "checkmark" : folder.icon)
-                                                    }
-                                                    Button {
-                                                        renamingFolder = folder
-                                                        renameFolderText = folder.name
-                                                    } label: {
-                                                        Label("重命名分类", systemImage: "pencil")
-                                                    }
-                                                    Button(role: .destructive) {
-                                                        deletingFolder = folder
-                                                    } label: {
-                                                        Label("删除分类", systemImage: "trash")
-                                                    }
-                                                } label: {
-                                                    Label(folder.name, systemImage: store.selectedFolderId == folder.id ? "checkmark" : folder.icon)
-                                                } primaryAction: {
-                                                    store.selectedFolderId = folder.id
-                                                }
-                                            }
-                                        }
-                                        Divider()
-                                        Button {
-                                            newFolderName = ""
-                                            isShowingFolderSheet = true
-                                        } label: {
-                                            Label("新建分类...", systemImage: "folder.badge.plus")
-                                        }
-                                    } label: {
-                                        glassFilterLabel(activeFolderName)
-                                    }
-                                    .tint(.primary)
-
-                                    // Sort pill
-                                    Menu {
-                                        ForEach(DraftSortOption.allCases) { opt in
-                                            Button {
-                                                store.sortOption = opt
-                                            } label: {
-                                                Label(opt.displayName, systemImage: store.sortOption == opt ? "checkmark" : "arrow.up.arrow.down")
-                                            }
-                                        }
-                                    } label: {
-                                        glassFilterLabel(store.sortOption.displayName)
-                                    }
-                                    .tint(.primary)
-
-                                    // Grid / List toggle circle
-                                    Button {
-                                        withAnimation(InkMotion.popover) {
-                                            isGridView.toggle()
-                                        }
-                                    } label: {
-                                        Image(systemName: isGridView ? "square.grid.2x2" : "list.bullet")
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                            .frame(width: 40, height: 40)
-                                            .contentShape(Circle())
-                                            .liquidGlassCircle(interactive: false)
-                                    }
-                                    .buttonStyle(.liquidGlassPress)
+                    Group {
+                        if isNarrow {
+                            VStack(alignment: .leading, spacing: 12) {
+                                brandHeaderTitle(isNarrow: true)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    galleryFilterControls
                                 }
+                            }
+                        } else {
+                            HStack(alignment: .center) {
+                                brandHeaderTitle(isNarrow: false)
+                                Spacer()
+                                galleryFilterControls
                             }
                         }
                     }
-                    .padding(.horizontal, 26)
+                    .padding(.horizontal, hPad)
                     .padding(.top, 12)
                     .padding(.bottom, 18)
 
@@ -227,6 +121,25 @@ struct HomeGalleryView: View {
                                 }
                                 .disabled(selectedIds.isEmpty)
                             } else {
+                                if !store.folders.isEmpty {
+                                    Menu("移动到分类") {
+                                        Button("未分类") {
+                                            store.moveDrafts(selectedIds, toFolder: nil)
+                                            selectedIds.removeAll()
+                                            isSelectMode = false
+                                        }
+                                        ForEach(store.folders) { folder in
+                                            Button(folder.name) {
+                                                store.moveDrafts(selectedIds, toFolder: folder.id)
+                                                selectedIds.removeAll()
+                                                isSelectMode = false
+                                            }
+                                        }
+                                    }
+                                    .font(.subheadline.weight(.medium))
+                                    .disabled(selectedDraftsList.isEmpty)
+                                }
+
                                 Button(allSelectedFavorited ? "取消收藏" : "收藏") {
                                     let targetFav = !allSelectedFavorited
                                     for d in selectedDraftsList where d.isFavorite != targetFav {
@@ -242,11 +155,13 @@ struct HomeGalleryView: View {
                                 if store.homeTab == .trash {
                                     isConfirmingBatchPermanentDelete = true
                                 } else {
-                                    for id in selectedIds {
+                                    let movedIds = Array(selectedIds)
+                                    for id in movedIds {
                                         store.moveToTrash(draftId: id)
                                     }
                                     selectedIds.removeAll()
                                     isSelectMode = false
+                                    presentUndoTrashToast(ids: movedIds, label: "已将 \(movedIds.count) 份草稿移入废纸篓")
                                 }
                             }
                             .disabled(selectedIds.isEmpty)
@@ -260,7 +175,7 @@ struct HomeGalleryView: View {
                         .padding(.horizontal, 18)
                         .padding(.vertical, 11)
                         .liquidGlassPill(interactive: false)
-                        .padding(.horizontal, 26)
+                        .padding(.horizontal, hPad)
                         .padding(.bottom, 16)
                     }
 
@@ -341,12 +256,14 @@ struct HomeGalleryView: View {
                         .padding(.horizontal, 26)
                         .padding(.top, 56)
                     } else if isGridView {
-                        LazyVGrid(columns: columns, alignment: .leading, spacing: 26) {
+                        LazyVGrid(columns: gridColumns(isNarrow: isNarrow), alignment: .leading, spacing: isNarrow ? 18 : 26) {
                             ForEach(displayedDrafts) { draft in
+                                let hitSnippet = store.searchText.isEmpty ? nil : draft.searchSnippet(matching: store.searchText)
                                 DraftGridCard(
                                     draft: draft,
+                                    searchSnippet: hitSnippet,
                                     cachedThumbnail: store.cachedThumbnailImage(for: draft.id),
-                                    loadThumbnailAsync: { await store.loadThumbnailImageAsync(for: draft.id) },
+                                    loadThumbnailAsync: { await store.loadThumbnailImageAsync(for: draft.id, maxPixelSize: 480) },
                                     thumbVersion: store.thumbnailVersion[draft.id] ?? 0,
                                     isSelectMode: isSelectMode,
                                     isSelected: selectedIds.contains(draft.id),
@@ -366,12 +283,13 @@ struct HomeGalleryView: View {
                                 .contextMenu { draftContextMenu(for: draft) }
                             }
                         }
-                        .padding(.horizontal, 26)
-                        .padding(.bottom, 40)
+                        .padding(.horizontal, hPad)
+                        .padding(.bottom, 56)
                     } else {
                         LazyVStack(spacing: 12) {
                             ForEach(displayedDrafts) { draft in
                                 let isRowSelected = selectedIds.contains(draft.id)
+                                let hitSnippet = store.searchText.isEmpty ? nil : draft.searchSnippet(matching: store.searchText)
                                 HStack(spacing: 12) {
                                     Button {
                                         if isSelectMode {
@@ -392,7 +310,7 @@ struct HomeGalleryView: View {
                                             DraftListThumbnailView(
                                                 draft: draft,
                                                 cachedThumbnail: store.cachedThumbnailImage(for: draft.id),
-                                                loadThumbnailAsync: { await store.loadThumbnailImageAsync(for: draft.id) },
+                                                loadThumbnailAsync: { await store.loadThumbnailImageAsync(for: draft.id, maxPixelSize: 120) },
                                                 thumbVersion: store.thumbnailVersion[draft.id] ?? 0
                                             )
 
@@ -408,6 +326,12 @@ struct HomeGalleryView: View {
                                                         .padding(.vertical, 2)
                                                         .background(Color.accentColor.opacity(0.12), in: Capsule())
                                                         .foregroundStyle(Color.accentColor)
+                                                }
+                                                if let hitSnippet {
+                                                    Text(hitSnippet)
+                                                        .font(.caption)
+                                                        .foregroundStyle(Color.accentColor)
+                                                        .lineLimit(1)
                                                 }
                                                 Text(Self.formatCardDate(draft.updatedAt))
                                                     .font(.caption)
@@ -434,6 +358,8 @@ struct HomeGalleryView: View {
                                                         lineWidth: 0.65
                                                     )
                                                 )
+                                                .frame(width: 44, height: 44)
+                                                .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.tactile(0.90))
                                     }
@@ -448,8 +374,8 @@ struct HomeGalleryView: View {
                                 .contextMenu { draftContextMenu(for: draft) }
                             }
                         }
-                        .padding(.horizontal, 26)
-                        .padding(.bottom, 40)
+                        .padding(.horizontal, hPad)
+                        .padding(.bottom, 56)
                     }
                 }
             }
@@ -471,10 +397,40 @@ struct HomeGalleryView: View {
             .zIndex(9)
 
             // Floating iPadOS 26 Liquid Glass Navigation Bar (floats over scrolled content!)
-            topLiquidGlassNavBar
-                .padding(.horizontal, 20)
+            topLiquidGlassNavBar(isCompactWidth: isNarrow)
+                .padding(.horizontal, isNarrow ? 12 : 20)
                 .padding(.top, 12)
                 .zIndex(10)
+
+            if let undoMsg = undoTrashToastMessage, !undoTrashedDraftIds.isEmpty {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 12) {
+                        Image(systemName: "trash")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        Text(undoMsg)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Button("撤销") {
+                            undoLastTrashAction()
+                        }
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .liquidGlassPill(interactive: false)
+                    .padding(.bottom, 28)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(38)
+            }
 
             if isImportingDocument {
                 VStack {
@@ -525,6 +481,30 @@ struct HomeGalleryView: View {
                 .zIndex(49)
             }
         }
+        }
+        .onAppear {
+            if searchInput != store.searchText {
+                searchInput = store.searchText
+            }
+        }
+        .onChange(of: searchInput) { _, newValue in
+            searchDebounceTask?.cancel()
+            if newValue.isEmpty {
+                store.searchText = ""
+                return
+            }
+            searchDebounceTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard !Task.isCancelled else { return }
+                if store.searchText != newValue {
+                    store.searchText = newValue
+                }
+            }
+        }
+        .onDisappear {
+            searchDebounceTask?.cancel()
+            undoTrashToastTask?.cancel()
+        }
         .onChange(of: store.homeTab) { _, _ in
             isSelectMode = false
             selectedIds.removeAll()
@@ -537,6 +517,163 @@ struct HomeGalleryView: View {
         }
         .onChange(of: store.selectedFolderId) { _, _ in
             pruneHiddenSelections()
+        }
+    }
+
+    private func brandHeaderTitle(isNarrow: Bool) -> some View {
+        HStack(spacing: isNarrow ? 10 : 13) {
+            LiquidGlassBrandIconView(size: isNarrow ? 38 : 44, showShimmer: false)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("InkNote")
+                    .font(.system(size: isNarrow ? 28 : 34, weight: .bold, design: .rounded))
+                    .tracking(-0.8)
+                Text(store.homeTab == .trash ? "最近删除的文稿" : (store.homeTab == .favorites ? "精选收藏笔记本" : "液态玻璃无限手写工作室"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private var galleryFilterControls: some View {
+        LiquidGlassContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                if store.homeTab == .trash {
+                    if store.trashCount > 0 {
+                        Button(role: .destructive) {
+                            isConfirmingEmptyTrash = true
+                        } label: {
+                            Label("清空废纸篓", systemImage: "trash")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.red)
+                                .padding(.horizontal, 16)
+                                .frame(height: 40)
+                                .liquidGlassPill(interactive: false, tint: .red)
+                        }
+                        .buttonStyle(.liquidGlassPress)
+                    }
+                } else {
+                    Menu {
+                        Button {
+                            store.selectedKindFilter = nil
+                        } label: {
+                            Label("全部类型", systemImage: store.selectedKindFilter == nil ? "checkmark" : "square.stack")
+                        }
+                        Divider()
+                        ForEach(DraftKind.allCases) { kind in
+                            Button {
+                                store.selectedKindFilter = kind
+                            } label: {
+                                Label(kind.displayName, systemImage: store.selectedKindFilter == kind ? "checkmark" : kind.systemImage)
+                            }
+                        }
+                    } label: {
+                        glassFilterLabel(store.selectedKindFilter?.shortName ?? "类型")
+                    }
+                    .tint(.primary)
+
+                    Menu {
+                        Button {
+                            store.selectedFolderId = nil
+                        } label: {
+                            Label("全部", systemImage: store.selectedFolderId == nil ? "checkmark" : "tray.full")
+                        }
+                        if !store.folders.isEmpty {
+                            Divider()
+                            ForEach(store.folders) { folder in
+                                Menu {
+                                    Button {
+                                        store.selectedFolderId = folder.id
+                                    } label: {
+                                        Label("筛选此分类", systemImage: store.selectedFolderId == folder.id ? "checkmark" : folder.icon)
+                                    }
+                                    Button {
+                                        renamingFolder = folder
+                                        renameFolderText = folder.name
+                                    } label: {
+                                        Label("重命名分类", systemImage: "pencil")
+                                    }
+                                    Button(role: .destructive) {
+                                        deletingFolder = folder
+                                    } label: {
+                                        Label("删除分类", systemImage: "trash")
+                                    }
+                                } label: {
+                                    Label(folder.name, systemImage: store.selectedFolderId == folder.id ? "checkmark" : folder.icon)
+                                } primaryAction: {
+                                    store.selectedFolderId = folder.id
+                                }
+                            }
+                        }
+                        Divider()
+                        Button {
+                            newFolderName = ""
+                            isShowingFolderSheet = true
+                        } label: {
+                            Label("新建分类...", systemImage: "folder.badge.plus")
+                        }
+                    } label: {
+                        glassFilterLabel(activeFolderName)
+                    }
+                    .tint(.primary)
+
+                    Menu {
+                        ForEach(DraftSortOption.allCases) { opt in
+                            Button {
+                                store.sortOption = opt
+                            } label: {
+                                Label(opt.displayName, systemImage: store.sortOption == opt ? "checkmark" : "arrow.up.arrow.down")
+                            }
+                        }
+                    } label: {
+                        glassFilterLabel(store.sortOption.displayName)
+                    }
+                    .tint(.primary)
+
+                    Button {
+                        withAnimation(InkMotion.popover) {
+                            isGridView.toggle()
+                        }
+                    } label: {
+                        Image(systemName: isGridView ? "square.grid.2x2" : "list.bullet")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 40, height: 40)
+                            .contentShape(Circle())
+                            .liquidGlassCircle(interactive: false)
+                    }
+                    .buttonStyle(.liquidGlassPress)
+                }
+            }
+        }
+    }
+
+    private func presentUndoTrashToast(ids: [UUID], label: String) {
+        guard !ids.isEmpty else { return }
+        undoTrashToastTask?.cancel()
+        undoTrashedDraftIds = ids
+        withAnimation(InkMotion.toast) {
+            undoTrashToastMessage = label
+        }
+        undoTrashToastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(InkMotion.toast) {
+                undoTrashToastMessage = nil
+                undoTrashedDraftIds = []
+            }
+        }
+    }
+
+    private func undoLastTrashAction() {
+        undoTrashToastTask?.cancel()
+        let toRestore = undoTrashedDraftIds
+        for id in toRestore {
+            store.restoreFromTrash(draftId: id)
+        }
+        withAnimation(InkMotion.toast) {
+            undoTrashToastMessage = nil
+            undoTrashedDraftIds = []
         }
     }
 
@@ -741,9 +878,9 @@ struct HomeGalleryView: View {
 
     // MARK: - Top Floating Liquid Glass Navigation Bar
 
-    private var topLiquidGlassNavBar: some View {
-        LiquidGlassContainer(spacing: 12) {
-            HStack(spacing: 12) {
+    private func topLiquidGlassNavBar(isCompactWidth: Bool) -> some View {
+        LiquidGlassContainer(spacing: isCompactWidth ? 6 : 12) {
+            HStack(spacing: isCompactWidth ? 6 : 12) {
                 // Left Menu Circle
                 Menu {
                     Button { isShowingSettings = true } label: {
@@ -772,14 +909,14 @@ struct HomeGalleryView: View {
                     }
                 } label: {
                     Image(systemName: "line.3.horizontal")
-                        .font(.system(size: 18, weight: .semibold))
+                        .font(.system(size: isCompactWidth ? 16 : 18, weight: .semibold))
                         .foregroundStyle(.primary)
-                        .frame(width: 48, height: 48)
+                        .frame(width: isCompactWidth ? 40 : 48, height: isCompactWidth ? 40 : 48)
                         .liquidGlassCircle(interactive: true)
                 }
                 .tint(.primary)
 
-                Spacer(minLength: 8)
+                Spacer(minLength: isCompactWidth ? 4 : 8)
 
                 // Center Segmented Liquid Glass Pill: 草稿 | 收藏夹 | 废纸篓
                 LiquidGlassSegmentedControl(
@@ -790,10 +927,9 @@ struct HomeGalleryView: View {
                 )
                 .fixedSize(horizontal: true, vertical: false)
 
-                Spacer(minLength: 8)
+                Spacer(minLength: isCompactWidth ? 4 : 8)
 
                 // Right Liquid Glass Controls: Select, 导入, +, 搜索
-                let isCompactWidth = (horizontalSizeClass == .compact)
                 HStack(spacing: isCompactWidth ? 6 : 10) {
                     Button {
                         withAnimation(InkMotion.popover) {
@@ -902,11 +1038,12 @@ struct HomeGalleryView: View {
                         Image(systemName: "magnifyingglass")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        TextField("搜索", text: $store.searchText)
+                        TextField("搜索", text: $searchInput)
                             .font(.subheadline)
-                        if !store.searchText.isEmpty {
+                        if !searchInput.isEmpty {
                             Button {
                                 withAnimation(InkMotion.glassPress) {
+                                    searchInput = ""
                                     store.searchText = ""
                                 }
                             } label: {
@@ -920,7 +1057,7 @@ struct HomeGalleryView: View {
                             .transition(.scale(scale: 0.45).combined(with: .opacity))
                         }
                     }
-                    .animation(InkMotion.glassPress, value: store.searchText.isEmpty)
+                    .animation(InkMotion.glassPress, value: searchInput.isEmpty)
                     .padding(.horizontal, isCompactWidth ? 11 : 16)
                     .frame(minWidth: isCompactWidth ? 96 : 130, idealWidth: isCompactWidth ? 132 : 210, maxWidth: isCompactWidth ? 160 : 220)
                     .frame(height: isCompactWidth ? 40 : 48)
@@ -1064,6 +1201,7 @@ struct HomeGalleryView: View {
 
             Button(role: .destructive) {
                 store.moveToTrash(draftId: draft.id)
+                presentUndoTrashToast(ids: [draft.id], label: "已移入废纸篓「\(draft.displayTitle)」")
             } label: {
                 Label("移到废纸篓", systemImage: "trash")
             }
@@ -1095,6 +1233,7 @@ struct HomeGalleryView: View {
 
 private struct DraftGridCard: View {
     let draft: Draft
+    let searchSnippet: String?
     let cachedThumbnail: UIImage?
     let loadThumbnailAsync: () async -> UIImage?
     let thumbVersion: Int
@@ -1122,7 +1261,6 @@ private struct DraftGridCard: View {
                                 draft.canvasTheme.color
                             }
                         }
-                        .id(thumbVersion)
                         .aspectRatio(1.0, contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                         .overlay(
@@ -1199,14 +1337,13 @@ private struct DraftGridCard: View {
                 }
                 .buttonStyle(.tactile(0.97))
 
-                // Independent Favorite Star Button layered cleanly on thumbnail bottom-right (tapping star never triggers card open)
+                // Independent Favorite Star Button layered cleanly on thumbnail bottom-right (44x44pt tap target)
                 if !isSelectMode && !draft.isTrashed {
                     Button(action: onToggleFavorite) {
                         Image(systemName: draft.isFavorite ? "star.fill" : "star")
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(draft.isFavorite ? Color.orange : Color.primary.opacity(0.75))
                             .frame(width: 32, height: 32)
-                            .contentShape(Circle())
                             .background(.ultraThinMaterial, in: Circle())
                             .overlay(
                                 Circle().strokeBorder(
@@ -1214,9 +1351,11 @@ private struct DraftGridCard: View {
                                     lineWidth: 0.65
                                 )
                             )
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.liquidGlassPress)
-                    .padding(10)
+                    .padding(4)
                 }
             }
 
@@ -1226,6 +1365,13 @@ private struct DraftGridCard: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+
+                    if let searchSnippet {
+                        Text(searchSnippet)
+                            .font(.caption2)
+                            .foregroundStyle(Color.accentColor)
+                            .lineLimit(1)
+                    }
 
                     Text(HomeGalleryView.formatCardDate(draft.updatedAt))
                         .font(.caption2.monospacedDigit())

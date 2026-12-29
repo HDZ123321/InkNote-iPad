@@ -28,9 +28,11 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.liquidGlassConfig) private var glassConfig
 
+    @State private var spaceID: UUID = UUID()
     @State private var frames: [Int: CGRect] = [:]
     @State private var isDraggingLens: Bool = false
     @State private var didDragSwitch: Bool = false
+    @State private var dragEndTimestamp: CFTimeInterval = 0
     @State private var dragCenterX: CGFloat? = nil
     @State private var isTravelling: Bool = false
     @State private var landingFlashOpacity: Double = 0.0
@@ -103,7 +105,7 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
                     GeometryReader { proxy in
                         Color.clear.preference(
                             key: TravellingTabFrameKey.self,
-                            value: [idx: proxy.frame(in: .named("TravellingTabsSpace"))]
+                            value: [idx: proxy.frame(in: .named(spaceID))]
                         )
                     }
                 )
@@ -115,6 +117,7 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
                 travellingLensPill(rect: rect, darkLook: darkLook)
             }
         }
+        .coordinateSpace(name: spaceID)
         .padding(4)
         .background {
             if darkSurface {
@@ -139,7 +142,7 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
             }
         }
         .simultaneousGesture(
-            DragGesture(minimumDistance: 10, coordinateSpace: .named("TravellingTabsSpace"))
+            DragGesture(minimumDistance: 10, coordinateSpace: .named(spaceID))
                 .updating($isGestureActive) { _, state, _ in
                     state = true
                 }
@@ -174,26 +177,23 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
                         didDragSwitch = true
                         selection = items[hitIndex]
                     }
+                    dragEndTimestamp = CACurrentMediaTime()
                     withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
                         isDraggingLens = false
                         dragCenterX = nil
                     }
                     triggerLandingFlash()
-                    DispatchQueue.main.async {
-                        didDragSwitch = false
-                    }
+                    didDragSwitch = false
                 }
         )
-        .coordinateSpace(name: "TravellingTabsSpace")
         .onChange(of: isGestureActive) { _, active in
             if !active && (isDraggingLens || dragCenterX != nil) {
+                dragEndTimestamp = CACurrentMediaTime()
                 withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
                     isDraggingLens = false
                     dragCenterX = nil
                 }
-                DispatchQueue.main.async {
-                    didDragSwitch = false
-                }
+                didDragSwitch = false
             }
         }
         .onDisappear {
@@ -213,9 +213,9 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
     private func travellingLensPill(rect: CGRect, darkLook: Bool) -> some View {
         let swellW: CGFloat = lensActive ? rect.width * 1.07 : rect.width
         let swellH: CGFloat = lensActive ? rect.height * 1.20 : rect.height
-        // Subtract the 4pt outer padding offset since TravellingTabsSpace sits on the padded container
-        let offsetX = (rect.minX - 4) - (swellW - rect.width) * 0.5
-        let offsetY = (rect.minY - 4) - (swellH - rect.height) * 0.5
+        // Coordinate space sits directly on the inner HStack: zero magic padding offset needed
+        let offsetX = rect.minX - (swellW - rect.width) * 0.5
+        let offsetY = rect.minY - (swellH - rect.height) * 0.5
 
         ZStack {
             if lensActive {
@@ -347,7 +347,7 @@ struct LiquidGlassTravellingTabs<Item: Identifiable & Hashable>: View {
     }
 
     private func selectItem(at idx: Int, triggerTravelLens: Bool) {
-        guard !isDraggingLens && !didDragSwitch else { return }
+        guard !isDraggingLens && !didDragSwitch && (CACurrentMediaTime() - dragEndTimestamp) > 0.14 else { return }
         guard idx < items.count else { return }
         let target = items[idx]
         guard target != selection else { return }
@@ -454,10 +454,12 @@ struct LiquidGlassSlider: View {
     @Environment(\.liquidGlassConfig) private var glassConfig
 
     @State private var isDragging: Bool = false
+    @State private var yieldedToScroll: Bool = false
     @State private var velocityX: CGFloat = 0
     @State private var lastDragX: CGFloat? = nil
     @State private var lastDragTime: TimeInterval = 0
     @State private var hitBoundaryHaptic: Bool = false
+    @State private var hapticGenerator = UIImpactFeedbackGenerator(style: .light)
     @GestureState private var isGestureActive: Bool = false
 
     private var normalized: CGFloat {
@@ -563,19 +565,23 @@ struct LiquidGlassSlider: View {
                         state = true
                     }
                     .onChanged { drag in
+                        guard !yieldedToScroll else { return }
                         let now = CACurrentMediaTime()
+                        let dx = abs(drag.translation.width)
+                        let dy = abs(drag.translation.height)
                         if !isDragging {
-                            // Yield vertical drags to enclosing ScrollView / Form
-                            let dx = abs(drag.translation.width)
-                            let dy = abs(drag.translation.height)
-                            if dy > 8 && dy > dx * 1.35 {
+                            // Pending arbitration: yield vertical drags cleanly BEFORE mutating value!
+                            if dy > 6 && dy > dx * 1.2 {
+                                yieldedToScroll = true
                                 return
                             }
+                            guard dx > 4 && dx >= dy else { return }
+                            hapticGenerator.prepare()
                             withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
                                 isDragging = true
                             }
                             onEditingChanged?(true)
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.45)
+                            hapticGenerator.impactOccurred(intensity: 0.45)
                         }
                         if let prevX = lastDragX {
                             let dt = max(now - lastDragTime, 0.008)
@@ -588,14 +594,27 @@ struct LiquidGlassSlider: View {
                         let frac = min(1, max(0, (drag.location.x - travelMin) / max(travelMax - travelMin, 1)))
                         updateValue(forFraction: frac)
                     }
-                    .onEnded { _ in
+                    .onEnded { drag in
+                        let totalMove = hypot(drag.translation.width, drag.translation.height)
+                        if !isDragging && !yieldedToScroll && totalMove < 6 {
+                            // Clean tap-to-jump without interfering with ScrollView vertical drags
+                            let frac = min(1, max(0, (drag.location.x - travelMin) / max(travelMax - travelMin, 1)))
+                            onEditingChanged?(true)
+                            hapticGenerator.impactOccurred(intensity: 0.42)
+                            updateValue(forFraction: frac)
+                            onEditingChanged?(false)
+                        }
+                        yieldedToScroll = false
                         guard isDragging else { return }
                         resetSliderGesture()
                     }
             )
             .onChange(of: isGestureActive) { _, active in
-                if !active && isDragging {
-                    resetSliderGesture()
+                if !active {
+                    yieldedToScroll = false
+                    if isDragging {
+                        resetSliderGesture()
+                    }
                 }
             }
         }
@@ -921,6 +940,12 @@ struct LiquidGlassSwitch: View {
         .accessibilityElement()
         .accessibilityAddTraits(.isButton)
         .accessibilityValue(isOn ? "已开启" : "已关闭")
+        .onChange(of: isOn) { _, _ in
+            // Play crossing lens animation even when toggled via external row tap
+            if !didHandleDrag && !isHorizontalDragging && !isCrossing {
+                triggerCrossingLens()
+            }
+        }
         .onDisappear {
             crossingTask?.cancel()
             isPressed = false
@@ -964,6 +989,8 @@ struct LiquidGlassSlideToConfirm: View {
     var successTitle: String = "已完成"
     var icon: String = "chevron.right.2"
     var tint: Color = .red
+    var isBusy: Bool = false
+    var shimmerActive: Bool = true
     let onConfirm: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -973,6 +1000,7 @@ struct LiquidGlassSlideToConfirm: View {
     @State private var progress: CGFloat = 0
     @State private var isDragging: Bool = false
     @State private var isCompleted: Bool = false
+    @State private var crossedThresholdHaptic: Bool = false
     @State private var completionGlow: Double = 0
     @State private var resetTask: Task<Void, Never>? = nil
     @GestureState private var isGestureActive: Bool = false
@@ -1002,7 +1030,7 @@ struct LiquidGlassSlideToConfirm: View {
                             shape: Capsule(),
                             duration: 2.9,
                             strength: colorScheme == .dark ? 0.20 : 0.26,
-                            active: !isDragging && !isCompleted
+                            active: shimmerActive && !isDragging && !isCompleted && !isBusy
                         )
                         .clipShape(Capsule())
                     }
@@ -1120,23 +1148,32 @@ struct LiquidGlassSlideToConfirm: View {
                         state = true
                     }
                     .onChanged { drag in
-                        guard !isCompleted else { return }
+                        guard !isCompleted && !isBusy else { return }
                         if !isDragging {
                             // Require drag to originate near the left thumb and move predominantly horizontally
                             guard drag.startLocation.x <= thumbRestW + 32 else { return }
                             let dx = drag.translation.width
                             let dy = abs(drag.translation.height)
                             guard dx > 6 && dx > dy * 1.25 else { return }
+                            crossedThresholdHaptic = false
                             withAnimation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion)) {
                                 isDragging = true
                             }
                             UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
                         }
                         let raw = drag.translation.width / maxTravel
-                        progress = min(1.0, max(0.0, raw))
+                        let clamped = min(1.0, max(0.0, raw))
+                        if clamped >= 0.82 && !crossedThresholdHaptic {
+                            crossedThresholdHaptic = true
+                            UIImpactFeedbackGenerator(style: .rigid).impactOccurred(intensity: 0.85)
+                        } else if clamped < 0.72 && crossedThresholdHaptic {
+                            crossedThresholdHaptic = false
+                        }
+                        progress = clamped
                     }
                     .onEnded { _ in
-                        guard !isCompleted, isDragging else { return }
+                        guard !isCompleted && !isBusy, isDragging else { return }
+                        crossedThresholdHaptic = false
                         if progress >= 0.82 {
                             triggerConfirmAction()
                         } else {
@@ -1149,8 +1186,17 @@ struct LiquidGlassSlideToConfirm: View {
             )
             .onChange(of: isGestureActive) { _, active in
                 if !active && isDragging && !isCompleted {
+                    crossedThresholdHaptic = false
                     withAnimation(InkMotion.adaptive(InkMotion.glassGelRelease, reduceMotion: reduceMotion)) {
                         isDragging = false
+                        progress = 0.0
+                    }
+                }
+            }
+            .onChange(of: isBusy) { _, busy in
+                if !busy && isCompleted && resetTask == nil {
+                    withAnimation(InkMotion.adaptive(InkMotion.glassGelRelease, reduceMotion: reduceMotion)) {
+                        isCompleted = false
                         progress = 0.0
                     }
                 }
@@ -1192,6 +1238,8 @@ struct LiquidGlassSlideToConfirm: View {
             }
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard !Task.isCancelled else { return }
+            resetTask = nil
+            guard !isBusy else { return }
             withAnimation(InkMotion.adaptive(InkMotion.glassGelRelease, reduceMotion: reduceMotion)) {
                 isCompleted = false
                 progress = 0.0
@@ -1459,7 +1507,8 @@ struct LiquidGlassActionButton: View {
             }
             .animation(InkMotion.adaptive(InkMotion.glassPress, reduceMotion: reduceMotion), value: phase)
         }
-        .buttonStyle(.liquidGlassPress(material: material))
+        .buttonStyle(.tactile(0.97))
+        .hoverEffect(.highlight)
         .disabled(phase != .idle)
         .onDisappear {
             runTask?.cancel()

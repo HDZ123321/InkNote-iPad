@@ -112,19 +112,25 @@ final class EraserAnimationController: ObservableObject {
 
     private func scheduleCleanup() {
         pruneWorkItem?.cancel()
+        let now = Date.timeIntervalSinceReferenceDate
+        let maxTrailLeft = trailPoints.map { 0.34 - (now - $0.createdAt) }.max() ?? 0
+        let maxPartLeft = particles.map { $0.lifetime - (now - $0.createdAt) }.max() ?? 0
+        let maxGhostLeft = ghosts.map { $0.duration - (now - $0.createdAt) }.max() ?? 0
+        let maxRemaining = max(maxTrailLeft, max(maxPartLeft, maxGhostLeft))
+        let delay = max(0.08, min(0.65, maxRemaining + 0.04))
         let item = DispatchWorkItem { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                let now = Date.timeIntervalSinceReferenceDate
-                self.prune(now: now)
+                let tickNow = Date.timeIntervalSinceReferenceDate
+                self.prune(now: tickNow)
                 self.refreshRunningState()
-                if !self.isActive && (!self.trailPoints.isEmpty || !self.particles.isEmpty || !self.ghosts.isEmpty || self.holdSnapPoint != nil) {
+                if !self.isActive && (!self.trailPoints.isEmpty || !self.particles.isEmpty || !self.ghosts.isEmpty) {
                     self.scheduleCleanup()
                 }
             }
         }
         pruneWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.62, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     private func bumpScrubWatchdog() {
@@ -330,16 +336,17 @@ struct EraserAnimationOverlayView: View {
                     ctx.fill(Path(ellipseIn: rect), with: .color(trailColor.opacity(alpha)))
                 }
 
-                // 3. Flying rubber crumbs & dissolved ink dust
+                // 3. Flying rubber crumbs & dissolved ink dust (screen-speed normalized across 0.2x..4x zoom)
+                let invZoom = 1.0 / max(0.35, min(2.5, zoom))
                 for p in controller.particles {
                     let age = now - p.createdAt
                     guard age >= 0 && age < p.lifetime else { continue }
                     let t = age / p.lifetime
                     let alpha = (1.0 - t)
-                    let canvasX = p.origin.x + p.velocity.dx * CGFloat(age)
-                    let canvasY = p.origin.y + p.velocity.dy * CGFloat(age) + CGFloat(0.5 * 95.0 * age * age)
+                    let canvasX = p.origin.x + p.velocity.dx * invZoom * CGFloat(age)
+                    let canvasY = p.origin.y + p.velocity.dy * invZoom * CGFloat(age) + CGFloat(0.5 * 95.0 * age * age) * invZoom
                     let sp = canvasController.canvasToScreen(CGPoint(x: canvasX, y: canvasY))
-                    let s = max(1.8, p.size * zoom) * (1.0 - CGFloat(t) * 0.45)
+                    let s = max(2.0, min(9.0, p.size * (0.65 + 0.35 * zoom))) * (1.0 - CGFloat(t) * 0.45)
                     let rect = CGRect(x: sp.x - s / 2, y: sp.y - s / 2, width: s, height: s)
                     ctx.fill(Path(ellipseIn: rect), with: .color(p.color.opacity(alpha)))
                 }

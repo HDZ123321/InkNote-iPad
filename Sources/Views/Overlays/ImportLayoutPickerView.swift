@@ -14,6 +14,7 @@ struct ImportLayoutPickerView: View {
     @State private var selectedDirection: ScanLayoutDirection
     @State private var setAsDefault: Bool = false
     @State private var pdfAsPagedNotebook: Bool = false
+    @State private var hasConfirmed: Bool = false
 
     init(
         fileName: String,
@@ -44,6 +45,7 @@ struct ImportLayoutPickerView: View {
     }
 
     var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
         VStack(alignment: .leading, spacing: 18) {
             // Header
             HStack(spacing: 12) {
@@ -186,6 +188,8 @@ struct ImportLayoutPickerView: View {
                 .buttonStyle(.liquidGlassPress)
 
                 Button {
+                    guard !hasConfirmed else { return }
+                    hasConfirmed = true
                     onConfirm(selectedDirection, setAsDefault, pdfAsPagedNotebook)
                 } label: {
                     HStack(spacing: 6) {
@@ -202,10 +206,13 @@ struct ImportLayoutPickerView: View {
                     .background(Color.accentColor.gradient, in: Capsule())
                 }
                 .buttonStyle(.liquidGlassPress(material: .tinted))
+                .disabled(hasConfirmed)
             }
         }
         .padding(22)
-        .frame(maxWidth: 440)
+        }
+        .frame(maxWidth: 440, maxHeight: 620)
+        .fixedSize(horizontal: false, vertical: true)
         .liquidGlassCard(cornerRadius: 30, interactive: false)
         .padding(.horizontal, 16)
     }

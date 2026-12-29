@@ -67,6 +67,7 @@ enum DocumentCanvasImportService {
         let maxLogicalDim = maxPixelDim / renderScale
 
         for idx in 0..<count {
+            if Task.isCancelled { break }
             autoreleasepool {
                 guard let page = doc.page(at: idx) else { return }
                 let display = PDFDocumentService.displaySize(for: page)
@@ -148,6 +149,7 @@ enum DocumentCanvasImportService {
         let renderScale: CGFloat = 1.5
         let maxLogicalDim: CGFloat = 2600 / renderScale
         for idx in 0..<count {
+            if Task.isCancelled { break }
             autoreleasepool {
                 guard let page = doc.page(at: idx) else { return }
                 let display = PDFDocumentService.displaySize(for: page)
@@ -179,6 +181,147 @@ enum DocumentCanvasImportService {
     }
 
     // MARK: - Unified Word / Office / Rich Document Renderer (3-Tier Guaranteed Non-Blank!)
+
+    /// Streaming Office-to-disk batch importer: writes each rendered page directly to `mediaDir` inside `autoreleasepool`
+    /// so peak memory stays <25MB instead of retaining 160MB+ uncompressed `[UIImage]` arrays.
+    static func renderAndSaveOfficeBatch(
+        url: URL,
+        into mediaDir: URL,
+        maxPages: Int = 14,
+        jpegQuality: CGFloat = 0.90
+    ) async -> PDFCanvasRenderBatch {
+        if Task.isCancelled {
+            return PDFCanvasRenderBatch(pages: [], extractedText: "", totalPageCount: 0)
+        }
+        let ext = url.pathExtension.lowercased()
+        let title = url.deletingPathExtension().lastPathComponent
+
+        // TIER 1: Pure-Swift Native `.docx` OpenXML Parser + Embedded Media + Streaming A4 Paginator
+        if ext == "docx" {
+            let parsed = await Task.detached(priority: .userInitiated) { () -> ParsedDocxContent? in
+                if Task.isCancelled { return nil }
+                return NativeDocxParser.parse(url: url, fallbackTitle: title)
+            }.value
+            if Task.isCancelled {
+                return PDFCanvasRenderBatch(pages: [], extractedText: "", totalPageCount: 0)
+            }
+            if let parsed {
+                let paginated = renderAttributedStringAndSaveA4Pages(
+                    parsed.attributedText,
+                    documentTitle: title,
+                    into: mediaDir,
+                    maxPages: maxPages,
+                    jpegQuality: jpegQuality
+                )
+                if !paginated.pages.isEmpty {
+                    return PDFCanvasRenderBatch(
+                        pages: paginated.pages,
+                        extractedText: parsed.plainText,
+                        totalPageCount: paginated.totalPageCount
+                    )
+                }
+            }
+        }
+
+        // TIER 2: Native Apple `NSAttributedString` for `.rtf` / `.rtfd`
+        if ext == "rtf" || ext == "rtfd" {
+            let docType: NSAttributedString.DocumentType = (ext == "rtfd") ? .rtfd : .rtf
+            let opts: [NSAttributedString.DocumentReadingOptionKey: Any] = [.documentType: docType]
+            if let attr = try? NSAttributedString(
+                url: url,
+                options: opts,
+                documentAttributes: nil
+            ), attr.length > 0 {
+                let paginated = renderAttributedStringAndSaveA4Pages(
+                    attr,
+                    documentTitle: title,
+                    into: mediaDir,
+                    maxPages: maxPages,
+                    jpegQuality: jpegQuality
+                )
+                if !paginated.pages.isEmpty {
+                    return PDFCanvasRenderBatch(
+                        pages: paginated.pages,
+                        extractedText: attr.string,
+                        totalPageCount: paginated.totalPageCount
+                    )
+                }
+            }
+        }
+
+        if Task.isCancelled {
+            return PDFCanvasRenderBatch(pages: [], extractedText: "", totalPageCount: 0)
+        }
+
+        // TIER 3A: Hardened async `WKWebView` Snapshotter (streaming direct-to-disk slices, offline-locked!)
+        let webBatch = await renderViaVerifiedWebViewBatch(
+            url: url,
+            into: mediaDir,
+            pageWidth: 960,
+            maxPages: min(maxPages, 10),
+            jpegQuality: jpegQuality
+        )
+        if !webBatch.pages.isEmpty {
+            return webBatch
+        }
+
+        if Task.isCancelled {
+            return PDFCanvasRenderBatch(pages: [], extractedText: "", totalPageCount: 0)
+        }
+
+        // TIER 3B: Native Apple `QLThumbnailGenerator`
+        if let qlImage = await renderViaQuickLookThumbnail(url: url), !isImageVisiblyBlank(qlImage),
+           let saved = saveRenderedPageImage(qlImage, into: mediaDir, jpegQuality: jpegQuality) {
+            return PDFCanvasRenderBatch(pages: [saved], extractedText: "", totalPageCount: 1)
+        }
+
+        // TIER 3C: Legacy `.doc` readable text extraction fallback
+        if ext == "doc" {
+            let fallbackText = await Task.detached(priority: .userInitiated) { () -> String in
+                if Task.isCancelled { return "" }
+                return LegacyDocTextExtractor.extractReadableText(from: url)
+            }.value
+            if !Task.isCancelled && !fallbackText.isEmpty {
+                let attr = buildCleanStyledDocument(title: title, body: fallbackText)
+                let paginated = renderAttributedStringAndSaveA4Pages(
+                    attr,
+                    documentTitle: title,
+                    into: mediaDir,
+                    maxPages: maxPages,
+                    jpegQuality: jpegQuality
+                )
+                if !paginated.pages.isEmpty {
+                    return PDFCanvasRenderBatch(
+                        pages: paginated.pages,
+                        extractedText: fallbackText,
+                        totalPageCount: paginated.totalPageCount
+                    )
+                }
+            }
+        }
+
+        return PDFCanvasRenderBatch(pages: [], extractedText: "", totalPageCount: 0)
+    }
+
+    nonisolated fileprivate static func saveRenderedPageImage(
+        _ image: UIImage,
+        into mediaDir: URL,
+        jpegQuality: CGFloat = 0.90
+    ) -> SavedCanvasPageFile? {
+        autoreleasepool {
+            guard let jpegData = image.jpegData(compressionQuality: jpegQuality) else { return nil }
+            let fileName = "\(UUID().uuidString).jpg"
+            let destURL = mediaDir.appendingPathComponent(fileName)
+            do {
+                try jpegData.write(to: destURL, options: .atomic)
+                let aspect = max(0.25, min(3.2, Double(image.size.height / max(1, image.size.width))))
+                return SavedCanvasPageFile(fileName: fileName, aspectRatio: aspect)
+            } catch {
+                DiagnosticsService.log(.error, level: .error, source: "CanvasImport", "写入文档页面图片失败: \(error.localizedDescription)")
+                return nil
+            }
+        }
+    }
 
     static func renderOfficeDocument(url: URL, maxPages: Int = 14) async -> RenderedDocumentResult {
         let ext = url.pathExtension.lowercased()
@@ -379,6 +522,124 @@ enum DocumentCanvasImportService {
         return (pages, displayTotalPages)
     }
 
+    /// Streaming variant of A4 pagination that writes each rendered page to disk immediately and releases its bitmap.
+    private static func renderAttributedStringAndSaveA4Pages(
+        _ attributed: NSAttributedString,
+        documentTitle: String,
+        into mediaDir: URL,
+        maxPages: Int,
+        jpegQuality: CGFloat = 0.90
+    ) -> (pages: [SavedCanvasPageFile], totalPageCount: Int) {
+        guard attributed.length > 0 else { return ([], 0) }
+
+        let pageSize = CGSize(width: 960, height: 1358)
+        let marginX: CGFloat = 68
+        let marginTop: CGFloat = 68
+        let marginBottom: CGFloat = 76
+        let contentRect = CGRect(
+            x: marginX,
+            y: marginTop,
+            width: pageSize.width - marginX * 2,
+            height: pageSize.height - marginTop - marginBottom
+        )
+
+        let textStorage = NSTextStorage(attributedString: attributed)
+        let maxAttachW = contentRect.width
+        let maxAttachH = contentRect.height * 0.85
+        textStorage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: textStorage.length)) { value, _, _ in
+            guard let attachment = value as? NSTextAttachment else { return }
+            let rawSize: CGSize
+            if attachment.bounds.width > 1 && attachment.bounds.height > 1 {
+                rawSize = attachment.bounds.size
+            } else if let img = attachment.image, img.size.width > 1, img.size.height > 1 {
+                rawSize = img.size
+            } else {
+                return
+            }
+            let scale = min(1.0, min(maxAttachW / rawSize.width, maxAttachH / rawSize.height))
+            if scale < 0.999 || attachment.bounds.size == .zero {
+                attachment.bounds = CGRect(
+                    x: 0,
+                    y: 0,
+                    width: max(24, (rawSize.width * scale).rounded()),
+                    height: max(24, (rawSize.height * scale).rounded())
+                )
+            }
+        }
+
+        let layoutManager = NSLayoutManager()
+        textStorage.addLayoutManager(layoutManager)
+
+        var containers: [NSTextContainer] = []
+        var lastGlyphIndex = 0
+        let totalGlyphs = layoutManager.numberOfGlyphs
+        let maxCountScan = max(maxPages, 120)
+        var measuredTotalPages = 0
+
+        while lastGlyphIndex < totalGlyphs && measuredTotalPages < maxCountScan {
+            let container = NSTextContainer(size: contentRect.size)
+            container.lineFragmentPadding = 0
+            layoutManager.addTextContainer(container)
+            let range = layoutManager.glyphRange(for: container)
+            if range.length == 0 { break }
+            measuredTotalPages += 1
+            if containers.count < maxPages {
+                containers.append(container)
+            }
+            lastGlyphIndex = NSMaxRange(range)
+        }
+
+        if containers.isEmpty {
+            let fallbackContainer = NSTextContainer(size: contentRect.size)
+            layoutManager.addTextContainer(fallbackContainer)
+            containers.append(fallbackContainer)
+            measuredTotalPages = 1
+        }
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.5
+        format.opaque = true
+
+        let footerAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 13, weight: .medium),
+            .foregroundColor: UIColor(white: 0.55, alpha: 1.0)
+        ]
+
+        var savedPages: [SavedCanvasPageFile] = []
+        savedPages.reserveCapacity(containers.count)
+        let displayTotalPages = max(containers.count, measuredTotalPages)
+        for (idx, container) in containers.enumerated() {
+            if Task.isCancelled { break }
+            autoreleasepool {
+                let glyphRange = layoutManager.glyphRange(for: container)
+                if glyphRange.length == 0 && idx > 0 { return }
+
+                let renderer = UIGraphicsImageRenderer(size: pageSize, format: format)
+                let pageImg = renderer.image { ctx in
+                    UIColor.white.setFill()
+                    ctx.fill(CGRect(origin: .zero, size: pageSize))
+                    if idx == 0 {
+                        UIColor.systemBlue.withAlphaComponent(0.16).setFill()
+                        ctx.fill(CGRect(x: marginX, y: 34, width: contentRect.width, height: 2))
+                    }
+                    layoutManager.drawBackground(forGlyphRange: glyphRange, at: contentRect.origin)
+                    layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: contentRect.origin)
+                    let footerText = "\(documentTitle)   ·   第 \(idx + 1) / \(displayTotalPages) 页"
+                    let footerSize = footerText.size(withAttributes: footerAttrs)
+                    let footerPt = CGPoint(
+                        x: (pageSize.width - footerSize.width) * 0.5,
+                        y: pageSize.height - 44
+                    )
+                    footerText.draw(at: footerPt, withAttributes: footerAttrs)
+                }
+                if let saved = saveRenderedPageImage(pageImg, into: mediaDir, jpegQuality: jpegQuality) {
+                    savedPages.append(saved)
+                }
+            }
+        }
+        return (savedPages, displayTotalPages)
+    }
+
     private static func buildCleanStyledDocument(title: String, body: String) -> NSAttributedString {
         let out = NSMutableAttributedString()
         let titlePara = NSMutableParagraphStyle()
@@ -403,15 +664,64 @@ enum DocumentCanvasImportService {
     // MARK: - Tier 3A: Verified WKWebView Snapshotter (Rejects Blank White Captures!)
 
     private static func renderViaVerifiedWebView(url: URL, pageWidth: CGFloat, maxPages: Int) async -> RenderedDocumentResult {
-        await withCheckedContinuation { continuation in
-            let helper = OffscreenDocumentSnapshotter(
-                fileURL: url,
-                pageWidth: pageWidth,
-                maxPages: maxPages
-            ) { result in
-                continuation.resume(returning: result)
+        final class HelperBox: @unchecked Sendable {
+            weak var helper: OffscreenDocumentSnapshotter?
+        }
+        let box = HelperBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let helper = OffscreenDocumentSnapshotter(
+                    fileURL: url,
+                    pageWidth: pageWidth,
+                    maxPages: maxPages,
+                    outputMediaDir: nil,
+                    jpegQuality: 0.90,
+                    onResult: { result in
+                        continuation.resume(returning: result)
+                    },
+                    onBatchResult: nil
+                )
+                box.helper = helper
+                helper.start()
             }
-            helper.start()
+        } onCancel: {
+            Task { @MainActor in
+                box.helper?.cancel()
+            }
+        }
+    }
+
+    private static func renderViaVerifiedWebViewBatch(
+        url: URL,
+        into mediaDir: URL,
+        pageWidth: CGFloat,
+        maxPages: Int,
+        jpegQuality: CGFloat
+    ) async -> PDFCanvasRenderBatch {
+        final class HelperBox: @unchecked Sendable {
+            weak var helper: OffscreenDocumentSnapshotter?
+        }
+        let box = HelperBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let helper = OffscreenDocumentSnapshotter(
+                    fileURL: url,
+                    pageWidth: pageWidth,
+                    maxPages: maxPages,
+                    outputMediaDir: mediaDir,
+                    jpegQuality: jpegQuality,
+                    onResult: nil,
+                    onBatchResult: { batch in
+                        continuation.resume(returning: batch)
+                    }
+                )
+                box.helper = helper
+                helper.start()
+            }
+        } onCancel: {
+            Task { @MainActor in
+                box.helper?.cancel()
+            }
         }
     }
 
@@ -495,7 +805,18 @@ private enum NativeDocxParser {
             relsMap = relParser.idToTarget
         }
 
-        let builder = DocxDocumentXMLParser()
+        // Parse word/styles.xml so localized/WPS heading styleIds (e.g. "a3" -> "heading 1" / outlineLvl 0) resolve cleanly
+        var styleHeadingLevels: [String: Int] = [:]
+        if let stylesEntry = entries["word/styles.xml"],
+           let stylesXML = ZipCentralDirectoryReader.extract(entry: stylesEntry, from: data) {
+            let stylesParser = DocxStylesXMLParser()
+            let xml = XMLParser(data: stylesXML)
+            xml.delegate = stylesParser
+            xml.parse()
+            styleHeadingLevels = stylesParser.styleIdToHeadingLevel
+        }
+
+        let builder = DocxDocumentXMLParser(styleHeadingLevels: styleHeadingLevels)
         let xmlParser = XMLParser(data: docXML)
         xmlParser.delegate = builder
         xmlParser.parse()
@@ -738,7 +1059,61 @@ private final class DocxRelsXMLParser: NSObject, XMLParserDelegate {
     }
 }
 
+private final class DocxStylesXMLParser: NSObject, XMLParserDelegate {
+    /// Maps styleId (lowercased) to heading level: 0 = Title, 1 = H1, 2 = H2, 3 = H3.
+    var styleIdToHeadingLevel: [String: Int] = [:]
+
+    private var currentStyleId: String? = nil
+    private var currentName: String = ""
+    private var currentOutlineLvl: Int? = nil
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        let local = elementName.components(separatedBy: ":").last ?? elementName
+        switch local {
+        case "style":
+            currentStyleId = (attributeDict["w:styleId"] ?? attributeDict["styleId"])?.lowercased()
+            currentName = ""
+            currentOutlineLvl = nil
+        case "name":
+            if currentStyleId != nil, let val = attributeDict["w:val"] ?? attributeDict["val"] {
+                currentName = val.lowercased()
+            }
+        case "outlineLvl":
+            if currentStyleId != nil, let raw = attributeDict["w:val"] ?? attributeDict["val"], let lvl = Int(raw) {
+                currentOutlineLvl = lvl
+            }
+        default:
+            break
+        }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        let local = elementName.components(separatedBy: ":").last ?? elementName
+        guard local == "style", let sid = currentStyleId else { return }
+        if currentName.contains("title") && !currentName.contains("subtitle") {
+            styleIdToHeadingLevel[sid] = 0
+        } else if let lvl = currentOutlineLvl, lvl >= 0 && lvl <= 2 {
+            styleIdToHeadingLevel[sid] = lvl + 1
+        } else if currentName.contains("heading 1") || currentName.contains("heading1") || currentName.contains("标题 1") || currentName.contains("标题1") {
+            styleIdToHeadingLevel[sid] = 1
+        } else if currentName.contains("heading 2") || currentName.contains("heading2") || currentName.contains("标题 2") || currentName.contains("标题2") {
+            styleIdToHeadingLevel[sid] = 2
+        } else if currentName.contains("heading 3") || currentName.contains("heading3") || currentName.contains("标题 3") || currentName.contains("标题3") {
+            styleIdToHeadingLevel[sid] = 3
+        }
+        currentStyleId = nil
+        currentName = ""
+        currentOutlineLvl = nil
+    }
+}
+
 private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
+    private let styleHeadingLevels: [String: Int]
+
+    init(styleHeadingLevels: [String: Int] = [:]) {
+        self.styleHeadingLevels = styleHeadingLevels
+        super.init()
+    }
     private struct RunPiece {
         var text: String
         var isBold: Bool
@@ -978,10 +1353,11 @@ private final class DocxDocumentXMLParser: NSObject, XMLParserDelegate {
             switch block {
             case .paragraph(let para):
                 let styleLower = para.styleName.lowercased()
-                let isTitle = styleLower.contains("title")
-                let isH1 = styleLower.contains("heading1") || styleLower == "1" || styleLower.contains("标题 1") || styleLower.contains("标题1")
-                let isH2 = styleLower.contains("heading2") || styleLower == "2" || styleLower.contains("标题 2") || styleLower.contains("标题2")
-                let isH3 = styleLower.contains("heading3") || styleLower == "3" || styleLower.contains("标题 3") || styleLower.contains("标题3")
+                let resolvedLevel = styleHeadingLevels[styleLower]
+                let isTitle = resolvedLevel == 0 || styleLower.contains("title")
+                let isH1 = resolvedLevel == 1 || styleLower.contains("heading1") || styleLower == "1" || styleLower.contains("标题 1") || styleLower.contains("标题1")
+                let isH2 = resolvedLevel == 2 || styleLower.contains("heading2") || styleLower == "2" || styleLower.contains("标题 2") || styleLower.contains("标题2")
+                let isH3 = resolvedLevel == 3 || styleLower.contains("heading3") || styleLower == "3" || styleLower.contains("标题 3") || styleLower.contains("标题3")
 
                 let defaultSize: CGFloat = isTitle ? 28 : (isH1 ? 24 : (isH2 ? 20 : (isH3 ? 18 : 16.5)))
                 let headingBold = isTitle || isH1 || isH2 || isH3
@@ -1204,26 +1580,44 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
     private let pageWidth: CGFloat
     private let pageHeight: CGFloat
     private let maxPages: Int
-    private let completion: (RenderedDocumentResult) -> Void
+    private let outputMediaDir: URL?
+    private let jpegQuality: CGFloat
+    private let onResult: ((RenderedDocumentResult) -> Void)?
+    private let onBatchResult: ((PDFCanvasRenderBatch) -> Void)?
 
     private var hostContainer: UIView?
     private var webView: WKWebView?
     private var timeoutWorkItem: DispatchWorkItem?
     private var finished = false
 
-    init(fileURL: URL, pageWidth: CGFloat, maxPages: Int, completion: @escaping (RenderedDocumentResult) -> Void) {
+    init(
+        fileURL: URL,
+        pageWidth: CGFloat,
+        maxPages: Int,
+        outputMediaDir: URL?,
+        jpegQuality: CGFloat,
+        onResult: ((RenderedDocumentResult) -> Void)?,
+        onBatchResult: ((PDFCanvasRenderBatch) -> Void)?
+    ) {
         self.fileURL = fileURL
         self.pageWidth = pageWidth
         self.pageHeight = (pageWidth * 1.414).rounded()
         self.maxPages = maxPages
-        self.completion = completion
+        self.outputMediaDir = outputMediaDir
+        self.jpegQuality = jpegQuality
+        self.onResult = onResult
+        self.onBatchResult = onBatchResult
         super.init()
+    }
+
+    func cancel() {
+        finishEmpty()
     }
 
     private func scheduleTimeout(seconds: TimeInterval) {
         timeoutWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            self?.finish(with: RenderedDocumentResult(pages: [], extractedText: "", totalPageCount: 0))
+            self?.finishEmpty()
         }
         timeoutWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
@@ -1263,6 +1657,23 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
         scheduleTimeout(seconds: 9.0)
     }
 
+    /// Block external network navigation during offline document snapshotting so embedded links/trackers never hang or leak data.
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        if url.isFileURL || url.scheme == "about" || url.scheme == "data" {
+            decisionHandler(.allow)
+        } else {
+            decisionHandler(.cancel)
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !finished else { return }
         // Renew deadline now that initial document load completed so multi-page snapshots are not prematurely aborted
@@ -1273,11 +1684,11 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        finish(with: RenderedDocumentResult(pages: [], extractedText: "", totalPageCount: 0))
+        finishEmpty()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        finish(with: RenderedDocumentResult(pages: [], extractedText: "", totalPageCount: 0))
+        finishEmpty()
     }
 
     private func waitForStableLayoutAndCapture() async {
@@ -1285,9 +1696,9 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
         var previousHeight: CGFloat = -1
         var stableTicks = 0
         for _ in 0..<12 {
-            if finished { return }
+            if finished || Task.isCancelled { return }
             try? await Task.sleep(nanoseconds: 200_000_000)
-            if finished { return }
+            if finished || Task.isCancelled { return }
             let jsHeight = (try? await wv.evaluateJavaScript("Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")) as? Double
             let measured = max(wv.scrollView.contentSize.height, CGFloat(jsHeight ?? 0))
             if measured > 40 && abs(measured - previousHeight) <= 2.0 {
@@ -1315,9 +1726,10 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
         wv.frame = CGRect(x: 0, y: 0, width: pageWidth, height: pageHeight)
 
         var images: [UIImage] = []
+        var savedFiles: [SavedCanvasPageFile] = []
         let maxScrollY = max(0, contentHeight - pageHeight)
         for idx in 0..<pageCount {
-            if finished { return }
+            if finished || Task.isCancelled { return }
             let logicalOffsetY = CGFloat(idx) * pageHeight
             let remainingHeight = max(120, min(pageHeight, contentHeight - logicalOffsetY))
             let clampedScrollY = min(logicalOffsetY, maxScrollY)
@@ -1327,22 +1739,30 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
             wv.scrollView.contentOffset = CGPoint(x: 0, y: clampedScrollY)
             try? await Task.sleep(nanoseconds: 180_000_000)
 
-            if finished { return }
+            if finished || Task.isCancelled { return }
             let snapConfig = WKSnapshotConfiguration()
             snapConfig.rect = CGRect(x: 0, y: cropStartY, width: pageWidth, height: cropHeight)
             snapConfig.snapshotWidth = NSNumber(value: Double(pageWidth * 1.5))
 
             if let image = try? await wv.takeSnapshot(configuration: snapConfig),
                !DocumentCanvasImportService.isImageVisiblyBlank(image) {
-                images.append(image)
+                if let mediaDir = outputMediaDir {
+                    if let saved = DocumentCanvasImportService.saveRenderedPageImage(image, into: mediaDir, jpegQuality: jpegQuality) {
+                        savedFiles.append(saved)
+                    }
+                } else {
+                    images.append(image)
+                }
             }
         }
-        finish(with: RenderedDocumentResult(pages: images, extractedText: extractedText, totalPageCount: totalPages))
+        if outputMediaDir != nil {
+            finish(withBatch: PDFCanvasRenderBatch(pages: savedFiles, extractedText: extractedText, totalPageCount: totalPages))
+        } else {
+            finish(with: RenderedDocumentResult(pages: images, extractedText: extractedText, totalPageCount: totalPages))
+        }
     }
 
-    private func finish(with result: RenderedDocumentResult) {
-        guard !finished else { return }
-        finished = true
+    private func cleanupViews() {
         timeoutWorkItem?.cancel()
         timeoutWorkItem = nil
         webView?.stopLoading()
@@ -1351,8 +1771,28 @@ private final class OffscreenDocumentSnapshotter: NSObject, WKNavigationDelegate
         hostContainer?.removeFromSuperview()
         webView = nil
         hostContainer = nil
-        let cb = completion
         Self.retainedHelpers.removeValue(forKey: id)
-        cb(result)
+    }
+
+    private func finishEmpty() {
+        if outputMediaDir != nil {
+            finish(withBatch: PDFCanvasRenderBatch(pages: [], extractedText: "", totalPageCount: 0))
+        } else {
+            finish(with: RenderedDocumentResult(pages: [], extractedText: "", totalPageCount: 0))
+        }
+    }
+
+    private func finish(with result: RenderedDocumentResult) {
+        guard !finished else { return }
+        finished = true
+        cleanupViews()
+        onResult?(result)
+    }
+
+    private func finish(withBatch batch: PDFCanvasRenderBatch) {
+        guard !finished else { return }
+        finished = true
+        cleanupViews()
+        onBatchResult?(batch)
     }
 }

@@ -1,5 +1,136 @@
 import SwiftUI
 import PencilKit
+import UIKit
+
+@MainActor
+private final class MarkdownEditorController: ObservableObject {
+    weak var textView: UITextView?
+    @Published var isBodyFocused = false
+
+    func insertAtCursor(_ snippet: String, fallback: () -> Void) {
+        guard let tv = textView else {
+            fallback()
+            return
+        }
+        // Use UITextInput.replace so the insertion joins the native undo stack (⌘Z works!)
+        if let selectedRange = tv.selectedTextRange {
+            tv.replace(selectedRange, withText: snippet)
+            tv.scrollRangeToVisible(tv.selectedRange)
+        } else {
+            fallback()
+        }
+    }
+
+    func scrollToLine(_ lineIndex: Int) {
+        guard let tv = textView, let content = tv.text else { return }
+        let nsText = content as NSString
+        var currentLine = 0
+        var offset = 0
+        let length = nsText.length
+        while currentLine < lineIndex && offset < length {
+            let lineRange = nsText.lineRange(for: NSRange(location: offset, length: 0))
+            offset = NSMaxRange(lineRange)
+            currentLine += 1
+        }
+        let targetRange = NSRange(location: min(offset, length), length: 0)
+        tv.selectedRange = targetRange
+        tv.scrollRangeToVisible(targetRange)
+    }
+
+    func resignFocus() {
+        textView?.resignFirstResponder()
+    }
+}
+
+/// IME-safe `UITextView` wrapper: never syncs back while `markedTextRange != nil` so Chinese Pinyin/Japanese
+/// composition never gets interrupted or drops candidate text, while preserving cursor position & native Undo.
+private struct IMEFriendlyMarkdownTextView: UIViewRepresentable {
+    @Binding var text: String
+    let controller: MarkdownEditorController
+    let onCommitEdit: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.delegate = context.coordinator
+        tv.backgroundColor = .clear
+        tv.alwaysBounceVertical = true
+        tv.keyboardDismissMode = .interactive
+        tv.allowsEditingTextAttributes = false
+        tv.autocorrectionType = .default
+        tv.textContainerInset = UIEdgeInsets(top: 12, left: 4, bottom: 48, right: 4)
+
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 7
+        tv.typingAttributes = [
+            .font: UIFont.systemFont(ofSize: 17),
+            .foregroundColor: UIColor.label,
+            .paragraphStyle: para
+        ]
+        tv.text = text
+        controller.textView = tv
+        return tv
+    }
+
+    func updateUIView(_ tv: UITextView, context: Context) {
+        context.coordinator.parent = self
+        controller.textView = tv
+        // Never overwrite while Chinese/Japanese IME composition is active!
+        guard tv.markedTextRange == nil else { return }
+        if tv.text != text {
+            let previousSelection = tv.selectedRange
+            context.coordinator.isProgrammaticUpdate = true
+            let para = NSMutableParagraphStyle()
+            para.lineSpacing = 7
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 17),
+                .foregroundColor: UIColor.label,
+                .paragraphStyle: para
+            ]
+            tv.attributedText = NSAttributedString(string: text, attributes: attrs)
+            tv.typingAttributes = attrs
+            let maxLoc = (tv.text as NSString).length
+            let clampedLoc = min(previousSelection.location, maxLoc)
+            let clampedLen = min(previousSelection.length, max(0, maxLoc - clampedLoc))
+            tv.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
+            context.coordinator.isProgrammaticUpdate = false
+        }
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: IMEFriendlyMarkdownTextView
+        var isProgrammaticUpdate = false
+
+        init(parent: IMEFriendlyMarkdownTextView) {
+            self.parent = parent
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            parent.controller.isBodyFocused = true
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            parent.controller.isBodyFocused = false
+            let latest = textView.text ?? ""
+            if parent.text != latest {
+                parent.text = latest
+                parent.onCommitEdit()
+            }
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            guard !isProgrammaticUpdate, textView.markedTextRange == nil else { return }
+            let latest = textView.text ?? ""
+            if parent.text != latest {
+                parent.text = latest
+                parent.onCommitEdit()
+            }
+        }
+    }
+}
 
 struct TextDocumentEditorView: View {
     @EnvironmentObject private var store: DraftStore
@@ -10,7 +141,9 @@ struct TextDocumentEditorView: View {
     @State private var title: String = ""
     @State private var markdown: String = ""
     @State private var cachedHeadings: [HeadingItem] = []
+    @State private var cachedPreviewBlocks: [MarkdownPreviewBlock] = []
     @State private var cachedCharacterCount: Int = 0
+    @State private var pendingPreviewScrollLine: Int? = nil
     @State private var saveDebounceTask: Task<Void, Never>? = nil
     @State private var showOutline = true
     @State private var isPreviewMode = false
@@ -24,7 +157,8 @@ struct TextDocumentEditorView: View {
     @State private var isExportingFile = false
     @State private var shareFile: ShareableFile?
     @State private var alertMessage: String?
-    @FocusState private var isEditorFocused: Bool
+    @FocusState private var isTitleFocused: Bool
+    @StateObject private var editorController = MarkdownEditorController()
 
     private var draft: Draft {
         store.draft(for: draftId) ?? Draft(id: draftId, kind: .document)
@@ -32,8 +166,16 @@ struct TextDocumentEditorView: View {
 
     private struct HeadingItem: Identifiable, Equatable {
         let id: String
+        let lineIndex: Int
         let level: Int
         let text: String
+    }
+
+    private struct MarkdownPreviewBlock: Identifiable, Equatable {
+        let id: String
+        let startLine: Int
+        let endLine: Int
+        let raw: String
     }
 
     private enum DocEditorTab: String, CaseIterable, Identifiable {
@@ -43,15 +185,23 @@ struct TextDocumentEditorView: View {
     }
 
     private static func parseHeadings(from text: String) -> [HeadingItem] {
-        text
-            .components(separatedBy: .newlines)
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        var inCodeFence = false
+        return normalized
+            .components(separatedBy: "\n")
             .enumerated()
             .compactMap { idx, line -> HeadingItem? in
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
-                guard trimmed.hasPrefix("#") else { return nil }
+                if trimmed.hasPrefix("```") {
+                    inCodeFence.toggle()
+                    return nil
+                }
+                guard !inCodeFence, trimmed.hasPrefix("#") else { return nil }
                 let level = trimmed.prefix(while: { $0 == "#" }).count
-                let headingText = trimmed.dropFirst(level).trimmingCharacters(in: .whitespaces)
-                return headingText.isEmpty ? nil : HeadingItem(id: "\(idx)-\(level)-\(headingText)", level: min(level, 4), text: headingText)
+                let rest = trimmed.dropFirst(level)
+                guard rest.first == " " || rest.first == "\t" else { return nil }
+                let headingText = rest.trimmingCharacters(in: .whitespaces)
+                return headingText.isEmpty ? nil : HeadingItem(id: "\(idx)-\(level)-\(headingText)", lineIndex: idx, level: min(level, 4), text: headingText)
             }
     }
 
@@ -85,39 +235,51 @@ struct TextDocumentEditorView: View {
                         }
 
                         if isPreviewMode {
-                            ScrollView {
-                                VStack(alignment: .leading, spacing: 14) {
-                                    Text(title.isEmpty ? "未命名文稿" : title)
-                                        .font(.largeTitle.bold())
-                                        .tracking(-0.6)
-                                        .padding(.bottom, 6)
+                            ScrollViewReader { scrollProxy in
+                                ScrollView {
+                                    VStack(alignment: .leading, spacing: 14) {
+                                        Text(title.isEmpty ? "未命名文稿" : title)
+                                            .font(.largeTitle.bold())
+                                            .tracking(-0.6)
+                                            .padding(.bottom, 6)
 
-                                    let blocks = Self.splitMarkdownPreviewBlocks(markdown)
-                                    ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                                        renderMarkdownBlock(block)
+                                        ForEach(cachedPreviewBlocks) { block in
+                                            renderMarkdownBlock(block)
+                                                .id("preview-line-\(block.startLine)")
+                                        }
                                     }
+                                    .frame(maxWidth: 780, alignment: .leading)
+                                    .padding(36)
+                                    .frame(maxWidth: .infinity)
                                 }
-                                .frame(maxWidth: 780, alignment: .leading)
-                                .padding(36)
-                                .frame(maxWidth: .infinity)
+                                .onChange(of: pendingPreviewScrollLine) { _, targetLine in
+                                    guard let targetLine else { return }
+                                    let anchorLine = cachedPreviewBlocks.first(where: { $0.startLine <= targetLine && targetLine <= $0.endLine })?.startLine ?? targetLine
+                                    withAnimation(.snappy) {
+                                        scrollProxy.scrollTo("preview-line-\(anchorLine)", anchor: .top)
+                                    }
+                                    pendingPreviewScrollLine = nil
+                                }
                             }
                         } else {
                             VStack(alignment: .leading, spacing: 0) {
                                 TextField("输入文稿标题...", text: $title)
                                     .font(.system(size: 30, weight: .bold))
                                     .textFieldStyle(.plain)
-                                    .focused($isEditorFocused)
+                                    .focused($isTitleFocused)
                                     .padding(.horizontal, 40)
                                     .padding(.top, 26)
                                     .padding(.bottom, 10)
                                     .onChange(of: title) { _, _ in schedulePersistChanges() }
 
-                                TextEditor(text: $markdown)
-                                    .font(.system(size: 17))
-                                    .lineSpacing(7)
-                                    .focused($isEditorFocused)
-                                    .padding(.horizontal, 36)
-                                    .onChange(of: markdown) { _, _ in schedulePersistChanges() }
+                                IMEFriendlyMarkdownTextView(
+                                    text: $markdown,
+                                    controller: editorController,
+                                    onCommitEdit: {
+                                        schedulePersistChanges()
+                                    }
+                                )
+                                .padding(.horizontal, 36)
                             }
                             .frame(maxWidth: 840)
                             .frame(maxWidth: .infinity)
@@ -170,24 +332,20 @@ struct TextDocumentEditorView: View {
                                         return "文稿标题：\(title)\n\n\(bodyPreview)"
                                     },
                                     onInsertTextToCanvas: { reply in
-                                        markdown += "\n\n" + reply
-                                        persistChangesNow()
+                                        insertSnippetAtCursor("\n\n" + reply)
                                     },
                                     onInsertStickyToCanvas: { reply in
                                         let quoted = reply
                                             .components(separatedBy: .newlines)
                                             .map { "> \($0)" }
                                             .joined(separator: "\n")
-                                        markdown += "\n\n" + quoted
-                                        persistChangesNow()
+                                        insertSnippetAtCursor("\n\n" + quoted)
                                     },
                                     onInsertMindMapToCanvas: { md in
-                                        markdown += "\n\n## AI 思维导图大纲\n" + md
-                                        persistChangesNow()
+                                        insertSnippetAtCursor("\n\n## AI 思维导图大纲\n" + md)
                                     },
                                     onInsertFormulaToCanvas: { formula in
-                                        markdown += "\n\n$$\n\(formula)\n$$\n"
-                                        persistChangesNow()
+                                        insertSnippetAtCursor("\n\n$$\n\(formula)\n$$\n")
                                     },
                                     onInsertTableToCanvas: { tableTitle, rows in
                                         guard !rows.isEmpty else { return }
@@ -200,17 +358,14 @@ struct TextDocumentEditorView: View {
                                                 lines.append("| " + Array(repeating: "---", count: colCount).joined(separator: " | ") + " |")
                                             }
                                         }
-                                        markdown += "\n\n" + lines.joined(separator: "\n")
-                                        persistChangesNow()
+                                        insertSnippetAtCursor("\n\n" + lines.joined(separator: "\n"))
                                     },
                                     onInsertStudyCardToCanvas: { card in
-                                        markdown += "\n\n## \(card.title)\n\n\(card.body)"
-                                        persistChangesNow()
+                                        insertSnippetAtCursor("\n\n## \(card.title)\n\n\(card.body)")
                                     },
                                     onInsertStudyCardsDeckToCanvas: { cards in
                                         let merged = cards.map { "## \($0.title)\n\n\($0.body)" }.joined(separator: "\n\n")
-                                        markdown += "\n\n" + merged
-                                        persistChangesNow()
+                                        insertSnippetAtCursor("\n\n" + merged)
                                     },
                                     onOpenAISettings: {
                                         showAISettings = true
@@ -234,10 +389,18 @@ struct TextDocumentEditorView: View {
             }
             .onChange(of: showAI) { _, visible in
                 if visible {
-                    isEditorFocused = false
+                    isTitleFocused = false
+                    editorController.resignFocus()
                     if !hasActivatedAI {
                         hasActivatedAI = true
                     }
+                }
+            }
+            .onChange(of: isPreviewMode) { _, preview in
+                if preview {
+                    isTitleFocused = false
+                    editorController.resignFocus()
+                    cachedPreviewBlocks = Self.splitMarkdownPreviewBlocks(markdown)
                 }
             }
         }
@@ -252,8 +415,10 @@ struct TextDocumentEditorView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .inactive || phase == .background {
+            if phase == .background {
                 persistChangesNow(flushSync: true)
+            } else if phase == .inactive {
+                persistChangesNow(flushSync: false)
             }
         }
         .onDisappear {
@@ -301,13 +466,25 @@ struct TextDocumentEditorView: View {
                     .padding(.horizontal, 16)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 6) {
                         ForEach(cachedHeadings) { h in
-                            Text(h.text)
-                                .font(h.level == 1 ? .subheadline.bold() : .caption)
-                                .foregroundStyle(h.level == 1 ? .primary : .secondary)
-                                .padding(.leading, CGFloat((h.level - 1) * 14))
-                                .lineLimit(2)
+                            Button {
+                                if isPreviewMode {
+                                    pendingPreviewScrollLine = h.lineIndex
+                                } else {
+                                    editorController.scrollToLine(h.lineIndex)
+                                }
+                            } label: {
+                                Text(h.text)
+                                    .font(h.level == 1 ? .subheadline.bold() : .caption)
+                                    .foregroundStyle(h.level == 1 ? .primary : .secondary)
+                                    .padding(.leading, CGFloat((h.level - 1) * 14))
+                                    .padding(.vertical, 4)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                    .lineLimit(2)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -414,17 +591,20 @@ struct TextDocumentEditorView: View {
     private var formattingBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
-                formatButton("H1 标题") { appendSnippet("\n# ") }
-                formatButton("H2 小节") { appendSnippet("\n## ") }
-                formatButton("待办清单") { appendSnippet("\n- [ ] ") }
-                formatButton("无序列表") { appendSnippet("\n- ") }
-                formatButton("引用块") { appendSnippet("\n> ") }
-                formatButton("代码块") { appendSnippet("\n```\n\n```\n") }
-                formatButton("表格") { appendSnippet("\n| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |\n") }
-                formatButton("公式块") { appendSnippet("\n$$\n\\frac{a}{b}\n$$\n") }
-                formatButton("分割线") { appendSnippet("\n---\n") }
-                if isEditorFocused {
-                    formatButton("收起键盘") { isEditorFocused = false }
+                formatButton("H1 标题") { insertSnippetAtCursor("\n# ") }
+                formatButton("H2 小节") { insertSnippetAtCursor("\n## ") }
+                formatButton("待办清单") { insertSnippetAtCursor("\n- [ ] ") }
+                formatButton("无序列表") { insertSnippetAtCursor("\n- ") }
+                formatButton("引用块") { insertSnippetAtCursor("\n> ") }
+                formatButton("代码块") { insertSnippetAtCursor("\n```\n\n```\n") }
+                formatButton("表格") { insertSnippetAtCursor("\n| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |\n") }
+                formatButton("公式块") { insertSnippetAtCursor("\n$$\n\\frac{a}{b}\n$$\n") }
+                formatButton("分割线") { insertSnippetAtCursor("\n---\n") }
+                if isTitleFocused || editorController.isBodyFocused {
+                    formatButton("收起键盘") {
+                        isTitleFocused = false
+                        editorController.resignFocus()
+                    }
                 }
             }
             .padding(.horizontal, 20)
@@ -477,26 +657,49 @@ struct TextDocumentEditorView: View {
         .background(Color(uiColor: .secondarySystemBackground))
     }
 
-    private static func splitMarkdownPreviewBlocks(_ source: String) -> [String] {
+    private static func isStandaloneBlockLine(_ trimmed: String) -> Bool {
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" { return true }
+        if trimmed.hasPrefix("#") {
+            let hashes = trimmed.prefix(while: { $0 == "#" }).count
+            if hashes >= 1 && hashes <= 4 {
+                let rest = trimmed.dropFirst(hashes)
+                if rest.first == " " || rest.first == "\t" { return true }
+            }
+        }
+        if trimmed.hasPrefix("![") && trimmed.contains("](") && trimmed.hasSuffix(")") {
+            return true
+        }
+        return false
+    }
+
+    private static func splitMarkdownPreviewBlocks(_ source: String) -> [MarkdownPreviewBlock] {
         let lines = source.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-        var blocks: [String] = []
+        var blocks: [MarkdownPreviewBlock] = []
         var buf: [String] = []
+        var bufStartLine = 0
         var inFence = false
         var inMath = false
 
-        func flush() {
+        func flush(endLine: Int) {
             let joined = buf.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !joined.isEmpty { blocks.append(joined) }
+            if !joined.isEmpty {
+                blocks.append(MarkdownPreviewBlock(
+                    id: "\(bufStartLine)-\(endLine)-\(blocks.count)",
+                    startLine: bufStartLine,
+                    endLine: max(bufStartLine, endLine),
+                    raw: joined
+                ))
+            }
             buf.removeAll()
         }
 
-        for line in lines {
+        for (lineIdx, line) in lines.enumerated() {
             let t = line.trimmingCharacters(in: .whitespaces)
             if inFence {
                 buf.append(line)
                 if t.hasPrefix("```") {
                     inFence = false
-                    flush()
+                    flush(endLine: lineIdx)
                 }
                 continue
             }
@@ -504,35 +707,74 @@ struct TextDocumentEditorView: View {
                 buf.append(line)
                 if t == "$$" || t.hasSuffix("$$") {
                     inMath = false
-                    flush()
+                    flush(endLine: lineIdx)
                 }
                 continue
             }
             if t.hasPrefix("```") {
-                flush()
+                flush(endLine: lineIdx - 1)
                 inFence = true
+                bufStartLine = lineIdx
                 buf.append(line)
                 continue
             }
             if t == "$$" || (t.hasPrefix("$$") && !t.dropFirst(2).contains("$$")) {
-                flush()
+                flush(endLine: lineIdx - 1)
                 inMath = true
+                bufStartLine = lineIdx
                 buf.append(line)
                 continue
             }
             if t.isEmpty {
-                flush()
+                flush(endLine: lineIdx - 1)
                 continue
+            }
+            if isStandaloneBlockLine(t) {
+                flush(endLine: lineIdx - 1)
+                bufStartLine = lineIdx
+                buf.append(line)
+                flush(endLine: lineIdx)
+                continue
+            }
+            if buf.isEmpty {
+                bufStartLine = lineIdx
             }
             buf.append(line)
         }
-        flush()
+        flush(endLine: max(0, lines.count - 1))
         return blocks
     }
 
+    private func toggleTodoLine(at lineIndex: Int) {
+        var lines = markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        guard lineIndex >= 0 && lineIndex < lines.count else { return }
+        let line = lines[lineIndex]
+        if let range = line.range(of: "- [ ] ") {
+            lines[lineIndex].replaceSubrange(range, with: "- [x] ")
+        } else if let range = line.range(of: "- [x] ") {
+            lines[lineIndex].replaceSubrange(range, with: "- [ ] ")
+        } else if let range = line.range(of: "- [X] ") {
+            lines[lineIndex].replaceSubrange(range, with: "- [ ] ")
+        } else {
+            return
+        }
+        markdown = lines.joined(separator: "\n")
+        persistChangesNow()
+    }
+
+    private func parseImageSyntax(_ trimmed: String) -> (alt: String, source: String)? {
+        guard trimmed.hasPrefix("!["),
+              let mid = trimmed.range(of: "]("),
+              trimmed.hasSuffix(")") else { return nil }
+        let alt = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 2)..<mid.lowerBound])
+        let src = String(trimmed[mid.upperBound..<trimmed.index(before: trimmed.endIndex)]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !src.isEmpty else { return nil }
+        return (alt, src)
+    }
+
     @ViewBuilder
-    private func renderMarkdownBlock(_ block: String) -> some View {
-        let trimmed = block.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func renderMarkdownBlock(_ block: MarkdownPreviewBlock) -> some View {
+        let trimmed = block.raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("```") {
             let lines = trimmed.components(separatedBy: "\n")
             let lang = String(lines.first?.dropFirst(3) ?? "").trimmingCharacters(in: .whitespaces)
@@ -555,7 +797,7 @@ struct TextDocumentEditorView: View {
             .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         } else if trimmed.hasPrefix("$$") && trimmed.hasSuffix("$$") && trimmed.count > 4 {
             let latex = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
-            ScrollView(.horizontal, showsIndicators: false) {
+            ScrollView(.horizontal, showsIndicators: true) {
                 NativeMathFormulaView(formula: latex, fontSize: 20, textColor: .primary)
                     .padding(.vertical, 6)
             }
@@ -565,6 +807,28 @@ struct TextDocumentEditorView: View {
             .background(Color.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         } else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
             Divider().padding(.vertical, 4)
+        } else if let imgSpec = parseImageSyntax(trimmed) {
+            let localFile = URL(fileURLWithPath: imgSpec.source).lastPathComponent
+            if let img = store.cachedMediaImage(named: localFile, maxPixelDimension: 1200) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxHeight: 420)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    if !imgSpec.alt.isEmpty {
+                        Text(imgSpec.alt)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                Label(imgSpec.alt.isEmpty ? imgSpec.source : imgSpec.alt, systemImage: "photo")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(10)
+                    .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+            }
         } else if let table = AIMarkdownTableExtractor.extract(from: trimmed), table.rows.count >= 2 {
             let headers = table.rows[0]
             let bodyRows = Array(table.rows.dropFirst())
@@ -600,6 +864,8 @@ struct TextDocumentEditorView: View {
             InlineMathRichTextView(text: String(trimmed.dropFirst(3)), fontSize: 22, baseWeight: .bold)
         } else if trimmed.hasPrefix("### ") {
             InlineMathRichTextView(text: String(trimmed.dropFirst(4)), fontSize: 18, baseWeight: .bold)
+        } else if trimmed.hasPrefix("#### ") {
+            InlineMathRichTextView(text: String(trimmed.dropFirst(5)), fontSize: 16.5, baseWeight: .semibold)
         } else if trimmed.hasPrefix("> ") {
             let quoteBody = trimmed
                 .components(separatedBy: "\n")
@@ -616,15 +882,39 @@ struct TextDocumentEditorView: View {
                 }
         } else if trimmed.hasPrefix("- [ ] ") || trimmed.hasPrefix("- [x] ") || trimmed.hasPrefix("- [X] ") {
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(trimmed.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                ForEach(Array(trimmed.components(separatedBy: "\n").enumerated()), id: \.offset) { offset, line in
                     let t = line.trimmingCharacters(in: .whitespaces)
                     let checked = t.hasPrefix("- [x] ") || t.hasPrefix("- [X] ")
-                    let text = (checked || t.hasPrefix("- [ ] ")) ? String(t.dropFirst(6)) : t
+                    let isTodo = checked || t.hasPrefix("- [ ] ")
+                    let text = isTodo ? String(t.dropFirst(6)) : t
+                    let absoluteLine = block.startLine + offset
                     HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: checked ? "checkmark.square.fill" : "square")
-                            .foregroundStyle(checked ? Color.accentColor : .secondary)
-                            .padding(.top, 2)
+                        Button {
+                            toggleTodoLine(at: absoluteLine)
+                        } label: {
+                            Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                .foregroundStyle(checked ? Color.accentColor : .secondary)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!isTodo)
                         InlineMathRichTextView(text: text, fontSize: 16, textColor: checked ? .secondary : .primary)
+                            .strikethrough(checked, color: .secondary)
+                            .padding(.top, 2)
+                    }
+                }
+            }
+        } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(trimmed.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                    let t = line.trimmingCharacters(in: .whitespaces)
+                    let body = (t.hasPrefix("- ") || t.hasPrefix("* ")) ? String(t.dropFirst(2)) : t
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("•")
+                            .font(.body.bold())
+                            .foregroundStyle(Color.accentColor)
+                        InlineMathRichTextView(text: body, fontSize: 16)
                     }
                 }
             }
@@ -633,14 +923,25 @@ struct TextDocumentEditorView: View {
         }
     }
 
-    private func appendSnippet(_ snippet: String) {
-        markdown += snippet
-        persistChangesNow()
+    private func insertSnippetAtCursor(_ snippet: String) {
+        if !isPreviewMode {
+            editorController.insertAtCursor(snippet) {
+                markdown += snippet
+                persistChangesNow()
+            }
+            schedulePersistChanges()
+        } else {
+            markdown += snippet
+            persistChangesNow()
+        }
     }
 
     private func refreshDocumentStats() {
         cachedHeadings = Self.parseHeadings(from: markdown)
         cachedCharacterCount = markdown.reduce(0) { $0 + ($1 == "\n" ? 0 : 1) }
+        if isPreviewMode {
+            cachedPreviewBlocks = Self.splitMarkdownPreviewBlocks(markdown)
+        }
     }
 
     private func schedulePersistChanges() {

@@ -24,15 +24,33 @@ struct RealisticPenGraphicView: View {
         )
     }
 
+    private var isHighLuminanceInk: Bool {
+        let ui = UIColor(accentColor)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        if ui.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return (0.299 * r + 0.587 * g + 0.114 * b) > 0.80
+        }
+        return false
+    }
+
     var body: some View {
         ZStack {
-            // Subtle colored optical glow behind the selected pen tip
+            // Zero-offscreen RadialGradient optical glow behind the selected pen tip (replaces costly .blur)
             if isSelected {
                 let glowColor = (tool == .eraser) ? Color(red: 0.96, green: 0.48, blue: 0.54) : accentColor
-                Ellipse()
-                    .fill(glowColor.opacity(colorScheme == .dark ? 0.34 : 0.24))
-                    .frame(width: 18 * sizeScale, height: 14 * sizeScale)
-                    .blur(radius: 5.5 * sizeScale)
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                glowColor.opacity(colorScheme == .dark ? 0.42 : 0.28),
+                                glowColor.opacity(0.0)
+                            ],
+                            center: .center,
+                            startRadius: 1 * sizeScale,
+                            endRadius: 16 * sizeScale
+                        )
+                    )
+                    .frame(width: 32 * sizeScale, height: 28 * sizeScale)
                     .offset(y: 12 * sizeScale)
                     .allowsHitTesting(false)
             }
@@ -55,6 +73,7 @@ struct RealisticPenGraphicView: View {
                         .symbolRenderingMode(.hierarchical)
                 }
             }
+            .drawingGroup(opaque: false)
         }
         .rotationEffect(.degrees(rotationDegrees))
         .shadow(
@@ -178,7 +197,7 @@ struct RealisticPenGraphicView: View {
                             .stroke(Color.black.opacity(0.12), lineWidth: 0.45)
                     )
 
-                // Precision ink nib tip
+                // Precision ink nib tip (subtle dark rim for white/light-yellow ink on light surfaces)
                 TriangleTipShape()
                     .fill(accentColor)
                     .overlay(
@@ -190,6 +209,10 @@ struct RealisticPenGraphicView: View {
                                     endPoint: .bottomTrailing
                                 )
                             )
+                    )
+                    .overlay(
+                        TriangleTipShape()
+                            .stroke(isHighLuminanceInk ? Color.black.opacity(0.28) : Color.clear, lineWidth: 0.55)
                     )
                     .frame(width: 5.2 * sizeScale, height: 4.8 * sizeScale)
             }
@@ -229,17 +252,17 @@ struct RealisticPenGraphicView: View {
                 }
             }
 
-            // Classic 3-facet hexagonal painted barrel
+            // Classic 3-facet hexagonal painted barrel (richer accent tint for clear color legibility)
             HStack(spacing: 0) {
                 // Left sunlit bevel
                 Rectangle()
                     .fill(Color(white: 0.84))
-                    .overlay(accentColor.opacity(0.20))
+                    .overlay(accentColor.opacity(0.36))
                     .frame(width: 4.1 * sizeScale, height: 21 * sizeScale)
                 // Center bright primary facet
                 Rectangle()
                     .fill(Color(white: 0.76))
-                    .overlay(accentColor.opacity(0.32))
+                    .overlay(accentColor.opacity(0.52))
                     .overlay(
                         LinearGradient(
                             colors: [Color.white.opacity(0.30), Color.clear],
@@ -251,7 +274,7 @@ struct RealisticPenGraphicView: View {
                 // Right shadow facet
                 Rectangle()
                     .fill(Color(white: 0.58))
-                    .overlay(accentColor.opacity(0.34))
+                    .overlay(accentColor.opacity(0.56))
                     .frame(width: 4.1 * sizeScale, height: 21 * sizeScale)
             }
             .overlay(alignment: .bottom) {
@@ -411,6 +434,10 @@ struct RealisticPenGraphicView: View {
                                 endPoint: .bottomTrailing
                             )
                         )
+                )
+                .overlay(
+                    ChiselTipShape()
+                        .stroke(isHighLuminanceInk ? Color.black.opacity(0.26) : Color.clear, lineWidth: 0.55)
                 )
                 .frame(width: 10.5 * sizeScale, height: 7.4 * sizeScale)
         }

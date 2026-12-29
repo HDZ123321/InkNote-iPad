@@ -5,6 +5,7 @@ struct PPTPresentationOverlayView: View {
     let slides: [DraftBookmark]
     @Binding var currentSlideIndex: Int
     let isLaserActive: Bool
+    var disableBareShortcuts: Bool = false
     let onGoToSlide: (Int) -> Void
     let onCaptureSlide: () -> Void
     let onToggleLaser: () -> Void
@@ -44,19 +45,35 @@ struct PPTPresentationOverlayView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.liquidGlassPress)
-                .keyboardShortcut(.leftArrow, modifiers: [])
                 .disabled(safeIndex <= 0)
                 .opacity(safeIndex <= 0 ? 0.35 : 1.0)
 
-                VStack(spacing: 1) {
-                    Text(slides[safeIndex].name)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                    Text("第 \(safeIndex + 1) / \(slides.count) 帧")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                Menu {
+                    ForEach(Array(slides.enumerated()), id: \.element.id) { idx, slide in
+                        Button {
+                            currentSlideIndex = idx
+                            onGoToSlide(idx)
+                        } label: {
+                            Label(
+                                "\(idx + 1). \(slide.name)",
+                                systemImage: idx == safeIndex ? "checkmark" : "rectangle.on.rectangle"
+                            )
+                        }
+                    }
+                } label: {
+                    VStack(spacing: 1) {
+                        Text(slides[safeIndex].name)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text("第 \(safeIndex + 1) / \(slides.count) 帧")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(minWidth: 72, maxWidth: 160)
+                    .contentShape(Rectangle())
                 }
-                .frame(minWidth: 72, maxWidth: 160)
+                .tint(.primary)
 
                 Button {
                     let next = min(slides.count - 1, safeIndex + 1)
@@ -69,7 +86,6 @@ struct PPTPresentationOverlayView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.liquidGlassPress)
-                .keyboardShortcut(.rightArrow, modifiers: [])
                 .disabled(safeIndex >= slides.count - 1)
                 .opacity(safeIndex >= slides.count - 1 ? 0.35 : 1.0)
 
@@ -109,5 +125,40 @@ struct PPTPresentationOverlayView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .liquidGlassPill(interactive: false)
+        .background {
+            if !disableBareShortcuts && !slides.isEmpty {
+                Group {
+                    Button("") {
+                        guard safeIndex > 0 else { return }
+                        currentSlideIndex = safeIndex - 1
+                        onGoToSlide(safeIndex - 1)
+                    }
+                    .keyboardShortcut(.leftArrow, modifiers: [])
+
+                    Button("") {
+                        guard safeIndex < slides.count - 1 else { return }
+                        currentSlideIndex = safeIndex + 1
+                        onGoToSlide(safeIndex + 1)
+                    }
+                    .keyboardShortcut(.rightArrow, modifiers: [])
+
+                    Button("") {
+                        guard safeIndex < slides.count - 1 else { return }
+                        currentSlideIndex = safeIndex + 1
+                        onGoToSlide(safeIndex + 1)
+                    }
+                    .keyboardShortcut(.space, modifiers: [])
+                }
+                .opacity(0.001)
+                .allowsHitTesting(false)
+            }
+        }
+        .onChange(of: slides.count) { _, newCount in
+            if newCount == 0 {
+                currentSlideIndex = 0
+            } else if currentSlideIndex >= newCount {
+                currentSlideIndex = newCount - 1
+            }
+        }
     }
 }

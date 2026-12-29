@@ -1,9 +1,30 @@
 import SwiftUI
 import WebKit
 
+@MainActor
+private final class WebCardBrowserController: ObservableObject {
+    weak var webView: WKWebView? = nil
+    @Published var canGoBack: Bool = false
+    @Published var canGoForward: Bool = false
+    @Published var estimatedProgress: Double = 0.0
+
+    func goBack() {
+        webView?.goBack()
+    }
+
+    func goForward() {
+        webView?.goForward()
+    }
+
+    func stopLoading() {
+        webView?.stopLoading()
+    }
+}
+
 private struct EmbeddedWKWebView: UIViewRepresentable {
     let urlString: String
     let reloadToken: Int
+    let browserController: WebCardBrowserController
     var onLoadingChanged: ((Bool) -> Void)? = nil
     var onErrorChanged: ((String?) -> Void)? = nil
     var onNavigated: ((String, String) -> Void)? = nil
@@ -13,8 +34,12 @@ private struct EmbeddedWKWebView: UIViewRepresentable {
         config.allowsInlineMediaPlayback = true
         let web = WKWebView(frame: .zero, configuration: config)
         web.isOpaque = true
+        // Prevent embedded pinch zoom from fighting the outer infinite canvas zoom
+        web.scrollView.pinchGestureRecognizer?.isEnabled = false
         web.navigationDelegate = context.coordinator
         web.uiDelegate = context.coordinator
+        browserController.webView = web
+        context.coordinator.observeWebView(web)
         context.coordinator.lastURL = urlString
         context.coordinator.lastToken = reloadToken
         loadRequest(into: web)
@@ -23,6 +48,7 @@ private struct EmbeddedWKWebView: UIViewRepresentable {
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.parent = self
+        browserController.webView = webView
         if context.coordinator.lastURL != urlString || context.coordinator.lastToken != reloadToken {
             context.coordinator.lastURL = urlString
             context.coordinator.lastToken = reloadToken
@@ -33,23 +59,46 @@ private struct EmbeddedWKWebView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.invalidateObservers()
         webView.stopLoading()
         webView.pauseAllMediaPlayback()
+        webView.closeAllMediaPresentations()
+        webView.configuration.userContentController.removeAllScriptMessageHandlers()
+        webView.configuration.userContentController.removeAllUserScripts()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
         webView.loadHTMLString("", baseURL: nil)
     }
 
-    private func loadRequest(into webView: WKWebView) {
-        var clean = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
+    private static func makeSafeHTTPURL(from raw: String) -> URL? {
+        var clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
         let lower = clean.lowercased()
         if !lower.hasPrefix("http://") && !lower.hasPrefix("https://") {
             clean = "https://" + clean
         }
-        guard let url = URL(string: clean),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else { return }
+        if let direct = URL(string: clean),
+           let scheme = direct.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            return direct
+        }
+        if let encoded = clean.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed),
+           let url = URL(string: encoded),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            return url
+        }
+        return nil
+    }
+
+    private func loadRequest(into webView: WKWebView) {
+        guard let url = Self.makeSafeHTTPURL(from: urlString) else {
+            DispatchQueue.main.async {
+                onLoadingChanged?(false)
+                onErrorChanged?("网址格式无效，请检查是否包含非法字符")
+            }
+            return
+        }
         webView.load(URLRequest(url: url))
     }
 
@@ -57,22 +106,57 @@ private struct EmbeddedWKWebView: UIViewRepresentable {
         var parent: EmbeddedWKWebView
         var lastURL: String = ""
         var lastToken: Int = -1
+        private var progressObs: NSKeyValueObservation? = nil
+        private var backObs: NSKeyValueObservation? = nil
+        private var fwdObs: NSKeyValueObservation? = nil
 
         init(parent: EmbeddedWKWebView) {
             self.parent = parent
         }
 
+        func observeWebView(_ webView: WKWebView) {
+            invalidateObservers()
+            progressObs = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] wv, _ in
+                let p = wv.estimatedProgress
+                Task { @MainActor [weak self] in
+                    self?.parent.browserController.estimatedProgress = p
+                }
+            }
+            backObs = webView.observe(\.canGoBack, options: [.new]) { [weak self] wv, _ in
+                let v = wv.canGoBack
+                Task { @MainActor [weak self] in
+                    self?.parent.browserController.canGoBack = v
+                }
+            }
+            fwdObs = webView.observe(\.canGoForward, options: [.new]) { [weak self] wv, _ in
+                let v = wv.canGoForward
+                Task { @MainActor [weak self] in
+                    self?.parent.browserController.canGoForward = v
+                }
+            }
+        }
+
+        func invalidateObservers() {
+            progressObs?.invalidate()
+            progressObs = nil
+            backObs?.invalidate()
+            backObs = nil
+            fwdObs?.invalidate()
+            fwdObs = nil
+        }
+
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            DispatchQueue.main.async {
-                self.parent.onErrorChanged?(nil)
-                self.parent.onLoadingChanged?(true)
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onErrorChanged?(nil)
+                self?.parent.onLoadingChanged?(true)
             }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             let finalURL = webView.url?.absoluteString ?? ""
             let pageTitle = webView.title ?? ""
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
                 self.parent.onLoadingChanged?(false)
                 self.parent.onErrorChanged?(nil)
                 if !finalURL.isEmpty && finalURL != "about:blank" {
@@ -85,19 +169,36 @@ private struct EmbeddedWKWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             let nsErr = error as NSError
             if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
-            DispatchQueue.main.async {
-                self.parent.onLoadingChanged?(false)
-                self.parent.onErrorChanged?(error.localizedDescription)
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onLoadingChanged?(false)
+                self?.parent.onErrorChanged?(error.localizedDescription)
             }
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             let nsErr = error as NSError
             if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
-            DispatchQueue.main.async {
-                self.parent.onLoadingChanged?(false)
-                self.parent.onErrorChanged?(error.localizedDescription)
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onLoadingChanged?(false)
+                self?.parent.onErrorChanged?(error.localizedDescription)
             }
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            DispatchQueue.main.async { [weak webView] in
+                webView?.reload()
+            }
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            if let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
+               !["http", "https", "about", "blob", "data"].contains(scheme) {
+                UIApplication.shared.open(url)
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
         }
 
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
@@ -131,6 +232,7 @@ struct CanvasWebCardView: View {
     @State private var reloadToken: Int = 0
     @State private var isLoadingWeb: Bool = false
     @State private var webLoadError: String? = nil
+    @StateObject private var browserController = WebCardBrowserController()
     @GestureState private var isDragGestureActive = false
 
     private let handlePad: CGFloat = 42
@@ -254,39 +356,52 @@ struct CanvasWebCardView: View {
             VStack(spacing: 0) {
                 webHeaderBar
                     .contentShape(Rectangle())
+                    .overlay {
+                        if isInteractive && !editingActive {
+                            let registry = hitTestRegistry
+                            CanvasWorldDragOverlay(
+                                worldViewProvider: { registry?.canvasWorldView },
+                                onBegan: { _ in
+                                    isDragging = true
+                                    dragOffset = .zero
+                                },
+                                onChanged: { startWorld, currentWorld in
+                                    isDragging = true
+                                    dragOffset = CGSize(width: currentWorld.x - startWorld.x, height: currentWorld.y - startWorld.y)
+                                },
+                                onEnded: { startWorld, finalWorld in
+                                    isDragging = false
+                                    let dx = Double(finalWorld.x - startWorld.x)
+                                    let dy = Double(finalWorld.y - startWorld.y)
+                                    if abs(dx) > 1.5 || abs(dy) > 1.5 {
+                                        var copy = item
+                                        copy.x += dx
+                                        copy.y += dy
+                                        onUpdate(copy)
+                                    }
+                                    if !isSelected { onSelect() }
+                                    dragOffset = .zero
+                                },
+                                onCancelled: {
+                                    isDragging = false
+                                    dragOffset = .zero
+                                }
+                            )
+                        }
+                    }
                     .onTapGesture(count: 2) {
                         guard isInteractive && !editingActive else { return }
                         onSelect()
                         urlDraft = item.urlString
                         isEditingURL = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isURLFocused = true }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            if isSelected && isEditingURL { isURLFocused = true }
+                        }
                     }
                     .onTapGesture(count: 1) {
                         guard isInteractive && !editingActive else { return }
                         withAnimation(InkMotion.popover) { onSelect() }
                     }
-                    .gesture(
-                        DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                            .updating($isDragGestureActive) { _, state, _ in
-                                state = true
-                            }
-                            .onChanged { val in
-                                guard isInteractive && !editingActive else { return }
-                                if !isSelected { onSelect() }
-                                isDragging = true
-                                dragOffset = val.translation
-                            }
-                            .onEnded { val in
-                                guard isInteractive && !editingActive else { return }
-                                isDragging = false
-                                var copy = item
-                                copy.x += Double(val.translation.width)
-                                copy.y += Double(val.translation.height)
-                                onUpdate(copy)
-                                dragOffset = .zero
-                            },
-                        including: editingActive ? .subviews : .all
-                    )
 
                 Divider()
 
@@ -294,9 +409,11 @@ struct CanvasWebCardView: View {
                     EmbeddedWKWebView(
                         urlString: item.urlString,
                         reloadToken: reloadToken,
+                        browserController: browserController,
                         onLoadingChanged: { isLoadingWeb = $0 },
                         onErrorChanged: { webLoadError = $0 },
                         onNavigated: { finalURL, pageTitle in
+                            guard !isEditingURL else { return }
                             if finalURL != item.urlString || (!pageTitle.isEmpty && item.title.isEmpty) {
                                 var copy = item
                                 copy.urlString = finalURL
@@ -307,9 +424,9 @@ struct CanvasWebCardView: View {
                     )
                     .allowsHitTesting(isInteractive && isSelected && !isTransforming)
 
-                    if isLoadingWeb {
+                    if isLoadingWeb || (browserController.estimatedProgress > 0.01 && browserController.estimatedProgress < 0.99) {
                         VStack {
-                            ProgressView()
+                            ProgressView(value: max(0.08, browserController.estimatedProgress), total: 1.0)
                                 .progressViewStyle(.linear)
                                 .tint(Color.accentColor)
                             Spacer()
@@ -341,30 +458,37 @@ struct CanvasWebCardView: View {
                         .background(Color(uiColor: .systemBackground).opacity(0.94))
                     }
 
-                    if isInteractive && !isSelected {
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                withAnimation(InkMotion.popover) { onSelect() }
+                    // Keep drag overlay stably mounted so unselected dragging NEVER cancels/snaps back on first frame!
+                    let registry = hitTestRegistry
+                    CanvasWorldDragOverlay(
+                        worldViewProvider: { registry?.canvasWorldView },
+                        onBegan: { _ in
+                            isDragging = true
+                            dragOffset = .zero
+                        },
+                        onChanged: { startWorld, currentWorld in
+                            isDragging = true
+                            dragOffset = CGSize(width: currentWorld.x - startWorld.x, height: currentWorld.y - startWorld.y)
+                        },
+                        onEnded: { startWorld, finalWorld in
+                            isDragging = false
+                            let dx = Double(finalWorld.x - startWorld.x)
+                            let dy = Double(finalWorld.y - startWorld.y)
+                            if abs(dx) > 1.5 || abs(dy) > 1.5 {
+                                var copy = item
+                                copy.x += dx
+                                copy.y += dy
+                                onUpdate(copy)
                             }
-                            .gesture(
-                                DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                                    .updating($isDragGestureActive) { _, state, _ in state = true }
-                                    .onChanged { val in
-                                        onSelect()
-                                        isDragging = true
-                                        dragOffset = val.translation
-                                    }
-                                    .onEnded { val in
-                                        isDragging = false
-                                        var copy = item
-                                        copy.x += Double(val.translation.width)
-                                        copy.y += Double(val.translation.height)
-                                        onUpdate(copy)
-                                        dragOffset = .zero
-                                    }
-                            )
-                    }
+                            onSelect()
+                            dragOffset = .zero
+                        },
+                        onCancelled: {
+                            isDragging = false
+                            dragOffset = .zero
+                        }
+                    )
+                    .allowsHitTesting(isInteractive && !isSelected)
                 }
             }
             .frame(width: effectiveW, height: effectiveH)
@@ -397,24 +521,48 @@ struct CanvasWebCardView: View {
             let offsetY = -(effectiveH * 0.5 + 24 + 16 * barScale)
 
             HStack(spacing: 2) {
+                ProdraftsToolbarIconButton(icon: "chevron.backward") {
+                    browserController.goBack()
+                }
+                .disabled(!browserController.canGoBack)
+                .opacity(browserController.canGoBack ? 1 : 0.35)
+                .help("后退")
+
+                ProdraftsToolbarIconButton(icon: "chevron.forward") {
+                    browserController.goForward()
+                }
+                .disabled(!browserController.canGoForward)
+                .opacity(browserController.canGoForward ? 1 : 0.35)
+                .help("前进")
+
                 ProdraftsToolbarIconButton(icon: isEditingURL ? "checkmark.circle.fill" : "pencil", isActive: isEditingURL) {
                     if isEditingURL {
                         commitAndLoadURL()
                     } else {
                         urlDraft = item.urlString
                         isEditingURL = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isURLFocused = true }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            if isSelected && isEditingURL { isURLFocused = true }
+                        }
                     }
                 }
                 .help("编辑网址")
 
-                ProdraftsToolbarIconButton(icon: "arrow.clockwise") {
-                    webLoadError = nil
-                    reloadToken += 1
+                ProdraftsToolbarIconButton(icon: isLoadingWeb ? "xmark" : "arrow.clockwise") {
+                    if isLoadingWeb {
+                        browserController.stopLoading()
+                        isLoadingWeb = false
+                    } else {
+                        webLoadError = nil
+                        reloadToken += 1
+                    }
                 }
-                .help("刷新网页")
+                .help(isLoadingWeb ? "停止加载" : "刷新网页")
 
-                if let openURL = URL(string: normalizedURLString(item.urlString)) {
+                if let encoded = normalizedURLString(item.urlString).addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed),
+                   let openURL = URL(string: encoded),
+                   let scheme = openURL.scheme?.lowercased(),
+                   scheme == "http" || scheme == "https" {
                     ProdraftsToolbarIconButton(icon: "safari") {
                         UIApplication.shared.open(openURL)
                     }

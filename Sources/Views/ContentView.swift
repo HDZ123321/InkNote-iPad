@@ -335,7 +335,7 @@ struct ContentView: View {
                         ) {
                             let created = store.createDraft(kind: .infinite, title: file.displayName)
                             activeDraftId = created.id
-                            performPaste(file: file, into: created.id, asCard: false, useActiveViewport: false)
+                            performPaste(file: file, into: created.id, asCard: false, useActiveViewport: false, createdDraftToCleanupOnFailure: created.id)
                         }
                     }
 
@@ -412,14 +412,18 @@ struct ContentView: View {
         .buttonStyle(.tactile(0.97))
     }
 
-    private func performPaste(file: IncomingSharedFile, into draftId: UUID, asCard: Bool, useActiveViewport: Bool) {
+    private func performPaste(
+        file: IncomingSharedFile,
+        into draftId: UUID,
+        asCard: Bool,
+        useActiveViewport: Bool,
+        createdDraftToCleanupOnFailure: UUID? = nil
+    ) {
         isProcessingIncoming = true
         let chosenDirection = incomingLayoutDirection
-        if file.isPDF || file.isOfficeOrRichDoc {
+        if (file.isPDF || file.isOfficeOrRichDoc) && incomingRememberLayoutDefault {
             store.settings.scanLayoutDirection = chosenDirection
-            if incomingRememberLayoutDefault {
-                store.settings.askImportLayoutDirection = false
-            }
+            store.settings.askImportLayoutDirection = false
             store.saveSettings()
         }
         let pasteCenter: CGPoint? = useActiveViewport ? store.activeViewportCenter : nil
@@ -433,8 +437,13 @@ struct ContentView: View {
             )
             await MainActor.run {
                 isProcessingIncoming = false
+                let failed = msg.hasPrefix("无法") || msg.hasPrefix("未找到") || msg.hasPrefix("目标画布已")
+                if failed, let createdId = createdDraftToCleanupOnFailure {
+                    if activeDraftId == createdId { activeDraftId = nil }
+                    store.permanentlyDeleteDraft(draftId: createdId)
+                }
                 store.dismissPendingIncomingFile(deleteStagedFile: true)
-                showToast(msg)
+                showToast(msg, isError: failed)
             }
         }
     }

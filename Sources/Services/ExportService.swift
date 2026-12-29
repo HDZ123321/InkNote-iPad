@@ -116,8 +116,13 @@ enum ExportService {
                 }.joined(separator: "\n"))
             }
 
+            if !draft.pdfExtractedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sections.append("## PDF 原文文本")
+                sections.append(draft.pdfExtractedText)
+            }
+
             if !draft.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                sections.append("## 手写 / PDF 文本")
+                sections.append("## 手写识别文本")
                 sections.append(draft.recognizedText)
             }
 
@@ -156,7 +161,7 @@ enum ExportService {
         }
         let bodyText = draft.documentMarkdown
         if !bodyText.isEmpty {
-            combined.append(NSAttributedString(string: bodyText, attributes: bodyAttrs))
+            combined.append(styledMarkdownAttributedString(bodyText, baseBodyAttrs: bodyAttrs))
         } else if combined.length == 0 {
             combined.append(NSAttributedString(string: " ", attributes: bodyAttrs))
         }
@@ -198,6 +203,227 @@ enum ExportService {
         }
 
         return url
+    }
+
+    private static func styledMarkdownAttributedString(
+        _ markdown: String,
+        baseBodyAttrs: [NSAttributedString.Key: Any]
+    ) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var inCodeBlock = false
+
+        let codePara = NSMutableParagraphStyle()
+        codePara.lineSpacing = 3
+        codePara.headIndent = 14
+        codePara.firstLineHeadIndent = 14
+        let codeAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedSystemFont(ofSize: 11.5, weight: .regular),
+            .foregroundColor: UIColor(white: 0.22, alpha: 1.0),
+            .backgroundColor: UIColor(white: 0.95, alpha: 1.0),
+            .paragraphStyle: codePara
+        ]
+
+        let quotePara = NSMutableParagraphStyle()
+        quotePara.lineSpacing = 5
+        quotePara.headIndent = 18
+        quotePara.firstLineHeadIndent = 14
+        quotePara.paragraphSpacing = 6
+        let quoteAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.italicSystemFont(ofSize: 13),
+            .foregroundColor: UIColor(white: 0.34, alpha: 1.0),
+            .paragraphStyle: quotePara
+        ]
+
+        for (idx, rawLine) in lines.enumerated() {
+            let suffix = (idx < lines.count - 1) ? "\n" : ""
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+
+            if trimmed.hasPrefix("```") {
+                inCodeBlock.toggle()
+                continue
+            }
+            if inCodeBlock {
+                out.append(NSAttributedString(string: rawLine + suffix, attributes: codeAttrs))
+                continue
+            }
+
+            if trimmed.isEmpty {
+                out.append(NSAttributedString(string: "\n", attributes: baseBodyAttrs))
+                continue
+            }
+
+            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+                let rulePara = NSMutableParagraphStyle()
+                rulePara.paragraphSpacingBefore = 6
+                rulePara.paragraphSpacing = 8
+                let ruleAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 10),
+                    .foregroundColor: UIColor(white: 0.72, alpha: 1.0),
+                    .paragraphStyle: rulePara
+                ]
+                out.append(NSAttributedString(string: "────────────────────────────────────────" + suffix, attributes: ruleAttrs))
+                continue
+            }
+
+            // Headings (# to ####)
+            if trimmed.hasPrefix("#") {
+                let hashes = trimmed.prefix { $0 == "#" }
+                let level = min(4, hashes.count)
+                let rest = trimmed.dropFirst(hashes.count)
+                if rest.first == " " || rest.first == "\t" {
+                    let headingText = rest.trimmingCharacters(in: .whitespaces)
+                    let sizes: [CGFloat] = [19, 16.5, 15, 14]
+                    let para = NSMutableParagraphStyle()
+                    para.paragraphSpacingBefore = level == 1 ? 12 : 8
+                    para.paragraphSpacing = 6
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.systemFont(ofSize: sizes[level - 1], weight: .bold),
+                        .foregroundColor: UIColor.black,
+                        .paragraphStyle: para
+                    ]
+                    out.append(styledInlineMarkdown(headingText, baseFont: UIFont.systemFont(ofSize: sizes[level - 1], weight: .bold), baseAttrs: attrs))
+                    out.append(NSAttributedString(string: suffix, attributes: attrs))
+                    continue
+                }
+            }
+
+            // Blockquote
+            if trimmed.hasPrefix(">") {
+                let content = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+                out.append(NSAttributedString(string: "│ ", attributes: quoteAttrs))
+                out.append(styledInlineMarkdown(content, baseFont: UIFont.italicSystemFont(ofSize: 13), baseAttrs: quoteAttrs))
+                out.append(NSAttributedString(string: suffix, attributes: quoteAttrs))
+                continue
+            }
+
+            // Task list & unordered list
+            let leadingSpaces = rawLine.prefix { $0 == " " || $0 == "\t" }.count
+            let indentPt = CGFloat(min(4, leadingSpaces / 2)) * 14
+            if trimmed.hasPrefix("- [x] ") || trimmed.hasPrefix("- [X] ") || trimmed.hasPrefix("* [x] ") || trimmed.hasPrefix("* [X] ") {
+                let content = String(trimmed.dropFirst(6))
+                let listPara = NSMutableParagraphStyle()
+                listPara.lineSpacing = 5
+                listPara.firstLineHeadIndent = 10 + indentPt
+                listPara.headIndent = 24 + indentPt
+                listPara.paragraphSpacing = 4
+                var attrs = baseBodyAttrs
+                attrs[.paragraphStyle] = listPara
+                out.append(NSAttributedString(string: "☑ ", attributes: attrs))
+                out.append(styledInlineMarkdown(content, baseFont: UIFont.systemFont(ofSize: 13.5), baseAttrs: attrs))
+                out.append(NSAttributedString(string: suffix, attributes: attrs))
+                continue
+            } else if trimmed.hasPrefix("- [ ] ") || trimmed.hasPrefix("* [ ] ") {
+                let content = String(trimmed.dropFirst(6))
+                let listPara = NSMutableParagraphStyle()
+                listPara.lineSpacing = 5
+                listPara.firstLineHeadIndent = 10 + indentPt
+                listPara.headIndent = 24 + indentPt
+                listPara.paragraphSpacing = 4
+                var attrs = baseBodyAttrs
+                attrs[.paragraphStyle] = listPara
+                out.append(NSAttributedString(string: "☐ ", attributes: attrs))
+                out.append(styledInlineMarkdown(content, baseFont: UIFont.systemFont(ofSize: 13.5), baseAttrs: attrs))
+                out.append(NSAttributedString(string: suffix, attributes: attrs))
+                continue
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                let content = String(trimmed.dropFirst(2))
+                let listPara = NSMutableParagraphStyle()
+                listPara.lineSpacing = 5
+                listPara.firstLineHeadIndent = 10 + indentPt
+                listPara.headIndent = 22 + indentPt
+                listPara.paragraphSpacing = 4
+                var attrs = baseBodyAttrs
+                attrs[.paragraphStyle] = listPara
+                out.append(NSAttributedString(string: "• ", attributes: attrs))
+                out.append(styledInlineMarkdown(content, baseFont: UIFont.systemFont(ofSize: 13.5), baseAttrs: attrs))
+                out.append(NSAttributedString(string: suffix, attributes: attrs))
+                continue
+            }
+
+            // Standard paragraph with inline Markdown (**bold**, *italic*, `code`)
+            let para = NSMutableParagraphStyle()
+            para.lineSpacing = 6
+            para.paragraphSpacing = 4
+            var attrs = baseBodyAttrs
+            attrs[.paragraphStyle] = para
+            out.append(styledInlineMarkdown(rawLine, baseFont: UIFont.systemFont(ofSize: 13.5), baseAttrs: attrs))
+            out.append(NSAttributedString(string: suffix, attributes: attrs))
+        }
+        return out
+    }
+
+    private static func styledInlineMarkdown(
+        _ line: String,
+        baseFont: UIFont,
+        baseAttrs: [NSAttributedString.Key: Any]
+    ) -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        let chars = Array(line)
+        let n = chars.count
+        var i = 0
+        var plainBuf = ""
+
+        func flushPlain() {
+            if !plainBuf.isEmpty {
+                result.append(NSAttributedString(string: plainBuf, attributes: baseAttrs))
+                plainBuf = ""
+            }
+        }
+
+        let boldFont = UIFont.systemFont(ofSize: baseFont.pointSize, weight: .bold)
+        let italicFont = UIFont.italicSystemFont(ofSize: baseFont.pointSize)
+        let codeFont = UIFont.monospacedSystemFont(ofSize: max(11, baseFont.pointSize - 1), weight: .regular)
+
+        while i < n {
+            // Inline code `...`
+            if chars[i] == "`" {
+                if let end = ((i + 1)..<n).first(where: { chars[$0] == "`" }), end > i + 1 {
+                    flushPlain()
+                    var attrs = baseAttrs
+                    attrs[.font] = codeFont
+                    attrs[.backgroundColor] = UIColor(white: 0.94, alpha: 1.0)
+                    result.append(NSAttributedString(string: String(chars[(i + 1)..<end]), attributes: attrs))
+                    i = end + 1
+                    continue
+                }
+            }
+            // Bold **...**
+            if i + 1 < n && chars[i] == "*" && chars[i + 1] == "*" {
+                var end: Int? = nil
+                var j = i + 2
+                while j + 1 < n {
+                    if chars[j] == "*" && chars[j + 1] == "*" {
+                        end = j
+                        break
+                    }
+                    j += 1
+                }
+                if let end, end > i + 2 {
+                    flushPlain()
+                    var attrs = baseAttrs
+                    attrs[.font] = boldFont
+                    result.append(NSAttributedString(string: String(chars[(i + 2)..<end]), attributes: attrs))
+                    i = end + 2
+                    continue
+                }
+            }
+            // Italic *...*
+            if chars[i] == "*" {
+                if let end = ((i + 1)..<n).first(where: { chars[$0] == "*" }), end > i + 1 {
+                    flushPlain()
+                    var attrs = baseAttrs
+                    attrs[.font] = italicFont
+                    result.append(NSAttributedString(string: String(chars[(i + 1)..<end]), attributes: attrs))
+                    i = end + 1
+                    continue
+                }
+            }
+            plainBuf.append(chars[i])
+            i += 1
+        }
+        flushPlain()
+        return result
     }
 
     private static func renderMindMapMarkdown(node: MindMapNode, level: Int) -> String {
@@ -264,17 +490,16 @@ enum ExportService {
         let title: String
         let rect: CGRect
         let depth: Int
+        let growsLeft: Bool
         let children: [PDFMindMapBox]
     }
 
-    private static func layoutMindMapSubtree(
-        node: MindMapNode,
-        depth: Int,
-        x: CGFloat,
-        startY: CGFloat
-    ) -> (box: PDFMindMapBox, totalHeight: CGFloat, maxX: CGFloat) {
+    private static func measureMindMapBoxSize(node: MindMapNode, depth: Int) -> (title: String, size: CGSize) {
         let font = UIFont.systemFont(ofSize: depth == 0 ? 16 : (depth == 1 ? 14 : 13), weight: depth == 0 ? .bold : .semibold)
-        let titleText = node.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "节点" : node.title
+        var titleText = node.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "节点" : node.title
+        if node.isCollapsed && !node.children.isEmpty {
+            titleText += " (+\(node.children.count))"
+        }
         let measured = (titleText as NSString).boundingRect(
             with: CGSize(width: 220, height: 120),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
@@ -283,28 +508,121 @@ enum ExportService {
         )
         let boxW = max(92, min(244, ceil(measured.width) + 26))
         let boxH = max(34, ceil(measured.height) + 16)
+        return (titleText, CGSize(width: boxW, height: boxH))
+    }
 
-        guard !node.children.isEmpty else {
-            let rect = CGRect(x: x, y: startY, width: boxW, height: boxH)
-            return (PDFMindMapBox(title: titleText, rect: rect, depth: depth, children: []), boxH, rect.maxX)
+    private static func layoutMindMapDirectionalSubtree(
+        node: MindMapNode,
+        depth: Int,
+        anchorX: CGFloat,
+        startY: CGFloat,
+        growsLeft: Bool
+    ) -> (box: PDFMindMapBox, totalHeight: CGFloat, minX: CGFloat, maxX: CGFloat) {
+        let measured = measureMindMapBoxSize(node: node, depth: depth)
+        let boxW = measured.size.width
+        let boxH = measured.size.height
+        let boxX = growsLeft ? (anchorX - boxW) : anchorX
+
+        guard !node.isCollapsed && !node.children.isEmpty else {
+            let rect = CGRect(x: boxX, y: startY, width: boxW, height: boxH)
+            return (PDFMindMapBox(title: measured.title, rect: rect, depth: depth, growsLeft: growsLeft, children: []), boxH, rect.minX, rect.maxX)
         }
 
         let hGap: CGFloat = 46
         let vGap: CGFloat = 14
         var childY = startY
         var childBoxes: [PDFMindMapBox] = []
-        var maxRight = x + boxW
+        var minLeft = boxX
+        var maxRight = boxX + boxW
+        let childAnchorX = growsLeft ? (boxX - hGap) : (boxX + boxW + hGap)
 
         for child in node.children {
-            let sub = layoutMindMapSubtree(node: child, depth: depth + 1, x: x + boxW + hGap, startY: childY)
+            let sub = layoutMindMapDirectionalSubtree(
+                node: child,
+                depth: depth + 1,
+                anchorX: childAnchorX,
+                startY: childY,
+                growsLeft: growsLeft
+            )
             childBoxes.append(sub.box)
             childY += sub.totalHeight + vGap
+            minLeft = min(minLeft, sub.minX)
             maxRight = max(maxRight, sub.maxX)
         }
         let childrenSpan = max(boxH, childY - startY - vGap)
         let selfY = startY + (childrenSpan - boxH) * 0.5
-        let rect = CGRect(x: x, y: selfY, width: boxW, height: boxH)
-        return (PDFMindMapBox(title: titleText, rect: rect, depth: depth, children: childBoxes), childrenSpan, maxRight)
+        let rect = CGRect(x: boxX, y: selfY, width: boxW, height: boxH)
+        return (PDFMindMapBox(title: measured.title, rect: rect, depth: depth, growsLeft: growsLeft, children: childBoxes), childrenSpan, minLeft, maxRight)
+    }
+
+    private static func shiftMindMapBox(_ box: PDFMindMapBox, dy: CGFloat) -> PDFMindMapBox {
+        guard abs(dy) > 0.01 else { return box }
+        return PDFMindMapBox(
+            title: box.title,
+            rect: box.rect.offsetBy(dx: 0, dy: dy),
+            depth: box.depth,
+            growsLeft: box.growsLeft,
+            children: box.children.map { shiftMindMapBox($0, dy: dy) }
+        )
+    }
+
+    private static func layoutMindMapRoot(
+        node: MindMapNode,
+        rootX: CGFloat,
+        rootY: CGFloat
+    ) -> (box: PDFMindMapBox, bounds: CGRect) {
+        let measured = measureMindMapBoxSize(node: node, depth: 0)
+        let boxW = measured.size.width
+        let boxH = measured.size.height
+
+        guard !node.isCollapsed && !node.children.isEmpty else {
+            let rect = CGRect(x: rootX, y: rootY, width: boxW, height: boxH)
+            return (PDFMindMapBox(title: measured.title, rect: rect, depth: 0, growsLeft: false, children: []), rect)
+        }
+
+        let hGap: CGFloat = 46
+        let vGap: CGFloat = 14
+        let rightChildren = node.children.filter { $0.side != "left" }
+        let leftChildren = node.children.filter { $0.side == "left" }
+
+        var rightBoxes: [PDFMindMapBox] = []
+        var rightY = rootY
+        var maxRight = rootX + boxW
+        for child in rightChildren {
+            let sub = layoutMindMapDirectionalSubtree(node: child, depth: 1, anchorX: rootX + boxW + hGap, startY: rightY, growsLeft: false)
+            rightBoxes.append(sub.box)
+            rightY += sub.totalHeight + vGap
+            maxRight = max(maxRight, sub.maxX)
+        }
+        let rightSpan = rightChildren.isEmpty ? boxH : max(boxH, rightY - rootY - vGap)
+
+        var leftBoxes: [PDFMindMapBox] = []
+        var leftY = rootY
+        var minLeft = rootX
+        for child in leftChildren {
+            let sub = layoutMindMapDirectionalSubtree(node: child, depth: 1, anchorX: rootX - hGap, startY: leftY, growsLeft: true)
+            leftBoxes.append(sub.box)
+            leftY += sub.totalHeight + vGap
+            minLeft = min(minLeft, sub.minX)
+        }
+        let leftSpan = leftChildren.isEmpty ? boxH : max(boxH, leftY - rootY - vGap)
+
+        let totalSpan = max(boxH, rightSpan, leftSpan)
+        let rightOffset = (totalSpan - rightSpan) * 0.5
+        let leftOffset = (totalSpan - leftSpan) * 0.5
+        let alignedRight = rightBoxes.map { shiftMindMapBox($0, dy: rightOffset) }
+        let alignedLeft = leftBoxes.map { shiftMindMapBox($0, dy: leftOffset) }
+
+        let selfRect = CGRect(x: rootX, y: rootY + (totalSpan - boxH) * 0.5, width: boxW, height: boxH)
+        let rootBox = PDFMindMapBox(
+            title: measured.title,
+            rect: selfRect,
+            depth: 0,
+            growsLeft: false,
+            children: alignedLeft + alignedRight
+        )
+        let fullBounds = CGRect(x: minLeft, y: rootY, width: max(boxW, maxRight - minLeft), height: totalSpan)
+        return (rootBox, fullBounds)
     }
 
     private static func drawMindMapTree(
@@ -315,8 +633,8 @@ enum ExportService {
     ) {
         let lineColor = accent.withAlphaComponent(0.55)
         for child in box.children {
-            let start = CGPoint(x: box.rect.maxX, y: box.rect.midY)
-            let end = CGPoint(x: child.rect.minX, y: child.rect.midY)
+            let start = CGPoint(x: child.growsLeft ? box.rect.minX : box.rect.maxX, y: box.rect.midY)
+            let end = CGPoint(x: child.growsLeft ? child.rect.maxX : child.rect.minX, y: child.rect.midY)
             let midX = (start.x + end.x) * 0.5
             let curve = UIBezierPath()
             curve.move(to: start)
@@ -407,7 +725,7 @@ enum ExportService {
             if let sub { out += convertScripts(stringifyMathNode(sub), map: pdfSubscriptMap, fallbackPrefix: "_") }
             if let sup { out += convertScripts(stringifyMathNode(sup), map: pdfSuperscriptMap, fallbackPrefix: "^") }
             return out
-        case .bigOp(let sym, let sub, let sup, _):
+        case .bigOp(let sym, let sub, let sup, _, _):
             var out = sym
             if let sub { out += convertScripts(stringifyMathNode(sub), map: pdfSubscriptMap, fallbackPrefix: "_") }
             if let sup { out += convertScripts(stringifyMathNode(sup), map: pdfSuperscriptMap, fallbackPrefix: "^") }
@@ -417,6 +735,9 @@ enum ExportService {
             switch kind {
             case .vec, .overarrow: return "\(b)\u{20D7}"
             case .overline: return "\(b)\u{0304}"
+            case .underline: return "\(b)\u{0332}"
+            case .overbrace: return "⏞(\(b))"
+            case .underbrace: return "⏟(\(b))"
             case .hat: return "\(b)\u{0302}"
             case .tilde: return "\(b)\u{0303}"
             case .dot: return "\(b)\u{0307}"
@@ -424,6 +745,8 @@ enum ExportService {
             }
         case .boxed(let inner):
             return "[ \(stringifyMathNode(inner)) ]"
+        case .cancel(let inner):
+            return stringifyMathNode(inner).map { "\($0)\u{0336}" }.joined()
         case .stack(let base, let above, let below):
             var out = stringifyMathNode(base)
             if let above { out += "(\(stringifyMathNode(above)))" }
@@ -436,7 +759,7 @@ enum ExportService {
         case .matrix(let left, let right, let rows, _):
             let body = rows.map { $0.map(stringifyMathNode).joined(separator: ", ") }.joined(separator: "; ")
             return "\(left)\(body)\(right)"
-        case .alignedRows(let rows):
+        case .alignedRows(let rows, _):
             return rows.map { $0.map(stringifyMathNode).joined(separator: " ") }.joined(separator: "\n")
         case .tallBar:
             return " | "
@@ -490,14 +813,15 @@ enum ExportService {
                 contentRect = contentRect.isNull ? r : contentRect.union(r)
             }
             for map in draft.mindMaps {
-                let laidOut = layoutMindMapSubtree(node: map.root, depth: 0, x: CGFloat(map.x), startY: CGFloat(map.y))
-                let r = CGRect(
-                    x: CGFloat(map.x) - 16,
-                    y: CGFloat(map.y) - 16,
-                    width: max(320, laidOut.maxX - CGFloat(map.x) + 32),
-                    height: max(180, laidOut.totalHeight + 32)
+                let sc = CGFloat(max(0.4, min(3.0, map.scale)))
+                let laidOut = layoutMindMapRoot(node: map.root, rootX: 0, rootY: 0)
+                let scaledRect = CGRect(
+                    x: CGFloat(map.x) + laidOut.bounds.minX * sc - 16,
+                    y: CGFloat(map.y) + laidOut.bounds.minY * sc - 16,
+                    width: max(320, laidOut.bounds.width * sc + 32),
+                    height: max(180, laidOut.bounds.height * sc + 32)
                 )
-                contentRect = contentRect.isNull ? r : contentRect.union(r)
+                contentRect = contentRect.isNull ? scaledRect : contentRect.union(scaledRect)
             }
             for sticker in draft.stickerItems {
                 let sc = max(0.5, min(3.5, sticker.scale))
@@ -786,19 +1110,21 @@ enum ExportService {
                 }
             }
 
-            // Vector Mind maps (Bezier branches + styled node pills)
+            // Vector Mind maps (Bezier branches + styled node pills, respecting side, collapse & scale)
             for map in draft.mindMaps {
-                let laidOut = layoutMindMapSubtree(
-                    node: map.root,
-                    depth: 0,
-                    x: CGFloat(map.x) + originOffset.x,
-                    startY: CGFloat(map.y) + originOffset.y
-                )
+                let sc = CGFloat(max(0.4, min(3.0, map.scale)))
+                let laidOut = layoutMindMapRoot(node: map.root, rootX: 0, rootY: 0)
                 let rootHex = map.root.colorHex.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                 let accent = (rootHex.isEmpty || rootHex == "#1C1C1E" || rootHex == "#000000")
                     ? UIColor.systemBlue
                     : UIColor(hex: map.root.colorHex)
+                cg.saveGState()
+                cg.translateBy(x: CGFloat(map.x) + originOffset.x, y: CGFloat(map.y) + originOffset.y)
+                if abs(sc - 1.0) > 0.005 {
+                    cg.scaleBy(x: sc, y: sc)
+                }
                 drawMindMapTree(box: laidOut.box, accent: accent, isDark: draft.canvasTheme.isDark, in: cg)
+                cg.restoreGState()
             }
 
             // File cards (clean document summary card)
@@ -954,20 +1280,54 @@ enum ExportService {
                 cg.restoreGState()
             }
 
-            // PencilKit ink (clamped scale prevents >2GB Jetsam bitmap OOM on infinite canvases)
+            // PencilKit ink: tiled 2048x2048 high-DPI rasterization inside autoreleasepool keeps crisp 2x strokes
+            // on huge infinite/vertical canvases without exceeding Jetsam memory limits.
             if !drawing.strokes.isEmpty
                 && contentRect.width.isFinite
                 && contentRect.height.isFinite
                 && contentRect.width > 0
                 && contentRect.height > 0 {
-                let maxExportDim: CGFloat = 4096
-                let safeInkScale = max(0.1, min(2.0, maxExportDim / max(contentRect.width, contentRect.height, 1.0)))
                 let appearance: UIUserInterfaceStyle = draft.canvasTheme.isDark ? .dark : .light
-                var inkImage: UIImage?
-                UITraitCollection(userInterfaceStyle: appearance).performAsCurrent {
-                    inkImage = drawing.image(from: contentRect, scale: safeInkScale)
+                let inkBounds = drawing.bounds
+                let tileSpan: CGFloat = 2048
+                let targetTileScale: CGFloat = min(2.0, max(1.0, exportScale * 2.0))
+                if contentRect.width <= tileSpan && contentRect.height <= tileSpan {
+                    autoreleasepool {
+                        var inkImage: UIImage?
+                        UITraitCollection(userInterfaceStyle: appearance).performAsCurrent {
+                            inkImage = drawing.image(from: contentRect, scale: targetTileScale)
+                        }
+                        inkImage?.draw(in: CGRect(origin: .zero, size: contentRect.size))
+                    }
+                } else {
+                    let strokeBoxes = drawing.strokes.map(\.renderBounds)
+                    var ty: CGFloat = 0
+                    while ty < contentRect.height {
+                        let th = min(tileSpan, contentRect.height - ty)
+                        var tx: CGFloat = 0
+                        while tx < contentRect.width {
+                            let tw = min(tileSpan, contentRect.width - tx)
+                            let worldTile = CGRect(
+                                x: contentRect.minX + tx,
+                                y: contentRect.minY + ty,
+                                width: tw,
+                                height: th
+                            )
+                            if inkBounds.intersects(worldTile),
+                               strokeBoxes.contains(where: { $0.intersects(worldTile) }) {
+                                autoreleasepool {
+                                    var tileImage: UIImage?
+                                    UITraitCollection(userInterfaceStyle: appearance).performAsCurrent {
+                                        tileImage = drawing.image(from: worldTile, scale: targetTileScale)
+                                    }
+                                    tileImage?.draw(in: CGRect(x: tx, y: ty, width: tw, height: th))
+                                }
+                            }
+                            tx += tileSpan
+                        }
+                        ty += tileSpan
+                    }
                 }
-                inkImage?.draw(in: CGRect(origin: .zero, size: contentRect.size))
             }
 
             // Unrevealed Tape items stay opaque over ink

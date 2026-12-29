@@ -71,6 +71,10 @@ final class LiquidGlassMotionLight: ObservableObject {
         return q
     }()
     private var isRunning = false
+    private var desiredEnabled = false
+    private var isSuspendedForWriting = false
+    private var lastMovementTime: CFTimeInterval = 0
+    private var isIdleThrottled = false
 
     private init() {}
 
@@ -93,10 +97,22 @@ final class LiquidGlassMotionLight: ObservableObject {
     }
 
     func setEnabled(_ enabled: Bool) {
-        if enabled {
+        desiredEnabled = enabled
+        updateMotionState()
+    }
+
+    /// Temporarily pauses motion-light updates while actively drawing on canvas to lock ProMotion power & latency.
+    func setSuspendedForWriting(_ suspended: Bool) {
+        guard isSuspendedForWriting != suspended else { return }
+        isSuspendedForWriting = suspended
+        updateMotionState()
+    }
+
+    private func updateMotionState() {
+        if desiredEnabled && !isSuspendedForWriting {
             startIfAvailable()
         } else {
-            stopAndReset()
+            stopAndReset(resetAngle: !desiredEnabled)
         }
     }
 
@@ -104,7 +120,9 @@ final class LiquidGlassMotionLight: ObservableObject {
         guard !isRunning else { return }
         guard manager.isDeviceMotionAvailable else { return }
         isRunning = true
-        manager.deviceMotionUpdateInterval = 1.0 / 15.0
+        isIdleThrottled = false
+        lastMovementTime = CFAbsoluteTimeGetCurrent()
+        manager.deviceMotionUpdateInterval = 1.0 / 12.0
         manager.startDeviceMotionUpdates(to: motionQueue) { [weak self] motion, _ in
             guard let motion else { return }
             let gx = motion.gravity.x
@@ -115,28 +133,62 @@ final class LiquidGlassMotionLight: ObservableObject {
         }
     }
 
-    private func stopAndReset() {
+    private func stopAndReset(resetAngle: Bool = true) {
         if isRunning {
             manager.stopDeviceMotionUpdates()
             isRunning = false
+            isIdleThrottled = false
         }
-        if abs(lightAngleRadians - Self.defaultAngleRadians) > 0.005 {
+        if resetAngle && abs(lightAngleRadians - Self.defaultAngleRadians) > 0.005 {
             lightAngleRadians = Self.defaultAngleRadians
         }
     }
 
+    private func screenOrientedGravity(gx: Double, gy: Double) -> (Double, Double) {
+        let orientation = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })?.interfaceOrientation
+            ?? UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first?.interfaceOrientation
+            ?? .portrait
+        switch orientation {
+        case .landscapeLeft:
+            // Home/USB-C on left: screen +X maps to device -Y, screen +Y maps to device +X
+            return (-gy, gx)
+        case .landscapeRight:
+            // Home/USB-C on right: screen +X maps to device +Y, screen +Y maps to device -X
+            return (gy, -gx)
+        case .portraitUpsideDown:
+            return (-gx, -gy)
+        default:
+            return (gx, gy)
+        }
+    }
+
     private func applyGravity(gx: Double, gy: Double) {
+        let (sx, sy) = screenOrientedGravity(gx: gx, gy: gy)
         // Gentle bounded tilt modulation around the studio key light (-38° ± 38°).
-        let clampedX = max(-0.85, min(0.85, gx))
-        let clampedY = max(-0.85, min(0.85, gy))
+        let clampedX = max(-0.85, min(0.85, sx))
+        let clampedY = max(-0.85, min(0.85, sy))
         let targetAngle = Self.defaultAngleRadians + clampedX * 0.65 - (clampedY + 0.45) * 0.32
 
         // Exponential smoothing for silky optical glide without jitter.
         let nextAngle = lightAngleRadians + (targetAngle - lightAngleRadians) * 0.18
+        let now = CFAbsoluteTimeGetCurrent()
 
-        // Quantize threshold so stationary iPads emit 0 SwiftUI redraws.
-        if abs(nextAngle - lightAngleRadians) > 0.022 {
+        // Hysteresis threshold (0.045 rad ≈ 2.6°) prevents micro-hand-tremor ProMotion wakeups.
+        if abs(nextAngle - lightAngleRadians) > 0.045 {
             lightAngleRadians = nextAngle
+            lastMovementTime = now
+            if isIdleThrottled {
+                isIdleThrottled = false
+                manager.deviceMotionUpdateInterval = 1.0 / 12.0
+            }
+        } else if !isIdleThrottled && (now - lastMovementTime) > 2.5 {
+            // Auto step-down to 4Hz when iPad rests on a desk
+            isIdleThrottled = true
+            manager.deviceMotionUpdateInterval = 1.0 / 4.0
         }
     }
 }
@@ -240,19 +292,26 @@ struct LiquidGlassMetalOpticsLayer<S: InsettableShape>: View {
     let chromaticRim: Bool
     let lightAngleRadians: Double
     let intensity: Double
+    var cornerRadius: CGFloat? = nil
 
     var body: some View {
         GeometryReader { proxy in
             let w = max(proxy.size.width, 1)
             let h = max(proxy.size.height, 1)
-            let baseFill: Color = {
-                if let tint {
-                    return tint.opacity(isDark ? 0.24 : 0.16)
+            let baseAlphaVal: Double = {
+                if tint != nil {
+                    return isDark ? 0.24 : 0.16
                 }
                 if isDark {
-                    return Color.white.opacity(isClear ? 0.09 : 0.12)
+                    return isClear ? 0.09 : 0.12
                 }
-                return Color.white.opacity(isClear ? 0.18 : 0.28)
+                return isClear ? 0.18 : 0.28
+            }()
+            let baseFill: Color = (tint ?? Color.white).opacity(baseAlphaVal)
+            let resolvedRadius: Float = {
+                if let r = cornerRadius { return Float(max(0, r)) }
+                if S.self == Capsule.self || S.self == Circle.self { return -1.0 }
+                return Float(min(min(w, h) * 0.5, 24.0))
             }()
 
             shape
@@ -260,6 +319,8 @@ struct LiquidGlassMetalOpticsLayer<S: InsettableShape>: View {
                 .colorEffect(
                     ShaderLibrary.inkLiquidGlassOptics(
                         .float2(Float(w), Float(h)),
+                        .float(resolvedRadius),
+                        .float(Float(baseAlphaVal)),
                         .float(Float(lightAngleRadians)),
                         .float(Float(intensity)),
                         .float(chromaticRim ? 1.0 : 0.0),
@@ -272,6 +333,7 @@ struct LiquidGlassMetalOpticsLayer<S: InsettableShape>: View {
 }
 
 /// Animated silk-smooth diagonal glass caustic shimmer powered by `inkLiquidGlassShimmer` Metal shader.
+/// Automatically pauses when offscreen or backgrounded so GPU never idles at 30Hz.
 struct LiquidGlassShimmerBand<S: Shape>: View {
     let shape: S
     var duration: Double = 3.6
@@ -281,27 +343,51 @@ struct LiquidGlassShimmerBand<S: Shape>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.liquidGlassConfig) private var glassConfig
     @Environment(\.scenePhase) private var scenePhase
+    @State private var isScrollVisible: Bool = true
+
+    private var shouldRun: Bool {
+        active && isScrollVisible && scenePhase == .active && !reduceMotion && !glassConfig.powerSavingActive
+    }
 
     var body: some View {
-        if active && scenePhase == .active && !reduceMotion && !glassConfig.powerSavingActive {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-                let elapsed = timeline.date.timeIntervalSinceReferenceDate
-                let phase = (elapsed / max(0.8, duration)).truncatingRemainder(dividingBy: 1.0)
-                GeometryReader { proxy in
-                    let w = max(proxy.size.width, 1)
-                    let h = max(proxy.size.height, 1)
-                    shape
-                        .fill(Color.white.opacity(0.04))
-                        .colorEffect(
-                            ShaderLibrary.inkLiquidGlassShimmer(
-                                .float2(Float(w), Float(h)),
-                                .float(Float(phase < 0 ? phase + 1.0 : phase)),
-                                .float(Float(strength))
+        Group {
+            if active && scenePhase == .active && !reduceMotion && !glassConfig.powerSavingActive {
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldRun)) { timeline in
+                    let elapsed = timeline.date.timeIntervalSinceReferenceDate
+                    let phase = (elapsed / max(0.8, duration)).truncatingRemainder(dividingBy: 1.0)
+                    GeometryReader { proxy in
+                        let w = max(proxy.size.width, 1)
+                        let h = max(proxy.size.height, 1)
+                        shape
+                            .fill(Color.white.opacity(0.04))
+                            .colorEffect(
+                                ShaderLibrary.inkLiquidGlassShimmer(
+                                    .float2(Float(w), Float(h)),
+                                    .float(Float(phase < 0 ? phase + 1.0 : phase)),
+                                    .float(Float(strength))
+                                )
                             )
-                        )
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .modifier(ScrollVisibilityTrackerModifier(isVisible: $isScrollVisible))
+    }
+}
+
+private struct ScrollVisibilityTrackerModifier: ViewModifier {
+    @Binding var isVisible: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onScrollVisibilityChange(threshold: 0.05) { visible in
+                if isVisible != visible {
+                    isVisible = visible
                 }
             }
-            .allowsHitTesting(false)
+        } else {
+            content
         }
     }
 }
@@ -337,6 +423,10 @@ struct LiquidGlassOpticalRimOverlay<S: InsettableShape>: View {
     let chromaticRim: Bool
     let isDarkSurface: Bool
     var nativeGlassMode: Bool = false
+    var cornerRadius: CGFloat? = nil
+    /// Only enable live CoreMotion tilt subscription on hero surfaces (nav bar, brand icon, preview stage)
+    /// to eliminate global 15Hz re-render storms across dozens of secondary buttons.
+    var trackMotionLight: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.liquidGlassConfig) private var glassConfig
@@ -347,7 +437,7 @@ struct LiquidGlassOpticalRimOverlay<S: InsettableShape>: View {
     }
 
     var body: some View {
-        if glassConfig.motionTiltHighlight && !glassConfig.powerSavingActive && !reduceMotion {
+        if trackMotionLight && glassConfig.motionTiltHighlight && !glassConfig.powerSavingActive && !reduceMotion {
             LiquidGlassMotionLightSubscriber { angleRad, keyStart, keyEnd in
                 rimContent(activeAngleRad: angleRad, keyStart: keyStart, keyEnd: keyEnd)
             }
@@ -374,7 +464,8 @@ struct LiquidGlassOpticalRimOverlay<S: InsettableShape>: View {
                         isDark: darkLook,
                         chromaticRim: chromaticRim,
                         lightAngleRadians: activeAngleRad,
-                        intensity: isClear ? 1.05 : 0.82
+                        intensity: isClear ? 1.05 : 0.82,
+                        cornerRadius: cornerRadius
                     )
                 } else {
                     shape
@@ -410,7 +501,7 @@ struct LiquidGlassOpticalRimOverlay<S: InsettableShape>: View {
                 }
             }
 
-            // 3. Secondary recessed inner bevel meniscus ring (gives authentic 2.5mm thick cut-crystal depth!)
+            // 3. Secondary recessed inner bevel meniscus ring
             shape
                 .inset(by: 1.35)
                 .strokeBorder(
@@ -418,16 +509,16 @@ struct LiquidGlassOpticalRimOverlay<S: InsettableShape>: View {
                         stops: [
                             .init(color: Color.white.opacity(innerBevelTopOpacity), location: 0.0),
                             .init(color: Color.clear, location: 0.42),
-                            .init(color: Color.black.opacity(darkLook ? 0.16 : 0.045), location: 0.72),
+                            .init(color: Color.black.opacity(darkLook ? 0.14 : 0.035), location: 0.72),
                             .init(color: Color.white.opacity(innerBevelBottomOpacity), location: 1.0)
                         ],
                         startPoint: keyStart,
                         endPoint: keyEnd
                     ),
-                    lineWidth: nativeGlassMode ? 0.75 : 0.9
+                    lineWidth: nativeGlassMode ? 0.55 : 0.9
                 )
 
-            // 4. Tilt-responsive chromatic prismatic dispersion hairline (cyan -> crystal white -> warm champagne -> violet)
+            // 4. Tilt-responsive chromatic prismatic dispersion hairline (delicate on native iOS 26 glass)
             if chromaticRim {
                 shape
                     .inset(by: 0.45)
@@ -435,35 +526,38 @@ struct LiquidGlassOpticalRimOverlay<S: InsettableShape>: View {
                         AngularGradient(
                             gradient: Gradient(stops: [
                                 .init(color: Color(red: 0.36, green: 0.88, blue: 1.0).opacity(prismaticOpacity), location: 0.0),
-                                .init(color: Color.white.opacity(prismaticOpacity * 1.25), location: 0.13),
-                                .init(color: Color(red: 1.0, green: 0.86, blue: 0.54).opacity(prismaticOpacity * 0.88), location: 0.29),
+                                .init(color: Color.white.opacity(prismaticOpacity * 1.15), location: 0.13),
+                                .init(color: Color(red: 1.0, green: 0.86, blue: 0.54).opacity(prismaticOpacity * 0.85), location: 0.29),
                                 .init(color: Color.clear, location: 0.46),
-                                .init(color: Color(red: 0.68, green: 0.56, blue: 1.0).opacity(prismaticOpacity * 0.92), location: 0.62),
-                                .init(color: Color(red: 0.30, green: 0.84, blue: 1.0).opacity(prismaticOpacity * 0.96), location: 0.81),
+                                .init(color: Color(red: 0.68, green: 0.56, blue: 1.0).opacity(prismaticOpacity * 0.88), location: 0.62),
+                                .init(color: Color(red: 0.30, green: 0.84, blue: 1.0).opacity(prismaticOpacity * 0.92), location: 0.81),
                                 .init(color: Color(red: 0.36, green: 0.88, blue: 1.0).opacity(prismaticOpacity), location: 1.0)
                             ]),
                             center: .center,
                             angle: .degrees(activeAngleDeg)
                         ),
-                        lineWidth: nativeGlassMode ? 0.75 : 0.95
+                        lineWidth: nativeGlassMode ? 0.55 : 0.95
                     )
             }
 
-            // 5. Razor-sharp primary outer studio dual-catchlight specular rim
-            shape
-                .strokeBorder(
-                    LinearGradient(
-                        stops: [
-                            .init(color: Color.white.opacity(rimTopOpacity), location: 0.0),
-                            .init(color: Color.white.opacity(rimMidOpacity), location: 0.28),
-                            .init(color: Color.black.opacity(nativeGlassMode ? (darkLook ? 0.14 : 0.04) : (darkLook ? 0.24 : 0.065)), location: 0.62),
-                            .init(color: (tint ?? Color.white).opacity(rimBounceOpacity), location: 1.0)
-                        ],
-                        startPoint: keyStart,
-                        endPoint: keyEnd
-                    ),
-                    lineWidth: nativeGlassMode ? (isClear ? 1.0 : 0.82) : (isClear ? 1.15 : 0.95)
-                )
+            // 5. Primary outer studio specular rim — skipped in nativeGlassMode because iPadOS 26 `.glassEffect`
+            // already synthesizes a physically accurate outer specular highlight (eliminating double white halos!).
+            if !nativeGlassMode {
+                shape
+                    .strokeBorder(
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity(rimTopOpacity), location: 0.0),
+                                .init(color: Color.white.opacity(rimMidOpacity), location: 0.28),
+                                .init(color: Color.black.opacity(darkLook ? 0.24 : 0.065), location: 0.62),
+                                .init(color: (tint ?? Color.white).opacity(rimBounceOpacity), location: 1.0)
+                            ],
+                            startPoint: keyStart,
+                            endPoint: keyEnd
+                        ),
+                        lineWidth: isClear ? 1.15 : 0.95
+                    )
+            }
         }
         .allowsHitTesting(false)
     }
@@ -476,8 +570,8 @@ struct LiquidGlassOpticalRimOverlay<S: InsettableShape>: View {
 
     private var innerBevelTopOpacity: Double {
         if nativeGlassMode {
-            if isDarkSurface { return 0.18 }
-            return isClear ? (darkLook ? 0.22 : 0.42) : (darkLook ? 0.14 : 0.30)
+            if isDarkSurface { return 0.12 }
+            return isClear ? (darkLook ? 0.14 : 0.22) : (darkLook ? 0.10 : 0.16)
         }
         if isDarkSurface { return 0.22 }
         return isClear ? (darkLook ? 0.26 : 0.54) : (darkLook ? 0.18 : 0.38)
@@ -485,15 +579,15 @@ struct LiquidGlassOpticalRimOverlay<S: InsettableShape>: View {
 
     private var innerBevelBottomOpacity: Double {
         if nativeGlassMode {
-            return darkLook ? 0.10 : 0.20
+            return darkLook ? 0.07 : 0.12
         }
         return darkLook ? 0.14 : 0.26
     }
 
     private var prismaticOpacity: Double {
         if nativeGlassMode {
-            if isDarkSurface { return 0.24 }
-            return isClear ? (darkLook ? 0.30 : 0.34) : (darkLook ? 0.20 : 0.24)
+            if isDarkSurface { return 0.16 }
+            return isClear ? (darkLook ? 0.18 : 0.20) : (darkLook ? 0.13 : 0.15)
         }
         if isDarkSurface { return 0.28 }
         if isClear { return darkLook ? 0.36 : 0.46 }
@@ -542,6 +636,8 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
     let material: LiquidGlassMaterialMode?
     let shadowRadius: CGFloat
     let showOpticalRim: Bool
+    let cornerRadiusHint: CGFloat?
+    let trackMotionLight: Bool
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.liquidGlassConfig) private var glassConfig
@@ -595,7 +691,9 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
                             tint: tint,
                             chromaticRim: glassConfig.powerSavingActive ? false : glassConfig.chromaticRim,
                             isDarkSurface: false,
-                            nativeGlassMode: true
+                            nativeGlassMode: true,
+                            cornerRadius: cornerRadiusHint,
+                            trackMotionLight: trackMotionLight
                         )
                     }
                 }
@@ -641,7 +739,9 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
                             tint: tint,
                             chromaticRim: glassConfig.powerSavingActive ? false : glassConfig.chromaticRim,
                             isDarkSurface: false,
-                            nativeGlassMode: false
+                            nativeGlassMode: false,
+                            cornerRadius: cornerRadiusHint,
+                            trackMotionLight: trackMotionLight
                         )
                     }
                 }
@@ -678,7 +778,9 @@ extension View {
         clear: Bool = false,
         material: LiquidGlassMaterialMode? = nil,
         shadowRadius: CGFloat = 12,
-        showOpticalRim: Bool = true
+        showOpticalRim: Bool = true,
+        cornerRadiusHint: CGFloat? = nil,
+        trackMotionLight: Bool = false
     ) -> some View {
         modifier(
             LiquidGlassModifier(
@@ -688,7 +790,9 @@ extension View {
                 clear: clear,
                 material: material,
                 shadowRadius: shadowRadius,
-                showOpticalRim: showOpticalRim
+                showOpticalRim: showOpticalRim,
+                cornerRadiusHint: cornerRadiusHint,
+                trackMotionLight: trackMotionLight
             )
         )
     }
@@ -697,18 +801,20 @@ extension View {
         interactive: Bool = true,
         tint: Color? = nil,
         clear: Bool = false,
-        material: LiquidGlassMaterialMode? = nil
+        material: LiquidGlassMaterialMode? = nil,
+        trackMotionLight: Bool = false
     ) -> some View {
-        liquidGlass(in: Capsule(), interactive: interactive, tint: tint, clear: clear, material: material, shadowRadius: 11)
+        liquidGlass(in: Capsule(), interactive: interactive, tint: tint, clear: clear, material: material, shadowRadius: 11, cornerRadiusHint: nil, trackMotionLight: trackMotionLight)
     }
 
     func liquidGlassCircle(
         interactive: Bool = true,
         tint: Color? = nil,
         clear: Bool = false,
-        material: LiquidGlassMaterialMode? = nil
+        material: LiquidGlassMaterialMode? = nil,
+        trackMotionLight: Bool = false
     ) -> some View {
-        liquidGlass(in: Circle(), interactive: interactive, tint: tint, clear: clear, material: material, shadowRadius: 11)
+        liquidGlass(in: Circle(), interactive: interactive, tint: tint, clear: clear, material: material, shadowRadius: 11, cornerRadiusHint: nil, trackMotionLight: trackMotionLight)
     }
 
     func liquidGlassCard(
@@ -716,7 +822,8 @@ extension View {
         interactive: Bool = false,
         tint: Color? = nil,
         clear: Bool = false,
-        material: LiquidGlassMaterialMode? = nil
+        material: LiquidGlassMaterialMode? = nil,
+        trackMotionLight: Bool = false
     ) -> some View {
         liquidGlass(
             in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
@@ -724,7 +831,9 @@ extension View {
             tint: tint,
             clear: clear,
             material: material,
-            shadowRadius: 20
+            shadowRadius: 20,
+            cornerRadiusHint: cornerRadius,
+            trackMotionLight: trackMotionLight
         )
     }
 }
@@ -940,7 +1049,9 @@ struct LiquidGlassBrandIconView: View {
                 tint: nil,
                 chromaticRim: glassConfig.chromaticRim,
                 isDarkSurface: colorScheme == .dark,
-                nativeGlassMode: true
+                nativeGlassMode: true,
+                cornerRadius: size * 0.24,
+                trackMotionLight: true
             )
         }
         .frame(width: size, height: size)
@@ -1194,7 +1305,8 @@ struct DarkLiquidGlassCardModifier: ViewModifier {
                         tint: Color(red: 0.72, green: 0.88, blue: 1.0),
                         chromaticRim: glassConfig.powerSavingActive ? false : glassConfig.chromaticRim,
                         isDarkSurface: true,
-                        nativeGlassMode: true
+                        nativeGlassMode: true,
+                        cornerRadius: cornerRadius
                     )
                 }
         } else {
@@ -1224,7 +1336,8 @@ struct DarkLiquidGlassCardModifier: ViewModifier {
                         tint: Color(red: 0.72, green: 0.88, blue: 1.0),
                         chromaticRim: glassConfig.powerSavingActive ? false : glassConfig.chromaticRim,
                         isDarkSurface: true,
-                        nativeGlassMode: false
+                        nativeGlassMode: false,
+                        cornerRadius: cornerRadius
                     )
                 }
         }
@@ -1312,10 +1425,9 @@ struct LiquidGlassPressButtonStyle: ButtonStyle {
             }
             .scaleEffect(x: scaleX, y: scaleY)
             .opacity(configuration.isPressed ? (swell ? 0.98 : 0.92) : 1.0)
+            .hoverEffect(.highlight)
             .animation(
-                configuration.isPressed
-                    ? (activePhysics ? InkMotion.glassPress : InkMotion.tactilePress)
-                    : (activePhysics ? InkMotion.glassPress : InkMotion.tactilePress),
+                activePhysics ? InkMotion.glassPress : InkMotion.tactilePress,
                 value: configuration.isPressed
             )
     }
@@ -1385,11 +1497,10 @@ struct LiquidGlassGelPullModifier: ViewModifier {
                             controlSize: measuredSize,
                             isSmall: isSmall
                         )
-                        withAnimation(.interactiveSpring(response: 0.18, dampingFraction: 0.92)) {
-                            pullOffset = gel.offset
-                            scaleX = gel.scaleX
-                            scaleY = gel.scaleY
-                        }
+                        // Direct 1:1 tracking with 0ms spring lag while finger is down
+                        pullOffset = gel.offset
+                        scaleX = gel.scaleX
+                        scaleY = gel.scaleY
                     }
                     .onEnded { _ in
                         resetPull()

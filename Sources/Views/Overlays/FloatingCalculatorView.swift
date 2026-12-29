@@ -1,7 +1,9 @@
 import SwiftUI
+import UIKit
 
 struct FloatingCalculatorView: View {
     var containerSize: CGSize = CGSize(width: 1194, height: 834)
+    var originInset: CGSize = CGSize(width: 22, height: 84)
     let onRecognizeHandwrittenMath: () async -> (formula: String, result: String?)
     let onInsertToCanvas: (String) -> Void
     let onClose: () -> Void
@@ -31,17 +33,17 @@ struct FloatingCalculatorView: View {
     @State private var dragStartOffset: CGSize? = nil
     @State private var isDragging: Bool = false
     @State private var measuredCardHeight: CGFloat = 440
+    @State private var keyboardHeight: CGFloat = 0
     @GestureState private var isDragGestureActive: Bool = false
 
     private var dragBounds: (minX: CGFloat, maxX: CGFloat, minY: CGFloat, maxY: CGFloat) {
-        // FloatingCalculatorView is inset at leading: 22, top: 84 in CanvasWorkspaceView
-        let safeW = max(containerSize.width, 360)
-        let safeH = max(containerSize.height, 480)
-        let clampedH = min(max(300, measuredCardHeight), safeH - 104)
-        let minX: CGFloat = -14
-        let maxX: CGFloat = max(minX, safeW - cardWidth - 36)
-        let minY: CGFloat = -68
-        let maxY: CGFloat = max(minY, safeH - clampedH - 96)
+        let safeW = max(containerSize.width, cardWidth + 16)
+        let safeH = max(containerSize.height - keyboardHeight, 320)
+        let clampedH = min(max(260, measuredCardHeight), safeH - 24)
+        let minX: CGFloat = 8 - originInset.width
+        let maxX: CGFloat = max(minX, safeW - cardWidth - 8 - originInset.width)
+        let minY: CGFloat = 12 - originInset.height
+        let maxY: CGFloat = max(minY, safeH - clampedH - 12 - originInset.height)
         return (minX, maxX, minY, maxY)
     }
 
@@ -281,6 +283,20 @@ struct FloatingCalculatorView: View {
         .onChange(of: containerSize) { _, _ in
             clampOffsetToBounds(animated: false)
         }
+        .onChange(of: originInset) { _, _ in
+            clampOffsetToBounds(animated: false)
+        }
+        .onChange(of: keyboardHeight) { _, _ in
+            clampOffsetToBounds(animated: true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
+            if let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
+                keyboardHeight = frame.height
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardHeight = 0
+        }
         .onChange(of: showScientific) { _, _ in
             clampOffsetToBounds(animated: true)
         }
@@ -429,6 +445,9 @@ struct FloatingCalculatorView: View {
             if expression.isEmpty {
                 expression = "0"
             }
+            if let last = expression.last, ["^", "+", "-", "×", "÷", "("].contains(String(last)) {
+                return
+            }
             expression += "^"
             displayText = expression
             return
@@ -487,7 +506,12 @@ struct FloatingCalculatorView: View {
                 displayText = "0"
                 isErrorDisplay = false
             } else if !expression.isEmpty {
-                expression.removeLast()
+                // Delete multi-character function prefixes like "sin(", "cos(", "tan(" atomically
+                if let fnPrefix = ["sin(", "cos(", "tan("].first(where: { expression.hasSuffix($0) }) {
+                    expression.removeLast(fnPrefix.count)
+                } else {
+                    expression.removeLast()
+                }
                 displayText = expression.isEmpty ? "0" : expression
             }
         case "+/-":
@@ -563,6 +587,8 @@ struct FloatingCalculatorView: View {
                 }
                 if expression.isEmpty {
                     expression = "0."
+                } else if let last = expression.last, last == "π" || last == ")" || last == "%" {
+                    expression += "×0."
                 } else if let last = expression.last, !last.isNumber {
                     expression += "0."
                 } else {

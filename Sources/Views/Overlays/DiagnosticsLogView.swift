@@ -8,6 +8,7 @@ struct DiagnosticsLogView: View {
 
     @State private var selectedCategory: LogCategory? = nil
     @State private var searchText: String = ""
+    @State private var debouncedQuery: String = ""
     @State private var expandedEntryIds: Set<UUID> = []
     @State private var shareFile: ShareableFile? = nil
     @State private var isExportingReport: Bool = false
@@ -24,7 +25,7 @@ struct DiagnosticsLogView: View {
     }()
 
     private var filteredEntries: [DiagnosticLogEntry] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = debouncedQuery
         return diagnostics.entries.reversed().filter { entry in
             if let cat = selectedCategory, entry.category != cat {
                 return false
@@ -84,6 +85,22 @@ struct DiagnosticsLogView: View {
         .onAppear {
             diagnostics.refreshLiveTelemetry(writeSessionSnapshot: false)
         }
+        .task(id: searchText) {
+            let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                debouncedQuery = ""
+                return
+            }
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            debouncedQuery = trimmed
+        }
+        .onChange(of: diagnostics.entries.count) { _, _ in
+            if !expandedEntryIds.isEmpty {
+                let valid = Set(diagnostics.entries.map(\.id))
+                expandedEntryIds.formIntersection(valid)
+            }
+        }
         .onDisappear {
             toastTask?.cancel()
             toastTask = nil
@@ -119,8 +136,8 @@ struct DiagnosticsLogView: View {
                     .foregroundStyle(.red)
                 Spacer()
                 Button {
-                    UIPasteboard.general.string = summary
-                    showToast("已复制崩溃摘要")
+                    UIPasteboard.general.string = DiagnosticsService.redactSensitiveData(summary)
+                    showToast("已复制脱敏崩溃摘要")
                 } label: {
                     Label("复制", systemImage: "doc.on.doc")
                         .font(.caption.weight(.semibold))
@@ -382,6 +399,7 @@ struct DiagnosticsLogView: View {
                     let before = DiagnosticsService.currentMemoryFootprintMB()
                     store.purgeMemoryCaches(reason: "用户手动清理")
                     try? await Task.sleep(nanoseconds: 160_000_000)
+                    diagnostics.refreshLiveTelemetry(writeSessionSnapshot: false)
                     let after = DiagnosticsService.currentMemoryFootprintMB()
                     showToast("已释放内存缓存：\(before)MB → \(after)MB")
                     return true
@@ -442,7 +460,7 @@ struct DiagnosticsLogView: View {
 
             Button {
                 UIPasteboard.general.string = diagnostics.copyRecentSummary(limit: 80)
-                showToast("已复制最近 80 条诊断日志")
+                showToast("已复制最近 80 条脱敏诊断日志")
             } label: {
                 Label("复制摘要", systemImage: "doc.on.doc")
                     .font(.caption.weight(.semibold))
@@ -635,8 +653,9 @@ struct DiagnosticsLogView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button {
-                        UIPasteboard.general.string = "[\(Self.rowTimeFormatter.string(from: entry.timestamp))] [\(entry.level.upperTag)] [\(entry.category.title)] [\(entry.source)] \(entry.message)"
-                        showToast("已复制该条日志")
+                        let rawLine = "[\(Self.rowTimeFormatter.string(from: entry.timestamp))] [\(entry.level.upperTag)] [\(entry.category.title)] [\(entry.source)] \(entry.message)"
+                        UIPasteboard.general.string = DiagnosticsService.redactSensitiveData(rawLine)
+                        showToast("已复制该条脱敏日志")
                     } label: {
                         Label("复制此条", systemImage: "doc.on.doc")
                             .font(.caption2.weight(.semibold))

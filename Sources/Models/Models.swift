@@ -1406,6 +1406,8 @@ struct Draft: Identifiable, Codable, Hashable {
     var lastZoomScale: Double? = nil
 
     var recognizedText: String = ""
+    /// Extracted PDF full-text index stored separately so per-page handwriting OCR never wipes PDF searchability.
+    var pdfExtractedText: String = ""
     var aiChatHistory: [AIMessage] = []
     var doubaoChatHistory: [AIMessage] = []
     var createdAt: Date = Date()
@@ -1417,6 +1419,46 @@ struct Draft: Identifiable, Codable, Hashable {
     }
 
     var isTrashed: Bool { deletedAt != nil }
+
+    /// Lightweight searchable text excerpt showing why a draft matched a Home Gallery search query.
+    func searchSnippet(matching query: String) -> (source: String, excerpt: String)? {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return nil }
+        if title.localizedCaseInsensitiveContains(q) {
+            return nil // Title already visibly matches
+        }
+        func makeExcerpt(from text: String, source: String) -> (String, String)? {
+            guard let range = text.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) else { return nil }
+            let start = text.index(range.lowerBound, offsetBy: -18, limitedBy: text.startIndex) ?? text.startIndex
+            let end = text.index(range.upperBound, offsetBy: 34, limitedBy: text.endIndex) ?? text.endIndex
+            let clean = String(text[start..<end])
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+                .trimmingCharacters(in: .whitespaces)
+            let prefix = start > text.startIndex ? "…" : ""
+            let suffix = end < text.endIndex ? "…" : ""
+            return (source, "\(prefix)\(clean)\(suffix)")
+        }
+        if let hit = makeExcerpt(from: documentMarkdown, source: "正文") { return hit }
+        if let hit = makeExcerpt(from: recognizedText, source: "手写") { return hit }
+        if let hit = makeExcerpt(from: pdfExtractedText, source: "PDF") { return hit }
+        for item in textItems {
+            if let hit = makeExcerpt(from: item.text, source: "文本") { return hit }
+        }
+        func findMindMap(_ node: MindMapNode) -> String? {
+            if node.title.localizedCaseInsensitiveContains(q) { return node.title }
+            for child in node.children {
+                if let found = findMindMap(child) { return found }
+            }
+            return nil
+        }
+        for map in mindMaps {
+            if let found = findMindMap(map.root) {
+                return ("导图", found)
+            }
+        }
+        return nil
+    }
 
     /// Shifts every canvas object & saved view/bookmark when an infinite canvas dynamically expands left or upward.
     mutating func shiftAllCanvasContent(dx: Double, dy: Double) {
@@ -1477,6 +1519,7 @@ struct Draft: Identifiable, Codable, Hashable {
         lastViewportCenterY: Double? = nil,
         lastZoomScale: Double? = nil,
         recognizedText: String = "",
+        pdfExtractedText: String = "",
         aiChatHistory: [AIMessage] = [],
         doubaoChatHistory: [AIMessage] = [],
         createdAt: Date = Date(),
@@ -1512,6 +1555,7 @@ struct Draft: Identifiable, Codable, Hashable {
         self.lastViewportCenterY = lastViewportCenterY
         self.lastZoomScale = lastZoomScale
         self.recognizedText = recognizedText
+        self.pdfExtractedText = pdfExtractedText
         self.aiChatHistory = aiChatHistory
         self.doubaoChatHistory = doubaoChatHistory
         self.createdAt = createdAt
@@ -1550,6 +1594,7 @@ struct Draft: Identifiable, Codable, Hashable {
         lastViewportCenterY = try? c.decodeIfPresent(Double.self, forKey: .lastViewportCenterY)
         lastZoomScale = try? c.decodeIfPresent(Double.self, forKey: .lastZoomScale)
         recognizedText = (try? c.decodeIfPresent(String.self, forKey: .recognizedText)) ?? ""
+        pdfExtractedText = (try? c.decodeIfPresent(String.self, forKey: .pdfExtractedText)) ?? ""
         aiChatHistory = c.decodeLossyArray(forKey: .aiChatHistory)
         doubaoChatHistory = c.decodeLossyArray(forKey: .doubaoChatHistory)
         createdAt = (try? c.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date()
@@ -1877,6 +1922,7 @@ struct AppSettings: Codable, Equatable {
     var aiDefaultLayoutMode: AIPanelLayoutMode = .floating
     var aiSideDockWidth: Double = 420
     var favoriteInkColors: [String] = ["#1C1C1E", "#007AFF", "#FF3B30", "#34C759"]
+    var favoritePenPresets: [SavedPenPreset] = []
     var doubaoCustomPrompt: String = AppSettings.defaultDoubaoAdaptationPrompt
     var doubaoUseDesktopUA: Bool = false
     var doubaoNativeUIMode: Bool = true
@@ -2002,6 +2048,7 @@ struct AppSettings: Codable, Equatable {
         aiDefaultLayoutMode = (try? c.decodeIfPresent(AIPanelLayoutMode.self, forKey: .aiDefaultLayoutMode)) ?? d.aiDefaultLayoutMode
         aiSideDockWidth = (try? c.decodeIfPresent(Double.self, forKey: .aiSideDockWidth)) ?? d.aiSideDockWidth
         favoriteInkColors = (try? c.decodeIfPresent([String].self, forKey: .favoriteInkColors)) ?? d.favoriteInkColors
+        favoritePenPresets = c.decodeLossyArray(forKey: .favoritePenPresets)
         let decodedDoubaoPrompt = (try? c.decodeIfPresent(String.self, forKey: .doubaoCustomPrompt)) ?? d.doubaoCustomPrompt
         if decodedDoubaoPrompt.hasPrefix("你现在作为 iPad 笔记软件 InkNote 的结构化学习引擎")
             && !decodedDoubaoPrompt.contains("\\frac{分子}{分母}") {
@@ -2059,8 +2106,74 @@ enum DraftSortOption: String, CaseIterable, Identifiable {
     }
 }
 
-/// Lossy array decoder that skips individual corrupted items instead of failing the entire snapshot.
-private struct AnyDecodableDrop: Decodable {}
+/// User-saved favorite pen brush preset (tool + color + width + opacity) for 1-tap switching.
+struct SavedPenPreset: Identifiable, Codable, Hashable, Sendable {
+    var id: UUID = UUID()
+    var name: String = ""
+    var toolRaw: String
+    var colorHex: String
+    var width: Double
+    var opacity: Double
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, toolRaw, colorHex, width, opacity
+    }
+
+    init(id: UUID = UUID(), name: String = "", toolRaw: String, colorHex: String, width: Double, opacity: Double) {
+        self.id = id
+        self.name = name
+        self.toolRaw = toolRaw
+        self.colorHex = colorHex
+        self.width = width
+        self.opacity = opacity
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        toolRaw = (try? c.decodeIfPresent(String.self, forKey: .toolRaw)) ?? CanvasTool.pen.rawValue
+        colorHex = (try? c.decodeIfPresent(String.self, forKey: .colorHex)) ?? "#1C1C1E"
+        let w = (try? c.decodeIfPresent(Double.self, forKey: .width)) ?? 4.0
+        width = w.isFinite ? max(1.0, min(48.0, w)) : 4.0
+        let op = (try? c.decodeIfPresent(Double.self, forKey: .opacity)) ?? 1.0
+        opacity = op.isFinite ? max(0.08, min(1.0, op)) : 1.0
+    }
+}
+
+/// Lossy JSON value consumer that safely advances unkeyed container index on ANY JSON type
+/// (object, array, string, number, bool, or null) to prevent infinite decode loops.
+private struct AnyDecodableDrop: Decodable {
+    private struct DynamicKey: CodingKey {
+        var stringValue: String
+        var intValue: Int?
+        init?(stringValue: String) { self.stringValue = stringValue; self.intValue = nil }
+        init?(intValue: Int) { self.stringValue = "\(intValue)"; self.intValue = intValue }
+    }
+
+    init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer() {
+            if single.decodeNil() { return }
+            if (try? single.decode(Bool.self)) != nil { return }
+            if (try? single.decode(Int64.self)) != nil { return }
+            if (try? single.decode(Double.self)) != nil { return }
+            if (try? single.decode(String.self)) != nil { return }
+        }
+        if var unkeyed = try? decoder.unkeyedContainer() {
+            while !unkeyed.isAtEnd {
+                let before = unkeyed.currentIndex
+                _ = try? unkeyed.decode(AnyDecodableDrop.self)
+                if unkeyed.currentIndex == before { break }
+            }
+            return
+        }
+        if let keyed = try? decoder.container(keyedBy: DynamicKey.self) {
+            for key in keyed.allKeys {
+                _ = try? keyed.decode(AnyDecodableDrop.self, forKey: key)
+            }
+        }
+    }
+}
 
 extension KeyedDecodingContainer {
     func decodeLossyArrayWithDroppedCount<T: Decodable>(forKey key: K) -> (items: [T], dropped: Int) {
@@ -2070,11 +2183,18 @@ extension KeyedDecodingContainer {
         var decoded: [T] = []
         var dropped = 0
         while !unkeyed.isAtEnd {
+            let beforeIndex = unkeyed.currentIndex
             if let item = try? unkeyed.decode(T.self) {
                 decoded.append(item)
             } else {
                 dropped += 1
                 _ = try? unkeyed.decode(AnyDecodableDrop.self)
+                if unkeyed.currentIndex == beforeIndex {
+                    _ = try? unkeyed.superDecoder()
+                    if unkeyed.currentIndex == beforeIndex {
+                        break // Hard guard against non-advancing custom decoders
+                    }
+                }
             }
         }
         return (decoded, dropped)

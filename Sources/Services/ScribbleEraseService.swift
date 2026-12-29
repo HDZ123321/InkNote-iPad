@@ -104,33 +104,67 @@ enum ScribbleEraseService {
 
         var reversals = 0
         var refDir: CGVector? = nil
-        var cumulativeTurn: CGFloat = 0
+        var prevDir: CGVector? = nil
+        var signedCumulativeTurn: CGFloat = 0
+        var lastTurnSign: Int = 0
+        var unidirectionalLoops: Int = 0
+
         for i in 1..<anchors.count {
             let dx = anchors[i].x - anchors[i - 1].x
             let dy = anchors[i].y - anchors[i - 1].y
             let len = hypot(dx, dy)
             guard len > 0.1 else { continue }
             let dir = CGVector(dx: dx / len, dy: dy / len)
-            if let prev = refDir {
-                let dot = max(-1.0, min(1.0, prev.dx * dir.dx + prev.dy * dir.dy))
-                let angle = acos(dot)
-                if dot < -0.42 {
-                    // Instant sharp reversal (> 115°)
-                    reversals += 1
-                    refDir = dir
-                    cumulativeTurn = 0
-                } else {
-                    // Accumulate smoother rounded U-turn reversals (> 125° total turn)
-                    cumulativeTurn += angle
-                    if cumulativeTurn >= 2.18 {
+            if let ref = refDir, let stepPrev = prevDir {
+                let refDot = max(-1.0, min(1.0, ref.dx * dir.dx + ref.dy * dir.dy))
+                let stepDot = max(-1.0, min(1.0, stepPrev.dx * dir.dx + stepPrev.dy * dir.dy))
+                let stepCross = stepPrev.dx * dir.dy - stepPrev.dy * dir.dx
+                let signedStepAngle = atan2(stepCross, stepDot)
+
+                if refDot < -0.45 {
+                    // Instant sharp back-and-forth reversal (> 117°)
+                    let turnSign = signedCumulativeTurn == 0
+                        ? (signedStepAngle >= 0 ? 1 : -1)
+                        : (signedCumulativeTurn >= 0 ? 1 : -1)
+                    // Only suppress smooth circular continuation; sharp angle changes always count as zig-zag reversals
+                    let isSharpKink = stepDot < 0.2
+                    if isSharpKink || lastTurnSign == 0 || turnSign != lastTurnSign {
                         reversals += 1
+                    } else {
+                        unidirectionalLoops += 1
+                    }
+                    lastTurnSign = turnSign
+                    refDir = dir
+                    signedCumulativeTurn = 0
+                } else {
+                    // Track signed turning angle so circling a note (same-sign curvature) never mimics zig-zag scribbling
+                    if signedCumulativeTurn != 0 && ((signedCumulativeTurn > 0) != (signedStepAngle > 0)) && abs(signedStepAngle) > 0.22 {
+                        signedCumulativeTurn = signedStepAngle
+                    } else {
+                        signedCumulativeTurn += signedStepAngle
+                    }
+                    if abs(signedCumulativeTurn) >= 2.25 {
+                        let turnSign = signedCumulativeTurn >= 0 ? 1 : -1
+                        if lastTurnSign == 0 || turnSign != lastTurnSign {
+                            // Genuine S-curve / rounded zig-zag switching direction
+                            reversals += 1
+                        } else {
+                            // Continuous same-direction orbit (circling/highlighting key notes)
+                            unidirectionalLoops += 1
+                        }
+                        lastTurnSign = turnSign
                         refDir = dir
-                        cumulativeTurn = 0
+                        signedCumulativeTurn = 0
                     }
                 }
             } else {
                 refDir = dir
             }
+            prevDir = dir
+        }
+        // Reject pure circling strokes (e.g. looping around an answer) even if minor jitter added 1 stray reversal
+        if unidirectionalLoops >= 2 && reversals < unidirectionalLoops + 2 {
+            return 0
         }
         return reversals
     }

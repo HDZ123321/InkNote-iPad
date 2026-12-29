@@ -14,7 +14,7 @@ enum PDFDocumentService {
         let id: UUID
         let pdfPageIndex: Int?
         let paperStyle: PaperStyle
-        let drawingURL: URL
+        let drawingURL: URL?
         let pendingDrawingData: Data?
     }
 
@@ -74,25 +74,33 @@ enum PDFDocumentService {
         }
     }
 
-    /// Searches native PDF text across all pages.
+    /// Searches native PDF text across all pages (up to 5 matches per page, 200 matches total).
     static func searchText(in document: PDFDocument, query: String) -> [PDFSearchMatch] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
         var matches: [PDFSearchMatch] = []
+        let maxTotalMatches = 200
+        let maxMatchesPerPage = 5
         for idx in 0..<document.pageCount {
-            if Task.isCancelled { return [] }
+            if Task.isCancelled || matches.count >= maxTotalMatches { break }
             autoreleasepool {
-                guard let text = document.page(at: idx)?.string,
-                      let range = text.range(of: trimmed, options: .caseInsensitive) else {
-                    return
+                guard let text = document.page(at: idx)?.string, !text.isEmpty else { return }
+                var searchStart = text.startIndex
+                var pageHits = 0
+                while searchStart < text.endIndex,
+                      pageHits < maxMatchesPerPage,
+                      matches.count < maxTotalMatches,
+                      let range = text.range(of: trimmed, options: .caseInsensitive, range: searchStart..<text.endIndex) {
+                    let start = text.index(range.lowerBound, offsetBy: -24, limitedBy: text.startIndex) ?? text.startIndex
+                    let end = text.index(range.upperBound, offsetBy: 40, limitedBy: text.endIndex) ?? text.endIndex
+                    let snippet = String(text[start..<end])
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    matches.append(PDFSearchMatch(pageIndex: idx, snippet: snippet))
+                    pageHits += 1
+                    searchStart = range.upperBound
                 }
-                let start = text.index(range.lowerBound, offsetBy: -24, limitedBy: text.startIndex) ?? text.startIndex
-                let end = text.index(range.upperBound, offsetBy: 40, limitedBy: text.endIndex) ?? text.endIndex
-                let snippet = String(text[start..<end])
-                    .replacingOccurrences(of: "\n", with: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                matches.append(PDFSearchMatch(pageIndex: idx, snippet: snippet))
             }
         }
         return matches
@@ -157,7 +165,8 @@ enum PDFDocumentService {
                     ctx.beginPage(withBounds: pageRect, pageInfo: [:])
                     let cg = ctx.cgContext
 
-                    UIColor.white.setFill()
+                    let bgColor = (pdfPage == nil) ? draft.canvasTheme.uiColor : UIColor.white
+                    bgColor.setFill()
                     cg.fill(pageRect)
 
                     if let pdfPage {
@@ -172,7 +181,8 @@ enum PDFDocumentService {
                             in: cg,
                             rect: pageRect,
                             style: pageItem.paperStyle,
-                            color: UIColor.black.withAlphaComponent(0.10)
+                            color: draft.canvasTheme.patternStrokeColor,
+                            isDark: draft.canvasTheme.isDark
                         )
                     }
 
@@ -185,8 +195,9 @@ enum PDFDocumentService {
                         && editorRect.height > 0 {
                         let maxExportDim: CGFloat = 4096
                         let safeInkScale = max(0.1, min(2.0, maxExportDim / max(editorRect.width, editorRect.height, 1.0)))
+                        let inkStyle: UIUserInterfaceStyle = (pdfPage == nil && draft.canvasTheme.isDark) ? .dark : .light
                         var inkImage: UIImage?
-                        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                        UITraitCollection(userInterfaceStyle: inkStyle).performAsCurrent {
                             inkImage = drawing.image(from: editorRect, scale: safeInkScale)
                         }
                         inkImage?.draw(in: pageRect)
@@ -221,7 +232,7 @@ enum PDFDocumentService {
             }
 
             let effectivePages = pages.isEmpty
-                ? [ExportPageSpec(id: UUID(), pdfPageIndex: nil, paperStyle: .blank, drawingURL: outURL, pendingDrawingData: nil)]
+                ? [ExportPageSpec(id: UUID(), pdfPageIndex: nil, paperStyle: .blank, drawingURL: nil, pendingDrawingData: nil)]
                 : pages
 
             var didFail = false
@@ -248,7 +259,7 @@ enum PDFDocumentService {
                     let pageRect = CGRect(origin: .zero, size: pageSize)
                     let editorRect = CGRect(origin: .zero, size: editorCanvasSize(for: pdfPage))
 
-                    let rawData = pageSpec.pendingDrawingData ?? (try? Data(contentsOf: pageSpec.drawingURL))
+                    let rawData = pageSpec.pendingDrawingData ?? pageSpec.drawingURL.flatMap { try? Data(contentsOf: $0) }
                     var inkCGImage: CGImage?
                     if let rawData, !rawData.isEmpty,
                        editorRect.width.isFinite, editorRect.height.isFinite,
@@ -289,7 +300,8 @@ enum PDFDocumentService {
                                 in: pdfContext,
                                 rect: pageRect,
                                 style: pageSpec.paperStyle,
-                                color: canvasTheme.patternStrokeColor
+                                color: canvasTheme.patternStrokeColor,
+                                isDark: canvasTheme.isDark
                             )
                             pdfContext.restoreGState()
                         }

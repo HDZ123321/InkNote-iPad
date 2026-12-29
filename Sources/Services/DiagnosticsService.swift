@@ -319,9 +319,11 @@ private final class DiagnosticsSharedCore: @unchecked Sendable {
 
     func formatLine(_ entry: DiagnosticLogEntry) -> String {
         let ts = lock.withLock { lineTimestampFormatter.string(from: entry.timestamp) }
-        let singleLineMsg = entry.message
-            .replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\n", with: " | ")
+        let singleLineMsg = DiagnosticsService.redactSensitiveData(
+            entry.message
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " | ")
+        )
         let batStr = entry.batteryPercent >= 0 ? "\(entry.batteryPercent)%" : "--%"
         return "[\(ts)] [\(entry.level.upperTag)] [\(entry.category.rawValue.uppercased())] [\(entry.source)] [MEM:\(entry.memoryMB)MB|THM:\(entry.thermalState)|BAT:\(batStr)] \(singleLineMsg)"
     }
@@ -380,11 +382,22 @@ private final class DiagnosticsSharedCore: @unchecked Sendable {
         }
     }
 
-    func loadRecentEntries(limit: Int) -> [DiagnosticLogEntry] {
-        guard let text = try? String(contentsOf: currentLogURL, encoding: .utf8), !text.isEmpty else {
+    func loadRecentEntries(limit: Int, maxTailBytes: Int = 65_536) -> [DiagnosticLogEntry] {
+        guard let handle = try? FileHandle(forReadingFrom: currentLogURL) else {
             return []
         }
-        let lines = text.split(whereSeparator: \.isNewline).suffix(limit)
+        defer { try? handle.close() }
+        let endOffset = (try? handle.seekToEnd()) ?? 0
+        guard endOffset > 0 else { return [] }
+        let startOffset = endOffset > UInt64(maxTailBytes) ? (endOffset - UInt64(maxTailBytes)) : 0
+        _ = try? handle.seek(toOffset: startOffset)
+        guard let data = try? handle.readToEnd(), !data.isEmpty else { return [] }
+        let text = String(decoding: data, as: UTF8.self)
+        var rawLines = text.split(whereSeparator: \.isNewline)
+        if startOffset > 0 && !rawLines.isEmpty {
+            rawLines.removeFirst() // Drop partial first line when seeking mid-file
+        }
+        let lines = rawLines.suffix(limit)
         var parsed: [DiagnosticLogEntry] = []
         parsed.reserveCapacity(lines.count)
         for rawLine in lines {
@@ -555,10 +568,26 @@ final class DiagnosticsService: ObservableObject {
     private var lastHeartbeatDate: Date = .distantPast
     private var observerTokens: [NSObjectProtocol] = []
 
+    private var lastSnapshotSignature: String = ""
+
     private init() {
         self.hardware = DeviceHardwareProfile.detect()
         self.estimatedFPS = hardware.maxFPS
-        self.entries = DiagnosticsSharedCore.shared.loadRecentEntries(limit: maxInMemoryEntries)
+        // Load only the recent tail asynchronously off the main thread to avoid cold-start stalls
+        let limit = maxInMemoryEntries
+        Task.detached(priority: .utility) {
+            let loaded = DiagnosticsSharedCore.shared.loadRecentEntries(limit: limit)
+            guard !loaded.isEmpty else { return }
+            await MainActor.run {
+                let svc = DiagnosticsService.shared
+                if svc.entries.isEmpty {
+                    svc.entries = loaded
+                } else {
+                    let combined = (loaded + svc.entries).suffix(limit)
+                    svc.entries = Array(combined)
+                }
+            }
+        }
     }
 
     // MARK: - Lifecycle & Configuration
@@ -665,6 +694,33 @@ final class DiagnosticsService: ObservableObject {
         lastCrashSummary = nil
     }
 
+    // MARK: - Privacy Redaction
+
+    nonisolated private static let redactionRules: [(NSRegularExpression, String)] = {
+        let patterns: [(String, String)] = [
+            (#"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{12,}\b"#, "sk-***REDACTED***"),
+            (#"\bAIza[0-9A-Za-z_-]{20,}\b"#, "AIza***REDACTED***"),
+            (#"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"#, "$1***REDACTED***"),
+            (#"(?i)((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|authorization)\s*[:=]\s*\"?)[^\s&\",;}]{4,}"#, "$1***REDACTED***"),
+            (#"(?i)([?&](?:api[_-]?key|token|key|secret|auth|password)=)[^&\s]+"#, "$1***REDACTED***")
+        ]
+        return patterns.compactMap { pattern, template in
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+            return (regex, template)
+        }
+    }()
+
+    /// Masks API keys, bearer tokens, passwords, and sensitive URL query credentials before writing or exporting logs.
+    nonisolated static func redactSensitiveData(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        var output = text
+        for (regex, template) in redactionRules {
+            let range = NSRange(output.startIndex..<output.endIndex, in: output)
+            output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: template)
+        }
+        return output
+    }
+
     // MARK: - Nonisolated Public Logging & Measurement API
 
     nonisolated static func log(
@@ -678,6 +734,7 @@ final class DiagnosticsService: ObservableObject {
             return
         }
 
+        let safeMessage = redactSensitiveData(message)
         let memMB = currentMemoryFootprintMB()
         let thm = thermalLabel(ProcessInfo.processInfo.thermalState)
         let bat = core.cachedBatteryPercent
@@ -685,7 +742,7 @@ final class DiagnosticsService: ObservableObject {
             level: level,
             category: category,
             source: source,
-            message: message,
+            message: safeMessage,
             memoryMB: memMB,
             thermalState: thm,
             batteryPercent: bat
@@ -696,15 +753,15 @@ final class DiagnosticsService: ObservableObject {
 
         switch level {
         case .debug:
-            core.osLogger.debug("\(line, privacy: .public)")
+            core.osLogger.debug("\(line, privacy: .private)")
         case .info:
-            core.osLogger.info("\(line, privacy: .public)")
+            core.osLogger.info("\(line, privacy: .private)")
         case .warn:
-            core.osLogger.warning("\(line, privacy: .public)")
+            core.osLogger.warning("\(line, privacy: .private)")
         case .error:
-            core.osLogger.error("\(line, privacy: .public)")
+            core.osLogger.error("\(line, privacy: .private)")
         case .fault:
-            core.osLogger.fault("\(line, privacy: .public)")
+            core.osLogger.fault("\(line, privacy: .private)")
         }
 
         Task { @MainActor in
@@ -1097,14 +1154,22 @@ final class DiagnosticsService: ObservableObject {
     }
 
     func refreshLiveTelemetry(writeSessionSnapshot: Bool = false) {
-        memoryFootprintMB = Self.currentMemoryFootprintMB()
-        availableMemoryMB = Self.availableMemoryMB()
-        thermalState = ProcessInfo.processInfo.thermalState
-        isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let newMem = Self.currentMemoryFootprintMB()
+        let newAvail = Self.availableMemoryMB()
+        let newThermal = ProcessInfo.processInfo.thermalState
+        let newLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        if memoryFootprintMB != newMem { memoryFootprintMB = newMem }
+        if availableMemoryMB != newAvail { availableMemoryMB = newAvail }
+        if thermalState != newThermal { thermalState = newThermal }
+        if isLowPowerMode != newLowPower { isLowPowerMode = newLowPower }
         refreshBatterySnapshot(captureBaselineIfNeeded: true)
         recomputePowerSavingState(logTransition: hasStarted)
         if writeSessionSnapshot && isForegroundActive {
-            writeActiveSessionSnapshot()
+            let sig = "\(activeContext)|\(newMem / 8)|\(newThermal.rawValue)|\(batteryPercent)|\(isPowerSavingActive)"
+            if sig != lastSnapshotSignature {
+                lastSnapshotSignature = sig
+                writeActiveSessionSnapshot()
+            }
         }
     }
 
@@ -1112,17 +1177,19 @@ final class DiagnosticsService: ObservableObject {
         let device = UIDevice.current
         let rawLevel = device.batteryLevel
         let pct = rawLevel >= 0 ? Int((rawLevel * 100.0).rounded()) : -1
-        batteryPercent = pct
+        if batteryPercent != pct { batteryPercent = pct }
         DiagnosticsSharedCore.shared.cachedBatteryPercent = pct
 
         let newState = device.batteryState
+        let nextLabel: String
         switch newState {
-        case .unplugged: batteryStateLabel = "使用电池"
-        case .charging: batteryStateLabel = "充电中"
-        case .full: batteryStateLabel = "已充满"
-        case .unknown: batteryStateLabel = "未知"
-        @unknown default: batteryStateLabel = "未知"
+        case .unplugged: nextLabel = "使用电池"
+        case .charging: nextLabel = "充电中"
+        case .full: nextLabel = "已充满"
+        case .unknown: nextLabel = "未知"
+        @unknown default: nextLabel = "未知"
         }
+        if batteryStateLabel != nextLabel { batteryStateLabel = nextLabel }
 
         // Reset drain baseline cleanly when transitioning from plugged-in to battery discharge
         if (lastObservedBatteryState == .charging || lastObservedBatteryState == .full),
@@ -1130,8 +1197,8 @@ final class DiagnosticsService: ObservableObject {
             sessionStartBatteryPercent = pct
             activeAccumulatedSeconds = 0
             activeResumedAt = isForegroundActive ? Date() : nil
-            sessionBatteryDropPercent = 0
-            estimatedDrainPerHour = nil
+            if sessionBatteryDropPercent != 0 { sessionBatteryDropPercent = 0 }
+            if estimatedDrainPerHour != nil { estimatedDrainPerHour = nil }
         }
         lastObservedBatteryState = newState
 
@@ -1141,19 +1208,17 @@ final class DiagnosticsService: ObservableObject {
 
         if let startPct = sessionStartBatteryPercent, pct >= 0 {
             let drop = max(0, startPct - pct)
-            sessionBatteryDropPercent = drop
+            if sessionBatteryDropPercent != drop { sessionBatteryDropPercent = drop }
 
             var totalActive = activeAccumulatedSeconds
             if let resumed = activeResumedAt {
                 totalActive += max(0, Date().timeIntervalSince(resumed))
             }
             // iPadOS quantizes UIDevice.batteryLevel in coarse steps; require >= 15 min active foreground usage AND >= 2% drop while discharging
-            if newState == .unplugged, totalActive >= 900, drop >= 2 {
-                let hours = totalActive / 3600.0
-                estimatedDrainPerHour = Double(drop) / hours
-            } else {
-                estimatedDrainPerHour = nil
-            }
+            let nextDrain: Double? = (newState == .unplugged && totalActive >= 900 && drop >= 2)
+                ? (Double(drop) / (totalActive / 3600.0))
+                : nil
+            if estimatedDrainPerHour != nextDrain { estimatedDrainPerHour = nextDrain }
         }
     }
 
@@ -1201,10 +1266,10 @@ final class DiagnosticsService: ObservableObject {
         var header = "=== InkNote Diagnostics Summary (\(hardware.displayName)) ===\n"
         header += "MEM: \(memoryFootprintMB)MB (avail \(availableMemoryMB)MB) | THM: \(Self.thermalLabel(thermalState)) | BAT: \(batteryPercent >= 0 ? "\(batteryPercent)%" : "--") | Hitches: \(hitchCount) (severe: \(severeHitchCount)) | PowerSaving: \(isPowerSavingActive)\n"
         if let crash = lastCrashSummary {
-            header += "\n[Last Crash / Abnormal Exit]\n\(crash)\n"
+            header += "\n[Last Crash / Abnormal Exit]\n\(Self.redactSensitiveData(crash))\n"
         }
         header += "\n[Recent \(lines.count) Logs]\n"
-        return header + lines.joined(separator: "\n")
+        return Self.redactSensitiveData(header + lines.joined(separator: "\n"))
     }
 
     private struct ReportExportSnapshot: Sendable {
@@ -1240,8 +1305,8 @@ final class DiagnosticsService: ObservableObject {
 
     private func makeReportSnapshot(settings: AppSettings, draftCount: Int) -> ReportExportSnapshot {
         refreshLiveTelemetry(writeSessionSnapshot: false)
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.6.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "30"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "42"
         return ReportExportSnapshot(
             version: version,
             build: build,
@@ -1336,8 +1401,9 @@ final class DiagnosticsService: ObservableObject {
         \(inMemLines)
 
         --- Persistent Current Log Tail (inknote_current.log) ---
-        \(core.readCurrentLogTail())
+        \(Self.redactSensitiveData(core.readCurrentLogTail()))
         """
+        let sanitizedReport = Self.redactSensitiveData(report)
 
         let exportDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("InkNoteExports", isDirectory: true)
@@ -1345,7 +1411,7 @@ final class DiagnosticsService: ObservableObject {
         try? FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
         let fileURL = exportDir.appendingPathComponent("InkNote-Diagnostics-\(nowStr).txt")
         do {
-            try report.write(to: fileURL, atomically: true, encoding: .utf8)
+            try sanitizedReport.write(to: fileURL, atomically: true, encoding: .utf8)
             Self.log(.feature, level: .info, source: "Diagnostics", "已导出完整诊断报告: \(fileURL.lastPathComponent)")
             return fileURL
         } catch {

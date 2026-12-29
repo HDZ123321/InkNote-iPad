@@ -48,6 +48,8 @@ struct ProdraftsMindMapCard: View {
 
     private enum NodeSubPanel { case color, fontSize, style }
 
+    @State private var liveOriginShift: CGSize = .zero
+    @State private var liveSliderFontOverride: (nodeId: UUID, size: Double)? = nil
     private let nodeColors = ["#1C1C1E", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE", "#5AC8FA", "#FFFFFF"]
     private let branchPalette = ["#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#007AFF", "#30B0C7"]
     private let wholeBoxHandlePad: CGFloat = 28
@@ -100,7 +102,7 @@ struct ProdraftsMindMapCard: View {
                     }
             }
         )
-        .offset(x: CGFloat(map.x) + moveOffset.width, y: CGFloat(map.y) + moveOffset.height)
+        .offset(x: CGFloat(map.x) + moveOffset.width + liveOriginShift.width, y: CGFloat(map.y) + moveOffset.height + liveOriginShift.height)
         .transaction { txn in
             if isActivelyTransforming { txn.animation = nil }
         }
@@ -294,9 +296,12 @@ struct ProdraftsMindMapCard: View {
         .backgroundPreferenceValue(MindMapNodeBoundsKey.self) { anchors in
             if settings.mindMapShowConnectors {
                 GeometryReader { proxy in
+                    let maxDim = max(1, max(proxy.size.width, proxy.size.height))
+                    let safeConnectorScale = min(2.0, 4096.0 / maxDim)
                     Canvas { ctx, _ in
                         drawConnections(from: map.root, anchors: anchors, proxy: proxy, ctx: &ctx, isRoot: true, isLeftSide: false)
                     }
+                    .environment(\.displayScale, safeConnectorScale)
                 }
                 .allowsHitTesting(false)
             }
@@ -424,34 +429,18 @@ struct ProdraftsMindMapCard: View {
         .buttonStyle(.tactile(0.86))
     }
 
-    private func branchSubtree(node: MindMapNode, isLeftSide: Bool, depth: Int) -> AnyView {
+    private func branchSubtree(node: MindMapNode, isLeftSide: Bool, depth: Int) -> some View {
         let s = effectiveScale
         let hSpacing = 42 * s
         let vSpacing = max(16, settings.mindMapDensity.verticalSpacing + 4) * s
-
-        return AnyView(
-            HStack(alignment: .center, spacing: hSpacing) {
-                if isLeftSide {
-                    if !node.isCollapsed && !node.children.isEmpty {
-                        VStack(alignment: .trailing, spacing: vSpacing) {
-                            ForEach(node.children) { child in
-                                branchSubtree(node: child, isLeftSide: true, depth: depth + 1)
-                            }
-                        }
-                    }
-                    nodeView(node: node, isRoot: false, isLeftSide: true)
-                } else {
-                    nodeView(node: node, isRoot: false, isLeftSide: false)
-                    if !node.isCollapsed && !node.children.isEmpty {
-                        VStack(alignment: .leading, spacing: vSpacing) {
-                            ForEach(node.children) { child in
-                                branchSubtree(node: child, isLeftSide: false, depth: depth + 1)
-                            }
-                        }
-                    }
-                }
-            }
-        )
+        return MindMapBranchSubtreeView(
+            node: node,
+            isLeftSide: isLeftSide,
+            hSpacing: hSpacing,
+            vSpacing: vSpacing
+        ) { targetNode, targetLeft in
+            nodeView(node: targetNode, isRoot: false, isLeftSide: targetLeft)
+        }
     }
 
     private func drawConnections(
@@ -521,7 +510,8 @@ struct ProdraftsMindMapCard: View {
 
     private func nodeView(node: MindMapNode, isRoot: Bool, isLeftSide: Bool) -> some View {
         let isNodeSelected = isCanvasSelectMode && isMapSelected && (selectedNodeId == node.id)
-        let baseSize = CGFloat(node.fontSize ?? (isRoot ? 28 : 17))
+        let sliderSize = (liveSliderFontOverride?.nodeId == node.id) ? liveSliderFontOverride?.size : nil
+        let baseSize = CGFloat(sliderSize ?? node.fontSize ?? (isRoot ? 28 : 17))
         let adjustedBase = isNodeSelected ? max(12, min(52, baseSize + liveNodeFontDelta)) : baseSize
         let scaledFontSize = adjustedBase * effectiveScale
         let isBold = node.isBold ?? isRoot
@@ -898,9 +888,11 @@ struct ProdraftsMindMapCard: View {
             .canvasFloatingBarSurface()
 
         case .fontSize:
+            let shownSize = (liveSliderFontOverride?.nodeId == node.id) ? (liveSliderFontOverride?.size ?? currentSize) : currentSize
             HStack(spacing: 10) {
                 Button {
-                    updateNode(id: node.id) { $0.fontSize = max(12, currentSize - 2) }
+                    liveSliderFontOverride = nil
+                    updateNode(id: node.id) { $0.fontSize = max(12, shownSize - 2) }
                     preserveKeyboardFocusIfEditing(node.id)
                 } label: {
                     Image(systemName: "minus")
@@ -912,19 +904,26 @@ struct ProdraftsMindMapCard: View {
 
                 Slider(
                     value: Binding(
-                        get: { currentSize },
+                        get: { (liveSliderFontOverride?.nodeId == node.id) ? (liveSliderFontOverride?.size ?? currentSize) : currentSize },
                         set: { val in
-                            updateNode(id: node.id) { $0.fontSize = val.rounded() }
-                            preserveKeyboardFocusIfEditing(node.id)
+                            liveSliderFontOverride = (node.id, val.rounded())
                         }
                     ),
                     in: 12...52,
-                    step: 1
+                    step: 1,
+                    onEditingChanged: { editing in
+                        if !editing, let override = liveSliderFontOverride, override.nodeId == node.id {
+                            updateNode(id: node.id) { $0.fontSize = override.size }
+                            liveSliderFontOverride = nil
+                            preserveKeyboardFocusIfEditing(node.id)
+                        }
+                    }
                 )
                 .frame(width: 130)
 
                 Button {
-                    updateNode(id: node.id) { $0.fontSize = min(52, currentSize + 2) }
+                    liveSliderFontOverride = nil
+                    updateNode(id: node.id) { $0.fontSize = min(52, shownSize + 2) }
                     preserveKeyboardFocusIfEditing(node.id)
                 } label: {
                     Image(systemName: "plus")
@@ -934,7 +933,7 @@ struct ProdraftsMindMapCard: View {
                 }
                 .buttonStyle(.tactile(0.90))
 
-                Text("\(Int(currentSize.rounded()))pt")
+                Text("\(Int(shownSize.rounded()))pt")
                     .font(.caption.bold().monospacedDigit())
                     .frame(width: 36)
             }
@@ -990,6 +989,7 @@ struct ProdraftsMindMapCard: View {
                         )
                         isScalingMap = true
                         liveScaleDelta = 0
+                        liveOriginShift = .zero
                     },
                     onChanged: { startWorld, currentWorld in
                         let half = frozenResizeHalfSize ?? CGSize(width: max(90, treeMeasuredSize.width * 0.5), height: max(70, treeMeasuredSize.height * 0.5))
@@ -1006,6 +1006,12 @@ struct ProdraftsMindMapCard: View {
                             maxScale: 2.6
                         )
                         liveScaleDelta = nextScale - baseScale
+                        let ratio = nextScale / max(0.1, baseScale)
+                        // Compensate origin live during drag so opposite corner stays rock-solid with zero snap jump on release!
+                        liveOriginShift = CGSize(
+                            width: signX < 0 ? -(ratio - 1.0) * half.width * 2.0 : 0,
+                            height: signY < 0 ? -(ratio - 1.0) * half.height * 2.0 : 0
+                        )
                     },
                     onEnded: { startWorld, finalWorld in
                         let half = frozenResizeHalfSize ?? CGSize(width: max(90, treeMeasuredSize.width * 0.5), height: max(70, treeMeasuredSize.height * 0.5))
@@ -1022,7 +1028,6 @@ struct ProdraftsMindMapCard: View {
                         )
                         var copy = map
                         let scaleRatio = finalScale / max(0.1, baseScale)
-                        // Compensate origin when dragging left or top corner so opposite corner stays anchored!
                         if signX < 0 {
                             copy.x -= Double((scaleRatio - 1.0) * half.width * 2.0)
                         }
@@ -1032,11 +1037,13 @@ struct ProdraftsMindMapCard: View {
                         copy.scale = Double(finalScale)
                         onUpdateMap(copy)
                         liveScaleDelta = 0
+                        liveOriginShift = .zero
                         frozenResizeHalfSize = nil
                         isScalingMap = false
                     },
                     onCancelled: {
                         liveScaleDelta = 0
+                        liveOriginShift = .zero
                         frozenResizeHalfSize = nil
                         isScalingMap = false
                     }
@@ -1348,6 +1355,51 @@ private struct ProdraftsMindMapNodeCell: View {
     private func commitIfNeeded() {
         if editingText != node.title {
             onCommitTitle(editingText)
+        }
+    }
+}
+
+/// Concrete recursive subtree container (replaces `AnyView` type-erasure so SwiftUI diffs Mind Map branches natively).
+private struct MindMapBranchSubtreeView<NodeContent: View>: View {
+    let node: MindMapNode
+    let isLeftSide: Bool
+    let hSpacing: CGFloat
+    let vSpacing: CGFloat
+    @ViewBuilder let nodeBuilder: (MindMapNode, Bool) -> NodeContent
+
+    var body: some View {
+        HStack(alignment: .center, spacing: hSpacing) {
+            if isLeftSide {
+                if !node.isCollapsed && !node.children.isEmpty {
+                    VStack(alignment: .trailing, spacing: vSpacing) {
+                        ForEach(node.children) { child in
+                            MindMapBranchSubtreeView(
+                                node: child,
+                                isLeftSide: true,
+                                hSpacing: hSpacing,
+                                vSpacing: vSpacing,
+                                nodeBuilder: nodeBuilder
+                            )
+                        }
+                    }
+                }
+                nodeBuilder(node, true)
+            } else {
+                nodeBuilder(node, false)
+                if !node.isCollapsed && !node.children.isEmpty {
+                    VStack(alignment: .leading, spacing: vSpacing) {
+                        ForEach(node.children) { child in
+                            MindMapBranchSubtreeView(
+                                node: child,
+                                isLeftSide: false,
+                                hSpacing: hSpacing,
+                                vSpacing: vSpacing,
+                                nodeBuilder: nodeBuilder
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

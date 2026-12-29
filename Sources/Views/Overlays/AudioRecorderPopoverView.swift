@@ -6,8 +6,13 @@ struct AudioRecorderPopoverView: View {
     let onStartRecording: () -> Void
     let onStopRecording: () -> Void
     let onTogglePlay: (AudioRecordingItem) -> Void
+    var onRename: ((AudioRecordingItem, String) -> Void)? = nil
     let onDelete: (AudioRecordingItem) -> Void
     let onClose: () -> Void
+
+    @State private var renamingItem: AudioRecordingItem? = nil
+    @State private var renameInput: String = ""
+    @State private var pendingDeleteItem: AudioRecordingItem? = nil
 
     private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
@@ -101,69 +106,154 @@ struct AudioRecorderPopoverView: View {
                         ForEach(recordings) { item in
                             let isCurrentTrack = (audioService.playingRecordingId == item.id)
                             let isActivelyPlaying = isCurrentTrack && !audioService.isPlaybackPaused
-                            HStack(spacing: 10) {
-                                Button {
-                                    onTogglePlay(item)
-                                } label: {
-                                    Image(systemName: isActivelyPlaying ? "pause.circle.fill" : "play.circle.fill")
-                                        .font(.title2)
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(audioService.isRecording)
-                                .opacity(audioService.isRecording ? 0.35 : 1.0)
-                                .help(audioService.isRecording ? "请先停止当前录音后再回放" : (isActivelyPlaying ? "暂停播放" : (isCurrentTrack ? "继续播放" : "播放录音")))
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.title)
-                                        .font(.subheadline.weight(.medium))
-                                        .lineLimit(1)
-                                    Text(
-                                        isCurrentTrack
-                                        ? "\(AudioRecorderService.formatDuration(audioService.playbackProgress)) / \(AudioRecorderService.formatDuration(item.duration))\(audioService.isPlaybackPaused ? " · 已暂停" : "")"
-                                        : AudioRecorderService.formatDuration(item.duration)
-                                    )
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                }
-
-                                Spacer()
-
-                                if isCurrentTrack {
+                            VStack(spacing: 8) {
+                                HStack(spacing: 10) {
                                     Button {
-                                        audioService.stopPlayback()
+                                        onTogglePlay(item)
                                     } label: {
-                                        Image(systemName: "stop.circle")
-                                            .font(.subheadline)
+                                        Image(systemName: isActivelyPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                            .font(.title2)
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(audioService.isRecording)
+                                    .opacity(audioService.isRecording ? 0.35 : 1.0)
+                                    .help(audioService.isRecording ? "请先停止当前录音后再回放" : (isActivelyPlaying ? "暂停播放" : (isCurrentTrack ? "继续播放" : "播放录音")))
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .lineLimit(1)
+                                        Text(
+                                            isCurrentTrack
+                                            ? "\(AudioRecorderService.formatDuration(audioService.playbackProgress)) / \(AudioRecorderService.formatDuration(max(item.duration, audioService.playbackDuration)))\(audioService.isPlaybackPaused ? " · 已暂停" : "")"
+                                            : AudioRecorderService.formatDuration(item.duration)
+                                        )
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    }
+
+                                    Spacer()
+
+                                    if onRename != nil {
+                                        Button {
+                                            renamingItem = item
+                                            renameInput = item.title
+                                        } label: {
+                                            Image(systemName: "pencil")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .frame(width: 28, height: 28)
+                                                .contentShape(Circle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("重命名录音")
+                                    }
+
+                                    if isCurrentTrack {
+                                        Button {
+                                            audioService.stopPlayback()
+                                        } label: {
+                                            Image(systemName: "stop.circle")
+                                                .font(.subheadline)
+                                                .foregroundStyle(.secondary)
+                                                .frame(width: 28, height: 28)
+                                                .contentShape(Circle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("停止并回到开头")
+                                    }
+
+                                    Button(role: .destructive) {
+                                        pendingDeleteItem = item
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .frame(width: 28, height: 28)
                                             .contentShape(Circle())
                                     }
                                     .buttonStyle(.plain)
-                                    .help("停止并回到开头")
                                 }
 
-                                Button(role: .destructive) {
-                                    onDelete(item)
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 28, height: 28)
-                                        .contentShape(Circle())
+                                if isCurrentTrack && max(item.duration, audioService.playbackDuration) > 0.5 {
+                                    let totalDur = max(item.duration, audioService.playbackDuration)
+                                    HStack(spacing: 8) {
+                                        Button {
+                                            audioService.skip(by: -15)
+                                        } label: {
+                                            Image(systemName: "gobackward.15")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                                .frame(width: 26, height: 24)
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Slider(
+                                            value: Binding(
+                                                get: { min(audioService.playbackProgress, totalDur) },
+                                                set: { audioService.seek(to: $0) }
+                                            ),
+                                            in: 0...totalDur
+                                        )
+                                        .tint(Color.accentColor)
+
+                                        Button {
+                                            audioService.skip(by: 15)
+                                        } label: {
+                                            Image(systemName: "goforward.15")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                                .frame(width: 26, height: 24)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
                                 }
-                                .buttonStyle(.plain)
                             }
                             .padding(10)
                             .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
                         }
                     }
                 }
-                .frame(maxHeight: 200)
+                .frame(maxHeight: 240)
             }
         }
         .padding(18)
-        .frame(width: 344)
+        .frame(minWidth: 288, idealWidth: 344, maxWidth: 360)
         .liquidGlassCard(cornerRadius: 26)
+        .alert("重命名录音", isPresented: Binding(
+            get: { renamingItem != nil },
+            set: { if !$0 { renamingItem = nil } }
+        )) {
+            TextField("录音名称", text: $renameInput)
+            Button("取消", role: .cancel) { renamingItem = nil }
+            Button("保存") {
+                if let target = renamingItem {
+                    let clean = renameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty {
+                        onRename?(target, clean)
+                    }
+                }
+                renamingItem = nil
+            }
+        }
+        .confirmationDialog(
+            "确定删除录音「\(pendingDeleteItem?.title ?? "")」吗？",
+            isPresented: Binding(
+                get: { pendingDeleteItem != nil },
+                set: { if !$0 { pendingDeleteItem = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = pendingDeleteItem {
+                Button("删除录音", role: .destructive) {
+                    pendingDeleteItem = nil
+                    onDelete(target)
+                }
+            }
+            Button("取消", role: .cancel) { pendingDeleteItem = nil }
+        } message: {
+            Text("删除后该录音文件将从本笔记中永久移除。")
+        }
     }
 }

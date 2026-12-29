@@ -2,7 +2,7 @@ import Foundation
 import AVFoundation
 
 @MainActor
-final class AudioRecorderService: NSObject, ObservableObject {
+final class AudioRecorderService: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var isRecording = false
     @Published var recordingElapsed: TimeInterval = 0
     @Published var playingRecordingId: UUID? = nil
@@ -61,9 +61,20 @@ final class AudioRecorderService: NSObject, ObservableObject {
             Task { @MainActor in
                 guard let self, let reasonRaw,
                       let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
-                      reason == .oldDeviceUnavailable,
-                      self.playingRecordingId != nil else { return }
-                self.stopPlayback()
+                      reason == .oldDeviceUnavailable else { return }
+                if self.playingRecordingId != nil {
+                    self.stopPlayback()
+                } else if self.isRecording {
+                    DiagnosticsService.log(.feature, level: .warn, source: "AudioRecorder", "录音期间外接音频设备已断开")
+                    if let rec = self.recorder, !rec.isRecording {
+                        self.lastError = "音频输入设备已断开，已自动保存当前录音"
+                        if let item = self.stopRecording() {
+                            self.onRecordingAutoStopped?(item)
+                        }
+                    } else {
+                        self.lastError = "外接音频设备已断开，已切换至内置麦克风继续录音"
+                    }
+                }
             }
         }
         let t3 = nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
@@ -235,6 +246,7 @@ final class AudioRecorderService: NSObject, ObservableObject {
             try session.setActive(true)
 
             let p = try AVAudioPlayer(contentsOf: fileURL)
+            p.delegate = self
             p.enableRate = true
             p.rate = playbackRate
             guard p.prepareToPlay(), p.play() else {
@@ -263,6 +275,25 @@ final class AudioRecorderService: NSObject, ObservableObject {
         if let p = player {
             p.enableRate = true
             p.rate = rate
+        }
+    }
+
+    func seek(to time: TimeInterval) {
+        guard let p = player else { return }
+        let clamped = max(0, min(p.duration, time))
+        p.currentTime = clamped
+        playbackProgress = clamped
+    }
+
+    func skip(by delta: TimeInterval) {
+        guard let p = player else { return }
+        seek(to: p.currentTime + delta)
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self, self.player === player else { return }
+            self.stopPlayback()
         }
     }
 

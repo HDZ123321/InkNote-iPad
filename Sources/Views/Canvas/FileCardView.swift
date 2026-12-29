@@ -1,3 +1,4 @@
+import PDFKit
 import QuickLook
 import SwiftUI
 import WebKit
@@ -23,7 +24,11 @@ struct CanvasFileCard: View {
     @State private var isResizing = false
     @State private var isRasterizing = false
     @State private var quickLookURL: URL? = nil
-    @State private var cachedFileExists: Bool = true
+    @State private var cachedFileExists: Bool? = nil
+    @State private var staticPDFCover: UIImage? = nil
+    @State private var isWebLoading: Bool = false
+    @State private var webErrorText: String? = nil
+    @State private var webReloadToken: Int = 0
     @GestureState private var isDragGestureActive = false
 
     private let handlePad: CGFloat = 42
@@ -32,7 +37,8 @@ struct CanvasFileCard: View {
     private var handleScale: CGFloat { max(0.28, min(1.85, 1.0 / max(0.35, canvasZoomScale))) }
     private var cornerHitSide: CGFloat { min(48 * handleScale, max(28, min(CGFloat(item.width), CGFloat(item.height)) * 0.42)) }
     private var isTransforming: Bool { isDragging || isResizing }
-    private var fileExists: Bool { cachedFileExists }
+    private var fileExists: Bool { cachedFileExists ?? false }
+    private var isPDFFile: Bool { item.fileExtension.lowercased() == "pdf" }
 
     private var badgeColor: Color {
         switch item.fileExtension.lowercased() {
@@ -75,10 +81,32 @@ struct CanvasFileCard: View {
         }
         .task(id: fileURL.path) {
             let path = fileURL.path
-            let exists = await Task.detached(priority: .utility) {
-                FileManager.default.fileExists(atPath: path)
+            let url = fileURL
+            let isPDF = isPDFFile
+            let thumbW = max(360, min(900, CGFloat(item.width) * 1.6))
+            let result: (Bool, UIImage?) = await Task.detached(priority: .utility) {
+                let exists = FileManager.default.fileExists(atPath: path)
+                guard exists else { return (false, nil) }
+                if isPDF {
+                    return autoreleasepool {
+                        guard let doc = PDFDocument(url: url), let page = doc.page(at: 0) else {
+                            return (true, nil)
+                        }
+                        let box = page.bounds(for: .cropBox)
+                        let aspect = max(0.4, min(2.4, box.height / max(1, box.width)))
+                        let img = page.thumbnail(of: CGSize(width: thumbW, height: thumbW * aspect), for: .cropBox)
+                        return (true, img)
+                    }
+                }
+                return (true, nil)
             }.value
-            cachedFileExists = exists
+            if !Task.isCancelled {
+                cachedFileExists = result.0
+                staticPDFCover = result.1
+            }
+        }
+        .onDisappear {
+            staticPDFCover = nil
         }
         .quickLookPreview($quickLookURL)
     }
@@ -112,62 +140,134 @@ struct CanvasFileCard: View {
                 .padding(.vertical, 8)
                 .background(.ultraThinMaterial)
                 .contentShape(Rectangle())
+                .overlay {
+                    if isInteractive {
+                        let registry = hitTestRegistry
+                        CanvasWorldDragOverlay(
+                            worldViewProvider: { registry?.canvasWorldView },
+                            onBegan: { _ in
+                                isDragging = true
+                                dragOffset = .zero
+                            },
+                            onChanged: { startWorld, currentWorld in
+                                isDragging = true
+                                dragOffset = CGSize(width: currentWorld.x - startWorld.x, height: currentWorld.y - startWorld.y)
+                            },
+                            onEnded: { startWorld, finalWorld in
+                                isDragging = false
+                                let dx = Double(finalWorld.x - startWorld.x)
+                                let dy = Double(finalWorld.y - startWorld.y)
+                                if abs(dx) > 1.5 || abs(dy) > 1.5 {
+                                    var copy = item
+                                    copy.x += dx
+                                    copy.y += dy
+                                    onUpdate(copy)
+                                }
+                                if !isSelected { onSelect() }
+                                dragOffset = .zero
+                            },
+                            onCancelled: {
+                                isDragging = false
+                                dragOffset = .zero
+                            }
+                        )
+                    }
+                }
                 .onTapGesture {
                     guard isInteractive else { return }
                     withAnimation(InkMotion.popover) { onSelect() }
                 }
-                .gesture(
-                    DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                        .updating($isDragGestureActive) { _, state, _ in
-                            state = true
-                        }
-                        .onChanged { value in
-                            guard isInteractive else { return }
-                            if !isSelected { onSelect() }
-                            isDragging = true
-                            dragOffset = value.translation
-                        }
-                        .onEnded { value in
-                            guard isInteractive else { return }
-                            isDragging = false
-                            var copy = item
-                            copy.x += Double(value.translation.width)
-                            copy.y += Double(value.translation.height)
-                            onUpdate(copy)
-                            dragOffset = .zero
-                        }
-                )
 
                 Divider()
 
-                if fileExists {
+                if cachedFileExists == nil {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(uiColor: .secondarySystemBackground))
+                } else if fileExists {
                     ZStack {
-                        LocalFileWebPreview(fileURL: fileURL)
+                        // Use lightweight offscreen PDF cover when unselected to avoid spinning up full WebContent processes!
+                        if isPDFFile && !isSelected, let cover = staticPDFCover {
+                            Image(uiImage: cover)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(Color.white)
+                                .allowsHitTesting(false)
+                        } else {
+                            LocalFileWebPreview(
+                                fileURL: fileURL,
+                                reloadToken: webReloadToken,
+                                onLoadingChanged: { isWebLoading = $0 },
+                                onErrorChanged: { webErrorText = $0 }
+                            )
                             .allowsHitTesting(isInteractive && isSelected && !isTransforming)
-                        if isInteractive && !isSelected {
-                            Color.clear
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    withAnimation(InkMotion.popover) { onSelect() }
+
+                            if isWebLoading {
+                                VStack {
+                                    ProgressView()
+                                        .progressViewStyle(.linear)
+                                        .tint(Color.accentColor)
+                                    Spacer()
                                 }
-                                .gesture(
-                                    DragGesture(minimumDistance: 2, coordinateSpace: .named("CanvasObjectsSpace"))
-                                        .updating($isDragGestureActive) { _, state, _ in state = true }
-                                        .onChanged { value in
-                                            onSelect()
-                                            isDragging = true
-                                            dragOffset = value.translation
-                                        }
-                                        .onEnded { value in
-                                            isDragging = false
-                                            var copy = item
-                                            copy.x += Double(value.translation.width)
-                                            copy.y += Double(value.translation.height)
-                                            onUpdate(copy)
-                                            dragOffset = .zero
-                                        }
-                                )
+                                .allowsHitTesting(false)
+                            }
+
+                            if let err = webErrorText {
+                                VStack(spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                    Text("预览加载受限")
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(err)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 16)
+                                    Button("重新加载") {
+                                        webErrorText = nil
+                                        webReloadToken += 1
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(Color(uiColor: .systemBackground).opacity(0.95))
+                            }
                         }
+
+                        // Stable hit-tested overlay (NEVER unmounted mid-drag when selection changes -> zero first-frame snap-back!)
+                        let registry = hitTestRegistry
+                        CanvasWorldDragOverlay(
+                            worldViewProvider: { registry?.canvasWorldView },
+                            onBegan: { _ in
+                                isDragging = true
+                                dragOffset = .zero
+                            },
+                            onChanged: { startWorld, currentWorld in
+                                isDragging = true
+                                dragOffset = CGSize(width: currentWorld.x - startWorld.x, height: currentWorld.y - startWorld.y)
+                            },
+                            onEnded: { startWorld, finalWorld in
+                                isDragging = false
+                                let dx = Double(finalWorld.x - startWorld.x)
+                                let dy = Double(finalWorld.y - startWorld.y)
+                                if abs(dx) > 1.5 || abs(dy) > 1.5 {
+                                    var copy = item
+                                    copy.x += dx
+                                    copy.y += dy
+                                    onUpdate(copy)
+                                }
+                                onSelect()
+                                dragOffset = .zero
+                            },
+                            onCancelled: {
+                                isDragging = false
+                                dragOffset = .zero
+                            }
+                        )
+                        .allowsHitTesting(isInteractive && !isSelected)
                     }
                 } else {
                     VStack(spacing: 10) {
@@ -352,24 +452,36 @@ struct CanvasFileCard: View {
 
 private struct LocalFileWebPreview: UIViewRepresentable {
     let fileURL: URL
+    let reloadToken: Int
+    var onLoadingChanged: ((Bool) -> Void)? = nil
+    var onErrorChanged: ((String?) -> Void)? = nil
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     func makeUIView(context: Context) -> WKWebView {
-        let wv = WKWebView(frame: .zero)
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let wv = WKWebView(frame: .zero, configuration: config)
         wv.backgroundColor = .white
         wv.isOpaque = true
         wv.scrollView.bounces = true
+        // Disable internal pinch zoom so two-finger canvas zoom never fights WebView scrollView
+        wv.scrollView.pinchGestureRecognizer?.isEnabled = false
+        wv.navigationDelegate = context.coordinator
         context.coordinator.loadedStandardizedPath = fileURL.standardizedFileURL.path
-        wv.loadFileURL(fileURL, allowingReadAccessTo: fileURL.deletingLastPathComponent())
+        context.coordinator.lastReloadToken = reloadToken
+        // Strictly scope read access to this single file only (prevent cross-file reads in filesDir)
+        wv.loadFileURL(fileURL, allowingReadAccessTo: fileURL)
         return wv
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.parent = self
         let nextPath = fileURL.standardizedFileURL.path
-        if context.coordinator.loadedStandardizedPath != nextPath {
+        if context.coordinator.loadedStandardizedPath != nextPath || context.coordinator.lastReloadToken != reloadToken {
             context.coordinator.loadedStandardizedPath = nextPath
-            uiView.loadFileURL(fileURL, allowingReadAccessTo: fileURL.deletingLastPathComponent())
+            context.coordinator.lastReloadToken = reloadToken
+            uiView.loadFileURL(fileURL, allowingReadAccessTo: fileURL)
         }
     }
 
@@ -377,10 +489,58 @@ private struct LocalFileWebPreview: UIViewRepresentable {
         uiView.stopLoading()
         uiView.navigationDelegate = nil
         uiView.uiDelegate = nil
+        uiView.configuration.userContentController.removeAllScriptMessageHandlers()
+        uiView.configuration.userContentController.removeAllUserScripts()
         uiView.loadHTMLString("", baseURL: nil)
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var parent: LocalFileWebPreview
         var loadedStandardizedPath: String = ""
+        var lastReloadToken: Int = -1
+
+        init(parent: LocalFileWebPreview) {
+            self.parent = parent
+        }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onErrorChanged?(nil)
+                self?.parent.onLoadingChanged?(true)
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onLoadingChanged?(false)
+                self?.parent.onErrorChanged?(nil)
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onLoadingChanged?(false)
+                self?.parent.onErrorChanged?(error.localizedDescription)
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onLoadingChanged?(false)
+                self?.parent.onErrorChanged?(error.localizedDescription)
+            }
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            // Auto-recover from iPadOS Jetsam WebContent eviction so cards never stay permanently blank
+            DispatchQueue.main.async { [weak self, weak webView] in
+                guard let self, let webView else { return }
+                webView.loadFileURL(self.parent.fileURL, allowingReadAccessTo: self.parent.fileURL)
+            }
+        }
     }
 }

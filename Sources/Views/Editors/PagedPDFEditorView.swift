@@ -6,6 +6,23 @@ import UIKit
 
 // MARK: - Asynchronous PDF Render & Thumbnail Cache (Zero Main-Thread Rasterization Stutter)
 
+private final class PDFRenderCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+}
+
 private final class PDFBackgroundRenderer: @unchecked Sendable {
     private let pageQueue = DispatchQueue(label: "com.inknote.pdf.pageRender", qos: .userInitiated)
     private let thumbQueue = DispatchQueue(label: "com.inknote.pdf.thumbRender", qos: .utility)
@@ -31,33 +48,139 @@ private final class PDFBackgroundRenderer: @unchecked Sendable {
         }
     }
 
-    func renderThumbnail(pageIndex: Int, size: CGSize) async -> UIImage? {
-        if Task.isCancelled { return nil }
-        return await withCheckedContinuation { continuation in
-            thumbQueue.async { [weak self] in
-                guard let self, let page = self.thumbDocument?.page(at: pageIndex) else {
-                    continuation.resume(returning: nil)
+    /// Loads PDF metadata & per-page canonical canvas sizes off the main thread, reusing the background `pageDocument`.
+    func loadDocumentMetadata(url: URL) async -> (pageCount: Int, pageSizes: [Int: CGSize]) {
+        await withCheckedContinuation { continuation in
+            pageQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: (0, [:]))
                     return
                 }
-                let img: UIImage = autoreleasepool {
-                    page.thumbnail(of: size, for: .cropBox)
+                if self.pageLoadedURL != url {
+                    self.pageLoadedURL = url
+                    self.pageDocument = PDFDocument(url: url)
                 }
-                continuation.resume(returning: img)
+                guard let doc = self.pageDocument else {
+                    continuation.resume(returning: (0, [:]))
+                    return
+                }
+                let count = doc.pageCount
+                var sizes: [Int: CGSize] = [:]
+                sizes.reserveCapacity(min(count, 400))
+                for idx in 0..<count {
+                    if let page = doc.page(at: idx) {
+                        sizes[idx] = PDFDocumentService.editorCanvasSize(for: page)
+                    }
+                }
+                continuation.resume(returning: (count, sizes))
             }
+        }
+    }
+
+    func renderThumbnail(pageIndex: Int, size: CGSize) async -> UIImage? {
+        if Task.isCancelled { return nil }
+        let flag = PDFRenderCancelFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                thumbQueue.async { [weak self] in
+                    guard !flag.isCancelled, let self, let page = self.thumbDocument?.page(at: pageIndex) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let img: UIImage = autoreleasepool {
+                        page.thumbnail(of: size, for: .cropBox)
+                    }
+                    continuation.resume(returning: flag.isCancelled ? nil : img)
+                }
+            }
+        } onCancel: {
+            flag.cancel()
         }
     }
 
     func renderPage(pageIndex: Int, targetWidth: CGFloat) async -> UIImage? {
         if Task.isCancelled { return nil }
+        let flag = PDFRenderCancelFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                pageQueue.async { [weak self] in
+                    guard !flag.isCancelled, let self, let page = self.pageDocument?.page(at: pageIndex) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let img = PDFDocumentService.renderPage(page, targetWidth: targetWidth)
+                    continuation.resume(returning: flag.isCancelled ? nil : img)
+                }
+            }
+        } onCancel: {
+            flag.cancel()
+        }
+    }
+
+    func extractPageText(pageIndex: Int) async -> String {
+        if Task.isCancelled { return "" }
         return await withCheckedContinuation { continuation in
             pageQueue.async { [weak self] in
                 guard let self, let page = self.pageDocument?.page(at: pageIndex) else {
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: "")
                     return
                 }
-                let img = PDFDocumentService.renderPage(page, targetWidth: targetWidth)
-                continuation.resume(returning: img)
+                let text = autoreleasepool {
+                    page.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                }
+                continuation.resume(returning: text)
             }
+        }
+    }
+
+    func extractAllText(maxChars: Int = 14_000) async -> String {
+        if Task.isCancelled { return "" }
+        let flag = PDFRenderCancelFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                pageQueue.async { [weak self] in
+                    guard let self, let doc = self.pageDocument else {
+                        continuation.resume(returning: "")
+                        return
+                    }
+                    var remaining = maxChars
+                    var chunks: [String] = []
+                    for idx in 0..<doc.pageCount where remaining > 0 {
+                        if flag.isCancelled { break }
+                        autoreleasepool {
+                            if let raw = doc.page(at: idx)?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                                let clipped = String(raw.prefix(remaining))
+                                chunks.append("--- 第 \(idx + 1) 页 ---\n\(clipped)")
+                                remaining -= clipped.count
+                            }
+                        }
+                    }
+                    continuation.resume(returning: chunks.joined(separator: "\n\n"))
+                }
+            }
+        } onCancel: {
+            flag.cancel()
+        }
+    }
+
+    func searchText(query: String) async -> [PDFSearchMatch] {
+        if Task.isCancelled { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let flag = PDFRenderCancelFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                thumbQueue.async { [weak self] in
+                    guard !flag.isCancelled, let self, let doc = self.thumbDocument else {
+                        continuation.resume(returning: [])
+                        return
+                    }
+                    let matches = PDFDocumentService.searchText(in: doc, query: trimmed)
+                    continuation.resume(returning: flag.isCancelled ? [] : matches)
+                }
+            }
+        } onCancel: {
+            flag.cancel()
         }
     }
 }
@@ -71,10 +194,10 @@ private final class PDFPageRenderCache: ObservableObject {
         c.totalCostLimit = 24 * 1024 * 1024
         return c
     }()
-    private let pageCache: NSCache<NSNumber, UIImage> = {
-        let c = NSCache<NSNumber, UIImage>()
-        c.countLimit = 6
-        c.totalCostLimit = 64 * 1024 * 1024
+    private let pageCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 8
+        c.totalCostLimit = 96 * 1024 * 1024
         return c
     }()
     private var configuredURL: URL? = nil
@@ -107,12 +230,42 @@ private final class PDFPageRenderCache: ObservableObject {
         pageCache.removeAllObjects()
     }
 
+    func loadDocumentMetadata(url: URL) async -> (pageCount: Int, pageSizes: [Int: CGSize]) {
+        await renderer.loadDocumentMetadata(url: url)
+    }
+
+    func extractPageText(for pdfIndex: Int) async -> String {
+        await renderer.extractPageText(pageIndex: pdfIndex)
+    }
+
+    func extractAllText(maxChars: Int = 14_000) async -> String {
+        await renderer.extractAllText(maxChars: maxChars)
+    }
+
+    func searchText(query: String) async -> [PDFSearchMatch] {
+        await renderer.searchText(query: query)
+    }
+
     func cachedThumbnail(for pdfIndex: Int) -> UIImage? {
         thumbCache.object(forKey: NSNumber(value: pdfIndex))
     }
 
-    func cachedPageImage(for pdfIndex: Int) -> UIImage? {
-        pageCache.object(forKey: NSNumber(value: pdfIndex))
+    private func pageCacheKey(pdfIndex: Int, widthBucket: Int) -> NSString {
+        "\(pdfIndex)#\(widthBucket)" as NSString
+    }
+
+    private func widthBucket(for targetWidth: CGFloat) -> Int {
+        targetWidth >= 1800 ? 2200 : 1200
+    }
+
+    func cachedPageImage(for pdfIndex: Int, preferHighRes: Bool = false) -> UIImage? {
+        if let hi = pageCache.object(forKey: pageCacheKey(pdfIndex: pdfIndex, widthBucket: 2200)) {
+            return hi
+        }
+        if preferHighRes {
+            return nil
+        }
+        return pageCache.object(forKey: pageCacheKey(pdfIndex: pdfIndex, widthBucket: 1200))
     }
 
     func loadThumbnail(for pdfIndex: Int) async -> UIImage? {
@@ -131,16 +284,21 @@ private final class PDFPageRenderCache: ObservableObject {
     }
 
     func loadPageImage(for pdfIndex: Int, targetWidth: CGFloat = 1200) async -> UIImage? {
-        if let cached = cachedPageImage(for: pdfIndex) {
+        let bucket = widthBucket(for: targetWidth)
+        let key = pageCacheKey(pdfIndex: pdfIndex, widthBucket: bucket)
+        if let cached = pageCache.object(forKey: key) {
             return cached
+        }
+        if bucket == 1200, let hi = pageCache.object(forKey: pageCacheKey(pdfIndex: pdfIndex, widthBucket: 2200)) {
+            return hi
         }
         let targetURL = configuredURL
         guard targetURL != nil else { return nil }
-        guard let img = await renderer.renderPage(pageIndex: pdfIndex, targetWidth: targetWidth) else {
+        guard let img = await renderer.renderPage(pageIndex: pdfIndex, targetWidth: CGFloat(bucket)) else {
             return nil
         }
         if configuredURL == targetURL {
-            pageCache.setObject(img, forKey: NSNumber(value: pdfIndex), cost: decodedByteCost(img))
+            pageCache.setObject(img, forKey: key, cost: decodedByteCost(img))
         }
         return img
     }
@@ -197,24 +355,81 @@ private struct PDFSidebarThumbnailCell: View {
 
 @MainActor
 private final class PagedCanvasController: ObservableObject {
+    private struct PageHistory {
+        var undoStack: [PKDrawing] = []
+        var redoStack: [PKDrawing] = []
+        var current: PKDrawing = PKDrawing()
+    }
+
     weak var pkCanvas: PKCanvasView?
     var activePageId: UUID? = nil
+    var onApplyProgrammaticDrawing: ((UUID, PKDrawing) -> Void)?
     @Published var canUndo = false
     @Published var canRedo = false
 
+    private var histories: [UUID: PageHistory] = [:]
+    private let maxHistoryPerPage = 32
+
+    func activatePage(_ pageId: UUID, drawing: PKDrawing) {
+        activePageId = pageId
+        if var existing = histories[pageId] {
+            existing.current = drawing
+            histories[pageId] = existing
+        } else {
+            histories[pageId] = PageHistory(undoStack: [], redoStack: [], current: drawing)
+        }
+        refresh()
+    }
+
+    func recordDrawingChange(pageId: UUID, newDrawing: PKDrawing) {
+        var hist = histories[pageId] ?? PageHistory(undoStack: [], redoStack: [], current: PKDrawing())
+        hist.undoStack.append(hist.current)
+        if hist.undoStack.count > maxHistoryPerPage {
+            hist.undoStack.removeFirst(hist.undoStack.count - maxHistoryPerPage)
+        }
+        hist.redoStack.removeAll()
+        hist.current = newDrawing
+        histories[pageId] = hist
+        if pageId == activePageId {
+            refresh()
+        }
+    }
+
+    func removeHistory(for pageId: UUID) {
+        histories.removeValue(forKey: pageId)
+        refresh()
+    }
+
     func refresh() {
-        canUndo = pkCanvas?.undoManager?.canUndo ?? false
-        canRedo = pkCanvas?.undoManager?.canRedo ?? false
+        guard let pageId = activePageId, let hist = histories[pageId] else {
+            canUndo = false
+            canRedo = false
+            return
+        }
+        canUndo = !hist.undoStack.isEmpty
+        canRedo = !hist.redoStack.isEmpty
     }
 
     func undo() {
-        pkCanvas?.undoManager?.undo()
+        guard let pageId = activePageId, var hist = histories[pageId], let prev = hist.undoStack.popLast() else {
+            return
+        }
+        hist.redoStack.append(hist.current)
+        hist.current = prev
+        histories[pageId] = hist
         refresh()
+        onApplyProgrammaticDrawing?(pageId, prev)
     }
 
     func redo() {
-        pkCanvas?.undoManager?.redo()
+        guard let pageId = activePageId, var hist = histories[pageId], let next = hist.redoStack.popLast() else {
+            return
+        }
+        hist.undoStack.append(hist.current)
+        hist.current = next
+        histories[pageId] = hist
         refresh()
+        onApplyProgrammaticDrawing?(pageId, next)
     }
 }
 
@@ -246,6 +461,7 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
     let eraserWidth: CGFloat
     let showNativeToolPicker: Bool
     let controller: PagedCanvasController
+    let onZoomScaleSettled: (CGFloat) -> Void
     let onDrawingChanged: (UUID, PKDrawing) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -266,7 +482,13 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         scroll.backgroundColor = UIColor.secondarySystemBackground
         scroll.onBoundsSizeChanged = { [weak c, weak scroll] in
             guard let c, let sv = scroll else { return }
+            let newSize = sv.bounds.size
+            let widthDelta = abs(newSize.width - c.lastBoundsSize.width)
+            let heightDelta = abs(newSize.height - c.lastBoundsSize.height)
+            c.lastBoundsSize = newSize
             if !c.hasFittedInitialPage {
+                c.fitAndCenterPage(in: sv, pageSize: c.parent.pageSize)
+            } else if (widthDelta > 40 || heightDelta > 40) && sv.zoomScale <= 1.15 {
                 c.fitAndCenterPage(in: sv, pageSize: c.parent.pageSize)
             } else {
                 c.centerPageIfNeeded(in: sv)
@@ -299,11 +521,15 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         imgView.contentMode = .scaleAspectFit
         imgView.image = pdfImage
         container.addSubview(imgView)
+        c.applyImageRotation(to: imgView, in: container.bounds, degrees: rotationDegrees)
 
         scroll.addSubview(container)
         scroll.contentSize = pageSize
 
         // Native-zoom PKCanvasView overlay so PDF annotations stay 100% vector razor-sharp at 450% zoom!
+        // CRITICAL: Force `.light` ink appearance on white PDF pages so black ink stays visible in Dark Mode.
+        let useLightInk = (pdfImage != nil || !canvasTheme.isDark)
+        pk.overrideUserInterfaceStyle = useLightInk ? .light : .dark
         let isAppleOnly = (stylusMode == .applePencilOnly)
         pk.minimumZoomScale = 0.2
         pk.maximumZoomScale = 4.5
@@ -368,7 +594,15 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         c.container?.backgroundColor = (pdfImage == nil) ? canvasTheme.uiColor : .white
         c.bgPattern?.theme = (pdfImage == nil) ? canvasTheme : .pureWhite
         c.bgPattern?.paperStyle = (pdfImage == nil) ? paperStyle : .blank
-        c.imageView?.image = pdfImage
+        if let imgView = c.imageView, let container = c.container {
+            imgView.image = pdfImage
+            c.applyImageRotation(to: imgView, in: container.bounds, degrees: rotationDegrees)
+        }
+        let useLightInk = (pdfImage != nil || !canvasTheme.isDark)
+        let targetStyle: UIUserInterfaceStyle = useLightInk ? .light : .dark
+        if pk.overrideUserInterfaceStyle != targetStyle {
+            pk.overrideUserInterfaceStyle = targetStyle
+        }
 
         controller.pkCanvas = pk
         if pageChanged || c.loadedRevision != drawingRevision {
@@ -377,7 +611,6 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
             controller.activePageId = pageId
             c.isUpdatingFromModel = true
             pk.drawing = drawing
-            pk.undoManager?.removeAllActions()
             c.isUpdatingFromModel = false
             if pageChanged {
                 c.fitAndCenterPage(in: scroll, pageSize: pageSize)
@@ -452,12 +685,29 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
         var loadedPageId: UUID?
         var loadedRevision: Int = -1
         var hasFittedInitialPage = false
+        var lastBoundsSize: CGSize = .zero
+        var lastAppliedRotation: Int = 0
         var isUpdatingFromModel = false
         var lastNativePicker = false
         var isSyncing = false
 
         init(parent: ZoomablePageCanvasView) {
             self.parent = parent
+        }
+
+        func applyImageRotation(to imgView: UIImageView, in containerBounds: CGRect, degrees: Int) {
+            let norm = ((degrees % 360) + 360) % 360
+            let isQuarter = (norm == 90 || norm == 270)
+            let targetBounds = isQuarter
+                ? CGRect(x: 0, y: 0, width: containerBounds.height, height: containerBounds.width)
+                : containerBounds
+            imgView.transform = .identity
+            imgView.bounds = targetBounds
+            imgView.center = CGPoint(x: containerBounds.midX, y: containerBounds.midY)
+            if norm != 0 {
+                imgView.transform = CGAffineTransform(rotationAngle: CGFloat(norm) * .pi / 180.0)
+            }
+            lastAppliedRotation = norm
         }
 
         func syncPKFromScroll() {
@@ -499,6 +749,10 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
             centerPageIfNeeded(in: scrollView)
             syncPKFromScroll()
             isSyncing = false
+            let settledScale = scrollView.zoomScale
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onZoomScaleSettled(settledScale)
+            }
         }
 
         func handleScrollDidScroll(_ scrollView: UIScrollView) {
@@ -524,6 +778,10 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
                 syncPKFromScroll()
             }
             isSyncing = false
+            let settledScale = self.scrollView?.zoomScale ?? scale
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onZoomScaleSettled(settledScale)
+            }
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -572,8 +830,8 @@ private struct ZoomablePageCanvasView: UIViewRepresentable {
                 if self.loadedPageId == sourcePageId {
                     self.parent.drawing = d
                 }
+                self.parent.controller.recordDrawingChange(pageId: sourcePageId, newDrawing: d)
                 self.parent.onDrawingChanged(sourcePageId, d)
-                self.parent.controller.refresh()
             }
         }
     }
@@ -592,14 +850,19 @@ struct PagedPDFEditorView: View {
     @State private var drawingRevision: Int = 0
     @StateObject private var pageController = PagedCanvasController()
     @StateObject private var renderCache = PDFPageRenderCache()
-    @State private var pdfDocument: PDFDocument? = nil
+    @State private var pdfPageSizes: [Int: CGSize] = [:]
+    @State private var hasPDFSource: Bool = false
     @State private var pdfCacheToken: String = ""
     @State private var renderedPageImage: UIImage? = nil
+    @State private var metadataLoadTask: Task<Void, Never>? = nil
     @State private var pageRenderTask: Task<Void, Never>? = nil
+    @State private var hiResUpgradeTask: Task<Void, Never>? = nil
     @State private var searchTask: Task<Void, Never>? = nil
     @State private var exportTask: Task<Void, Never>? = nil
     @State private var isExportingPDF = false
     @State private var isSearchingPDF = false
+    @State private var showPageJumpPopover = false
+    @State private var pageJumpInput = ""
 
     @State private var activeTool: CanvasToolKind = .pen
     @State private var selectedColorHex: String = "#FF3B30"
@@ -663,6 +926,11 @@ struct PagedPDFEditorView: View {
                         eraserWidth: CGFloat(store.settings.eraserWidth),
                         showNativeToolPicker: showNativePicker,
                         controller: pageController,
+                        onZoomScaleSettled: { scale in
+                            if scale >= 1.65 {
+                                upgradeCurrentPageToHighRes()
+                            }
+                        },
                         onDrawingChanged: { sourcePageId, updated in
                             store.savePageDrawing(updated, draftId: draftId, pageId: sourcePageId)
                         }
@@ -706,9 +974,21 @@ struct PagedPDFEditorView: View {
                             .disabled(currentPageIndex <= 0)
                             .opacity(currentPageIndex <= 0 ? 0.35 : 1)
 
-                            Text("第 \(currentPageIndex + 1) / \(pages.count) 页")
-                                .font(.subheadline.weight(.semibold).monospacedDigit())
-                                .padding(.horizontal, 4)
+                            Button {
+                                pageJumpInput = "\(currentPageIndex + 1)"
+                                showPageJumpPopover = true
+                            } label: {
+                                Text("第 \(currentPageIndex + 1) / \(pages.count) 页")
+                                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .popover(isPresented: $showPageJumpPopover, arrowEdge: .bottom) {
+                                pageJumpPopoverContent
+                            }
 
                             Button {
                                 goToPage(currentPageIndex + 1)
@@ -785,7 +1065,7 @@ struct PagedPDFEditorView: View {
                                         await buildFullPDFAIContext()
                                     },
                                     canvasSnapshotProvider: {
-                                        renderCurrentPageCompositeSnapshot()
+                                        await renderCurrentPageCompositeSnapshot()
                                     },
                                     onInsertTextToCanvas: { reply in
                                         saveAIExcerptForPDF(reply, label: "AI 笔记摘要")
@@ -836,12 +1116,27 @@ struct PagedPDFEditorView: View {
         }
         .onAppear {
             DiagnosticsService.shared.setActiveContext("PDF:\(draft.displayTitle)")
+            pageController.onApplyProgrammaticDrawing = { targetPageId, restoredDrawing in
+                if activePage.id == targetPageId {
+                    currentDrawing = restoredDrawing
+                    drawingRevision += 1
+                }
+                store.savePageDrawing(restoredDrawing, draftId: draftId, pageId: targetPageId)
+            }
             if let pdfName = draft.pdfFileName {
                 let url = store.pdfURL(named: pdfName)
-                pdfDocument = store.loadPDFDocument(named: pdfName)
+                hasPDFSource = true
                 renderCache.configure(pdfURL: url)
                 pdfCacheToken = pdfName
+                metadataLoadTask?.cancel()
+                metadataLoadTask = Task {
+                    let meta = await renderCache.loadDocumentMetadata(url: url)
+                    guard !Task.isCancelled else { return }
+                    self.pdfPageSizes = meta.pageSizes
+                }
             } else {
+                hasPDFSource = false
+                pdfPageSizes = [:]
                 renderCache.configure(pdfURL: nil)
                 pdfCacheToken = ""
             }
@@ -855,12 +1150,16 @@ struct PagedPDFEditorView: View {
             loadPage(at: 0)
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .inactive || phase == .background {
+            if phase == .background {
                 saveCurrentPageDrawing(flushSync: true)
+            } else if phase == .inactive {
+                saveCurrentPageDrawing(flushSync: false)
             }
         }
         .onDisappear {
+            metadataLoadTask?.cancel()
             pageRenderTask?.cancel()
+            hiResUpgradeTask?.cancel()
             searchTask?.cancel()
             exportTask?.cancel()
             pdfToastTask?.cancel()
@@ -884,7 +1183,7 @@ struct PagedPDFEditorView: View {
                 }
             }
             renderCache.releaseDocument()
-            pdfDocument = nil
+            pdfPageSizes = [:]
             renderedPageImage = nil
             DiagnosticsService.shared.setActiveContext("首页")
         }
@@ -1054,7 +1353,18 @@ struct PagedPDFEditorView: View {
             }
             .buttonStyle(.liquidGlassPress)
 
-            if pdfDocument != nil {
+            Button {
+                rotateCurrentPage()
+            } label: {
+                Image(systemName: "rotate.right")
+                    .foregroundStyle(.primary)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.liquidGlassPress)
+            .help("顺时针旋转当前页 90°")
+
+            if hasPDFSource {
                 Button {
                     withAnimation(.snappy) { showSearchPopover.toggle() }
                 } label: {
@@ -1267,14 +1577,70 @@ struct PagedPDFEditorView: View {
         .liquidGlassCard(cornerRadius: 24)
     }
 
+    private var pageJumpPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("快速跳转页码")
+                .font(.headline)
+            HStack(spacing: 8) {
+                TextField("1 - \(pages.count)", text: $pageJumpInput)
+                    .keyboardType(.numberPad)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 110)
+                    .onSubmit { commitPageJump() }
+                Button("跳转") { commitPageJump() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
+            HStack(spacing: 8) {
+                Button("首页") {
+                    showPageJumpPopover = false
+                    goToPage(0)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("末页 (\(pages.count))") {
+                    showPageJumpPopover = false
+                    goToPage(pages.count - 1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(16)
+        .frame(width: 220)
+    }
+
+    private func commitPageJump() {
+        let trimmed = pageJumpInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let target = Int(trimmed), target >= 1, target <= pages.count {
+            showPageJumpPopover = false
+            goToPage(target - 1)
+        }
+    }
+
+    private func rotateCurrentPage() {
+        store.mutateDraft(id: draftId, bumpDate: false) { copy in
+            guard currentPageIndex >= 0 && currentPageIndex < copy.pages.count else { return }
+            copy.pages[currentPageIndex].rotationDegrees = (copy.pages[currentPageIndex].rotationDegrees + 90) % 360
+        }
+    }
+
     // MARK: - Actions
 
     private func currentPageSize() -> CGSize {
+        let base: CGSize
         if let pdfIdx = activePage.pdfPageIndex,
-           let page = pdfDocument?.page(at: pdfIdx) {
-            return PDFDocumentService.editorCanvasSize(for: page)
+           let cachedSize = pdfPageSizes[pdfIdx] {
+            base = cachedSize
+        } else {
+            base = PDFDocumentService.editorCanvasSize(for: nil)
         }
-        return PDFDocumentService.editorCanvasSize(for: nil)
+        let normRot = ((activePage.rotationDegrees % 360) + 360) % 360
+        if normRot == 90 || normRot == 270 {
+            return CGSize(width: base.height, height: base.width)
+        }
+        return base
     }
 
     private func saveCurrentPageDrawing(flushSync: Bool = false) {
@@ -1304,12 +1670,15 @@ struct PagedPDFEditorView: View {
 
     private func loadPage(at index: Int) {
         pageRenderTask?.cancel()
+        hiResUpgradeTask?.cancel()
         let safePages = pages
         guard !safePages.isEmpty else { return }
         let clamped = max(0, min(index, safePages.count - 1))
         currentPageIndex = clamped
         let page = safePages[clamped]
-        currentDrawing = store.loadPageDrawing(draftId: draftId, pageId: page.id)
+        let loadedDrawing = store.loadPageDrawing(draftId: draftId, pageId: page.id)
+        currentDrawing = loadedDrawing
+        pageController.activatePage(page.id, drawing: loadedDrawing)
         drawingRevision += 1
         if let pdfIdx = page.pdfPageIndex {
             if let cached = renderCache.cachedPageImage(for: pdfIdx) {
@@ -1328,6 +1697,26 @@ struct PagedPDFEditorView: View {
             }
         } else {
             renderedPageImage = nil
+        }
+    }
+
+    private func upgradeCurrentPageToHighRes() {
+        guard let pdfIdx = activePage.pdfPageIndex else { return }
+        if renderCache.cachedPageImage(for: pdfIdx, preferHighRes: true) != nil {
+            if let hi = renderCache.cachedPageImage(for: pdfIdx, preferHighRes: true) {
+                renderedPageImage = hi
+            }
+            return
+        }
+        let targetPageId = activePage.id
+        let targetIdx = currentPageIndex
+        hiResUpgradeTask?.cancel()
+        hiResUpgradeTask = Task {
+            let hiImg = await renderCache.loadPageImage(for: pdfIdx, targetWidth: 2200)
+            guard !Task.isCancelled, let hiImg else { return }
+            if self.currentPageIndex == targetIdx && self.activePage.id == targetPageId {
+                self.renderedPageImage = hiImg
+            }
         }
     }
 
@@ -1352,6 +1741,7 @@ struct PagedPDFEditorView: View {
             remainingCount = copy.pages.count
         }
         guard let removedPageId else { return }
+        pageController.removeHistory(for: removedPageId)
         store.deletePageDrawing(draftId: draftId, pageId: removedPageId)
         let nextIndex: Int
         if index < currentPageIndex {
@@ -1372,17 +1762,16 @@ struct PagedPDFEditorView: View {
     private func runPDFSearch() {
         searchTask?.cancel()
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let pdfName = draft.pdfFileName, !trimmed.isEmpty else {
+        guard hasPDFSource, !trimmed.isEmpty else {
             searchMatches = []
             hasExecutedSearch = false
             isSearchingPDF = false
             return
         }
-        let pdfURL = store.pdfURL(named: pdfName)
         isSearchingPDF = true
         hasExecutedSearch = false
         searchTask = Task {
-            let matches = await PDFDocumentService.searchTextAsync(pdfURL: pdfURL, query: trimmed)
+            let matches = await renderCache.searchText(query: trimmed)
             guard !Task.isCancelled else { return }
             self.searchMatches = matches
             self.hasExecutedSearch = true
@@ -1433,10 +1822,11 @@ struct PagedPDFEditorView: View {
     @MainActor
     private func buildCurrentPageAIContext() async -> String {
         var parts: [String] = ["PDF 文档：\(draft.displayTitle)（当前第 \(currentPageIndex + 1) / \(pages.count) 页）"]
-        if let pdfIdx = activePage.pdfPageIndex,
-           let pageText = pdfDocument?.page(at: pdfIdx)?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !pageText.isEmpty {
-            parts.append("本页 PDF 原文：\n\(pageText)")
+        if let pdfIdx = activePage.pdfPageIndex {
+            let pageText = await renderCache.extractPageText(for: pdfIdx)
+            if !pageText.isEmpty {
+                parts.append("本页 PDF 原文：\n\(pageText)")
+            }
         }
         if !currentDrawing.strokes.isEmpty {
             let isDark = (activePage.pdfPageIndex == nil) ? draft.canvasTheme.isDark : false
@@ -1452,26 +1842,15 @@ struct PagedPDFEditorView: View {
     @MainActor
     private func buildFullPDFAIContext() async -> String {
         var parts: [String] = ["PDF 文档全文：\(draft.displayTitle)（共 \(pages.count) 页，当前位于第 \(currentPageIndex + 1) 页）"]
-        if let pdfName = draft.pdfFileName {
-            let pdfURL = store.pdfURL(named: pdfName)
-            let extractedDocText = await Task.detached(priority: .userInitiated) { () -> String in
-                guard let doc = PDFDocument(url: pdfURL) else { return "" }
-                var remainingChars = 14_000
-                var pageTexts: [String] = []
-                for pIdx in 0..<doc.pageCount where remainingChars > 0 {
-                    if Task.isCancelled { break }
-                    autoreleasepool {
-                        if let raw = doc.page(at: pIdx)?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-                            let snippet = String(raw.prefix(remainingChars))
-                            pageTexts.append("--- 第 \(pIdx + 1) 页 ---\n\(snippet)")
-                            remainingChars -= snippet.count
-                        }
-                    }
+        if hasPDFSource {
+            let cachedExtracted = draft.pdfExtractedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cachedExtracted.isEmpty {
+                parts.append(String(cachedExtracted.prefix(14_000)))
+            } else {
+                let extractedDocText = await renderCache.extractAllText(maxChars: 14_000)
+                if !extractedDocText.isEmpty {
+                    parts.append(extractedDocText)
                 }
-                return pageTexts.joined(separator: "\n\n")
-            }.value
-            if !extractedDocText.isEmpty {
-                parts.append(extractedDocText)
             }
         }
         if !currentDrawing.strokes.isEmpty {
@@ -1486,22 +1865,41 @@ struct PagedPDFEditorView: View {
     }
 
     @MainActor
-    private func renderCurrentPageCompositeSnapshot() -> UIImage? {
+    private func renderCurrentPageCompositeSnapshot() async -> UIImage? {
         let size = currentPageSize()
         guard size.width > 20, size.height > 20 else { return nil }
+        // Wait for crisp page image if still rendering so AI never receives a blank page
+        var pageImage = renderedPageImage
+        if let pdfIdx = activePage.pdfPageIndex,
+           (pageImage == nil || (pageImage?.size.width ?? 0) < 400) {
+            if let crisp = await renderCache.loadPageImage(for: pdfIdx, targetWidth: 1200) {
+                pageImage = crisp
+            }
+        }
         let maxSide = max(size.width, size.height)
         let scale = min(1.5, 1400.0 / max(1, maxSide))
         let outSize = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = true
-        let inkAppearance: UIUserInterfaceStyle = (renderedPageImage != nil) ? .light : (draft.canvasTheme.isDark ? .dark : .light)
+        let inkAppearance: UIUserInterfaceStyle = (pageImage != nil) ? .light : (draft.canvasTheme.isDark ? .dark : .light)
+        let rotDegrees = ((activePage.rotationDegrees % 360) + 360) % 360
         return UIGraphicsImageRenderer(size: outSize, format: format).image { ctx in
-            let bgColor = (renderedPageImage != nil) ? UIColor.white : draft.canvasTheme.uiColor
+            let bgColor = (pageImage != nil) ? UIColor.white : draft.canvasTheme.uiColor
             bgColor.setFill()
             ctx.fill(CGRect(origin: .zero, size: outSize))
-            if let pdfImg = renderedPageImage {
-                pdfImg.draw(in: CGRect(origin: .zero, size: outSize))
+            if let pdfImg = pageImage {
+                if rotDegrees != 0 {
+                    ctx.cgContext.saveGState()
+                    ctx.cgContext.translateBy(x: outSize.width * 0.5, y: outSize.height * 0.5)
+                    ctx.cgContext.rotate(by: CGFloat(rotDegrees) * .pi / 180.0)
+                    let isQuarter = (rotDegrees == 90 || rotDegrees == 270)
+                    let drawSize = isQuarter ? CGSize(width: outSize.height, height: outSize.width) : outSize
+                    pdfImg.draw(in: CGRect(x: -drawSize.width * 0.5, y: -drawSize.height * 0.5, width: drawSize.width, height: drawSize.height))
+                    ctx.cgContext.restoreGState()
+                } else {
+                    pdfImg.draw(in: CGRect(origin: .zero, size: outSize))
+                }
             }
             if !currentDrawing.strokes.isEmpty {
                 var inkImg: UIImage?

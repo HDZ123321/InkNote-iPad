@@ -11,7 +11,9 @@ import UIKit
 final class DraftStore: ObservableObject {
     private let logger = Logger(subsystem: "com.inknote.ipad", category: "DraftStore")
     @Published var folders: [Folder] = []
-    @Published var drafts: [Draft] = []
+    @Published var drafts: [Draft] = [] {
+        didSet { draftsMutationRevision &+= 1 }
+    }
     @Published var settings: AppSettings = AppSettings()
 
     @Published var homeTab: HomeTab = .drafts
@@ -25,6 +27,29 @@ final class DraftStore: ObservableObject {
     @Published var pendingDeepLinkDraftId: UUID? = nil
     /// Non-published to avoid broadcasting global SwiftUI redraws on every pan/zoom frame.
     var activeViewportCenter: CGPoint? = nil
+
+    private struct SavedViewportRecord: Codable, Equatable {
+        var centerX: Double
+        var centerY: Double
+        var zoomScale: Double
+    }
+
+    private struct DraftFilterCacheKey: Equatable {
+        let revision: UInt64
+        let tab: HomeTab
+        let folderId: UUID?
+        let kind: DraftKind?
+        let sort: DraftSortOption
+        let query: String
+    }
+
+    private var draftsMutationRevision: UInt64 = 0
+    private var cachedFilterKey: DraftFilterCacheKey? = nil
+    private var cachedFilteredDrafts: [Draft] = []
+    /// Non-published viewport store persisted separately to viewports.json so pan/zoom saves NEVER trigger full-app SwiftUI redraws or metadata.json rewrites!
+    private var persistedViewports: [UUID: SavedViewportRecord] = [:]
+    private var viewportsSaveWorkItem: DispatchWorkItem? = nil
+    private var hasPendingViewportFileWrite: Bool = false
 
     private var incomingFileQueue: [IncomingSharedFile] = []
     private var recentlyStagedInboxPaths: [String: Date] = [:]
@@ -77,6 +102,7 @@ final class DraftStore: ObservableObject {
     private let filesDir: URL
     private let metadataURL: URL
     private let metadataBackupURL: URL
+    private let viewportsURL: URL
     private let settingsURL: URL
 
     private let encoder: JSONEncoder = {
@@ -109,11 +135,13 @@ final class DraftStore: ObservableObject {
         self.filesDir = baseDir.appendingPathComponent("files", isDirectory: true)
         self.metadataURL = baseDir.appendingPathComponent("metadata.json")
         self.metadataBackupURL = baseDir.appendingPathComponent("metadata.bak.json")
+        self.viewportsURL = baseDir.appendingPathComponent("viewports.json")
         self.settingsURL = baseDir.appendingPathComponent("settings.json")
 
         ensureDirectories()
         loadSettings()
         loadAll()
+        loadPersistedViewports()
 
         let hw = DiagnosticsService.shared.hardware
         mediaImageCache.totalCostLimit = hw.recommendedMediaCacheMB * 1024 * 1024
@@ -136,6 +164,19 @@ final class DraftStore: ObservableObject {
     // MARK: - Queries
 
     var filteredDrafts: [Draft] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = DraftFilterCacheKey(
+            revision: draftsMutationRevision,
+            tab: homeTab,
+            folderId: selectedFolderId,
+            kind: selectedKindFilter,
+            sort: sortOption,
+            query: query
+        )
+        if cachedFilterKey == key {
+            return cachedFilteredDrafts
+        }
+
         var result: [Draft]
         switch homeTab {
         case .drafts:
@@ -155,11 +196,11 @@ final class DraftStore: ObservableObject {
             }
         }
 
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !query.isEmpty {
             result = result.filter { draft in
                 draft.title.localizedCaseInsensitiveContains(query) ||
                 draft.recognizedText.localizedCaseInsensitiveContains(query) ||
+                draft.pdfExtractedText.localizedCaseInsensitiveContains(query) ||
                 draft.documentMarkdown.localizedCaseInsensitiveContains(query) ||
                 draft.textItems.contains(where: { $0.text.localizedCaseInsensitiveContains(query) }) ||
                 draft.mindMaps.contains(where: { Self.mindMapContains($0.root, query: query) })
@@ -175,7 +216,24 @@ final class DraftStore: ObservableObject {
             result.sort { $0.displayTitle.localizedCompare($1.displayTitle) == .orderedAscending }
         }
 
+        cachedFilterKey = key
+        cachedFilteredDrafts = result
         return result
+    }
+
+    func moveDrafts(_ ids: Set<UUID>, toFolder folderId: UUID?) {
+        guard !ids.isEmpty else { return }
+        var changed = false
+        for i in drafts.indices where ids.contains(drafts[i].id) {
+            if drafts[i].folderId != folderId {
+                drafts[i].folderId = folderId
+                drafts[i].updatedAt = Date()
+                changed = true
+            }
+        }
+        if changed {
+            persistMetadata()
+        }
     }
 
     var trashCount: Int {
@@ -469,20 +527,60 @@ final class DraftStore: ObservableObject {
             }
         }
         copy.recordings = copiedRecordings
+
+        // Deep-copy embedded image media files & regenerate item UUIDs
+        var copiedImages: [CanvasImageItem] = []
+        for var imgItem in source.imageItems {
+            let ext = URL(fileURLWithPath: imgItem.fileName).pathExtension
+            let safeExt = ext.isEmpty ? "jpg" : ext
+            let newFileName = "\(UUID().uuidString).\(safeExt)"
+            if (try? fm.copyItem(at: mediaURL(named: imgItem.fileName), to: mediaURL(named: newFileName))) != nil {
+                imgItem.id = UUID()
+                imgItem.fileName = newFileName
+                copiedImages.append(imgItem)
+            }
+        }
+        copy.imageItems = copiedImages
+
+        // Deep-copy embedded file cards & regenerate item UUIDs
+        var copiedFileCards: [CanvasFileCardItem] = []
+        for var cardItem in source.fileCardItems {
+            let ext = URL(fileURLWithPath: cardItem.fileName).pathExtension
+            let safeExt = ext.isEmpty ? (cardItem.fileExtension.isEmpty ? "dat" : cardItem.fileExtension) : ext
+            let newFileName = "\(UUID().uuidString).\(safeExt)"
+            if (try? fm.copyItem(at: fileURL(named: cardItem.fileName), to: fileURL(named: newFileName))) != nil {
+                cardItem.id = UUID()
+                cardItem.fileName = newFileName
+                copiedFileCards.append(cardItem)
+            }
+        }
+        copy.fileCardItems = copiedFileCards
+
+        // Regenerate remaining object UUIDs so SwiftUI identifiers never collide between source & copy
+        copy.textItems = source.textItems.map { var item = $0; item.id = UUID(); return item }
+        copy.tapeItems = source.tapeItems.map { var item = $0; item.id = UUID(); return item }
+        copy.shapeItems = source.shapeItems.map { var item = $0; item.id = UUID(); return item }
+        copy.tableItems = source.tableItems.map { var item = $0; item.id = UUID(); return item }
+        copy.stickerItems = source.stickerItems.map { var item = $0; item.id = UUID(); return item }
+        copy.webCardItems = source.webCardItems.map { var item = $0; item.id = UUID(); return item }
+        copy.formulaItems = source.formulaItems.map { var item = $0; item.id = UUID(); return item }
+        copy.mindMaps = source.mindMaps.map { var item = $0; item.id = UUID(); return item }
+        copy.bookmarks = source.bookmarks.map { var item = $0; item.id = UUID(); return item }
+
         var newPages: [DraftPage] = []
-        for page in source.pages {
+        var firstPageDrawingForThumb = PKDrawing()
+        for (idx, page) in source.pages.enumerated() {
             var newPage = page
             newPage.id = UUID()
             if !pdfCopySucceeded {
                 newPage.pdfPageIndex = nil
             }
             let pageDrawing = loadPageDrawing(draftId: source.id, pageId: page.id)
+            if idx == 0 {
+                firstPageDrawingForThumb = pageDrawing
+            }
             if !pageDrawing.strokes.isEmpty {
-                let raw = pageDrawing.dataRepresentation()
-                let targetURL = pageDrawingURL(draftId: copy.id, pageId: newPage.id)
-                ioQueue.async {
-                    try? raw.write(to: targetURL, options: .atomic)
-                }
+                savePageDrawing(pageDrawing, draftId: copy.id, pageId: newPage.id)
             }
             newPages.append(newPage)
         }
@@ -492,9 +590,8 @@ final class DraftStore: ObservableObject {
         if copy.kind == .infinite || copy.kind == .vertical {
             let drawing = loadDrawing(for: source.id)
             saveDrawing(drawing, for: copy.id)
-        } else if copy.kind == .pagedPDF, let firstPage = copy.pages.first {
-            let firstDrawing = loadPageDrawing(draftId: copy.id, pageId: firstPage.id)
-            regenerateThumbnail(for: copy, drawing: firstDrawing, force: true)
+        } else if copy.kind == .pagedPDF, !copy.pages.isEmpty {
+            regenerateThumbnail(for: copy, drawing: firstPageDrawingForThumb, force: true)
         } else {
             regenerateThumbnail(for: copy, drawing: PKDrawing(), force: true)
         }
@@ -789,7 +886,8 @@ final class DraftStore: ObservableObject {
         }
     }
 
-    /// Records the user's latest viewport center & zoom scale with debounced metadata persistence (zero SwiftUI re-renders during writing/scrolling!).
+    /// Records the user's latest viewport center & zoom scale into decoupled lightweight viewports.json
+    /// (ZERO `@Published drafts` mutations, ZERO full-app SwiftUI re-renders, ZERO metadata.json rewrites!).
     func saveViewportState(for draftId: UUID, center: CGPoint, zoomScale: CGFloat, immediate: Bool = false) {
         guard center.x.isFinite, center.y.isFinite, zoomScale.isFinite, zoomScale >= 0.1 else { return }
         pendingViewports[draftId] = (center: center, zoom: zoomScale)
@@ -807,9 +905,28 @@ final class DraftStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
     }
 
+    func shiftPersistedViewport(for draftId: UUID, dx: Double, dy: Double) {
+        guard dx != 0 || dy != 0 else { return }
+        if var pending = pendingViewports[draftId] {
+            pending.center.x += CGFloat(dx)
+            pending.center.y += CGFloat(dy)
+            pendingViewports[draftId] = pending
+        }
+        if var rec = persistedViewports[draftId] {
+            rec.centerX += dx
+            rec.centerY += dy
+            persistedViewports[draftId] = rec
+            persistViewportsFile(async: true)
+        }
+    }
+
     func latestViewportState(for draftId: UUID) -> (centerX: Double, centerY: Double, zoomScale: Double)? {
         if let pending = pendingViewports[draftId] {
             return (Double(pending.center.x), Double(pending.center.y), Double(pending.zoom))
+        }
+        if let saved = persistedViewports[draftId],
+           saved.centerX.isFinite, saved.centerY.isFinite, saved.zoomScale.isFinite, saved.zoomScale >= 0.1 {
+            return (saved.centerX, saved.centerY, saved.zoomScale)
         }
         if let d = draft(for: draftId),
            let cx = d.lastViewportCenterX,
@@ -824,21 +941,68 @@ final class DraftStore: ObservableObject {
     private func commitPendingViewport(for draftId: UUID, persistImmediately: Bool) {
         viewportSaveWorkItems.removeValue(forKey: draftId)
         guard let pending = pendingViewports.removeValue(forKey: draftId) else { return }
-        guard let idx = drafts.firstIndex(where: { $0.id == draftId }) else { return }
         let newX = Double(pending.center.x)
         let newY = Double(pending.center.y)
         let newZ = Double(pending.zoom)
+        let prev = persistedViewports[draftId]
         let changed =
-            abs((drafts[idx].lastViewportCenterX ?? -1) - newX) > 0.5 ||
-            abs((drafts[idx].lastViewportCenterY ?? -1) - newY) > 0.5 ||
-            abs((drafts[idx].lastZoomScale ?? -1) - newZ) > 0.005
+            prev == nil ||
+            abs((prev?.centerX ?? -1) - newX) > 0.5 ||
+            abs((prev?.centerY ?? -1) - newY) > 0.5 ||
+            abs((prev?.zoomScale ?? -1) - newZ) > 0.005
         guard changed else { return }
-        drafts[idx].lastViewportCenterX = newX
-        drafts[idx].lastViewportCenterY = newY
-        drafts[idx].lastZoomScale = newZ
-        hasPendingMetadataWrite = true
+        persistedViewports[draftId] = SavedViewportRecord(centerX: newX, centerY: newY, zoomScale: newZ)
+        hasPendingViewportFileWrite = true
         if persistImmediately {
-            persistMetadata()
+            scheduleViewportsFileWrite()
+        }
+    }
+
+    private func loadPersistedViewports() {
+        guard fm.fileExists(atPath: viewportsURL.path),
+              let data = try? Data(contentsOf: viewportsURL),
+              let raw = try? decoder.decode([String: SavedViewportRecord].self, from: data) else {
+            return
+        }
+        var loaded: [UUID: SavedViewportRecord] = [:]
+        for (k, v) in raw {
+            if let uuid = UUID(uuidString: k),
+               v.centerX.isFinite, v.centerY.isFinite, v.zoomScale.isFinite, v.zoomScale >= 0.1 {
+                loaded[uuid] = v
+            }
+        }
+        persistedViewports = loaded
+    }
+
+    private func scheduleViewportsFileWrite() {
+        viewportsSaveWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.persistViewportsFile(async: true)
+        }
+        viewportsSaveWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    private func persistViewportsFile(async: Bool) {
+        viewportsSaveWorkItem?.cancel()
+        viewportsSaveWorkItem = nil
+        hasPendingViewportFileWrite = false
+        let activeIds = Set(drafts.map(\.id))
+        var dict: [String: SavedViewportRecord] = [:]
+        dict.reserveCapacity(persistedViewports.count)
+        for (id, rec) in persistedViewports where activeIds.contains(id) {
+            dict[id.uuidString] = rec
+        }
+        let url = viewportsURL
+        let task: @Sendable () -> Void = {
+            let enc = JSONEncoder()
+            guard let data = try? enc.encode(dict) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
+        if async {
+            ioQueue.async(execute: task)
+        } else {
+            ioQueue.sync(execute: task)
         }
     }
 
@@ -940,6 +1104,10 @@ final class DraftStore: ObservableObject {
             }
         }
 
+        if hasPendingViewportFileWrite || viewportsSaveWorkItem != nil {
+            persistViewportsFile(async: !synchronous)
+        }
+
         if hasPendingSettingsWrite || settingsSaveWorkItem != nil {
             settingsSaveWorkItem?.cancel()
             settingsSaveWorkItem = nil
@@ -996,23 +1164,51 @@ final class DraftStore: ObservableObject {
         return "\(draft.kind.rawValue)|\(draft.canvasTheme.rawValue)|\(draft.paperStyle.rawValue)|\(Int(draft.canvasWidth.rounded()))x\(Int(draft.canvasHeight.rounded()))|\(drawing.strokes.count)|\(boundsSig)|\(imgSig)|\(textSig)|\(objSig)|\(docSig)|\(pdfSig)"
     }
 
-    func cachedThumbnailImage(for draftId: UUID) -> UIImage? {
-        thumbnailCache.object(forKey: draftId.uuidString as NSString)
+    func cachedThumbnailImage(for draftId: UUID, maxPixelSize: CGFloat = 540) -> UIImage? {
+        let bucket = max(120, min(540, Int((maxPixelSize / 120.0).rounded(.up) * 120)))
+        if let exact = thumbnailCache.object(forKey: "\(draftId.uuidString)#\(bucket)" as NSString) {
+            return exact
+        }
+        return thumbnailCache.object(forKey: draftId.uuidString as NSString)
     }
 
-    /// Loads & decodes a thumbnail off the main thread so Home Gallery scrolling never stalls on disk I/O.
-    func loadThumbnailImageAsync(for draftId: UUID) async -> UIImage? {
-        let key = draftId.uuidString as NSString
-        if let cached = thumbnailCache.object(forKey: key) {
+    /// Loads & ImageIO-downsamples a thumbnail off the main thread with cancellation checks so 120Hz Home Gallery scrolling never stalls or wastes RAM.
+    func loadThumbnailImageAsync(for draftId: UUID, maxPixelSize: CGFloat = 540) async -> UIImage? {
+        guard !Task.isCancelled else { return nil }
+        let bucket = max(120, min(540, Int((maxPixelSize / 120.0).rounded(.up) * 120)))
+        let bucketKey = "\(draftId.uuidString)#\(bucket)" as NSString
+        if let cached = thumbnailCache.object(forKey: bucketKey) {
             return cached
+        }
+        if bucket >= 540, let full = thumbnailCache.object(forKey: draftId.uuidString as NSString) {
+            return full
         }
         let url = thumbnailURL(for: draftId)
         let decoded: UIImage? = await Task.detached(priority: .utility) {
-            guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return nil }
-            return img.preparingForDisplay() ?? img
+            guard !Task.isCancelled else { return nil }
+            return autoreleasepool {
+                let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+                if let src = CGImageSourceCreateWithURL(url as CFURL, srcOpts as CFDictionary) {
+                    let thumbOpts: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceShouldCacheImmediately: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: bucket
+                    ]
+                    if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+                        return UIImage(cgImage: cg)
+                    }
+                }
+                guard !Task.isCancelled, let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return nil }
+                return img.preparingForDisplay() ?? img
+            }
         }.value
+        guard !Task.isCancelled else { return nil }
         if let decoded {
-            thumbnailCache.setObject(decoded, forKey: key, cost: decodedImageByteCost(decoded))
+            thumbnailCache.setObject(decoded, forKey: bucketKey, cost: decodedImageByteCost(decoded))
+            if bucket >= 540 {
+                thumbnailCache.setObject(decoded, forKey: draftId.uuidString as NSString, cost: decodedImageByteCost(decoded))
+            }
         }
         return decoded
     }
@@ -1147,11 +1343,17 @@ final class DraftStore: ObservableObject {
 
         lastThumbnailSignatures[draft.id] = sig
         thumbnailCache.setObject(img, forKey: key, cost: decodedImageByteCost(img))
+        // Evict smaller downsampled thumbnail buckets for this draft so updated content is never stale
+        for b in stride(from: 120, through: 540, by: 120) {
+            thumbnailCache.removeObject(forKey: "\(draft.id.uuidString)#\(b)" as NSString)
+        }
         thumbnailVersion[draft.id, default: 0] += 1
-        let pngData = img.pngData()
+        // Encode PNG off the main thread on ioQueue so canvas exit/autosave never stalls UI
         ioQueue.async {
-            if let png = pngData {
-                try? png.write(to: url, options: .atomic)
+            autoreleasepool {
+                if let png = img.pngData() {
+                    try? png.write(to: url, options: .atomic)
+                }
             }
         }
 
@@ -1173,20 +1375,82 @@ final class DraftStore: ObservableObject {
         guard let data = image.jpegData(compressionQuality: quality) else { return nil }
         do {
             try data.write(to: url, options: .atomic)
-            mediaImageCache.setObject(image, forKey: name as NSString, cost: decodedImageByteCost(image))
+            // Cache only if reasonably sized so huge multi-megapixel imports never bloat mediaImageCache
+            let maxSide = max(image.size.width * image.scale, image.size.height * image.scale)
+            if maxSide <= 1800 {
+                mediaImageCache.setObject(image, forKey: "\(name)#1600" as NSString, cost: decodedImageByteCost(image))
+            }
             return name
         } catch {
             return nil
         }
     }
 
-    func cachedMediaImage(named fileName: String) -> UIImage? {
-        mediaImageCache.object(forKey: fileName as NSString)
+    /// Background JPEG compression & atomic disk write so picking photos, pasting images, or rasterizing lasso NEVER blocks the main thread.
+    func saveMediaImageAsync(_ image: UIImage, compressed: Bool = true) async -> String? {
+        let name = "\(UUID().uuidString).jpg"
+        let url = mediaDir.appendingPathComponent(name)
+        let quality: CGFloat = compressed ? 0.78 : 0.96
+        let ok: Bool = await Task.detached(priority: .userInitiated) {
+            autoreleasepool {
+                guard let data = image.jpegData(compressionQuality: quality) else { return false }
+                do {
+                    try data.write(to: url, options: .atomic)
+                    return true
+                } catch {
+                    return false
+                }
+            }
+        }.value
+        guard ok else { return nil }
+        let maxSide = max(image.size.width * image.scale, image.size.height * image.scale)
+        if maxSide <= 1800 {
+            mediaImageCache.setObject(image, forKey: "\(name)#1600" as NSString, cost: decodedImageByteCost(image))
+        }
+        return name
+    }
+
+    /// Background image decode + JPEG persistence directly from raw Data (PhotosPicker / clipboard) with zero main-thread decoding.
+    func saveMediaImageDataAsync(_ rawData: Data, compressed: Bool = true) async -> (fileName: String, pixelSize: CGSize)? {
+        let name = "\(UUID().uuidString).jpg"
+        let url = mediaDir.appendingPathComponent(name)
+        let quality: CGFloat = compressed ? 0.78 : 0.96
+        return await Task.detached(priority: .userInitiated) {
+            autoreleasepool {
+                guard let img = UIImage(data: rawData),
+                      let jpeg = img.jpegData(compressionQuality: quality) else { return nil }
+                do {
+                    try jpeg.write(to: url, options: .atomic)
+                    return (name, img.size)
+                } catch {
+                    return nil
+                }
+            }
+        }.value
+    }
+
+    static func mediaDimensionBucket(for maxPixelDimension: CGFloat) -> Int {
+        max(400, min(2800, Int((maxPixelDimension / 400.0).rounded(.up) * 400)))
+    }
+
+    func cachedMediaImage(named fileName: String, maxPixelDimension: CGFloat = 1600) -> UIImage? {
+        let bucket = Self.mediaDimensionBucket(for: maxPixelDimension)
+        if let exact = mediaImageCache.object(forKey: "\(fileName)#\(bucket)" as NSString) {
+            return exact
+        }
+        // Check adjacent/higher resolution buckets so reopening canvas never flashes blank placeholders
+        for candidate in [bucket, 1600, 1200, 2000, 2400, 800, 2800] where candidate != bucket {
+            if let hit = mediaImageCache.object(forKey: "\(fileName)#\(candidate)" as NSString) {
+                return hit
+            }
+        }
+        return mediaImageCache.object(forKey: fileName as NSString)
     }
 
     /// Background ImageIO-downsampled image loader for canvas image cards (zero main-thread disk I/O or OOM thrash).
     func loadMediaImageDownsampledAsync(named fileName: String, maxPixelDimension: CGFloat = 1800) async -> UIImage? {
-        let bucket = max(400, min(2800, Int((maxPixelDimension / 400.0).rounded(.up) * 400)))
+        guard !Task.isCancelled else { return nil }
+        let bucket = Self.mediaDimensionBucket(for: maxPixelDimension)
         let cacheKey = "\(fileName)#\(bucket)" as NSString
         if let cached = mediaImageCache.object(forKey: cacheKey) {
             return cached
@@ -1196,7 +1460,8 @@ final class DraftStore: ObservableObject {
         }
         let url = mediaDir.appendingPathComponent(fileName)
         let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
-            autoreleasepool {
+            guard !Task.isCancelled else { return nil }
+            return autoreleasepool {
                 let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
                 if let src = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) {
                     let thumbOpts: [CFString: Any] = [
@@ -1209,10 +1474,11 @@ final class DraftStore: ObservableObject {
                         return UIImage(cgImage: cg)
                     }
                 }
-                guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return nil }
+                guard !Task.isCancelled, let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return nil }
                 return img.preparingForDisplay() ?? img
             }
         }.value
+        guard !Task.isCancelled else { return nil }
         if let decoded {
             mediaImageCache.setObject(decoded, forKey: cacheKey, cost: decodedImageByteCost(decoded))
         }
@@ -1395,20 +1661,36 @@ final class DraftStore: ObservableObject {
         }
     }
 
-    /// Decodes a plain text or markdown file with UTF-8 -> UTF-16 -> GB18030 fallback.
+    /// Decodes a plain text or markdown file with UTF-16 BOM -> UTF-8 -> GB18030 -> system fallback
+    /// so even-length GBK files are NEVER misread as UTF-16 mojibake.
     private static func decodeTextFile(at url: URL) -> String? {
-        if let utf8 = try? String(contentsOf: url, encoding: .utf8) {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        // 1. Only decode UTF-16 first when an explicit UTF-16 BOM is present
+        if data.count >= 2 {
+            let b0 = data[data.startIndex]
+            let b1 = data[data.index(after: data.startIndex)]
+            if (b0 == 0xFE && b1 == 0xFF) || (b0 == 0xFF && b1 == 0xFE) {
+                if let utf16 = String(data: data, encoding: .utf16) {
+                    return utf16
+                }
+            }
+        }
+        // 2. Standard UTF-8
+        if let utf8 = String(data: data, encoding: .utf8) {
             return utf8
         }
-        if let utf16 = try? String(contentsOf: url, encoding: .utf16) {
-            return utf16
-        }
+        // 3. GB18030 / GBK (common in Chinese Windows/WPS documents)
         let gbkEncoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
-        if let gbk = try? String(contentsOf: url, encoding: gbkEncoding) {
+        if let gbk = String(data: data, encoding: gbkEncoding) {
             return gbk
         }
-        var used: String.Encoding = .utf8
-        return try? String(contentsOf: url, usedEncoding: &used)
+        // 4. System encoding detector fallback
+        var converted: NSString?
+        let rawEncoding = NSString.stringEncoding(for: data, encodingOptions: nil, convertedString: &converted, usedLossyConversion: nil)
+        if rawEncoding != 0, let result = converted as String? {
+            return result
+        }
+        return nil
     }
 
     /// Non-recursive helper that inserts a file as an interactive document card on the target canvas.
@@ -1542,22 +1824,28 @@ final class DraftStore: ObservableObject {
         }
 
         if file.isOfficeOrRichDoc {
-            let rendered = await DocumentCanvasImportService.renderOfficeDocument(url: file.stagedURL, maxPages: 14)
-            if !rendered.pages.isEmpty {
+            let batch = await DocumentCanvasImportService.renderAndSaveOfficeBatch(
+                url: file.stagedURL,
+                into: mediaDir,
+                maxPages: 14,
+                jpegQuality: 0.90
+            )
+            if !batch.pages.isEmpty {
                 guard let current = draft(for: draftId), !current.isTrashed else {
+                    for page in batch.pages { cleanupMediaFileIfUnreferenced(page.fileName) }
                     return "目标画布已删除，已取消导入"
                 }
                 var result: (count: Int, upgradedToInfinite: Bool) = (0, false)
                 mutateDraft(id: draftId) { latest in
-                    result = appendRenderedPages(
-                        rendered.pages,
+                    result = appendSavedPageFiles(
+                        batch.pages,
                         to: &latest,
                         around: CGPoint(x: originX, y: originY),
                         layoutDirection: resolvedDirection
                     )
-                    if !rendered.extractedText.isEmpty {
+                    if !batch.extractedText.isEmpty {
                         let existing = latest.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        latest.recognizedText = existing.isEmpty ? rendered.extractedText : "\(existing)\n\n\(rendered.extractedText)"
+                        latest.recognizedText = existing.isEmpty ? batch.extractedText : "\(existing)\n\n\(batch.extractedText)"
                     }
                 }
                 if let refreshed = draft(for: draftId) {
@@ -1566,7 +1854,7 @@ final class DraftStore: ObservableObject {
                 cleanupFileCardIfUnreferenced(file.fileName)
                 let dirLabel = resolvedDirection == .horizontal ? "横向" : "竖向"
                 let upgradeNote = result.upgradedToInfinite ? "（已自动升级为无限画布）" : ""
-                let truncNote = rendered.totalPageCount > result.count ? "（原共 \(rendered.totalPageCount) 页，已导入前 \(result.count) 页）" : ""
+                let truncNote = batch.totalPageCount > result.count ? "（原共 \(batch.totalPageCount) 页，已导入前 \(result.count) 页）" : ""
                 return "已将文档「\(file.displayName).\(file.fileExtension)」解析为 \(result.count) 页（\(dirLabel)排布\(upgradeNote)）\(truncNote)贴到画布，可直接批注与 AI 提问"
             } else {
                 // Non-recursive fallback: embed interactive QuickLook-capable document card
@@ -1736,10 +2024,17 @@ final class DraftStore: ObservableObject {
             .union(incomingFileQueue.map(\.fileName))
         let referencedAudio = Set(drafts.flatMap { $0.recordings.map(\.fileName) })
         let referencedPdfs = Set(drafts.compactMap(\.pdfFileName))
+        var referencedDrawings = Set(drafts.map { "\($0.id.uuidString).pkdrawing" })
+        for d in drafts {
+            for p in d.pages {
+                referencedDrawings.insert("\(d.id.uuidString)-\(p.id.uuidString).pkdrawing")
+            }
+        }
         let mDir = mediaDir
         let fDir = filesDir
         let aDir = audioDir
         let pDir = pdfsDir
+        let dDir = drawingsDir
         let bDir = baseDir
 
         ioQueue.async {
@@ -1757,7 +2052,8 @@ final class DraftStore: ObservableObject {
                 (mDir, referencedMedia),
                 (fDir, referencedFiles),
                 (aDir, referencedAudio),
-                (pDir, referencedPdfs)
+                (pDir, referencedPdfs),
+                (dDir, referencedDrawings)
             ]
             for (dir, keepSet) in gcPairs {
                 if let items = try? localFM.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) {
@@ -1914,7 +2210,8 @@ final class DraftStore: ObservableObject {
                 paperStyle: .blank,
                 pdfFileName: savedName,
                 pages: pages,
-                recognizedText: extractedText.joined(separator: "\n")
+                recognizedText: "",
+                pdfExtractedText: extractedText.joined(separator: "\n")
             )
             draft.updatedAt = Date()
             drafts.insert(draft, at: 0)
@@ -1949,7 +2246,10 @@ final class DraftStore: ObservableObject {
                     pendingDrawingsToFlush.removeValue(forKey: incoming.id)
                     if let b64 = payload.drawings[incoming.id.uuidString],
                        let raw = Data(base64Encoded: b64) {
-                        try? raw.write(to: drawingURL(for: incoming.id), options: .atomic)
+                        let targetURL = drawingURL(for: incoming.id)
+                        ioQueue.sync {
+                            try? raw.write(to: targetURL, options: .atomic)
+                        }
                     }
                     for page in incoming.pages {
                         let pKey = "\(incoming.id.uuidString)-\(page.id.uuidString)"
@@ -1958,7 +2258,10 @@ final class DraftStore: ObservableObject {
                         pendingPageDrawingsToFlush.removeValue(forKey: cacheKey)
                         if let pb64 = payload.pageDrawings[pKey],
                            let pRaw = Data(base64Encoded: pb64) {
-                            try? pRaw.write(to: pageDrawingURL(draftId: incoming.id, pageId: page.id), options: .atomic)
+                            let targetPageURL = pageDrawingURL(draftId: incoming.id, pageId: page.id)
+                            ioQueue.sync {
+                                try? pRaw.write(to: targetPageURL, options: .atomic)
+                            }
                         }
                     }
                     let previewDrawing = (incoming.kind == .pagedPDF && !incoming.pages.isEmpty)
@@ -2128,6 +2431,7 @@ final class DraftStore: ObservableObject {
                let bakSnapshot = try? decoder.decode(StoreSnapshot.self, from: bakData) {
                 self.folders = bakSnapshot.folders
                 self.drafts = bakSnapshot.drafts
+                self.metadataLoadFailed = false // Successfully recovered from rolling backup; safe to persist again
                 self.incomingErrorMessage = "检测到上次数据索引异常，已自动从备份恢复 \(bakSnapshot.drafts.count) 篇笔记"
             } else {
                 self.incomingErrorMessage = "读取笔记索引异常，已保留原数据备份 \(corruptURL.lastPathComponent) 防止覆盖"
@@ -2136,6 +2440,7 @@ final class DraftStore: ObservableObject {
     }
 
     private func persistMetadata() {
+        guard !metadataLoadFailed else { return }
         hasPendingMetadataWrite = true
         metadataSaveWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -2146,6 +2451,11 @@ final class DraftStore: ObservableObject {
     }
 
     private func writeMetadataNow(async: Bool) {
+        guard !metadataLoadFailed else {
+            hasPendingMetadataWrite = false
+            DiagnosticsService.log(.error, level: .warn, source: "DraftStore", "metadataLoadFailed 写锁激活中，已阻止覆写 metadata.json 保护原数据")
+            return
+        }
         hasPendingMetadataWrite = false
         let snapshot = StoreSnapshot(folders: folders, drafts: drafts)
         let url = metadataURL

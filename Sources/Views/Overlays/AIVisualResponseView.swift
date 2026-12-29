@@ -33,14 +33,27 @@ struct AIVisualResponseView: View {
             : Color(red: 0.14, green: 0.20, blue: 0.56)
     }
 
-    /// Returns true when the AI reply contains structured titled sections (`## 题目识别`, `## 思路拆解`, etc.)
-    /// so outer chat bubbles can drop redundant gray wrappers and render sleek full-width color cards.
+    /// Fast O(N) heading prefix scan (avoids full Markdown/Math AST rebuild on every streaming token!).
     static func hasStructuredCards(_ rawText: String) -> Bool {
-        let sections = parseStructuredSectionsStatic(rawText)
-        return sections.contains { sec in
-            guard let t = sec.title?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
-            return !t.isEmpty
+        var inCode = false
+        for rawLine in rawText.split(separator: "\n", omittingEmptySubsequences: true) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                inCode.toggle()
+                continue
+            }
+            guard !inCode else { continue }
+            if (trimmed.hasPrefix("## ") && trimmed.count > 3) || (trimmed.hasPrefix("# ") && trimmed.count > 2) {
+                return true
+            }
+            if trimmed.hasPrefix("### ") && trimmed.count > 4 {
+                let sub = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                if SectionTheme.detect(from: sub) != .general {
+                    return true
+                }
+            }
         }
+        return false
     }
 
     private enum SectionTheme {
@@ -330,17 +343,21 @@ struct AIVisualResponseView: View {
             }
 
             if !blocks.isEmpty {
+                // Precompute step timeline links in O(N) once instead of O(N^2) inside ForEach
+                let followingStepMask: [Bool] = {
+                    var mask = Array(repeating: false, count: blocks.count)
+                    var seenStepAfter = false
+                    for idx in stride(from: blocks.count - 1, through: 0, by: -1) {
+                        if case .numberedStep = blocks[idx] {
+                            mask[idx] = seenStepAfter
+                            seenStepAfter = true
+                        }
+                    }
+                    return mask
+                }()
                 VStack(alignment: .leading, spacing: 7) {
                     ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
-                        let hasFollowingStep: Bool = {
-                            if case .numberedStep = block, idx + 1 < blocks.count {
-                                for k in (idx + 1)..<blocks.count {
-                                    if case .numberedStep = blocks[k] { return true }
-                                }
-                            }
-                            return false
-                        }()
-                        renderBlock(block, accent: theme.accent, keyPrefix: "\(title)-\(idx)", connectStepTimeline: hasFollowingStep)
+                        renderBlock(block, accent: theme.accent, keyPrefix: "\(title)-\(idx)", connectStepTimeline: followingStepMask[idx])
                     }
                 }
             }
@@ -387,13 +404,14 @@ struct AIVisualResponseView: View {
         case .formula(let latex):
             let mathInk = colorScheme == .dark ? Color(red: 0.68, green: 0.76, blue: 1.0) : Color(red: 0.14, green: 0.18, blue: 0.54)
             HStack(alignment: .center, spacing: 6) {
-                ScrollView(.horizontal, showsIndicators: false) {
+                ScrollView(.horizontal, showsIndicators: true) {
                     NativeMathFormulaView(
                         formula: latex,
                         fontSize: 17.5,
                         textColor: mathInk
                     )
                     .padding(.vertical, 4)
+                    .padding(.trailing, 8)
                 }
 
                 if !isStreaming {
@@ -719,11 +737,11 @@ struct AIVisualResponseView: View {
         }
         if t.hasPrefix("$$") && t.hasSuffix("$$") && t.count > 4 {
             let inner = String(t.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
-            return inner.isEmpty ? nil : inner
+            return (!inner.isEmpty && !inner.contains("$$")) ? inner : nil
         }
         if t.hasPrefix("\\[") && t.hasSuffix("\\]") && t.count > 4 {
             let inner = String(t.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
-            return inner.isEmpty ? nil : inner
+            return (!inner.isEmpty && !inner.contains("\\[") && !inner.contains("\\]")) ? inner : nil
         }
         if t.hasPrefix("\\(") && t.hasSuffix("\\)") && t.count > 4 {
             let inner = String(t.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
@@ -847,20 +865,30 @@ struct AIVisualResponseView: View {
             }
 
             if inMathBlock {
-                if trimmed == "$$" || trimmed == "\\]" {
+                // Strip a single trailing CJK/ASCII punctuation so `$$。` or `\]，` closes cleanly instead of swallowing the rest of the reply!
+                let trimmedClosing: String = {
+                    if let last = trimmed.last, ["。", "，", "；", ".", ",", ";"].contains(last), trimmed.count > 2 {
+                        let stripped = String(trimmed.dropLast()).trimmingCharacters(in: .whitespaces)
+                        if stripped.hasSuffix("$$") || stripped.hasSuffix("\\]") {
+                            return stripped
+                        }
+                    }
+                    return trimmed
+                }()
+                if trimmedClosing == "$$" || trimmedClosing == "\\]" {
                     let body = mathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                     if !body.isEmpty { currentBlocks.append(.formula(body)) }
                     mathLines.removeAll()
                     inMathBlock = false
-                } else if trimmed.hasSuffix("$$") && trimmed.count > 2 {
-                    let beforeClose = String(trimmed.dropLast(2)).trimmingCharacters(in: .whitespaces)
+                } else if trimmedClosing.hasSuffix("$$") && trimmedClosing.count > 2 {
+                    let beforeClose = String(trimmedClosing.dropLast(2)).trimmingCharacters(in: .whitespaces)
                     if !beforeClose.isEmpty { mathLines.append(beforeClose) }
                     let body = mathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                     if !body.isEmpty { currentBlocks.append(.formula(body)) }
                     mathLines.removeAll()
                     inMathBlock = false
-                } else if trimmed.hasSuffix("\\]") && trimmed.count > 2 {
-                    let beforeClose = String(trimmed.dropLast(2)).trimmingCharacters(in: .whitespaces)
+                } else if trimmedClosing.hasSuffix("\\]") && trimmedClosing.count > 2 {
+                    let beforeClose = String(trimmedClosing.dropLast(2)).trimmingCharacters(in: .whitespaces)
                     if !beforeClose.isEmpty { mathLines.append(beforeClose) }
                     let body = mathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                     if !body.isEmpty { currentBlocks.append(.formula(body)) }
@@ -972,13 +1000,17 @@ struct AIVisualResponseView: View {
                 }
             }
 
-            // Inline Q:/A: Flashcard pair (supports multi-line questions and multi-line answers)
-            if (trimmed.hasPrefix("Q:") || trimmed.hasPrefix("Q：")) && i + 1 < lines.count {
-                var qLines = [String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)]
+            // Inline Q:/A: OR 正面:/背面: Flashcard pair (supports multi-line questions and multi-line answers)
+            let isQuestionLine = trimmed.hasPrefix("Q:") || trimmed.hasPrefix("Q：") || trimmed.hasPrefix("正面:") || trimmed.hasPrefix("正面：")
+            if isQuestionLine && i + 1 < lines.count {
+                let qDrop = (trimmed.hasPrefix("正面:") || trimmed.hasPrefix("正面：")) ? 3 : 2
+                var qLines = [String(trimmed.dropFirst(qDrop)).trimmingCharacters(in: .whitespaces)]
                 var nextIdx = i + 1
                 while nextIdx < lines.count {
                     let probe = lines[nextIdx].trimmingCharacters(in: .whitespaces)
-                    if probe.hasPrefix("A:") || probe.hasPrefix("A：") || probe.hasPrefix("#") || probe.hasPrefix("Q:") || probe.hasPrefix("Q：") {
+                    if probe.hasPrefix("A:") || probe.hasPrefix("A：") || probe.hasPrefix("背面:") || probe.hasPrefix("背面：")
+                        || probe.hasPrefix("#") || probe.hasPrefix("Q:") || probe.hasPrefix("Q：")
+                        || probe.hasPrefix("正面:") || probe.hasPrefix("正面：") {
                         break
                     }
                     if !probe.isEmpty {
@@ -988,13 +1020,15 @@ struct AIVisualResponseView: View {
                 }
                 if nextIdx < lines.count {
                     let aTrim = lines[nextIdx].trimmingCharacters(in: .whitespaces)
-                    if aTrim.hasPrefix("A:") || aTrim.hasPrefix("A：") {
+                    let isAnswerLine = aTrim.hasPrefix("A:") || aTrim.hasPrefix("A：") || aTrim.hasPrefix("背面:") || aTrim.hasPrefix("背面：")
+                    if isAnswerLine {
                         flushPara()
-                        var aLines = [String(aTrim.dropFirst(2)).trimmingCharacters(in: .whitespaces)]
+                        let aDrop = (aTrim.hasPrefix("背面:") || aTrim.hasPrefix("背面：")) ? 3 : 2
+                        var aLines = [String(aTrim.dropFirst(aDrop)).trimmingCharacters(in: .whitespaces)]
                         var endIdx = nextIdx + 1
                         while endIdx < lines.count {
                             let cont = lines[endIdx].trimmingCharacters(in: .whitespaces)
-                            if cont.isEmpty || cont.hasPrefix("Q:") || cont.hasPrefix("Q：") || cont.hasPrefix("#") || cont.hasPrefix("```") {
+                            if cont.isEmpty || cont.hasPrefix("Q:") || cont.hasPrefix("Q：") || cont.hasPrefix("正面:") || cont.hasPrefix("正面：") || cont.hasPrefix("#") || cont.hasPrefix("```") {
                                 break
                             }
                             aLines.append(cont)

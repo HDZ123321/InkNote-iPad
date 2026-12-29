@@ -6,12 +6,17 @@ struct PencilQuickWheelOverlayView: View {
     let activeTool: CanvasToolKind
     let activeColorHex: String
     let canUndo: Bool
+    var canRedo: Bool = false
     var anchorPoint: CGPoint? = nil
     var containerSize: CGSize? = nil
+    var safeAreaInsets: EdgeInsets = EdgeInsets()
     let onSelectTool: (CanvasToolKind) -> Void
     let onSelectColor: (String) -> Void
     let onUndo: () -> Void
+    var onRedo: (() -> Void)? = nil
     let onDismiss: () -> Void
+
+    @State private var flickHighlightedTool: CanvasToolKind? = nil
 
     private let wheelTools: [CanvasToolKind] = [
         .pen, .fountainPen, .pencil, .highlighter, .eraser, .lasso
@@ -21,17 +26,39 @@ struct PencilQuickWheelOverlayView: View {
         "#1C1C1E", "#007AFF", "#FF3B30", "#34C759", "#FF9500", "#AF52DE"
     ]
 
+    private func wheelScale(for size: CGSize?) -> CGFloat {
+        guard let size else { return 1.0 }
+        let minDim = min(size.width, size.height)
+        return min(1.0, max(0.76, (minDim - 24) / 316.0))
+    }
+
     private func clampedAnchorPosition(in size: CGSize) -> CGPoint? {
-        guard let pt = anchorPoint, size.width > 280, size.height > 320 else { return nil }
-        let padX: CGFloat = min(148, size.width * 0.45)
-        let padTop: CGFloat = min(140, size.height * 0.42)
-        let padBottom: CGFloat = min(176, size.height * 0.46)
-        let cx = min(max(pt.x, padX), max(padX, size.width - padX))
-        let cy = min(max(pt.y, padTop), max(padTop, size.height - padBottom))
+        guard let pt = anchorPoint, size.width > 200, size.height > 240 else { return nil }
+        let sc = wheelScale(for: size)
+        let halfW: CGFloat = 148 * sc
+        let topPad: CGFloat = max(safeAreaInsets.top + 12, 20) + 126 * sc
+        let bottomPad: CGFloat = max(safeAreaInsets.bottom + 12, 20) + 168 * sc
+        let minX = min(halfW, size.width * 0.5)
+        let maxX = max(minX, size.width - halfW)
+        let minY = min(topPad, size.height * 0.5)
+        let maxY = max(minY, size.height - bottomPad)
+        let cx = min(max(pt.x, minX), maxX)
+        let cy = min(max(pt.y, minY), maxY)
         return CGPoint(x: cx, y: cy)
     }
 
+    private func toolForFlickVector(_ translation: CGSize) -> CanvasToolKind? {
+        let dist = hypot(translation.width, translation.height)
+        guard dist >= 26 else { return nil }
+        var angle = atan2(translation.height, translation.width) + .pi / 2.0
+        if angle < 0 { angle += 2.0 * .pi }
+        let slice = (2.0 * .pi) / Double(wheelTools.count)
+        let idx = Int(((angle + slice * 0.5).truncatingRemainder(dividingBy: 2.0 * .pi)) / slice) % wheelTools.count
+        return wheelTools[idx]
+    }
+
     var body: some View {
+        let scale = wheelScale(for: containerSize)
         ZStack {
             // Transparent dismiss backdrop
             Color.black.opacity(0.08)
@@ -40,7 +67,7 @@ struct PencilQuickWheelOverlayView: View {
 
             let wheelContent = LiquidGlassContainer(spacing: 16) {
                 VStack(spacing: 16) {
-                    // Radial Tool Ring
+                    // Radial Tool Ring (supports tap OR drag-flick from center hub!)
                     ZStack {
                         // Outer frosted ring
                         Circle()
@@ -48,37 +75,65 @@ struct PencilQuickWheelOverlayView: View {
                             .frame(width: 236, height: 236)
                             .liquidGlassCircle(interactive: false)
 
-                        // Center Undo / Close hub
-                        Button {
-                            if canUndo {
-                                onUndo()
-                            } else {
-                                onDismiss()
+                        // Center Undo / Redo / Close hub
+                        VStack(spacing: 4) {
+                            HStack(spacing: 6) {
+                                Button {
+                                    if canUndo { onUndo() } else { onDismiss() }
+                                } label: {
+                                    Image(systemName: canUndo ? "arrow.uturn.backward" : "xmark")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(.primary)
+                                        .frame(width: (canRedo && onRedo != nil) ? 30 : 54, height: 34)
+                                        .contentShape(Circle())
+                                }
+                                .buttonStyle(.liquidGlassPress)
+
+                                if canRedo, let onRedo {
+                                    Button {
+                                        onRedo()
+                                    } label: {
+                                        Image(systemName: "arrow.uturn.forward")
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundStyle(.primary)
+                                            .frame(width: 30, height: 34)
+                                            .contentShape(Circle())
+                                    }
+                                    .buttonStyle(.liquidGlassPress)
+                                }
                             }
-                        } label: {
-                            VStack(spacing: 3) {
-                                Image(systemName: canUndo ? "arrow.uturn.backward" : "xmark")
-                                    .font(.headline.weight(.bold))
-                                Text(canUndo ? "撤销" : "关闭")
-                                    .font(.caption2.weight(.semibold))
-                            }
-                            .foregroundStyle(.primary)
-                            .frame(width: 68, height: 68)
-                            .contentShape(Circle())
-                            .background(
-                                Circle()
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [Color.white.opacity(0.28), Color.primary.opacity(0.08)],
-                                            startPoint: .topLeading,
-                                            endPoint: .bottomTrailing
-                                        )
-                                    )
-                            )
-                            .overlay(Circle().strokeBorder(Color.white.opacity(0.42), lineWidth: 0.9))
-                            .shadow(color: Color.black.opacity(0.12), radius: 5, y: 2)
+                            Text(flickHighlightedTool.map(shortLabel) ?? (canUndo ? (canRedo ? "撤销/重做" : "撤销") : "关闭"))
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(flickHighlightedTool != nil ? Color.accentColor : .secondary)
+                                .lineLimit(1)
                         }
-                        .buttonStyle(.liquidGlassPress)
+                        .frame(width: 72, height: 72)
+                        .background(
+                            Circle()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(0.28), Color.primary.opacity(0.08)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                        )
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.42), lineWidth: 0.9))
+                        .shadow(color: Color.black.opacity(0.12), radius: 5, y: 2)
+                        .highPriorityGesture(
+                            DragGesture(minimumDistance: 16)
+                                .onChanged { val in
+                                    flickHighlightedTool = toolForFlickVector(val.translation)
+                                }
+                                .onEnded { val in
+                                    let chosen = toolForFlickVector(val.translation)
+                                    flickHighlightedTool = nil
+                                    if let chosen {
+                                        onSelectTool(chosen)
+                                        onDismiss()
+                                    }
+                                }
+                        )
 
                         // 6 Radial Tool Buttons (with 3D miniature RealisticPenGraphicView!)
                         ForEach(Array(wheelTools.enumerated()), id: \.element.id) { idx, tool in
@@ -87,6 +142,7 @@ struct PencilQuickWheelOverlayView: View {
                             let x = cos(angle) * radius
                             let y = sin(angle) * radius
                             let isSelected = (activeTool == tool)
+                            let isFlickHovered = (flickHighlightedTool == tool)
                             let isRealisticTool = [.pen, .fountainPen, .pencil, .highlighter, .eraser].contains(tool)
 
                             Button {
@@ -112,13 +168,13 @@ struct PencilQuickWheelOverlayView: View {
                                     Text(shortLabel(for: tool))
                                         .font(.system(size: 9, weight: .semibold))
                                 }
-                                .foregroundStyle(isSelected ? .white : .primary)
+                                .foregroundStyle((isSelected || isFlickHovered) ? .white : .primary)
                                 .frame(width: 58, height: 58)
                                 .contentShape(Circle())
                                 .background(
                                     Circle()
                                         .fill(
-                                            isSelected
+                                            (isSelected || isFlickHovered)
                                                 ? AnyShapeStyle(Color.accentColor.gradient)
                                                 : AnyShapeStyle(Color.primary.opacity(0.065))
                                         )
@@ -126,14 +182,15 @@ struct PencilQuickWheelOverlayView: View {
                                 .overlay(
                                     Circle().strokeBorder(
                                         LinearGradient(
-                                            colors: [Color.white.opacity(isSelected ? 0.72 : 0.42), Color.white.opacity(0.08)],
+                                            colors: [Color.white.opacity((isSelected || isFlickHovered) ? 0.72 : 0.42), Color.white.opacity(0.08)],
                                             startPoint: .topLeading,
                                             endPoint: .bottomTrailing
                                         ),
-                                        lineWidth: 1.0
+                                        lineWidth: isFlickHovered ? 1.8 : 1.0
                                     )
                                 )
-                                .shadow(color: isSelected ? Color.accentColor.opacity(0.32) : .clear, radius: 6, y: 2)
+                                .scaleEffect(isFlickHovered ? 1.12 : 1.0)
+                                .shadow(color: (isSelected || isFlickHovered) ? Color.accentColor.opacity(0.32) : .clear, radius: 6, y: 2)
                             }
                             .buttonStyle(.liquidGlassPress)
                             .offset(x: x, y: y)
@@ -164,6 +221,7 @@ struct PencilQuickWheelOverlayView: View {
                     .liquidGlassPill(interactive: false)
                 }
             }
+            .scaleEffect(scale)
             .transition(.inkMaterialize(anchor: .center))
 
             if let size = containerSize, let pos = clampedAnchorPosition(in: size) {

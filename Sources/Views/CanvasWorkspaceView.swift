@@ -143,8 +143,181 @@ struct CanvasWorkspaceView: View {
     @State private var showFormulaInputSheet = false
 
     @StateObject private var audioService = AudioRecorderService()
-    @State private var eraserAnimController = EraserAnimationController()
+    @StateObject private var eraserAnimController = EraserAnimationController()
     @StateObject private var focusTimer = FocusTimerController()
+
+    // Unified Timeline Undo/Redo Engine for Canvas Objects + Deferred Asset Cleanup (100% lossless object undo!)
+    private enum UndoTimelineKind { case drawing, objects }
+    private struct CanvasObjectsSnapshot: Equatable {
+        var textItems: [CanvasTextItem]
+        var imageItems: [CanvasImageItem]
+        var fileCardItems: [CanvasFileCardItem]
+        var tapeItems: [CanvasTapeItem]
+        var shapeItems: [CanvasShapeItem]
+        var tableItems: [CanvasTableItem]
+        var stickerItems: [CanvasStickerItem]
+        var webCardItems: [CanvasWebCardItem]
+        var formulaItems: [CanvasFormulaItem]
+        var mindMaps: [MindMapCanvasItem]
+
+        init(from d: Draft) {
+            self.textItems = d.textItems
+            self.imageItems = d.imageItems
+            self.fileCardItems = d.fileCardItems
+            self.tapeItems = d.tapeItems
+            self.shapeItems = d.shapeItems
+            self.tableItems = d.tableItems
+            self.stickerItems = d.stickerItems
+            self.webCardItems = d.webCardItems
+            self.formulaItems = d.formulaItems
+            self.mindMaps = d.mindMaps
+        }
+
+        func apply(to d: inout Draft) {
+            d.textItems = textItems
+            d.imageItems = imageItems
+            d.fileCardItems = fileCardItems
+            d.tapeItems = tapeItems
+            d.shapeItems = shapeItems
+            d.tableItems = tableItems
+            d.stickerItems = stickerItems
+            d.webCardItems = webCardItems
+            d.formulaItems = formulaItems
+            d.mindMaps = mindMaps
+        }
+    }
+    @State private var objectUndoStack: [CanvasObjectsSnapshot] = []
+    @State private var objectRedoStack: [CanvasObjectsSnapshot] = []
+    @State private var undoTimeline: [UndoTimelineKind] = []
+    @State private var redoTimeline: [UndoTimelineKind] = []
+    @State private var isReplayingObjectHistory: Bool = false
+    @State private var deferredMediaCleanups: Set<String> = []
+    @State private var deferredFileCardCleanups: Set<String> = []
+
+    private var canPerformUnifiedUndo: Bool {
+        !objectUndoStack.isEmpty || canvasController.canUndo
+    }
+
+    private var canPerformUnifiedRedo: Bool {
+        !objectRedoStack.isEmpty || canvasController.canRedo
+    }
+
+    private func recordObjectUndoBefore(_ before: Draft, after: Draft) {
+        guard !isReplayingObjectHistory else { return }
+        let beforeSnap = CanvasObjectsSnapshot(from: before)
+        let afterSnap = CanvasObjectsSnapshot(from: after)
+        guard beforeSnap != afterSnap else { return }
+        objectUndoStack.append(beforeSnap)
+        if objectUndoStack.count > 45 {
+            objectUndoStack.removeFirst(objectUndoStack.count - 45)
+        }
+        objectRedoStack.removeAll()
+        undoTimeline.append(.objects)
+        if undoTimeline.count > 90 {
+            undoTimeline.removeFirst(undoTimeline.count - 90)
+        }
+        redoTimeline.removeAll()
+    }
+
+    private func mutateDraftWithUndo(id targetId: UUID? = nil, _ mutate: (inout Draft) -> Void) {
+        let resolvedId = targetId ?? draftId
+        guard resolvedId == draftId, let before = store.draft(for: resolvedId) else {
+            store.mutateDraft(id: resolvedId, mutate)
+            return
+        }
+        store.mutateDraft(id: resolvedId, mutate)
+        if let after = store.draft(for: resolvedId) {
+            recordObjectUndoBefore(before, after: after)
+        }
+    }
+
+    private func performUnifiedUndo() {
+        let preferObjects: Bool = {
+            if let last = undoTimeline.last {
+                if last == .objects && !objectUndoStack.isEmpty { return true }
+                if last == .drawing && canvasController.canUndo { return false }
+            }
+            if activeTool == .select && !objectUndoStack.isEmpty { return true }
+            if canvasController.canUndo { return false }
+            return !objectUndoStack.isEmpty
+        }()
+
+        if preferObjects, let previous = objectUndoStack.popLast() {
+            if let lastIdx = undoTimeline.lastIndex(of: .objects) {
+                undoTimeline.remove(at: lastIdx)
+            }
+            let currentSnap = CanvasObjectsSnapshot(from: currentDraft)
+            objectRedoStack.append(currentSnap)
+            redoTimeline.append(.objects)
+            isReplayingObjectHistory = true
+            store.mutateDraft(id: draftId) { d in
+                previous.apply(to: &d)
+            }
+            isReplayingObjectHistory = false
+            triggerLightHaptic()
+            showHandwritingToast("已撤销对象操作")
+        } else if canvasController.canUndo {
+            if let lastIdx = undoTimeline.lastIndex(of: .drawing) {
+                undoTimeline.remove(at: lastIdx)
+            }
+            redoTimeline.append(.drawing)
+            canvasController.undo()
+            triggerLightHaptic()
+        }
+    }
+
+    private func performUnifiedRedo() {
+        let preferObjects: Bool = {
+            if let last = redoTimeline.last {
+                if last == .objects && !objectRedoStack.isEmpty { return true }
+                if last == .drawing && canvasController.canRedo { return false }
+            }
+            if activeTool == .select && !objectRedoStack.isEmpty { return true }
+            if canvasController.canRedo { return false }
+            return !objectRedoStack.isEmpty
+        }()
+
+        if preferObjects, let nextSnap = objectRedoStack.popLast() {
+            if let lastIdx = redoTimeline.lastIndex(of: .objects) {
+                redoTimeline.remove(at: lastIdx)
+            }
+            let currentSnap = CanvasObjectsSnapshot(from: currentDraft)
+            objectUndoStack.append(currentSnap)
+            undoTimeline.append(.objects)
+            isReplayingObjectHistory = true
+            store.mutateDraft(id: draftId) { d in
+                nextSnap.apply(to: &d)
+            }
+            isReplayingObjectHistory = false
+            triggerLightHaptic()
+            showHandwritingToast("已重做对象操作")
+        } else if canvasController.canRedo {
+            if let lastIdx = redoTimeline.lastIndex(of: .drawing) {
+                redoTimeline.remove(at: lastIdx)
+            }
+            undoTimeline.append(.drawing)
+            canvasController.redo()
+            triggerLightHaptic()
+        }
+    }
+
+    private func flushDeferredAssetCleanups() {
+        for mediaName in deferredMediaCleanups {
+            store.cleanupMediaFileIfUnreferenced(mediaName)
+        }
+        deferredMediaCleanups.removeAll()
+        for cardName in deferredFileCardCleanups {
+            store.cleanupFileCardIfUnreferenced(cardName)
+        }
+        deferredFileCardCleanups.removeAll()
+    }
+
+    private func clearUnifiedHistory() {
+        objectUndoStack.removeAll()
+        objectRedoStack.removeAll()
+        undoTimeline.removeAll()
+        redoTimeline.removeAll()
+    }
 
     // Search & OCR
     @State private var canvasSearchQuery = ""
@@ -447,6 +620,8 @@ struct CanvasWorkspaceView: View {
         cancelAllWorkspaceTasks()
         stopAndPersistAudioIfNeeded(for: oldId)
         flushViewportAndDrawingNow(for: oldId)
+        flushDeferredAssetCleanups()
+        clearUnifiedHistory()
 
         // Reset session-scoped overlays & reload the newly selected draft's strokes
         hasAlreadyExitedWorkspace = false
@@ -498,6 +673,8 @@ struct CanvasWorkspaceView: View {
         audioService.onRecordingAutoStopped = nil
         canvasController.setSystemRulerActive(false)
         stopAndPersistAudioIfNeeded(for: draftId)
+        flushDeferredAssetCleanups()
+        clearUnifiedHistory()
         DiagnosticsService.shared.setActiveContext("首页")
         if !hasAlreadyExitedWorkspace {
             flushViewportAndDrawingNow(for: draftId)
@@ -539,13 +716,13 @@ struct CanvasWorkspaceView: View {
         trackWorkspaceTask {
             if let data = try? await newItem.loadTransferable(type: Data.self),
                !Task.isCancelled,
-               let uiImage = UIImage(data: data),
-               let fileName = store.saveMediaImage(uiImage, compressed: shouldCompress) {
-                let aspect = max(0.3, min(2.5, uiImage.size.height / max(1, uiImage.size.width)))
-                store.mutateDraft(id: targetDraftId) { updated in
+               let saved = await store.saveMediaImageDataAsync(data, compressed: shouldCompress),
+               !Task.isCancelled {
+                let aspect = max(0.3, min(2.5, saved.pixelSize.height / max(1, saved.pixelSize.width)))
+                mutateDraftWithUndo(id: targetDraftId) { updated in
                     updated.imageItems.append(
                         CanvasImageItem(
-                            fileName: fileName,
+                            fileName: saved.fileName,
                             x: Double(targetCenter.x - 180),
                             y: Double(targetCenter.y - 120),
                             width: 360,
@@ -587,10 +764,15 @@ struct CanvasWorkspaceView: View {
                     rasterizeFileCardOntoCanvas(card)
                 },
                 onUpdateDraft: { updated in
+                    let before = currentDraft
                     store.updateDraft(updated)
+                    recordObjectUndoBefore(before, after: updated)
                 },
                 onDrawingChanged: { updatedDrawing in
                     hasDirtyDrawing = true
+                    undoTimeline.append(.drawing)
+                    if undoTimeline.count > 90 { undoTimeline.removeFirst(undoTimeline.count - 90) }
+                    redoTimeline.removeAll()
                     store.saveDrawing(updatedDrawing, for: draftId)
                 },
                 onViewportStateChanged: { center, scale in
@@ -640,8 +822,16 @@ struct CanvasWorkspaceView: View {
                     }
                 },
                 onCanvasExpanded: { updatedDraft, shiftedDrawing in
+                    let oldDraft = currentDraft
+                    let dx = (updatedDraft.lastViewportCenterX ?? 0) - (oldDraft.lastViewportCenterX ?? 0)
+                    let dy = (updatedDraft.lastViewportCenterY ?? 0) - (oldDraft.lastViewportCenterY ?? 0)
+                    if dx != 0 || dy != 0 {
+                        store.shiftPersistedViewport(for: draftId, dx: dx, dy: dy)
+                    }
                     store.updateDraft(updatedDraft, bumpDate: false, preserveViewport: false)
                     if let shiftedDrawing {
+                        // Origin shifted left/up: clear old unshifted object snapshots to prevent coordinate mismatch on Undo
+                        clearUnifiedHistory()
                         drawing = shiftedDrawing
                         hasDirtyDrawing = true
                         store.saveDrawing(shiftedDrawing, for: draftId)
@@ -685,7 +875,7 @@ struct CanvasWorkspaceView: View {
                     }
                 },
                 onMutateDraft: { mutate in
-                    store.mutateDraft(id: draftId, mutate)
+                    mutateDraftWithUndo(id: draftId, mutate)
                 },
                 cachedImage: { fileName in
                     store.cachedMediaImage(named: fileName)
@@ -694,10 +884,11 @@ struct CanvasWorkspaceView: View {
                     await store.loadMediaImageDownsampledAsync(named: fileName, maxPixelDimension: maxPx)
                 },
                 onCleanupMediaFile: { fileName in
-                    store.cleanupMediaFileIfUnreferenced(fileName)
+                    // Defer physical removal until exit/switch so Undo can restore deleted images 100% losslessly!
+                    deferredMediaCleanups.insert(fileName)
                 },
                 onCleanupFileCard: { fileName in
-                    store.cleanupFileCardIfUnreferenced(fileName)
+                    deferredFileCardCleanups.insert(fileName)
                 }
             )
             .ignoresSafeArea()
@@ -771,9 +962,11 @@ struct CanvasWorkspaceView: View {
                         PencilQuickWheelOverlayView(
                             activeTool: activeTool,
                             activeColorHex: selectedColorHex,
-                            canUndo: canvasController.canUndo,
+                            canUndo: canPerformUnifiedUndo,
+                            canRedo: canPerformUnifiedRedo,
                             anchorPoint: quickWheelAnchor,
-                            containerSize: geo.size,
+                            containerSize: chromeSize,
+                            safeAreaInsets: geo.safeAreaInsets,
                             onSelectTool: { tool in
                                 selectTool(tool)
                                 showHandwritingToast("已切换为\(tool.displayName)")
@@ -784,8 +977,12 @@ struct CanvasWorkspaceView: View {
                                 selectTool(target)
                             },
                             onUndo: {
-                                canvasController.undo()
+                                performUnifiedUndo()
                                 showHandwritingToast("已撤销")
+                            },
+                            onRedo: {
+                                performUnifiedRedo()
+                                showHandwritingToast("已重做")
                             },
                             onDismiss: {
                                 withAnimation(.snappy) {
@@ -864,6 +1061,7 @@ struct CanvasWorkspaceView: View {
                                         slides: currentDraft.bookmarks,
                                         currentSlideIndex: $currentPPTSlideIndex,
                                         isLaserActive: activeTool == .laser,
+                                        disableBareShortcuts: isTextInputModalOpen,
                                         onGoToSlide: { idx in
                                             if idx >= 0 && idx < currentDraft.bookmarks.count {
                                                 canvasController.zoomTo(bookmark: currentDraft.bookmarks[idx])
@@ -1140,6 +1338,28 @@ struct CanvasWorkspaceView: View {
                                         store.saveSettings()
                                     }
                                 ),
+                                favoritePresets: store.settings.favoritePenPresets,
+                                onSaveFavoritePreset: { preset in
+                                    if store.settings.favoritePenPresets.count < 4 {
+                                        store.settings.favoritePenPresets.append(preset)
+                                        store.saveSettings()
+                                        showHandwritingToast("已收藏常用笔")
+                                    }
+                                },
+                                onDeleteFavoritePreset: { presetId in
+                                    store.settings.favoritePenPresets.removeAll { $0.id == presetId }
+                                    store.saveSettings()
+                                },
+                                onApplyFavoritePreset: { preset in
+                                    let targetTool = CanvasToolKind(rawValue: preset.toolRaw) ?? inspected
+                                    updateToolConfig(for: targetTool) {
+                                        $0.colorHex = preset.colorHex
+                                        $0.width = preset.width
+                                        $0.opacity = preset.opacity
+                                    }
+                                    selectTool(targetTool)
+                                    inspectingTool = targetTool
+                                },
                                 onClose: {
                                     withAnimation(.snappy) { inspectingTool = nil }
                                 }
@@ -1169,6 +1389,7 @@ struct CanvasWorkspaceView: View {
                     HStack {
                         FloatingCalculatorView(
                             containerSize: geo.size,
+                            originInset: CGSize(width: 22, height: topPopoverInset),
                             onRecognizeHandwrittenMath: {
                                 await recognizeHandwrittenMathOnCanvas()
                             },
@@ -1239,6 +1460,13 @@ struct CanvasWorkspaceView: View {
                                 },
                                 onTogglePlay: { rec in
                                     audioService.togglePlayback(recording: rec, fileURL: store.audioURL(named: rec.fileName))
+                                },
+                                onRename: { rec, newTitle in
+                                    store.mutateDraft(id: draftId) { copy in
+                                        if let idx = copy.recordings.firstIndex(where: { $0.id == rec.id }) {
+                                            copy.recordings[idx].title = newTitle
+                                        }
+                                    }
                                 },
                                 onDelete: { rec in
                                     audioService.stopPlayback()
@@ -1758,7 +1986,7 @@ struct CanvasWorkspaceView: View {
             case .left: return CGPoint(x: 16 + previewW / 2, y: containerSize.height / 2)
             case .right: return CGPoint(x: containerSize.width - 16 - previewW / 2, y: containerSize.height / 2)
             case .top: return CGPoint(x: containerSize.width / 2, y: 40)
-            case .bottom: return CGPoint(x: containerSize.width / 2, y: containerSize.height - 46)
+            case .bottom: return CGPoint(x: containerSize.width / 2, y: containerSize.height - 96)
             case .floating(let p): return p
             }
         }()
@@ -2455,18 +2683,18 @@ struct CanvasWorkspaceView: View {
             }
             .help("插入图片到画布")
 
-            // Undo / Redo
+            // Unified Undo / Redo (Handwriting + Canvas Objects!)
             capsuleIconButton(icon: "arrow.uturn.backward", isActive: false, size: btnSide, fontSize: iconFontSize, help: "撤销") {
-                canvasController.undo()
+                performUnifiedUndo()
             }
-            .disabled(!canvasController.canUndo)
-            .opacity(canvasController.canUndo ? 1 : 0.35)
+            .disabled(!canPerformUnifiedUndo)
+            .opacity(canPerformUnifiedUndo ? 1 : 0.35)
 
             capsuleIconButton(icon: "arrow.uturn.forward", isActive: false, size: btnSide, fontSize: iconFontSize, help: "重做") {
-                canvasController.redo()
+                performUnifiedRedo()
             }
-            .disabled(!canvasController.canRedo)
-            .opacity(canvasController.canRedo ? 1 : 0.35)
+            .disabled(!canPerformUnifiedRedo)
+            .opacity(canPerformUnifiedRedo ? 1 : 0.35)
 
             // Search / OCR
             capsuleIconButton(icon: "magnifyingglass", isActive: showSearchPopover, size: btnSide, fontSize: iconFontSize, help: "搜索与手写识别") {
@@ -3065,27 +3293,33 @@ struct CanvasWorkspaceView: View {
     }
 
     private func askAIForCanvasImage(_ imageItem: CanvasImageItem) {
-        guard let img = store.loadMediaImage(named: imageItem.fileName) else {
-            showHandwritingToast("无法读取图片内容")
-            return
-        }
-        lassoAISnapshotImage = img
-        lassoSnapshotId = UUID()
-        lastLassoWorldRect = CGRect(x: imageItem.x, y: imageItem.y, width: imageItem.width, height: imageItem.height)
-        // Never pollute AI requests with inaccurate local OCR text — send the crisp image directly!
-        lassoAIContextText = nil
-        showHandwritingToast("已附带图片原图，可直接以图片发给 AI")
-        withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
-            closeAllTopPopovers()
-            showAIAssistant = true
+        let targetDraftId = draftId
+        trackWorkspaceTask {
+            let loaded = await store.loadMediaImageDownsampledAsync(named: imageItem.fileName, maxPixelDimension: 2048)
+            guard !Task.isCancelled, draftId == targetDraftId else { return }
+            guard let img = loaded else {
+                showHandwritingToast("无法读取图片内容")
+                return
+            }
+            lassoAISnapshotImage = img
+            lassoSnapshotId = UUID()
+            lastLassoWorldRect = CGRect(x: imageItem.x, y: imageItem.y, width: imageItem.width, height: imageItem.height)
+            // Never pollute AI requests with inaccurate local OCR text — send the crisp image directly!
+            lassoAIContextText = nil
+            showHandwritingToast("已附带图片原图，可直接以图片发给 AI")
+            withAnimation(InkMotion.adaptive(InkMotion.popover, reduceMotion: reduceMotion)) {
+                closeAllTopPopovers()
+                showAIAssistant = true
+            }
         }
     }
 
     private func convertImageToMindMap(_ imageItem: CanvasImageItem) {
-        guard let img = store.loadMediaImage(named: imageItem.fileName) else { return }
         showHandwritingToast("正在从图片生成思维导图...")
         let targetDraftId = draftId
         trackWorkspaceTask {
+            guard let img = await store.loadMediaImageDownsampledAsync(named: imageItem.fileName, maxPixelDimension: 2048),
+                  !Task.isCancelled else { return }
             let text = await HandwritingOCRService.recognizeText(from: img)
             guard !Task.isCancelled, draftId == targetDraftId else { return }
             let targetX = imageItem.x + imageItem.width + 48
@@ -3094,7 +3328,7 @@ struct CanvasWorkspaceView: View {
             let newMap = clean.isEmpty
                 ? MindMapCanvasItem.defaultMap(at: targetX, y: targetY)
                 : MindMapCanvasItem.fromMarkdown(clean, at: targetX, y: targetY)
-            store.mutateDraft(id: targetDraftId) { copy in
+            mutateDraftWithUndo(id: targetDraftId) { copy in
                 copy.mindMaps.append(newMap)
             }
             selectTool(.select)
@@ -3179,20 +3413,24 @@ struct CanvasWorkspaceView: View {
             let safeScale = max(0.25, min(2.0, 2048.0 / max(padded.width, padded.height, 1.0)))
             img = subDrawing.image(from: padded, scale: safeScale)
         }
-        guard let fileName = store.saveMediaImage(img, compressed: false) else { return }
-        store.mutateDraft(id: draftId) { copy in
-            copy.imageItems.append(
-                CanvasImageItem(
-                    fileName: fileName,
-                    x: Double(padded.minX + 24),
-                    y: Double(padded.minY + 24),
-                    width: Double(padded.width),
-                    height: Double(padded.height)
+        let targetDraftId = draftId
+        trackWorkspaceTask {
+            guard let fileName = await store.saveMediaImageAsync(img, compressed: false),
+                  !Task.isCancelled, draftId == targetDraftId else { return }
+            mutateDraftWithUndo(id: targetDraftId) { copy in
+                copy.imageItems.append(
+                    CanvasImageItem(
+                        fileName: fileName,
+                        x: Double(padded.minX + 24),
+                        y: Double(padded.minY + 24),
+                        width: Double(padded.width),
+                        height: Double(padded.height)
+                    )
                 )
-            )
+            }
+            selectTool(.select)
+            showHandwritingToast("已转为图片贴纸")
         }
-        selectTool(.select)
-        showHandwritingToast("已转为图片贴纸")
     }
 
     // MARK: - Bottom Corner Controls (Zoom/Lock Left + One-Tap PPT Views Right)
@@ -3418,17 +3656,15 @@ struct CanvasWorkspaceView: View {
     /// Invisible native iPad hardware keyboard command layer (Magic Keyboard / Smart Keyboard Folio).
     private var iPadKeyboardShortcutsLayer: some View {
         ZStack {
-            if !isTextInputModalOpen && activeTool != .select {
+            if !isTextInputModalOpen {
                 Button("") {
-                    guard canvasController.canUndo else { return }
-                    canvasController.undo()
-                    showHandwritingToast("已撤销")
+                    guard canPerformUnifiedUndo else { return }
+                    performUnifiedUndo()
                 }
                 .keyboardShortcut("z", modifiers: .command)
                 Button("") {
-                    guard canvasController.canRedo else { return }
-                    canvasController.redo()
-                    showHandwritingToast("已重做")
+                    guard canPerformUnifiedRedo else { return }
+                    performUnifiedRedo()
                 }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
             }
@@ -3982,27 +4218,29 @@ struct CanvasWorkspaceView: View {
     }
 
     private func pasteFromClipboard(at canvasPoint: CGPoint) {
-        if let pastedImage = UIPasteboard.general.image,
-           let fileName = store.saveMediaImage(
-               pastedImage,
-               compressed: currentDraft.kind == .infinite ? store.settings.compressImagesInfinite : store.settings.compressImagesNotes
-           ) {
+        if let pastedImage = UIPasteboard.general.image {
+            let shouldCompress = currentDraft.kind == .infinite ? store.settings.compressImagesInfinite : store.settings.compressImagesNotes
+            let targetDraftId = draftId
             let aspect = max(0.3, min(2.5, pastedImage.size.height / max(1, pastedImage.size.width)))
             let w: Double = 360
             let h = w * aspect
-            store.mutateDraft(id: draftId) { updated in
-                updated.imageItems.append(
-                    CanvasImageItem(
-                        fileName: fileName,
-                        x: Double(canvasPoint.x) - w / 2,
-                        y: Double(canvasPoint.y) - h / 2,
-                        width: w,
-                        height: h
+            trackWorkspaceTask {
+                guard let fileName = await store.saveMediaImageAsync(pastedImage, compressed: shouldCompress),
+                      !Task.isCancelled, draftId == targetDraftId else { return }
+                mutateDraftWithUndo(id: targetDraftId) { updated in
+                    updated.imageItems.append(
+                        CanvasImageItem(
+                            fileName: fileName,
+                            x: Double(canvasPoint.x) - w / 2,
+                            y: Double(canvasPoint.y) - h / 2,
+                            width: w,
+                            height: h
+                        )
                     )
-                )
+                }
+                selectTool(.select)
+                showHandwritingToast("已粘贴图片到画布")
             }
-            selectTool(.select)
-            showHandwritingToast("已粘贴图片到画布")
         } else if let str = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
             if str.lowercased().hasPrefix("http://") || str.lowercased().hasPrefix("https://") {
                 insertWebCardItem(urlString: str, at: canvasPoint)

@@ -913,7 +913,7 @@ struct AIAssistantPopoverView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(3)
                 Spacer()
-                if isDoubaoMode && errorNeedsDoubaoWeb {
+                if isDoubaoMode {
                     Button(doubaoController.backendStatus == .loginRequired ? "去扫码登录" : "查看网页") {
                         openDoubaoRawWebView()
                     }
@@ -1426,17 +1426,12 @@ struct AIAssistantPopoverView: View {
                         Color.clear
                             .frame(height: 1)
                             .id("chat-bottom-anchor")
-                            .onAppear {
-                                isPinnedToBottom = true
-                            }
-                            .onDisappear {
-                                isPinnedToBottom = false
-                            }
                     }
                     .padding(.horizontal, 13)
                     .padding(.top, 10)
                     .padding(.bottom, 16)
                 }
+                .modifier(StreamScrollPinModifier(isPinnedToBottom: $isPinnedToBottom))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .onChange(of: activeMessages.count) { _, _ in
                     isPinnedToBottom = true
@@ -1883,6 +1878,10 @@ struct AIAssistantPopoverView: View {
         if isSwitchingDraft || (doubaoController.bridgeMessages.isEmpty && !saved.isEmpty) {
             doubaoController.bridgeMessages = saved
             doubaoController.activeBridgeDraftId = draftId
+            // Isolate Doubao web thread when switching to a brand-new draft with empty history so contexts never cross-pollinate!
+            if isSwitchingDraft && saved.isEmpty && doubaoController.webView.window != nil {
+                doubaoController.startFreshWebSession()
+            }
         } else if doubaoController.activeBridgeDraftId == nil {
             doubaoController.activeBridgeDraftId = draftId
         }
@@ -2059,20 +2058,33 @@ struct AIAssistantPopoverView: View {
 
     private func cancelActiveRequest() {
         let stalePlaceholderId = streamingMessageId
+        let wasDoubao = (aiMode == .doubaoWeb)
         sessionEpoch &+= 1
         activeRequestTask?.cancel()
         activeRequestTask = nil
         streamingMessageId = nil
         doubaoLiveStatusHint = nil
         isLoading = false
-        if let staleId = stalePlaceholderId {
-            if let idx = messages.firstIndex(where: { $0.id == staleId }),
-               messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                messages.remove(at: idx)
+        if wasDoubao {
+            doubaoController.cancelPendingImageInjection()
+            Task { @MainActor in
+                _ = await doubaoController.stopWebGeneration()
             }
-            if let idx = doubaoController.bridgeMessages.firstIndex(where: { $0.id == staleId }),
-               doubaoController.bridgeMessages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                doubaoController.bridgeMessages.remove(at: idx)
+        }
+        if let staleId = stalePlaceholderId {
+            if let idx = messages.firstIndex(where: { $0.id == staleId }) {
+                if messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    messages.remove(at: idx)
+                } else {
+                    onMessagesChanged?(messages)
+                }
+            }
+            if let idx = doubaoController.bridgeMessages.firstIndex(where: { $0.id == staleId }) {
+                if doubaoController.bridgeMessages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    doubaoController.bridgeMessages.remove(at: idx)
+                } else {
+                    onDoubaoMessagesChanged?(doubaoController.bridgeMessages)
+                }
             }
         }
     }
@@ -2118,6 +2130,11 @@ struct AIAssistantPopoverView: View {
         }
 
         let attachment = effectiveAttachedImage
+        if targetMode == .api && attachment != nil && !settings.aiVisionEnabled {
+            errorMessage = "当前已关闭 API 视觉识图，无法发送选区图片。请前往「AI 设置」开启视觉识图，或直接切至「网页豆包」免费识图。"
+            errorNeedsDoubaoWeb = false
+            return
+        }
         let shouldSendImage = (targetMode == .doubaoWeb) || settings.aiVisionEnabled
         let attachedImage = shouldSendImage ? attachment?.image : nil
         let attachedHint = shouldSendImage ? attachment?.hint : nil
@@ -2215,13 +2232,13 @@ struct AIAssistantPopoverView: View {
                         }
                     )
                 } else {
-                    let isLassoImageOnly = (attachment != nil && attachment?.isManual == false)
+                    let mustUseVision = (attachedImage != nil) && (attachment?.isManual == false || context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     result = try await AIService.streamChat(
                         history: historySnapshot,
                         userPrompt: prompt,
                         canvasContext: context,
                         attachedImage: attachedImage,
-                        requireVision: isLassoImageOnly,
+                        requireVision: mustUseVision,
                         settings: capturedSettings,
                         onPartial: { partialAnswer, partialReasoning in
                             guard capturedEpoch == sessionEpoch else { return }
@@ -2254,6 +2271,11 @@ struct AIAssistantPopoverView: View {
             } catch let bridgeErr as DoubaoBackendError {
                 if case .cancelled = bridgeErr { return }
                 guard !Task.isCancelled, capturedEpoch == sessionEpoch else { return }
+                // Restore failed image attachment so user never loses a lasso crop on transient login/network error!
+                if let failedImg = attachedImage, manualAttachedImage == nil {
+                    manualAttachedImage = failedImg
+                    manualAttachedImageHint = attachedHint ?? "待重试图片"
+                }
                 let list = doubaoController.bridgeMessages
                 if let idx = list.firstIndex(where: { $0.id == placeholderId }),
                    list[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2264,6 +2286,10 @@ struct AIAssistantPopoverView: View {
             } catch {
                 if let urlErr = error as? URLError, urlErr.code == .cancelled { return }
                 guard !Task.isCancelled, capturedEpoch == sessionEpoch else { return }
+                if let failedImg = attachedImage, manualAttachedImage == nil {
+                    manualAttachedImage = failedImg
+                    manualAttachedImageHint = attachedHint ?? "待重试图片"
+                }
                 let list = (targetMode == .doubaoWeb) ? doubaoController.bridgeMessages : messages
                 if let idx = list.firstIndex(where: { $0.id == placeholderId }),
                    list[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2272,6 +2298,35 @@ struct AIAssistantPopoverView: View {
                 errorMessage = error.localizedDescription
                 errorNeedsDoubaoWeb = (targetMode == .doubaoWeb)
             }
+        }
+    }
+}
+
+/// Native iPadOS 18+/26 scroll geometry & user interaction detector that eliminates streaming scroll-lock fights:
+/// dragging upward immediately releases auto-scroll pin, while scrolling back within 36pt of the bottom re-pins seamlessly.
+private struct StreamScrollPinModifier: ViewModifier {
+    @Binding var isPinnedToBottom: Bool
+    @State private var isUserDragging: Bool = false
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .onScrollPhaseChange { _, newPhase in
+                    isUserDragging = (newPhase == .interacting || newPhase == .decelerating)
+                }
+                .onScrollGeometryChange(for: Bool.self) { geo in
+                    let bottomEdge = geo.contentOffset.y + geo.visibleRect.height
+                    let remaining = geo.contentSize.height - bottomEdge
+                    return remaining <= 36
+                } action: { _, nearBottom in
+                    if !nearBottom && isUserDragging {
+                        if isPinnedToBottom { isPinnedToBottom = false }
+                    } else if nearBottom {
+                        if !isPinnedToBottom { isPinnedToBottom = true }
+                    }
+                }
+        } else {
+            content
         }
     }
 }

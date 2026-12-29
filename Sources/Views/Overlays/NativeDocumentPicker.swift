@@ -21,8 +21,8 @@ struct NativeDocumentPickerSheet: UIViewControllerRepresentable {
     }
 
     static var allSupportedTypes: [UTType] {
-        var types: [UTType] = [.pdf, .image, .plainText, .rtf, .rtfd, .json, .content, .data]
-        for ext in ["docx", "doc", "pptx", "ppt", "xlsx", "xls", "md", "pages", "html", "htm"] {
+        var types: [UTType] = [.pdf, .image, .plainText, .utf8PlainText, .rtf, .rtfd, .html, .json]
+        for ext in ["docx", "doc", "pptx", "ppt", "xlsx", "xls", "md", "markdown", "pages", "html", "htm", "webp", "wps", "et", "dps"] {
             if let ut = UTType(filenameExtension: ext), !types.contains(ut) {
                 types.append(ut)
             }
@@ -98,27 +98,58 @@ struct NativeDocumentPickerSheet: UIViewControllerRepresentable {
                     try fm.copyItem(at: coordinated, to: destination)
                     copiedURL = destination
                 } catch {
-                    if let data = try? Data(contentsOf: coordinated) {
-                        try? fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-                        if (try? data.write(to: destination, options: .atomic)) != nil {
-                            copiedURL = destination
-                        }
+                    // Stream-copy in 128 KB chunks instead of Data(contentsOf:) to avoid Jetsam OOM on large files
+                    if copyFileStreaming(from: coordinated, to: destination) {
+                        copiedURL = destination
+                    } else {
+                        DiagnosticsService.log(.error, level: .warn, source: "DocumentPicker", "拷贝选中文件到沙盒失败: \(error.localizedDescription)")
                     }
                 }
             }
             return copiedURL ?? sourceURL
         }
 
+        nonisolated private static func copyFileStreaming(from src: URL, to dst: URL) -> Bool {
+            guard let input = InputStream(url: src), let output = OutputStream(url: dst, append: false) else {
+                return false
+            }
+            input.open()
+            output.open()
+            defer {
+                input.close()
+                output.close()
+            }
+            let bufSize = 128 * 1024
+            var buffer = [UInt8](repeating: 0, count: bufSize)
+            while input.hasBytesAvailable {
+                let readCount = input.read(&buffer, maxLength: bufSize)
+                if readCount < 0 { return false }
+                if readCount == 0 { break }
+                var written = 0
+                while written < readCount {
+                    let w = buffer.withUnsafeBytes { raw -> Int in
+                        guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+                        return output.write(base.advanced(by: written), maxLength: readCount - written)
+                    }
+                    if w <= 0 { return false }
+                    written += w
+                }
+            }
+            return true
+        }
+
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
             guard !hasDeliveredOutcome else { return }
             hasDeliveredOutcome = true
+            let deliverPicked = self.onPicked
+            let deliverCancelled = self.onCancelled
             guard let first = urls.first else {
-                DispatchQueue.main.async { self.onCancelled() }
+                DispatchQueue.main.async { deliverCancelled() }
                 return
             }
-            // Start security-scoped access synchronously before picker tears down, then copy off-main to avoid blocking UI on iCloud downloads
+            // Capture callbacks strongly before picker dismissal so Coordinator deallocation never silently drops large iCloud copies!
             let accessing = first.startAccessingSecurityScopedResource()
-            Task { @MainActor [weak self] in
+            Task { @MainActor in
                 let stableURL = await Task.detached(priority: .userInitiated) {
                     defer {
                         if accessing {
@@ -127,7 +158,7 @@ struct NativeDocumentPickerSheet: UIViewControllerRepresentable {
                     }
                     return Coordinator.copyIntoSandboxOffMain(from: first)
                 }.value
-                self?.onPicked(stableURL)
+                deliverPicked(stableURL)
             }
         }
 

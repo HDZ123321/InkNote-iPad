@@ -214,23 +214,28 @@ enum HandwritingOCRService {
         )
 
         let contrastDrawing = highContrastDrawingForOCR(drawing, darkCanvas: darkCanvas)
-        let renderedImage: UIImage = await MainActor.run {
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1.0
-            format.opaque = true
-            let renderer = UIGraphicsImageRenderer(size: pixelSize, format: format)
-            return renderer.image { ctx in
-                let outRect = CGRect(origin: .zero, size: pixelSize)
-                UIColor.white.setFill()
-                ctx.fill(outRect)
-
-                var inkImage: UIImage?
-                UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                    inkImage = contrastDrawing.image(from: rect, scale: renderScale)
-                }
-                inkImage?.draw(in: outRect)
+        // Perform only PKDrawing rasterization on MainActor; composite the white backing off-main to keep UI 120Hz.
+        let inkImage: UIImage = await MainActor.run {
+            var img: UIImage = UIImage()
+            UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                img = contrastDrawing.image(from: rect, scale: renderScale)
             }
+            return img
         }
+        let renderedImage: UIImage = await Task.detached(priority: .userInitiated) {
+            autoreleasepool {
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1.0
+                format.opaque = true
+                let renderer = UIGraphicsImageRenderer(size: pixelSize, format: format)
+                return renderer.image { ctx in
+                    let outRect = CGRect(origin: .zero, size: pixelSize)
+                    UIColor.white.setFill()
+                    ctx.fill(outRect)
+                    inkImage.draw(in: outRect)
+                }
+            }
+        }.value
         return (renderedImage, renderScale, pixelSize)
     }
 
@@ -250,28 +255,29 @@ enum HandwritingOCRService {
 
     /// Recognizes text from any UIImage using on-device Apple Vision OCR (preserving EXIF image orientation).
     static func recognizeText(from image: UIImage, usesLanguageCorrection: Bool = true) async -> String {
+        if Task.isCancelled { return "" }
         guard let cgImage = image.cgImage else { return "" }
         let orientation = cgOrientation(from: image.imageOrientation)
 
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let request = VNRecognizeTextRequest()
-                request.recognitionLevel = .accurate
-                request.usesLanguageCorrection = usesLanguageCorrection
-                request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        return await Task.detached(priority: .userInitiated) {
+            if Task.isCancelled { return "" }
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = usesLanguageCorrection
+            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
 
-                let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
-                do {
-                    try handler.perform([request])
-                    let observations = request.results ?? []
-                    let lines = observations.compactMap { $0.topCandidates(1).first?.string }
-                    continuation.resume(returning: lines.joined(separator: "\n"))
-                } catch {
-                    DiagnosticsService.log(.error, level: .error, source: "HandwritingOCR", "Vision OCR 执行异常: \(error.localizedDescription)")
-                    continuation.resume(returning: "")
-                }
+            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
+            do {
+                try handler.perform([request])
+                if Task.isCancelled { return "" }
+                let observations = request.results ?? []
+                let lines = observations.compactMap { $0.topCandidates(1).first?.string }
+                return lines.joined(separator: "\n")
+            } catch {
+                DiagnosticsService.log(.error, level: .error, source: "HandwritingOCR", "Vision OCR 执行异常: \(error.localizedDescription)")
+                return ""
             }
-        }
+        }.value
     }
 }
 
@@ -347,8 +353,7 @@ enum MathEvaluator {
     static func evaluateDetailed(_ raw: String) -> EvalResult {
         let normalized = normalizeExpression(raw)
         guard !normalized.isEmpty else { return .syntaxError }
-        let useRadians = normalized.lowercased().contains("pi")
-        var parser = Parser(input: normalized, useRadians: useRadians)
+        var parser = Parser(input: normalized)
         let res = parser.parseExpression()
         switch res {
         case .value(let val):
@@ -384,14 +389,12 @@ enum MathEvaluator {
 
     private struct Parser {
         let chars: [Character]
-        let useRadians: Bool
         var index: Int = 0
         var depth: Int = 0
         private let maxDepth = 64
 
-        init(input: String, useRadians: Bool = false) {
+        init(input: String) {
             self.chars = Array(input)
-            self.useRadians = useRadians
         }
 
         var isAtEnd: Bool { index >= chars.count }
@@ -551,28 +554,44 @@ enum MathEvaluator {
                 let lower = ident.lowercased()
                 if lower == "pi" { return .value(Double.pi) }
                 if lower == "e" { return .value(M_E) }
-                let argRes = parseUnary()
+                // Parse parenthesized argument strictly inside `(...)` so `sin(30)^2` evaluates as `(sin(30))^2`
+                // and check radian mode (`pi`) per-argument so `pi + sin(30)` keeps `sin(30)` in degrees!
+                let argStart = index
+                let argRes: EvalResult
+                if current == "(" {
+                    index += 1
+                    let inner = parseExpression()
+                    guard case .value(let v) = inner else { return inner }
+                    guard current == ")" else { return .syntaxError }
+                    index += 1
+                    argRes = .value(v)
+                } else {
+                    argRes = parseUnary()
+                }
+                let argEnd = min(chars.count, max(argStart, index))
+                let argSlice = String(chars[argStart..<argEnd]).lowercased()
+                let argUsesRadians = argSlice.contains("pi")
                 guard case .value(let arg) = argRes else { return argRes }
                 switch lower {
                 case "sqrt":
                     guard arg >= 0 else { return .domainError }
                     return .value(sqrt(arg))
                 case "sin":
-                    let deg = useRadians ? (arg * 180.0 / Double.pi) : arg
+                    let deg = argUsesRadians ? (arg * 180.0 / Double.pi) : arg
                     let norm = ((deg.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
                     if abs(norm) < 1e-7 || abs(norm - 180.0) < 1e-7 || abs(norm - 360.0) < 1e-7 { return .value(0) }
-                    return .value(sin(useRadians ? arg : (arg * Double.pi / 180.0)))
+                    return .value(sin(argUsesRadians ? arg : (arg * Double.pi / 180.0)))
                 case "cos":
-                    let deg = useRadians ? (arg * 180.0 / Double.pi) : arg
+                    let deg = argUsesRadians ? (arg * 180.0 / Double.pi) : arg
                     let norm = ((deg.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
                     if abs(norm - 90.0) < 1e-7 || abs(norm - 270.0) < 1e-7 { return .value(0) }
-                    return .value(cos(useRadians ? arg : (arg * Double.pi / 180.0)))
+                    return .value(cos(argUsesRadians ? arg : (arg * Double.pi / 180.0)))
                 case "tan":
-                    let deg = useRadians ? (arg * 180.0 / Double.pi) : arg
+                    let deg = argUsesRadians ? (arg * 180.0 / Double.pi) : arg
                     let norm = ((deg.truncatingRemainder(dividingBy: 180.0)) + 180.0).truncatingRemainder(dividingBy: 180.0)
                     if abs(norm - 90.0) < 1e-7 { return .domainError }
                     if abs(norm) < 1e-7 || abs(norm - 180.0) < 1e-7 { return .value(0) }
-                    let val = tan(useRadians ? arg : (arg * Double.pi / 180.0))
+                    let val = tan(argUsesRadians ? arg : (arg * Double.pi / 180.0))
                     return val.isFinite ? .value(val) : .domainError
                 case "ln":
                     guard arg > 0 else { return .domainError }

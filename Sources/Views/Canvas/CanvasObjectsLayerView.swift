@@ -7,6 +7,7 @@ struct CanvasObjectsLayerView: View {
     let isInteractive: Bool
     let renderZoomScale: CGFloat
     let canvasZoomScale: CGFloat
+    var visibleCanvasRect: CGRect? = nil
     let hitTestRegistry: CanvasHitTestRegistry?
     let loadImage: (String) -> UIImage?
     let resolveFileURL: (String) -> URL
@@ -41,6 +42,12 @@ struct CanvasObjectsLayerView: View {
         return (value / 12.0).rounded() * 12.0
     }
 
+    private func shouldRenderObject(id: UUID, rect: CGRect) -> Bool {
+        if selectedObjectId == id { return true }
+        guard let cull = visibleCanvasRect else { return true }
+        return cull.intersects(rect)
+    }
+
     private var computedDisplayScale: CGFloat {
         let clampedZoom: CGFloat = max(1.0, renderZoomScale)
         let scaled: CGFloat = max(2.0, hostDisplayScale) * clampedZoom
@@ -48,9 +55,9 @@ struct CanvasObjectsLayerView: View {
         if settings.performanceProfile == .eco || DiagnosticsService.isPowerSavingActiveSnapshot {
             maxScale = 2.5
         } else if settings.performanceProfile == .balanced {
-            maxScale = 4.0
+            maxScale = 3.5
         } else {
-            maxScale = 5.0
+            maxScale = 4.0
         }
         return min(maxScale, scaled)
     }
@@ -84,9 +91,18 @@ struct CanvasObjectsLayerView: View {
             selectedObjectId = nil
             hitTestRegistry?.activeSelectedId = nil
         }
-        .onChange(of: selectedObjectId) { _, newId in
-            hitTestRegistry?.activeSelectedId = newId
+        .onChange(of: selectedObjectId) { oldId, newId in
+            if let newId {
+                hitTestRegistry?.activeSelectedId = newId
+            } else if let oldId, hitTestRegistry?.activeSelectedId == oldId {
+                hitTestRegistry?.activeSelectedId = nil
+            }
         }
+        .modifier(CrossLayerSelectionObserver(relay: hitTestRegistry?.selectionRelay) { activeId in
+            if let sel = selectedObjectId, activeId != sel {
+                selectedObjectId = nil
+            }
+        })
         .onChange(of: isInteractive) { _, active in
             if !active {
                 selectedObjectId = nil
@@ -122,98 +138,110 @@ struct CanvasObjectsLayerView: View {
 
     @ViewBuilder
     private var primaryMediaAndDocsGroup: some View {
-        // 1. Prodrafts-Style Interactive Images (RAM cache fast path + background ImageIO downsample!)
+        // 1. Prodrafts-Style Interactive Images (Viewport-culled RAM cache fast path + background ImageIO downsample!)
         ForEach(draft.imageItems) { item in
-            let fastImage: UIImage? = cachedImage?(item.fileName) ?? (loadImageAsync == nil ? loadImage(item.fileName) : nil)
-            ProdraftsImageCard(
-                item: item,
-                image: fastImage,
-                globalRoundedCorners: settings.mediaRoundedCorners,
-                showGuides: settings.showAlignmentGuides,
-                isCanvasSelectMode: isInteractive,
-                isSelected: selectedObjectId == item.id,
-                canvasZoomScale: canvasZoomScale,
-                onSelect: { selectedObjectId = item.id },
-                onUpdate: { updated in
-                    applyMutation { d in
-                        if let idx = d.imageItems.firstIndex(where: { $0.id == item.id }) {
-                            var snapped = updated
-                            snapped.x = snap(snapped.x)
-                            snapped.y = snap(snapped.y)
-                            d.imageItems[idx] = snapped
-                        }
-                    }
-                },
-                onDuplicate: {
-                    let dupId = UUID()
-                    applyMutation { d in
-                        var dup = d.imageItems.first(where: { $0.id == item.id }) ?? item
-                        dup.id = dupId
-                        dup.x += 34
-                        dup.y += 34
-                        d.imageItems.append(dup)
-                    }
-                    selectedObjectId = dupId
-                },
-                onDelete: {
-                    if selectedObjectId == item.id { selectedObjectId = nil }
-                    applyMutation { d in
-                        d.imageItems.removeAll { $0.id == item.id }
-                    }
-                    onCleanupMediaFile?(item.fileName)
-                },
-                onAskAI: { onAskAIWithImage(item) },
-                onPreview: onPreviewImage,
-                onConvertToMindMap: { onConvertImageToMindMap(item) },
-                onToast: onShowToast,
-                loadImageAsync: loadImageAsync,
-                hitTestRegistry: hitTestRegistry
+            let maxExtent = max(CGFloat(item.width), CGFloat(item.height))
+            let bounds = CGRect(
+                x: CGFloat(item.x) - maxExtent * 0.25,
+                y: CGFloat(item.y) - maxExtent * 0.25,
+                width: CGFloat(item.width) + maxExtent * 0.5,
+                height: CGFloat(item.height) + maxExtent * 0.5
             )
+            if shouldRenderObject(id: item.id, rect: bounds) {
+                let fastImage: UIImage? = cachedImage?(item.fileName) ?? (loadImageAsync == nil ? loadImage(item.fileName) : nil)
+                ProdraftsImageCard(
+                    item: item,
+                    image: fastImage,
+                    globalRoundedCorners: settings.mediaRoundedCorners,
+                    showGuides: settings.showAlignmentGuides,
+                    isCanvasSelectMode: isInteractive,
+                    isSelected: selectedObjectId == item.id,
+                    canvasZoomScale: canvasZoomScale,
+                    onSelect: { selectedObjectId = item.id },
+                    onUpdate: { updated in
+                        applyMutation { d in
+                            if let idx = d.imageItems.firstIndex(where: { $0.id == item.id }) {
+                                var snapped = updated
+                                snapped.x = snap(snapped.x)
+                                snapped.y = snap(snapped.y)
+                                d.imageItems[idx] = snapped
+                            }
+                        }
+                    },
+                    onDuplicate: {
+                        let dupId = UUID()
+                        applyMutation { d in
+                            var dup = d.imageItems.first(where: { $0.id == item.id }) ?? item
+                            dup.id = dupId
+                            dup.x += 34
+                            dup.y += 34
+                            d.imageItems.append(dup)
+                        }
+                        selectedObjectId = dupId
+                    },
+                    onDelete: {
+                        if selectedObjectId == item.id { selectedObjectId = nil }
+                        applyMutation { d in
+                            d.imageItems.removeAll { $0.id == item.id }
+                        }
+                        onCleanupMediaFile?(item.fileName)
+                    },
+                    onAskAI: { onAskAIWithImage(item) },
+                    onPreview: onPreviewImage,
+                    onConvertToMindMap: { onConvertImageToMindMap(item) },
+                    onToast: onShowToast,
+                    loadImageAsync: loadImageAsync,
+                    hitTestRegistry: hitTestRegistry
+                )
+            }
         }
 
-        // 2. Embedded Local Document Cards (PDF / Word / Office)
+        // 2. Embedded Local Document Cards (PDF / Word / Office — viewport culled)
         ForEach(draft.fileCardItems) { card in
-            CanvasFileCard(
-                item: card,
-                fileURL: resolveFileURL(card.fileName),
-                isInteractive: isInteractive,
-                isSelected: selectedObjectId == card.id,
-                canvasZoomScale: canvasZoomScale,
-                onSelect: { selectedObjectId = card.id },
-                onUpdate: { updated in
-                    applyMutation { d in
-                        if let idx = d.fileCardItems.firstIndex(where: { $0.id == card.id }) {
-                            var snapped = updated
-                            snapped.x = snap(snapped.x)
-                            snapped.y = snap(snapped.y)
-                            d.fileCardItems[idx] = snapped
+            let bounds = CGRect(x: CGFloat(card.x), y: CGFloat(card.y), width: CGFloat(card.width), height: CGFloat(card.height))
+            if shouldRenderObject(id: card.id, rect: bounds) {
+                CanvasFileCard(
+                    item: card,
+                    fileURL: resolveFileURL(card.fileName),
+                    isInteractive: isInteractive,
+                    isSelected: selectedObjectId == card.id,
+                    canvasZoomScale: canvasZoomScale,
+                    onSelect: { selectedObjectId = card.id },
+                    onUpdate: { updated in
+                        applyMutation { d in
+                            if let idx = d.fileCardItems.firstIndex(where: { $0.id == card.id }) {
+                                var snapped = updated
+                                snapped.x = snap(snapped.x)
+                                snapped.y = snap(snapped.y)
+                                d.fileCardItems[idx] = snapped
+                            }
                         }
-                    }
-                },
-                onDuplicate: {
-                    let dupId = UUID()
-                    applyMutation { d in
-                        var dup = d.fileCardItems.first(where: { $0.id == card.id }) ?? card
-                        dup.id = dupId
-                        dup.x += 36
-                        dup.y += 36
-                        d.fileCardItems.append(dup)
-                    }
-                    selectedObjectId = dupId
-                    onShowToast("已复制文档卡片")
-                },
-                onRasterizeToImages: {
-                    onRasterizeFileCard(card)
-                },
-                onDelete: {
-                    if selectedObjectId == card.id { selectedObjectId = nil }
-                    applyMutation { d in
-                        d.fileCardItems.removeAll { $0.id == card.id }
-                    }
-                    onCleanupFileCard?(card.fileName)
-                },
-                hitTestRegistry: hitTestRegistry
-            )
+                    },
+                    onDuplicate: {
+                        let dupId = UUID()
+                        applyMutation { d in
+                            var dup = d.fileCardItems.first(where: { $0.id == card.id }) ?? card
+                            dup.id = dupId
+                            dup.x += 36
+                            dup.y += 36
+                            d.fileCardItems.append(dup)
+                        }
+                        selectedObjectId = dupId
+                        onShowToast("已复制文档卡片")
+                    },
+                    onRasterizeToImages: {
+                        onRasterizeFileCard(card)
+                    },
+                    onDelete: {
+                        if selectedObjectId == card.id { selectedObjectId = nil }
+                        applyMutation { d in
+                            d.fileCardItems.removeAll { $0.id == card.id }
+                        }
+                        onCleanupFileCard?(card.fileName)
+                    },
+                    hitTestRegistry: hitTestRegistry
+                )
+            }
         }
     }
 
@@ -443,43 +471,46 @@ struct CanvasObjectsLayerView: View {
             )
         }
 
-        // 9. Embedded Live Web Cards (4-corner resize + top Liquid Glass bar!)
+        // 9. Embedded Live Web Cards (4-corner resize + top Liquid Glass bar — viewport culled)
         ForEach(draft.webCardItems) { webCard in
-            CanvasWebCardView(
-                item: webCard,
-                isInteractive: isInteractive,
-                isSelected: selectedObjectId == webCard.id,
-                canvasZoomScale: canvasZoomScale,
-                onSelect: { selectedObjectId = webCard.id },
-                onUpdate: { updated in
-                    applyMutation { d in
-                        if let idx = d.webCardItems.firstIndex(where: { $0.id == webCard.id }) {
-                            var snapped = updated
-                            snapped.x = snap(snapped.x)
-                            snapped.y = snap(snapped.y)
-                            d.webCardItems[idx] = snapped
+            let bounds = CGRect(x: CGFloat(webCard.x), y: CGFloat(webCard.y), width: CGFloat(webCard.width), height: CGFloat(webCard.height))
+            if shouldRenderObject(id: webCard.id, rect: bounds) {
+                CanvasWebCardView(
+                    item: webCard,
+                    isInteractive: isInteractive,
+                    isSelected: selectedObjectId == webCard.id,
+                    canvasZoomScale: canvasZoomScale,
+                    onSelect: { selectedObjectId = webCard.id },
+                    onUpdate: { updated in
+                        applyMutation { d in
+                            if let idx = d.webCardItems.firstIndex(where: { $0.id == webCard.id }) {
+                                var snapped = updated
+                                snapped.x = snap(snapped.x)
+                                snapped.y = snap(snapped.y)
+                                d.webCardItems[idx] = snapped
+                            }
                         }
-                    }
-                },
-                onDuplicate: {
-                    let dupId = UUID()
-                    applyMutation { d in
-                        var dup = d.webCardItems.first(where: { $0.id == webCard.id }) ?? webCard
-                        dup.id = dupId
-                        dup.x += 36
-                        dup.y += 36
-                        d.webCardItems.append(dup)
-                    }
-                    selectedObjectId = dupId
-                },
-                onDelete: {
-                    if selectedObjectId == webCard.id { selectedObjectId = nil }
-                    applyMutation { d in
-                        d.webCardItems.removeAll { $0.id == webCard.id }
-                    }
-                },
-                hitTestRegistry: hitTestRegistry
-            )
+                    },
+                    onDuplicate: {
+                        let dupId = UUID()
+                        applyMutation { d in
+                            var dup = d.webCardItems.first(where: { $0.id == webCard.id }) ?? webCard
+                            dup.id = dupId
+                            dup.x += 36
+                            dup.y += 36
+                            d.webCardItems.append(dup)
+                        }
+                        selectedObjectId = dupId
+                    },
+                    onDelete: {
+                        if selectedObjectId == webCard.id { selectedObjectId = nil }
+                        applyMutation { d in
+                            d.webCardItems.removeAll { $0.id == webCard.id }
+                        }
+                    },
+                    hitTestRegistry: hitTestRegistry
+                )
+            }
         }
 
         // 10. Math Formula Cards (resizes BOTH card & formula together + full top Liquid Glass bar!)
@@ -715,6 +746,7 @@ private struct CanvasStickerCard: View {
                             baseScale: baseScale,
                             baseHalfWidth: estHalf,
                             baseHalfHeight: estHalf,
+                            rotationDegrees: item.rotationDegrees,
                             signX: signX,
                             signY: signY,
                             startWorld: startWorld,
@@ -729,6 +761,7 @@ private struct CanvasStickerCard: View {
                             baseScale: baseScale,
                             baseHalfWidth: estHalf,
                             baseHalfHeight: estHalf,
+                            rotationDegrees: item.rotationDegrees,
                             signX: signX,
                             signY: signY,
                             startWorld: startWorld,

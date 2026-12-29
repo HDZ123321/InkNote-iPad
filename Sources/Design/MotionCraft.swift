@@ -143,32 +143,31 @@ extension ButtonStyle where Self == TactilePressButtonStyle {
     }
 }
 
-// MARK: - Origin-Aware Blur-Scale Materialization Transition
+// MARK: - Origin-Aware Zero-Offscreen Materialization Transition
 
 private struct InkMaterializeModifier: ViewModifier {
     let scale: CGFloat
     let anchor: UnitPoint
-    let blurRadius: CGFloat
     let opacity: Double
 
     func body(content: Content) -> some View {
         content
             .scaleEffect(scale, anchor: anchor)
-            .blur(radius: blurRadius)
             .opacity(opacity)
     }
 }
 
 extension AnyTransition {
-    /// Materializes Liquid Glass surfaces from their trigger anchor (`scale 0.94 + subtle 3pt blur + opacity`),
+    /// Materializes Liquid Glass surfaces from their trigger anchor (`scale 0.94 + opacity`, zero dynamic `.blur`
+    /// so iPadOS 26 `.glassEffect` real-time refraction never flickers or drops frames),
     /// gracefully falling back to pure opacity crossfade under Reduce Motion.
     static func inkMaterialize(anchor: UnitPoint = .center, reduceMotion: Bool = false) -> AnyTransition {
         if reduceMotion {
             return .opacity
         }
         return .modifier(
-            active: InkMaterializeModifier(scale: 0.94, anchor: anchor, blurRadius: 3.0, opacity: 0.0),
-            identity: InkMaterializeModifier(scale: 1.0, anchor: anchor, blurRadius: 0.0, opacity: 1.0)
+            active: InkMaterializeModifier(scale: 0.94, anchor: anchor, opacity: 0.0),
+            identity: InkMaterializeModifier(scale: 1.0, anchor: anchor, opacity: 1.0)
         )
     }
 }

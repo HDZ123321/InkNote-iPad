@@ -138,12 +138,27 @@ struct MindMapPopoverView: View {
                 case .success(let urls):
                     guard let url = urls.first else { return }
                     let accessing = url.startAccessingSecurityScopedResource()
-                    defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                    if let content = Self.decodeText(from: url) {
-                        markdownInput = content
-                        importErrorText = nil
-                    } else {
-                        importErrorText = "无法识别所选文件的文本编码，请确认是 UTF-8/GBK 文本文件。"
+                    Task {
+                        let decodedResult: (text: String?, error: String?) = await Task.detached(priority: .userInitiated) {
+                            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+                            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                               let size = attrs[.size] as? NSNumber,
+                               size.int64Value > 2 * 1024 * 1024 {
+                                return (nil, "所选文本文件超过 2MB，请精简后再导入为思维导图。")
+                            }
+                            if let content = Self.decodeText(from: url) {
+                                return (content, nil)
+                            }
+                            return (nil, "无法识别所选文件的文本编码，请确认是 UTF-8/GBK 文本文件。")
+                        }.value
+                        await MainActor.run {
+                            if let text = decodedResult.text {
+                                markdownInput = text
+                                importErrorText = nil
+                            } else {
+                                importErrorText = decodedResult.error
+                            }
+                        }
                     }
                 case .failure(let err):
                     importErrorText = "读取文件失败：\(err.localizedDescription)"
@@ -152,12 +167,20 @@ struct MindMapPopoverView: View {
         }
     }
 
-    private static func decodeText(from url: URL) -> String? {
-        if let utf8 = try? String(contentsOf: url, encoding: .utf8) { return utf8 }
-        if let utf16 = try? String(contentsOf: url, encoding: .utf16) { return utf16 }
+    nonisolated private static func decodeText(from url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        // Check UTF-16 BOM explicitly before trying UTF-8 / GB18030 so raw GBK text is never mis-decoded as UTF-16
+        if data.count >= 2 {
+            let b0 = data[data.startIndex]
+            let b1 = data[data.index(after: data.startIndex)]
+            if (b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF) {
+                if let utf16 = String(data: data, encoding: .utf16) { return utf16 }
+            }
+        }
+        if let utf8 = String(data: data, encoding: .utf8) { return utf8 }
         let gbk = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
-        if let decoded = try? String(contentsOf: url, encoding: gbk) { return decoded }
-        var used: String.Encoding = .utf8
-        return try? String(contentsOf: url, usedEncoding: &used)
+        if let decoded = String(data: data, encoding: gbk) { return decoded }
+        if let utf16 = String(data: data, encoding: .utf16) { return utf16 }
+        return nil
     }
 }

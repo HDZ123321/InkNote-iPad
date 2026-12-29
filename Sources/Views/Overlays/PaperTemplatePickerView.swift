@@ -48,6 +48,8 @@ struct PaperTemplatePickerView: View {
                 .buttonStyle(.liquidGlassPress)
             }
 
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
             // Theme color studio chips
             VStack(alignment: .leading, spacing: 8) {
                 Text("背景配色")
@@ -177,10 +179,11 @@ struct PaperTemplatePickerView: View {
                                         .frame(width: 22, height: 22)
                                         .background(.ultraThinMaterial, in: Circle())
                                         .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 0.6))
-                                        .contentShape(Circle())
+                                        .frame(width: 34, height: 34)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .padding(3)
+                                .padding(-3)
                             }
 
                             Text(style.displayName)
@@ -190,6 +193,9 @@ struct PaperTemplatePickerView: View {
                     }
                 }
             }
+                }
+            }
+            .frame(maxHeight: 420)
         }
         .padding(18)
         .frame(maxWidth: 404)

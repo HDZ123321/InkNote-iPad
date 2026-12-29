@@ -67,15 +67,19 @@ struct NewDraftSheetView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     // Category Liquid Glass Switcher
-                    HStack {
-                        Spacer()
-                        LiquidGlassSegmentedControl(
-                            items: CreationCategory.allCases,
-                            selection: $category,
-                            title: \.rawValue,
-                            embeddedInGlass: true
-                        )
-                        Spacer()
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack {
+                            Spacer(minLength: 0)
+                            LiquidGlassSegmentedControl(
+                                items: CreationCategory.allCases,
+                                selection: $category,
+                                title: \.rawValue,
+                                embeddedInGlass: true
+                            )
+                            .fixedSize(horizontal: true, vertical: false)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(minWidth: 280)
                     }
 
                     // Title Field
@@ -129,7 +133,7 @@ struct NewDraftSheetView: View {
                                 .foregroundStyle(.secondary)
                                 .padding(.leading, 4)
 
-                            HStack(spacing: 12) {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 10)], spacing: 10) {
                                 ForEach(CanvasTheme.allCases) { theme in
                                     let active = (selectedTheme == theme)
                                     Button {
@@ -153,6 +157,7 @@ struct NewDraftSheetView: View {
                                             Text(theme.displayName)
                                                 .font(.caption2.weight(active ? .semibold : .regular))
                                                 .foregroundStyle(active ? .primary : .secondary)
+                                                .lineLimit(1)
                                         }
                                         .frame(maxWidth: .infinity)
                                     }
@@ -249,17 +254,20 @@ struct NewDraftSheetView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(selectedPreset.displayName)
                             .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
                         Text("\(selectedPreset.subtitle) · \(selectedTheme.displayName) · \(selectedPaper.displayName)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .lineLimit(2)
                     }
                 } else {
                     Text(category == .paged ? "标准分页笔记本（支持多页增删与 PDF 导出）" : "Markdown 结构化文稿")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 Button {
                     createAndOpen()
@@ -272,6 +280,7 @@ struct NewDraftSheetView: View {
                         .background(Color.accentColor.gradient, in: Capsule())
                         .shadow(color: Color.accentColor.opacity(0.28), radius: 10, y: 4)
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .buttonStyle(.tactile(0.96))
                 .disabled(hasSubmitted)
             }
