@@ -661,6 +661,7 @@ final class DoubaoWebController: NSObject, ObservableObject, WKNavigationDelegat
                 return
             }
 
+            @MainActor
             func evalString(_ script: String) async -> String {
                 await withCheckedContinuation { cont in
                     self.webView.evaluateJavaScript(script) { res, _ in
@@ -2509,19 +2510,19 @@ struct DoubaoWebAssistantView: View {
             if headlessBackendOnly {
                 DoubaoWebViewContainer(webView: controller.webView)
                     .onAppear {
+                        controller.claimPanelActivity(ownerID: ownerID, active: isActive)
                         if isActive {
-                            controller.claimPanelActivity(ownerID: panelOwnerID, useDesktopUA: useDesktopUA, isExpanded: isExpanded)
+                            controller.ensureLoaded(useDesktopUA: useDesktopUA, isExpanded: isExpanded)
                         }
                     }
                     .onChange(of: isActive) { _, active in
+                        controller.claimPanelActivity(ownerID: ownerID, active: active)
                         if active {
-                            controller.claimPanelActivity(ownerID: panelOwnerID, useDesktopUA: useDesktopUA, isExpanded: isExpanded)
-                        } else {
-                            controller.releasePanelActivity(ownerID: panelOwnerID)
+                            controller.ensureLoaded(useDesktopUA: useDesktopUA, isExpanded: isExpanded)
                         }
                     }
                     .onDisappear {
-                        controller.releasePanelActivity(ownerID: panelOwnerID)
+                        controller.releasePanelActivity(ownerID: ownerID)
                     }
             } else {
                 fullWebAssistantBody

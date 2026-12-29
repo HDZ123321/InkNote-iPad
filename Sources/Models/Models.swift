@@ -1493,7 +1493,7 @@ struct Draft: Identifiable, Codable, Hashable {
             if let hit = makeExcerpt(from: st.text, source: "贴纸") { return hit }
         }
         for bm in bookmarks {
-            if let hit = makeExcerpt(from: bm.title, source: "书签") { return hit }
+            if let hit = makeExcerpt(from: bm.name, source: "书签") { return hit }
         }
         for rec in recordings {
             if let hit = makeExcerpt(from: rec.title, source: "录音") { return hit }

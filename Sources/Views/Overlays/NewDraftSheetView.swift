@@ -304,8 +304,8 @@ struct NewDraftSheetView: View {
         .onAppear {
             selectedTheme = store.settings.defaultCanvasTheme
             selectedPaper = store.settings.defaultPaperStyle
-            if let raw = store.settings.lastSelectedCanvasPresetRaw,
-               let savedPreset = CanvasSizePreset(rawValue: raw) {
+            if !store.settings.lastSelectedCanvasPresetRaw.isEmpty,
+               let savedPreset = CanvasSizePreset(rawValue: store.settings.lastSelectedCanvasPresetRaw) {
                 selectedPreset = savedPreset
             }
         }

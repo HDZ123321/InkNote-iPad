@@ -711,7 +711,7 @@ enum ExportService {
             return " \(s) "
         case .space:
             return " "
-        case .fraction(let num, let den):
+        case .fraction(let num, let den, _):
             let n = stringifyMathNode(num).trimmingCharacters(in: .whitespaces)
             let d = stringifyMathNode(den).trimmingCharacters(in: .whitespaces)
             let nWrap = (n.count > 2 && n.contains(" ")) ? "(\(n))" : n
@@ -767,6 +767,8 @@ enum ExportService {
             return rows.map { $0.map(stringifyMathNode).joined(separator: " ") }.joined(separator: "\n")
         case .tallBar:
             return " | "
+        case .scaledDelimiter(let sym, _):
+            return sym
         }
     }
 

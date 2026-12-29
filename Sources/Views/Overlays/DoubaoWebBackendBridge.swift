@@ -1232,6 +1232,21 @@ extension DoubaoWebController {
                 }
     """
 
+    /// Safely encodes an arbitrary Swift string as a valid JavaScript string literal.
+    private static func jsStringLiteral(_ str: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [str]),
+           let json = String(data: data, encoding: .utf8),
+           json.count >= 2 {
+            return String(json.dropFirst().dropLast())
+        }
+        let escaped = str
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+        return "\"\(escaped)\""
+    }
+
     /// Stamps all currently rendered assistant nodes with a turn token so virtualized DOM recycling
     /// can never confuse a brand-new assistant bubble with a pre-send baseline bubble.
     private func markExistingAssistantNodes(epochToken: String) async {
